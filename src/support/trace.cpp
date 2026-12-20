@@ -194,6 +194,9 @@ std::uint64_t trace_detail::configured_mask() noexcept
 void trace(const TraceChannel channel, const TraceLocation& location,
     const std::string_view message)
 {
+    if (!trace_enabled(channel)) {
+        return;
+    }
     std::string line { "fsim-trace " };
     line.reserve(line.size() + 32U + location.path.size() + message.size());
     line += trace_channel_name(channel);

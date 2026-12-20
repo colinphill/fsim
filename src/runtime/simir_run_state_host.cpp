@@ -405,6 +405,7 @@ void objects_io(RunStateArchive& ar, Impl& impl)
     files_io(ar, impl);
     FSIM_RS_IO("interp.impl", mailboxes, ar, impl);
     FSIM_RS_IO("interp.impl", dynamic_events, ar, impl);
+    FSIM_RS_IO("interp.impl", event_objects, ar, impl);
     FSIM_RS_IO("interp.impl", semaphores, ar, impl);
     FSIM_RS_IO("interp.impl", stochastic_queues, ar, impl);
     FSIM_RS_IO("interp.impl", fork_groups, ar, impl);
@@ -435,6 +436,9 @@ void objects_io(RunStateArchive& ar, Impl& impl)
     FSIM_RS_CUSTOM("interp.semaphore", waiters);
     FSIM_RS_CUSTOM("interp.dynamic_event", waiters);
     FSIM_RS_CUSTOM("interp.dynamic_event", last_trigger);
+    FSIM_RS_CUSTOM("interp.dynamic_event", signal);
+    FSIM_RS_CUSTOM("interp.dynamic_event", triggers);
+    FSIM_RS_CUSTOM("interp.dynamic_event", counted);
     FSIM_RS_CUSTOM("interp.fork_group", parent);
     FSIM_RS_CUSTOM("interp.fork_group", site);
     FSIM_RS_CUSTOM("interp.fork_group", join);

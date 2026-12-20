@@ -1161,6 +1161,13 @@ Interpreter::Impl::expanded_driver_regions(
         for (std::size_t index = 0U;
              index < process.operations().size(); ++index) {
             const auto& operation = process.operations()[index];
+            // A force or release involves no driver (IEEE 1076-2019 10.5.2.1
+            // NOTE 1; 1800-2023 10.6.2): the process is no source of the
+            // signal by it.
+            if (operation_holds<ForceSignalSlice>(operation)
+                || operation_holds<ReleaseSignalSlice>(operation)) {
+                continue;
+            }
             if (const auto signal = output_signal(operation)) {
                 requested_regions.push_back({
                     process.operations().signal(*signal), 0U, 0U, true });

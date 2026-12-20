@@ -928,7 +928,7 @@ public:
     [[nodiscard]] std::optional<CompiledTypeView>
     find_type(TypeId id) const noexcept;
     [[nodiscard]] std::optional<CompiledExpressionView>
-    find_expression(ExpressionId id) const noexcept;
+    find_expression(ExpressionId id) const;
     [[nodiscard]] std::optional<CompiledStatementView>
     find_statement(StatementId id) const noexcept;
     [[nodiscard]] std::optional<CompiledProcessView>

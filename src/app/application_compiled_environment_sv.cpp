@@ -55,6 +55,10 @@ struct ClassTypeView {
     const frontend::Type* source { };
     const sv::TypeReference* compiled { };
     std::string identity;
+    // The value's type is a type parameter of a class, so each
+    // specialization decides it (IEEE 1800-2023 8.25): a member selected
+    // from it is bound there.
+    bool dependent { };
 };
 
 // Turns `expression` into a synthesized call node of kind `marker`; the text
@@ -94,6 +98,18 @@ using ClassOwnerSelection = decltype(frontend::Expression::systemverilog_class_o
     return first;
 }
 
+// Whether a member selected in the specialization `selection` writes is one
+// of a typedef or nested class of it (`C#(8)::t::m`), not its own member
+// (`C#(8)::m`). `written` is the whole name, `C::t::m`.
+[[nodiscard]] bool selects_through_specialization(
+    const support::ScopedName& written, const ClassOwnerSelection& selection,
+    const frontend::Type* const specialization)
+{
+    return specialization != nullptr && specialization == selection.get()
+        && frontend::named_type_name(*specialization).size() + 1U
+        < written.size();
+}
+
 struct SourceScope {
     const frontend::DesignUnit* unit { };
     // The package imports of a compilation-unit ($unit) class.
@@ -110,6 +126,10 @@ struct SourceScope {
     std::map<std::string, ClassTypeView, std::less<>> objects;
     std::map<std::string, const frontend::Type*, std::less<>> aliases;
     std::set<std::string, std::less<>> local_classes;
+    // The typedefs the enclosing classes inherit, each with the name of the
+    // class that inherits it: they hide the items of the same name outside
+    // the class (IEEE 1800-2023 8.13, 23.9).
+    std::map<std::string, std::string, std::less<>> inherited_types;
 };
 
 // The positions of the SystemVerilog packages named `name`, in table order:
@@ -489,8 +509,12 @@ private:
         const SourceScope& scope, const frontend::SourceSpan& source,
         const std::uint64_t source_order = 0U)
     {
+        // A forward declaration that a typedef completes (`typedef class T;
+        // typedef C#(4) T;`, IEEE 1800-2023 6.18) is no class: the typedef
+        // is what the name denotes.
         const auto spelling = support::spelled(written);
-        if (const auto* const found = imported_class(spelling))
+        if (const auto* const found = imported_class(spelling);
+            found != nullptr && !found->forward_declaration)
             return found;
         if (scope.local_classes.contains(spelling))
             return nullptr;
@@ -499,6 +523,9 @@ private:
                 return resolver_.resolve_systemverilog_package_class(
                     library, package_name, member).candidates;
             }, source_order);
+        std::erase_if(found, [](const auto* declaration) {
+            return declaration->forward_declaration;
+        });
         if (found.size() > 1U) {
             error("FSIM-SV-CLASS-004", "compiled class '"
                 + spelling + "' is ambiguous in import scope", source);
@@ -668,6 +695,21 @@ private:
             return true;
         });
         return role;
+    }
+
+    // The specialization `C#(8)` a scope chain writes first, with the class
+    // C names from `scope`: a compiled one or one of the source set.
+    ClassOwnerSelection written_specialization(const frontend::Type& type,
+        const SourceScope& scope, const frontend::SourceSpan& source)
+    {
+        const auto name = frontend::named_type_name(type);
+        if (const auto* compiled = named_class(name, scope, source))
+            return frontend::systemverilog_class_scope_owner(
+                type, compiled_class_path(*compiled));
+        if (const auto* local = source_class(name, scope))
+            return frontend::systemverilog_class_scope_owner(
+                type, local->identity_path);
+        return { };
     }
 
     struct RegistryCall {
@@ -968,6 +1010,80 @@ private:
         return { nullptr, current, current->class_identity };
     }
 
+    // A typedef the enclosing class D inherits, written by its own name
+    // `t`, is the member `D::t` (IEEE 1800-2023 8.13, 8.23): the class scope
+    // selects it through the base classes, with the specialization each
+    // extends clause names (8.25).
+    void qualify_inherited_type(frontend::Type& type, const SourceScope& scope) const
+    {
+        const auto written = frontend::named_type_name(type);
+        if (written.scoped() || scope.aliases.contains(written.last()))
+            return;
+        const auto found = scope.inherited_types.find(written.last());
+        if (found == scope.inherited_types.end())
+            return;
+        frontend::set_named_type(type,
+            support::ScopedName { { found->second, written.last() } });
+    }
+
+    // Visits every class `declaration` inherits types from: its base classes
+    // and, for an interface class, all it extends (IEEE 1800-2023 8.13,
+    // 8.26.3). A class that implements an interface class inherits none.
+    template<typename Visitor>
+    void type_scopes(const frontend::SystemVerilogClassDeclaration& declaration,
+        Visitor&& visitor) const
+    {
+        std::vector<std::string> pending;
+        const auto extend = [&](const auto& owner) {
+            for (const auto& relation : owner.extended_interfaces)
+                pending.push_back(relation.declaration_identity);
+            if constexpr (requires { owner.base_declaration_identity; })
+                pending.push_back(owner.base_declaration_identity);
+            else if (owner.base)
+                pending.push_back(owner.base->declaration_identity);
+        };
+        extend(declaration);
+        std::set<std::string> visited;
+        while (!pending.empty()) {
+            const auto identity = std::move(pending.back());
+            pending.pop_back();
+            if (identity.empty() || !visited.insert(identity).second)
+                continue;
+            if (const auto source = source_classes_.find(identity);
+                source != source_classes_.end()) {
+                visitor(*source->second);
+                extend(*source->second);
+            } else if (const auto* const found = imported_class(identity)) {
+                visitor(*found);
+                extend(*found);
+            }
+        }
+    }
+
+    // Enters the typedefs `declaration` inherits into its scope.
+    void inherit_types(const frontend::SystemVerilogClassDeclaration& declaration,
+        SourceScope& scope) const
+    {
+        if (!declaration.base)
+            return;
+        type_scopes(declaration, [&](const auto& owner) {
+            const auto inherit = [&](const std::string& name) {
+                scope.aliases.erase(name);
+                scope.inherited_types.insert_or_assign(name, declaration.name);
+            };
+            for (const auto& alias : owner.type_aliases) {
+                if constexpr (requires { alias.name; }) {
+                    inherit(alias.name);
+                } else if (const auto view = imported_.find_declaration(alias);
+                    view && view->systemverilog != nullptr) {
+                    inherit(view->systemverilog->name);
+                }
+            }
+        });
+        for (const auto& nested : declaration.nested_classes)
+            scope.inherited_types.erase(nested.name);
+    }
+
     ClassTypeView source_type(frontend::Type& type, const SourceScope& scope)
     {
         for (auto& member : type.packed_members) {
@@ -1003,6 +1119,7 @@ private:
         }
         if (type.named_type.empty() || type.systemverilog_virtual_interface)
             return { &type, nullptr, type.systemverilog_class_declaration };
+        qualify_inherited_type(type, scope);
         const auto written = frontend::named_type_name(type);
         if (const auto alias = written.scoped() ? scope.aliases.end()
                                                 : scope.aliases.find(written.last());
@@ -1139,6 +1256,7 @@ private:
             relation(base);
         for (auto& base : declaration.implemented_interfaces)
             relation(base);
+        inherit_types(declaration, scope);
         declarations(declaration.parameters, scope);
         aliases(declaration.type_aliases, scope);
         for (auto& property : declaration.properties) {
@@ -1179,11 +1297,8 @@ private:
         declarations(process.variables, scope);
         for (auto& function : process.functions)
             callable(function, scope);
-        for (auto& sensitivity : process.sensitivities) {
-            expression(sensitivity.expression, scope);
-            if (sensitivity.guard)
-                expression(*sensitivity.guard, scope);
-        }
+        for (auto& event : process.sensitivities)
+            sensitivity(event, scope);
         statements(process.statements, scope);
     }
 
@@ -1305,6 +1420,34 @@ private:
                 declaration = compiled->canonical_identity;
         }
         return { type, nullptr, std::move(declaration) };
+    }
+
+    // Whether `h.name` without parentheses calls the method `name` of a
+    // compiled class (IEEE 1800-2023 13.5.5): the nearest member of that
+    // name is a method.
+    bool calls_without_arguments(
+        const std::string_view identity, const std::string_view name) const
+    {
+        bool called { };
+        class_chain(std::string { identity }, [&](const auto& owner) {
+            for (const auto& item : owner.properties) {
+                if constexpr (requires { item.canonical_identity; }) {
+                    if (item.name == name)
+                        return false;
+                } else if (item.declaration.name == name) {
+                    return false;
+                }
+            }
+            for (const auto& item : owner.methods) {
+                if (item.name == name) {
+                    if constexpr (requires { item.declaration; })
+                        called = true;
+                    return false;
+                }
+            }
+            return true;
+        });
+        return called;
     }
 
     const sv::ClassMethod* method(std::string_view identity,
@@ -1506,6 +1649,41 @@ private:
         return compiled_type(declaration->systemverilog->callable->return_type);
     }
 
+    // Whether `type`, declared by a member of class `owner_identity`, is a
+    // type parameter of that class, or a name selected through one.
+    bool names_type_parameter(const ClassTypeView& type,
+        const std::string_view owner_identity) const
+    {
+        if (type.compiled == nullptr || !type.identity.empty()
+            || type.compiled->container_form || !type.compiled->names_type())
+            return false;
+        if (type.compiled->qualifier.type_parameter)
+            return true;
+        const auto written = sv::type_target_path(*type.compiled);
+        const auto* owner = imported_class(std::string { owner_identity });
+        return owner != nullptr && !written.empty() && !written.scoped()
+            && std::ranges::any_of(owner->parameters,
+                [&](const sv::ClassParameter& parameter) {
+                    return parameter.type_parameter
+                        && parameter.name == written.last();
+                });
+    }
+
+    // Selects `member` of a value only a specialization types, as the
+    // source resolver marks one (8.25).
+    static ClassTypeView bind_dependent_member(frontend::Expression& output,
+        frontend::Expression receiver, std::string member)
+    {
+        output.kind = frontend::ExpressionKind::Call;
+        mark_expression(output, support::ExpressionMarker::sv_dependent_select,
+            std::move(member));
+        output.operands.clear();
+        output.operands.push_back(std::move(receiver));
+        ClassTypeView result;
+        result.dependent = true;
+        return result;
+    }
+
     ClassTypeView bind_property(frontend::Expression& output,
         frontend::Expression receiver, const ClassTypeView& receiver_type,
         std::string_view name, const SourceScope& scope, bool static_access)
@@ -1538,6 +1716,7 @@ private:
         if (!selected->static_storage)
             output.operands.push_back(std::move(receiver));
         auto result = compiled_type(selected->type);
+        result.dependent = names_type_parameter(result, selected->owner_identity);
         annotate(output, result);
         return result;
     }
@@ -1576,8 +1755,41 @@ private:
         if (selected->static_method && !static_access)
             output.operands.erase(output.operands.begin());
         auto result = method_result(*selected);
+        result.dependent = names_type_parameter(result, selected->owner_identity);
         annotate(output, result);
         return result;
+    }
+
+    // An event control on a property of an object of a compiled class, or on
+    // a static property of one, is an event expression, as the source
+    // resolver makes one of a class of the source set (IEEE 1800-2023
+    // 9.4.2); an event property and a virtual interface member stay direct
+    // controls.
+    void sensitivity(frontend::Sensitivity& input, const SourceScope& scope)
+    {
+        if (!input.expression.valid() && !input.signal.empty()
+            && input.signal != "*" && input.signal.front() != '\\') {
+            frontend::Expression member { frontend::ExpressionKind::Identifier,
+                input.signal, { }, input.span };
+            member.systemverilog_source_order = input.systemverilog_source_order;
+            member.name_components = input.signal_components;
+            auto bound = member;
+            const auto type = expression(bound, scope);
+            if ((bound.marker == support::ExpressionMarker::sv_property
+                    || bound.marker
+                        == support::ExpressionMarker::sv_static_property)
+                && type.compiled != nullptr
+                && type.compiled->builtin
+                    != support::SystemVerilogBuiltinType::event
+                && !type.compiled->virtual_interface) {
+                input.expression = std::move(member);
+                input.signal.clear();
+                input.signal_components = { };
+            }
+        }
+        expression(input.expression, scope);
+        if (input.guard)
+            expression(*input.guard, scope);
     }
 
     ClassTypeView expression(frontend::Expression& input, const SourceScope& scope,
@@ -1634,10 +1846,21 @@ private:
                 const auto type = expression(receiver, scope);
                 if (!type.identity.empty()) {
                     const auto member = input.text.substr(dot + 1U);
-                    if (property(type.identity, member) == nullptr)
+                    if (property(type.identity, member) == nullptr) {
+                        if (calls_without_arguments(type.identity, member)) {
+                            input.kind = frontend::ExpressionKind::Call;
+                            input.text = "." + member;
+                            input.name_components.clear();
+                            input.operands = { std::move(receiver) };
+                            return bind_method(input, type, member, scope, false);
+                        }
                         return source_property(type.identity, member, scope);
+                    }
                     return bind_property(input, std::move(receiver), type, member, scope, false);
                 }
+                if (type.dependent)
+                    return bind_dependent_member(
+                        input, std::move(receiver), input.text.substr(dot + 1U));
             }
             if (const auto written = frontend::expression_scope_path(input);
                 written.scoped()
@@ -1648,6 +1871,12 @@ private:
                 const auto owner_name = written.qualifier();
                 const auto* const specialization
                     = chain_first_specialization(input.systemverilog_class_selection);
+                if (selects_through_specialization(written,
+                        input.systemverilog_class_selection, specialization)) {
+                    input.systemverilog_class_owner = written_specialization(
+                        *specialization, scope, input.span);
+                    return { };
+                }
                 ClassOwnerSelection owner_selection;
                 const auto* owner = named_class(specialization != nullptr
                         ? frontend::named_type_name(*specialization) : owner_name,
@@ -1716,9 +1945,11 @@ private:
                 && property.marker == support::ExpressionMarker::sv_container_property
                 && property.operands.size() == 1U && input.text == "index"
                 && base.compiled != nullptr) {
-                const auto element = base.compiled->container_element_types.size() == 1U
+                auto element = base.compiled->container_element_types.size() == 1U
                     ? compiled_type(base.compiled->container_element_types.front())
                     : ClassTypeView { nullptr, nullptr, base.compiled->class_identity };
+                element.dependent
+                    = names_type_parameter(element, property.marker_owner);
                 auto argument = property.marker_argument;
                 auto receiver = std::move(property.operands.front());
                 auto index = std::move(input.operands[1]);
@@ -1786,10 +2017,17 @@ private:
             return bind_method(input, operands.front(), member, scope, false);
         }
         if (input.marker == support::ExpressionMarker::sv_select
+            && operands.size() == 1U && operands.front().dependent)
+            return bind_dependent_member(
+                input, std::move(input.operands.front()), input.marker_argument);
+        if (input.marker == support::ExpressionMarker::sv_select
             && operands.size() == 1U && !operands.front().identity.empty()) {
             const auto member = input.marker_argument;
-            if (property(operands.front().identity, member) == nullptr)
+            if (property(operands.front().identity, member) == nullptr) {
+                if (calls_without_arguments(operands.front().identity, member))
+                    return bind_method(input, operands.front(), member, scope, false);
                 return source_property(operands.front().identity, member, scope);
+            }
             auto receiver = input.operands.front();
             return bind_property(input, std::move(receiver), operands.front(), member, scope, false);
         }
@@ -1821,6 +2059,14 @@ private:
             const auto& member = written.last();
             const auto* const specialization
                 = chain_first_specialization(input.systemverilog_class_selection);
+            if (selects_through_specialization(written,
+                    input.systemverilog_class_selection, specialization)) {
+                // The lowering selects the typedef's class and its method in
+                // the specialization written here (8.23, 8.25.1).
+                input.systemverilog_class_owner = written_specialization(
+                    *specialization, scope, input.span);
+                return { };
+            }
             if (const auto* owner = named_class(specialization != nullptr
                         ? frontend::named_type_name(*specialization) : owner_name,
                     scope, input.span)) {
@@ -1963,6 +2209,19 @@ private:
             const auto type = expression(receiver, scope);
             if (!type.identity.empty())
                 selected = method(type.identity, std::string_view { input.task_name }.substr(dot + 1U));
+            else if (type.dependent) {
+                // Each specialization binds the method (8.25), as the source
+                // resolver marks such a call.
+                mark_task(input, support::ExpressionMarker::sv_dependent_method,
+                    input.task_name.substr(dot + 1U));
+                for (auto& argument : input.task_arguments)
+                    expression(argument, scope);
+                input.task_arguments.insert(
+                    input.task_arguments.begin(), std::move(receiver));
+                input.task_argument_names.insert(
+                    input.task_argument_names.begin(), std::string { });
+                return;
+            }
         } else if (const auto registered = registry_call(written,
                        input.systemverilog_task_class_selection, scope, input.span);
                    registered && registered->role == support::UvmRole::registry_create) {
@@ -1998,6 +2257,21 @@ private:
             const auto* const specialization
                 = chain_first_specialization(input.systemverilog_task_class_selection);
             const auto& member = written.last();
+            if (selects_through_specialization(written,
+                    input.systemverilog_task_class_selection, specialization)) {
+                // The statement keeps the specialization written here as its
+                // value; the lowering selects the method (8.23, 8.25.1).
+                frontend::Expression selection { frontend::ExpressionKind::Call,
+                    "", { }, input.span };
+                selection.marker
+                    = support::ExpressionMarker::sv_static_call_selection;
+                selection.systemverilog_source_order = input.systemverilog_source_order;
+                selection.systemverilog_class_owner = written_specialization(
+                    *specialization, scope, input.span);
+                if (selection.systemverilog_class_owner)
+                    input.value = std::move(selection);
+                return;
+            }
             if (const auto* owner = named_class(specialization != nullptr
                         ? frontend::named_type_name(*specialization) : owner_name,
                     scope, input.span)) {
@@ -2286,11 +2560,8 @@ private:
         // resolves as the same expression as its output value.
         for (auto& argument : input.output_arguments)
             expression(argument, scope);
-        for (auto& sensitivity : input.sensitivities) {
-            expression(sensitivity.expression, scope);
-            if (sensitivity.guard)
-                expression(*sensitivity.guard, scope);
-        }
+        for (auto& event : input.sensitivities)
+            sensitivity(event, scope);
         if (input.kind == frontend::StatementKind::TaskCall)
             task(input, scope);
         statements(input.loop_initializations, scope, returned);
@@ -3192,8 +3463,16 @@ private:
             const auto written = sv::type_target_path(type);
             const auto resolved = resolver.resolve_systemverilog_named_type(
                 written, scope, false, type.source_order);
-            const auto classes = resolver.resolve_systemverilog_class(
+            auto classes = resolver.resolve_systemverilog_class(
                 written, scope, false, type.source_order);
+            // `typedef class t; ... typedef C#(T) t;`: the typedef completes
+            // the forward declaration of its name (6.18).
+            if (resolved.unique()) {
+                std::erase_if(classes.candidates,
+                    [](const sv::ClassDeclaration* candidate) {
+                        return candidate->forward_declaration;
+                    });
+            }
             if (resolved.status == semantic::CompiledResolutionStatus::ambiguous
                 || classes.status == semantic::CompiledResolutionStatus::ambiguous
                 || (!resolved.candidates.empty() && !classes.candidates.empty())) {
@@ -3245,7 +3524,10 @@ private:
         if (type.class_identity.empty()) {
             const auto resolved = resolver.resolve_systemverilog_class(
                 sv::type_target_path(type), scope, false, type.source_order);
-            if (const auto* declaration = resolved.unique()) {
+            if (const auto* declaration = resolved.unique();
+                declaration != nullptr
+                && !(declaration->forward_declaration
+                    && type.target.target.valid())) {
                 type.class_identity = declaration->canonical_identity;
                 type.value_form = sv::TypeForm::class_handle;
                 type.executable_width = 64U;

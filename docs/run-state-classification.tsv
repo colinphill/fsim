@@ -287,6 +287,7 @@ interp.impl	startup_write_body_caches	D	derived tables rebuilt from the artifact
 interp.impl	operation_body_kinds	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	mailboxes	P	plain run state
 interp.impl	dynamic_events	P	plain run state
+interp.impl	event_objects	P	plain run state
 interp.impl	semaphores	P	plain run state
 interp.impl	stochastic_queues	P	plain run state
 interp.impl	sva_monitors	P	plan, bounds and flat attempt block of each monitor (sva::Monitor::run_state_io)
@@ -334,6 +335,7 @@ interp.impl	signal_events	P	plain run state
 interp.impl	signal_event_scheduling_stamps	P	plain run state
 interp.impl	signal_transactions	P	plain run state
 interp.impl	signal_transaction_systemverilog	P	plain run state
+interp.impl	last_update_stamp	W	read only in the postponed phase of the time it was written (signal_attribute_detail::current_cycle_delta)
 interp.impl	vhdl_stamp_origins	Cfg	configuration from the artifact or command line
 interp.impl	pending_updates	S	commit scratch, empty at a save point
 interp.impl	pending_update_values	S	commit scratch, empty at a save point
@@ -419,6 +421,7 @@ interp.impl	pending_class_allocation_seed	P	plain run state
 interp.impl	allocation_random_draw	W	set only while a class service runs for a thread (AllocationRandomScope)
 interp.impl	class_property_read_hook	Cfg	hook or callback installed by the embedder
 interp.impl	class_property_write_hook	Cfg	hook or callback installed by the embedder
+interp.impl	event_object_hook	Cfg	hook or callback installed by the embedder
 interp.impl	class_property_container_hook	Cfg	hook or callback installed by the embedder
 interp.impl	class_container_watched_hook	Cfg	whether an embedder callback watches an object's array property
 interp.impl	class_method_call_context_hook	Cfg	hook or callback installed by the embedder
@@ -630,6 +633,9 @@ interp.semaphore	keys	P	key count and waiters (ids)
 interp.semaphore	waiters	P	key count and waiters (ids)
 interp.dynamic_event	waiters	P	event waiters and last trigger time
 interp.dynamic_event	last_trigger	P	event waiters and last trigger time
+interp.dynamic_event	signal	P	the named event the object stands for
+interp.dynamic_event	triggers	P	trigger count and whether a wait compares it
+interp.dynamic_event	counted	P	trigger count and whether a wait compares it
 interp.event_state	kind	P	pending event kind, due time and generation
 interp.event_state	due	P	pending event kind, due time and generation
 interp.event_state	generation	P	pending event kind, due time and generation
@@ -1000,6 +1006,7 @@ kernel.impl	profile_loaned_containers_	Prof	FSIM_PROFILE_KERNEL counter (HeldCon
 kernel.impl	delegated_operations_	Prof	delegation census counter (behavioral_operation_at; InterpretationCounts)
 kernel.impl	delegated_container_operations_	Prof	delegation census counter (container kinds)
 kernel.impl	container_loans_	Prof	delegation census counter (HeldContainerLoan)
+kernel.impl	loan_changes_	W	lent object registers a reference operation changed; the loan's commit (HeldContainerLoan) takes them back at the end of its run: empty at rest
 kernel.impl	loaned_containers_	Prof	delegation census counter (HeldContainerLoan)
 kernel.impl	delegated_by_kind_	Prof	delegation census counter by operation kind
 kernel.impl	stepped_operations_	Prof	step census counter (generic bridge ran the kernel per-operation step; InterpretationCounts)
@@ -1185,6 +1192,7 @@ kernel.impl	hosted_sequence_	P	kernel dynamic state (S5)
 kernel.impl	final_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	startup_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	resolver_members_	D	derived from the artifact or rebuilt after restore
+kernel.impl	resolver_outputs_	D	derived from the artifact or rebuilt after restore
 kernel.impl	resolver_inputs_	D	cache of the resolvers' input widths (the artifact), built when a resolver compiles
 kernel.impl	host_delayed_writes_	Cfg	kernel mode from the artifact or command line
 kernel.impl	armed_hosted_timer_	D	derived: the kernel.hosted_timer doorbell is not saved; rearm() arms it for the earliest saved hosted timer (S5)
@@ -1769,6 +1777,7 @@ sim.impl	class_container_watches	Cfg	observers and hooks installed by the embedd
 sim.impl	class_static_container_change_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	class_static_container_watches	Cfg	observers and hooks installed by the embedder
 sim.impl	class_heap_change_signal	P+ids	application run state (S6)
+sim.impl	class_change_watch	W	set while a class method call, constructor or class service runs (ClassChangeWatch): null at rest
 sim.impl	source_function_dispatch_depth	P	lifecycle flags (SystemC refuses save)
 sim.impl	class_static_property_change_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	lifecycle	P	lifecycle flags (SystemC refuses save)

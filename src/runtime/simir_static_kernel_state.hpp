@@ -4100,10 +4100,6 @@ private:
         std::uint32_t offset { };
         std::uint32_t width { };
         bool whole { };
-        /// SignalSelection::composite_element: an event on the signal
-        /// updates the last value of the element it assigns, changed or not
-        /// (16.2.4).
-        bool element { };
         /// The hidden slot of the value before the latest event.
         std::uint32_t last_value_slot { };
     };
@@ -5213,7 +5209,12 @@ private:
         // The replay's values are the member's loan (HeldContainerLoan stays
         // inactive inside it, REPLAN R7 S1c); the loan state before.
         bool lent_before { };
-        ReferenceContainerScope(Member& owner, const NativeContainerValues& values);
+        /// The enclosing loan's changes (loan_changes_): the replay's own
+        /// end with it.
+        std::vector<std::pair<std::uint32_t, ContainerRegisterId>>& changes;
+        std::size_t changes_before { };
+        ReferenceContainerScope(StaticKernel& kernel, Member& owner,
+            const NativeContainerValues& values);
         ReferenceContainerScope(const ReferenceContainerScope&) = delete;
         ReferenceContainerScope& operator=(const ReferenceContainerScope&) = delete;
         ~ReferenceContainerScope();
@@ -6252,6 +6253,19 @@ private:
     std::uint64_t delegated_operations_ { };
     std::uint64_t delegated_container_operations_ { };
     std::uint64_t container_loans_ { };
+    /// The lent registers (HeldContainerLoan) that are a design object
+    /// (dynamic_object_aliases) and that a reference operation changed since
+    /// the register last took or gave the object's value, as (member,
+    /// register): the change is the object's, and the loan's commit puts it
+    /// there. A register not listed stays as lent, and the object may have
+    /// changed meanwhile (a program the member invoked): nothing goes back.
+    std::vector<std::pair<std::uint32_t, ContainerRegisterId>> loan_changes_;
+    /// Notes that a reference operation changes (or, `synced`, that it just
+    /// read or wrote whole) a lent register.
+    void note_loan_change(std::uint32_t member, ContainerRegisterId id);
+    void note_loan_synced(std::uint32_t member, ContainerRegisterId id);
+    /// Whether the register's change is the object's (and forgets it).
+    [[nodiscard]] bool take_loan_change(std::uint32_t member, ContainerRegisterId id);
     std::uint64_t loaned_containers_ { };
     std::array<std::uint64_t, static_kernel_detail::operation_kind_count>
         delegated_by_kind_ { };
@@ -7211,6 +7225,10 @@ private:
     std::vector<StartupMember> startup_members_;
     /// The resolver members' processes and member indices (run_resolver).
     std::unordered_map<ProcessId, std::uint32_t> resolver_members_;
+    /// Per update-commit program (run_resolver), the register that holds its
+    /// result: run_resolver reads it after the pass, and no operation of the
+    /// program need read it.
+    std::unordered_map<ProcessId, RegisterId> resolver_outputs_;
     /// The nettype slots whose drivers changed since the last drain
     /// (queue_nettype_resolution), and whether each slot is queued. Run
     /// state only: the kernel image is taken between rounds, with none

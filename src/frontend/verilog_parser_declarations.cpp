@@ -2348,6 +2348,28 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
                     && [&] {
                          const auto& outer
                              = *declaration_type.systemverilog_container;
+                         // So is a pattern for a structure element of a
+                         // queue, dynamic or associative array, and one
+                         // for a member of a fixed array's structure
+                         // element (10.9.2).
+                         const auto depth = [](const auto& self,
+                             const Expression& expression) -> std::size_t {
+                           std::size_t nested { };
+                           for (const auto& operand : expression.operands) {
+                             nested = std::max(nested, self(self, operand));
+                           }
+                           return nested + (expression.kind
+                                       == ExpressionKind::Aggregate
+                                   ? 1U : 0U);
+                         };
+                         const auto dimensions = outer.kind
+                                 == SystemVerilogContainerKind::StaticArray
+                             ? std::max<std::size_t>(
+                                   outer.static_range_expressions.size(), 1U) + 1U
+                             : 1U;
+                         if (depth(depth, *initializer) > dimensions) {
+                           return true;
+                         }
                          if (outer.element_types.size() != 1U
                              || !outer.element_types.front()
                                      .systemverilog_container) {

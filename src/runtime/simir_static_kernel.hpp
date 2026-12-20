@@ -817,6 +817,16 @@ inline void static_kernel_inline_constraint_containers(
     }
 }
 
+/// Whether a shaped operation puts its result in `target` and not in
+/// `value`: an element_read of a subarray (the element of an array of
+/// arrays) names another container for it, and `value` is then no operand of
+/// the operation (register 0, which it neither reads nor writes).
+[[nodiscard]] inline bool vhdl_shaped_result_is_container(const VhdlShaped& op)
+{
+    return op.operation == VhdlShapedOperation::element_read
+        && op.target != op.source && op.inner.empty();
+}
+
 /// Calls `visit(id)` for each container register a reference container
 /// operation, ContainerRead, ContainerWrite or CopyContainerRegister names.
 template <typename Visit>

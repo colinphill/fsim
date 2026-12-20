@@ -510,8 +510,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
                 static_cast<std::uint32_t>(index)
             };
             if (!member.shaped) {
+                const auto captured = hir_vhdl_captured_composite_default(
+                    member.subtype, member.width, member.domain, member.initial, 1U);
                 process_.operations.emplace_back(ContainerAggregateWrite {
-                    container, at, load_constant(member.initial, member.domain),
+                    container, at,
+                    captured ? *captured : load_constant(member.initial, member.domain),
                     path, false });
                 continue;
             }
@@ -612,7 +615,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
         VhdlShapedOperation::create,
         container,
         { },
-        load_constant(profile.element_default, profile.element_domain),
+        load_hir_vhdl_shaped_element_default(profile),
         std::move(bounds),
         std::move(directions),
         profile.type,
@@ -747,7 +750,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
                 VhdlShapedOperation::create,
                 converted,
                 { },
-                load_constant(profile.element_default, profile.element_domain),
+                load_hir_vhdl_shaped_element_default(profile),
                 { load_integer(range.left, 64U, frontend::ValueDomain::Integer),
                     load_integer(range.right, 64U, frontend::ValueDomain::Integer) },
                 { static_cast<std::uint8_t>(range.descending ? 1U : 0U) },
@@ -1121,7 +1124,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         VhdlShapedOperation::create,
         container,
         { },
-        load_constant(profile.element_default, profile.element_domain),
+        load_hir_vhdl_shaped_element_default(profile),
         {
             load_integer(range.left, 64U, frontend::ValueDomain::Integer),
             load_integer(range.right, 64U, frontend::ValueDomain::Integer),

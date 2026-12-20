@@ -2,11 +2,9 @@
 --
 -- 'LAST_VALUE of an indexed or sliced signal name (IEEE 1076-2008 16.2.4),
 -- of a signal and of a signal formal (F-BF-ELEMENT-LAST-VALUE). A scalar
--- element counts only its own events (a1=0, as nvc 1.23.1); a slice is taken
--- element by element as the whole signal's elements are, an assigned element
--- taking its prior value in a cycle with an event on the signal (al=10,
--- fl=10, as Vivado xsim 2025.2.1; nvc prints 00). The other reports agree on
--- both.
+-- element counts only its own events (a1=0) and a slice only its own: its
+-- value before the last one, as a whole (NOTE 8; al=00, fl=00, as nvc
+-- 1.23.1).
 library ieee;
 use ieee.std_logic_1164.all;
 package elv is

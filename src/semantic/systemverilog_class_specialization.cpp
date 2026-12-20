@@ -1724,12 +1724,14 @@ public:
                 }
                 // type() specialized the class the typedef denotes, in
                 // C#(A)'s environment.
-                support::trace(support::TraceChannel::sv_class_spec,
-                    "class-scope owner '" + written.target.spelling
-                        + "' denotes "
-                        + (denoted->type.class_specialization.empty()
-                                ? std::string { "-" }
-                                : denoted->type.class_specialization));
+                if (support::trace_enabled(support::TraceChannel::sv_class_spec)) {
+                    support::trace(support::TraceChannel::sv_class_spec,
+                        "class-scope owner '" + written.target.spelling
+                            + "' denotes "
+                            + (denoted->type.class_specialization.empty()
+                                    ? std::string { "-" }
+                                    : denoted->type.class_specialization));
+                }
                 if (!denoted->type.class_specialization.empty()) {
                     return denoted->type.class_specialization;
                 }
@@ -3924,9 +3926,23 @@ private:
                     // identifiers written (gate BE R5).
                     const auto written = expression_path(*expression);
                     const auto owner_name = owner_path(owner_identity);
-                    const ClassDeclaration* named_class = owner_name.scoped()
-                        ? class_by_path(owner_name.qualifier().joined(written))
+                    // The class analysis recorded for the name (8.25), else
+                    // `p::C` in the owner's library (26.3).
+                    const ClassDeclaration* named_class
+                        = expression->referenced_name
+                            && !expression->referenced_name->selected_class
+                                    .empty()
+                        ? class_for(expression->referenced_name->selected_class)
                         : nullptr;
+                    if (named_class == nullptr && owner_name.scoped()) {
+                        named_class = class_by_path(
+                            owner_name.qualifier().joined(written));
+                        if (named_class == nullptr && written.scoped()) {
+                            named_class = class_by_path(
+                                support::ScopedName { { owner_name.first() } }
+                                    .joined(written));
+                        }
+                    }
                     if (named_class == nullptr && written.size() == 1U) {
                         if (const auto named = classes_by_name_.find(
                                 std::string_view { written.last() });

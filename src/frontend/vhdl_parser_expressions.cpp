@@ -30,6 +30,12 @@ void VhdlParser::note_vhdl_access_object(
   } else {
     vhdl_protected_access_object_names_.erase(name);
   }
+  if (const auto simple_mark = vhdl_name(std::string { mark });
+      vhdl_reflection_type(simple_mark) && !vhdl_source_declares_type(simple_mark)) {
+    vhdl_mirror_object_names_.insert(name);
+  } else {
+    vhdl_mirror_object_names_.erase(name);
+  }
   // An object declared with a unit's name hides that unit within its
   // declarative region (IEEE 1076-2008 12.3).
   if (vhdl_physical_unit_names_.contains(identity)) {
@@ -1518,7 +1524,9 @@ Expression VhdlParser::parse_primary()
                 selected.text = canonical;
                 selected.span = cover(name.span, part.span);
             } else if (canonical_part == "all" && !saw_dereference
-                && vhdl_protected_access_object_names_.contains(canonical)
+                && (vhdl_protected_access_object_names_.contains(canonical)
+                    || vhdl_mirror_object_names_.contains(
+                        canonical.substr(0, canonical.find('.'))))
                 && at(TokenKind::Dot) && at(TokenKind::Identifier, 1)) {
                 // `p.all.m` names a method of the protected object `p`
                 // designates (IEEE 1076-2019 5.4.1).

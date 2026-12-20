@@ -46,7 +46,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSystemVerilogConstraintHirStateSchema == 59);
     static_assert(app::kSystemVerilogCoverageStateSchema == 11);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
-    static_assert(app::kVhdlHirStateSchema == 42);
+    static_assert(app::kVhdlHirStateSchema == 43);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {

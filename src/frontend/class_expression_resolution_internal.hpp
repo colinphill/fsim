@@ -293,8 +293,17 @@ class Resolver final {
       } else {
         resolve_class_scoped_members(declaration.type, scope);
       }
+      name_package_class_alias(declaration.type, scope);
     }
   }
+  // Gives a type named by a class typedef of a package, through an import or
+  // as `p::t` (IEEE 1800-2023 26.3), the class and specialization the typedef
+  // names.
+  void name_package_class_alias(Type& type, const Scope& scope) const;
+  // Gives each class typedef of a package (`typedef C#(item) t;`) actuals
+  // that mean the same wherever the typedef is used: the classes and types
+  // its names denote in the package (6.18, 8.25, 26.3).
+  void anchor_package_class_aliases();
 
   void resolve_generate_body(
       GenerateBody& body, const Scope& inherited, const std::string& label);
@@ -344,9 +353,10 @@ class Resolver final {
       Type type, support::ScopedName lexical) const;
   // The class typedef a package import makes visible by its simple name
   // (IEEE 1800-2023 26.3, 6.18); null when no import, or more than one,
-  // supplies it.
+  // supplies it. `declaring` receives the package.
   [[nodiscard]] const Type* imported_class_alias(
-      std::string_view name, const Scope& scope) const;
+      std::string_view name, const Scope& scope,
+      const DesignUnit** declaring = nullptr) const;
   // The member of a packed structure type selected by name, following a
   // typedef visible from the compilation unit.
   [[nodiscard]] std::optional<Type> packed_member_type(
@@ -421,6 +431,15 @@ class Resolver final {
   // name denotes something else.
   [[nodiscard]] const ParameterDeclaration* class_type_parameter_binding(
       std::string_view name, const Scope& scope) const;
+  // Replaces `type`, when it is a typedef of a virtual interface type that
+  // `scope` sees, by that type (6.18, 25.9).
+  void name_virtual_interface(
+      std::optional<Type>& type, const Scope& scope) const;
+  // Whether `type` is decided by the specialization of the enclosing class
+  // (8.25): one of its type parameters (`T`), a type selected through one
+  // (`T::t`), or a typedef of either.
+  [[nodiscard]] bool specialization_type(
+      const Type& type, const Scope& scope) const;
   [[nodiscard]] std::optional<Type> resolve_class_scoped_type(
       const Type& type, const Scope& scope) const;
   // `parsed`: the actuals are as the parser read them, so built-in type
@@ -547,7 +566,15 @@ class Resolver final {
       const Type& expected);
   void resolve_task_call(Statement& statement, const Scope& scope);
   void resolve_member_sensitivity(
-      Sensitivity& sensitivity, const Scope& scope) const;
+      Sensitivity& sensitivity, const Scope& scope);
+  // As resolve_member_sensitivity, for a property of a class object or a
+  // static property.
+  void resolve_class_member_sensitivity(
+      Sensitivity& sensitivity, const Scope& scope);
+  // The type of the package variable or signal of a class type that the
+  // name `p::g`, or a simple name an import makes visible, denotes.
+  [[nodiscard]] std::optional<Type> package_class_object(
+      const Expression& name, const Scope& scope);
   void resolve_statement(
       Statement& statement,
       const Scope& inherited_scope,

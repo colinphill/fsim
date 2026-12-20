@@ -360,4 +360,37 @@ enum class UnbasedUnsizedLiteral : std::uint8_t {
     }
 }
 
+// SystemVerilog markers of expressions that read a class object or a static
+// class property, directly or in a method: the value may change when one of
+// them does (IEEE 1800-2023 9.4.2).
+[[nodiscard]] constexpr bool sv_class_state_read(
+    const ExpressionMarker marker) noexcept
+{
+    switch (marker) {
+    case ExpressionMarker::sv_property:
+    case ExpressionMarker::sv_static_property:
+    case ExpressionMarker::sv_base_method:
+    case ExpressionMarker::sv_method:
+    case ExpressionMarker::sv_static_method:
+    case ExpressionMarker::sv_dependent_property:
+    case ExpressionMarker::sv_dependent_select:
+    case ExpressionMarker::sv_dependent_method:
+    case ExpressionMarker::sv_container_property:
+    case ExpressionMarker::sv_static_container_property:
+    case ExpressionMarker::sv_container_index:
+    case ExpressionMarker::sv_container_pop_front:
+    case ExpressionMarker::sv_container_pop_back:
+    case ExpressionMarker::sv_container_size:
+    case ExpressionMarker::sv_container_sum:
+    case ExpressionMarker::sv_container_product:
+    case ExpressionMarker::sv_container_and:
+    case ExpressionMarker::sv_container_or:
+    case ExpressionMarker::sv_container_xor:
+    case ExpressionMarker::sv_container_method:
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace fsim::support

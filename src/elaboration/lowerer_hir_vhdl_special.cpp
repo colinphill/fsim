@@ -1466,7 +1466,8 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
     std::optional<ContainerObjectId> anchor;
     if (const auto object_id = find_vhdl_object(
             *specialized_hir_unit_, scope, object, stored)) {
-        // A protected-type formal denotes its actual object.
+        // A protected-type formal denotes its actual object, also where a
+        // subprogram nested in its own names it (12.3).
         for (auto frame = active_hir_callable_; frame;) {
             const auto& active = hir_callable_frames_[*frame];
             const auto formal = active.vhdl_protected_formals.find(
@@ -1474,7 +1475,7 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             if (formal != active.vhdl_protected_formals.end()) {
                 return formal->second;
             }
-            frame.reset();
+            frame = hir_enclosing_callable_frame(active);
         }
         const auto storage_key
             = hir_vhdl_local_protected_storage_key(*object_id);
@@ -1785,9 +1786,17 @@ Lowerer::hir_vhdl_protected_call_members(const std::string_view call_name,
         const auto* declaration = object_id
             ? find_vhdl_declaration(*specialized_hir_unit_, *object_id)
             : nullptr;
-        const bool formal = active_hir_callable_ && object_id
-            && hir_callable_frames_[*active_hir_callable_]
-                   .vhdl_protected_formals.contains(object_id->value());
+        const bool formal = object_id && [&] {
+            for (auto frame = active_hir_callable_; frame;) {
+                const auto& active = hir_callable_frames_[*frame];
+                if (active.vhdl_protected_formals.contains(
+                        object_id->value())) {
+                    return true;
+                }
+                frame = hir_enclosing_callable_frame(active);
+            }
+            return false;
+        }();
         if (declaration != nullptr && !formal) {
             auto name = declaration->name;
             lowercase_ascii(name);
@@ -5241,6 +5250,21 @@ Lowerer::lower_hir_vhdl_environment_string_expression(
     return destination;
 }
 
+std::optional<Lowerer::HirVhdlStandardArray> Lowerer::hir_vhdl_standard_array(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    auto row = hir_vhdl_standard_type(subtype);
+    if (row == support::StandardDeclaration::none && !subtype.type_mark.target.valid()) {
+        row = written_standard_row(subtype);
+    }
+    const auto described = standard_mirror_row(row);
+    if (!described.known || described.type_class != VhdlReflectionClass::array) {
+        return std::nullopt;
+    }
+    return HirVhdlStandardArray { row,
+        standard_element_subtype(described.element, vhdl_wide_integer_) };
+}
+
 bool Lowerer::is_hir_vhdl_reflection_expression(
     const semantic::ExpressionId expression_id) const
 {
@@ -5850,13 +5874,17 @@ Lowerer::lower_hir_vhdl_reflection_expression(
     if (!kind) {
         return std::nullopt;
     }
+    const auto receiver = lower_hir_vhdl_reflection_receiver(source, *binding->local);
+    if (!receiver) {
+        return std::nullopt;
+    }
     VhdlReflectionApi operation;
     operation.kind = *kind;
     operation.destination = allocate_register(
         expected_width,
         hir_expression_domain(expression_id, hir_process_scope_)
             .value_or(frontend::ValueDomain::Bit2));
-    operation.receiver = *binding->local;
+    operation.receiver = *receiver;
     operation.result_width = static_cast<std::uint32_t>(expected_width);
     operation.type = std::move(conversion);
     operation.source_location = runtime_source_location(
@@ -5895,6 +5923,34 @@ Lowerer::lower_hir_vhdl_reflection_expression(
     return destination;
 }
 
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_reflection_receiver(
+    const semantic::vhdl::Expression& source, const RegisterId object)
+{
+    auto receiver = object;
+    for (auto rows = source.served_receiver_methods; rows != 0U; rows >>= 16U) {
+        const auto* method = support::vhdl_reflection_method(
+            static_cast<std::uint16_t>((rows & 0xffffU) - 1U));
+        VhdlReflectionType conversion;
+        const auto kind = method != nullptr
+            ? reflection_scalar_operation(*method, conversion.type_class)
+            : std::nullopt;
+        if (!kind) {
+            return std::nullopt;
+        }
+        VhdlReflectionApi operation;
+        operation.kind = *kind;
+        operation.destination = allocate_register(32U, frontend::ValueDomain::Bit2);
+        operation.receiver = receiver;
+        operation.result_width = 32U;
+        operation.type = std::move(conversion);
+        operation.source_location = runtime_source_location(
+            hir_source_span(source.source));
+        receiver = *operation.destination;
+        process_.operations.emplace_back(std::move(operation));
+    }
+    return receiver;
+}
+
 std::optional<StringRegisterId>
 Lowerer::lower_hir_vhdl_reflection_string_expression(
     const semantic::ExpressionId expression_id)
@@ -5917,10 +5973,15 @@ Lowerer::lower_hir_vhdl_reflection_string_expression(
     if (!kind || !binding || !binding->local) {
         return std::nullopt;
     }
+    const auto receiver = lower_hir_vhdl_reflection_receiver(
+        *expression->vhdl, *binding->local);
+    if (!receiver) {
+        return std::nullopt;
+    }
     VhdlReflectionApi operation;
     operation.kind = *kind;
     operation.string_destination = allocate_string_register();
-    operation.receiver = *binding->local;
+    operation.receiver = *receiver;
     operation.source_location = runtime_source_location(
         hir_source_span(expression->vhdl->source));
     // The actuals in formal order, defaults omitted (6.5.7.1).

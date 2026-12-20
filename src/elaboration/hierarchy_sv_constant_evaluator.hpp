@@ -94,6 +94,15 @@ evaluate_hir_systemverilog_typed_constant(
     const semantic::sv::TypeReference& type,
     std::string& error);
 
+/// Evaluate one element of a container of type `container`, so an assignment
+/// pattern takes the element type's layout (IEEE 1800-2023 10.9).
+[[nodiscard]] std::optional<HirSystemVerilogConstant>
+evaluate_hir_systemverilog_element_constant(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression,
+    const semantic::sv::TypeReference& container,
+    std::string& error);
+
 /// The value of a fixed one-dimensional unpacked array constant: its bounds
 /// and its elements from the left bound (IEEE 1800-2017 7.4).
 struct HirSystemVerilogArrayConstant {

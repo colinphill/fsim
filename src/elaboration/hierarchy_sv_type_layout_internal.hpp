@@ -63,13 +63,13 @@ systemverilog_container_type(
     runtime::simir::ContainerType& type);
 
 // The constant value of a container declaration's initializer (IEEE
-// 1800-2017 10.9, 10.10, 7.9.11); `element_type` is the declared element.
+// 1800-2017 10.9, 10.10, 7.9.11); `declared` is the declared type.
 [[nodiscard]] std::optional<runtime::simir::ContainerValue>
 systemverilog_constant_container_initializer(
     const semantic::SpecializedHirUnit& specialization,
     const runtime::simir::ContainerType& type,
     semantic::ExpressionId initializer,
-    const semantic::sv::TypeReference* element_type);
+    const semantic::sv::TypeReference* declared);
 
 // The declared type of a SystemVerilog data type as VPI describes it: a
 // structure, union, enumeration, packed array of them, string or integral

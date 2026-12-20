@@ -246,7 +246,10 @@ enum class StringMethodOperator : std::uint8_t {
     // strings of their characters: lexicographic by element position
     // (U X 0 1 Z W L H -, IEEE 1076-2008 9.2.3), a proper prefix the
     // lesser; compare's result convention.
-    vhdl_logic9_compare
+    vhdl_logic9_compare,
+    // X'IMAGE of STD.STANDARD STRING: the source string in double quotes,
+    // each double quote in it doubled (IEEE 1076-2019 16.2.2).
+    vhdl_string_image
 };
 struct StringMethod {
     StringMethodOperator operation { };
@@ -1833,6 +1836,10 @@ enum class EventArrayOperation : std::uint8_t {
     /// `e[i].triggered`: whether the element was triggered in the current
     /// time step (15.5.3), into `destination`.
     triggered,
+    /// The element as a value (15.5.5): `destination` := the 64-bit handle of
+    /// an event object that is triggered whenever the element is, and whose
+    /// trigger triggers the element; 0 for none (DynamicEvent).
+    object,
 };
 
 /// An operation on the element of a named-event array that a run-time index

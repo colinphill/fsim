@@ -259,6 +259,8 @@ frontend::SystemVerilogPackageMember compiled_package_member(
                     && (type->base.container_form
                         || !type->base.unpacked_dimensions.empty())
                 ? Member::unpacked_type
+                : type != nullptr && !type->base.class_identity.empty()
+                ? Member::class_type
                 : Member::type;
         }
         if (result == Member::none

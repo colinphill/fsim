@@ -155,7 +155,7 @@ SV_ARM_SITES: dict[str, tuple[tuple[str, int], ...]] = {
         ('if (operation == "+") {', 2),
         ('} else if (operation == "-") {', 2),
         ('} else if (operation == "*") {', 2),
-        ('} else if (operation == "/") {', 2),
+        ('} else if (operation == "/") {', 1),
         ('} else if (operation == "&") {', 1),
     ),
     # sv::Expression arithmetic / SV container key predicate

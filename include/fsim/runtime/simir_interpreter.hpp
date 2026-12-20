@@ -139,6 +139,7 @@ public:
         std::uint64_t, std::string_view)>;
     using ClassPropertyWriteHook = std::function<void(
         std::uint64_t, std::string_view, const PackedLogic4&)>;
+    using EventObjectHook = std::function<void()>;
     // Read (write == false) or store a value-container class property;
     // a read of a property never written leaves `value` unchanged.
     using ClassPropertyContainerHook = std::function<void(
@@ -1129,6 +1130,9 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> take_class_allocation_seed();
     void set_class_property_read_hook(ClassPropertyReadHook hook);
     void set_class_property_write_hook(ClassPropertyWriteHook hook);
+    /// Called when an event object whose triggers a wait counts
+    /// (DynamicEventOperation::count) is triggered.
+    void set_event_object_hook(EventObjectHook hook);
     void set_class_property_container_hook(ClassPropertyContainerHook hook);
     // The write-backs marked when_watched run only for an array property
     // the hook reports watched; with no hook (nothing watched) none runs.

@@ -1392,7 +1392,8 @@ void Interpreter::Impl::force_driver_slice(
     const ProcessId process,
     const SignalId signal_id,
     PackedLogic4 value,
-    const std::size_t offset)
+    const std::size_t offset,
+    const bool whole_signal)
 {
     if (package_static_initialization_active) {
         throw std::logic_error {
@@ -1411,7 +1412,8 @@ void Interpreter::Impl::force_driver_slice(
         && signal_container_aggregate_aliases[signal_id]) {
         const auto object
             = *signal_container_aggregate_aliases[signal_id];
-        if (update_container_alias_driver_force(
+        if (!whole_signal
+            && update_container_alias_driver_force(
                 object, process, &value, offset, value.width())) {
             return;
         }
@@ -1436,7 +1438,7 @@ void Interpreter::Impl::force_driver_slice(
                 force_driver_slice(
                     process, alias.signal,
                     value.extract_bits(begin - offset, finish - begin),
-                    begin - base);
+                    begin - base, whole_signal);
             }
         } catch (...) {
             finish_aggregate_signal_batch(signal_id);
@@ -1445,7 +1447,11 @@ void Interpreter::Impl::force_driver_slice(
         finish_aggregate_signal_batch(signal_id);
         return;
     }
-    if (signal.resolution == ResolutionKind::none) {
+    // (A signal with no source has only its own value, which a release
+    // returns to.)
+    if (signal.resolution == ResolutionKind::none
+        || (driver_values.at(signal_id).empty()
+            && !external_driver_values.at(signal_id))) {
         force_slice(signal_id, std::move(value), offset);
         return;
     }
@@ -1456,15 +1462,21 @@ void Interpreter::Impl::force_driver_slice(
         forced = std::make_unique<ForcedDriverMap>();
         masks = std::make_unique<ForcedDriverMap>();
     }
+    // `force out` forces the driving value of the signal, whatever its
+    // drivers are (IEEE 1076-2019 14.7.3.2 b), and adds no driver (10.5.2.1
+    // NOTE 1).
+    const auto* const driver = whole_signal
+        ? nullptr : driver_values.at(signal_id).find(process);
+    const auto owner = driver != nullptr ? process : signal_driving_force;
     auto [forced_entry, inserted] = forced->try_emplace(
-        process, driver_slot(process, signal_id));
+        owner, driver != nullptr ? driver->value : driven_values[signal_id]);
     if (inserted) {
         masks->emplace(
-            process,
+            owner,
             PackedLogic4 { signal.initial_value.width(), Logic4::zero });
     }
     insert_force_value(forced_entry->second, value, offset);
-    auto& mask = masks->at(process);
+    auto& mask = masks->at(owner);
     update_force_mask(mask, offset, value.width(), true);
     refresh_direct_single_driver_route(signal_id);
     auto resolved = resolved_driver_value(signal_id);
@@ -1537,7 +1549,9 @@ void Interpreter::Impl::release_driver_slice(
         finish_aggregate_signal_batch(signal_id);
         return;
     }
-    if (signal.resolution == ResolutionKind::none) {
+    if (signal.resolution == ResolutionKind::none
+        || (driver_values.at(signal_id).empty()
+            && !external_driver_values.at(signal_id))) {
         release_slice(signal_id, offset, width);
         return;
     }
@@ -1546,20 +1560,26 @@ void Interpreter::Impl::release_driver_slice(
     if (!forced) {
         return;
     }
-    const auto forced_entry = forced->find(process);
-    const auto mask_entry = masks->find(process);
-    if (forced_entry == forced->end() || mask_entry == masks->end()) {
+    bool released { };
+    for (const auto owner : { process, signal_driving_force }) {
+        const auto forced_entry = forced->find(owner);
+        const auto mask_entry = masks->find(owner);
+        if (forced_entry == forced->end() || mask_entry == masks->end()) {
+            continue;
+        }
+        released = true;
+        update_force_mask(mask_entry->second, offset, width, false);
+        if (!has_forced_bits(mask_entry->second)) {
+            forced->erase(forced_entry);
+            masks->erase(mask_entry);
+        }
+    }
+    if (!released) {
         return;
     }
-    update_force_mask(mask_entry->second, offset, width, false);
-    const bool any_forced = has_forced_bits(mask_entry->second);
-    if (!any_forced) {
-        forced->erase(forced_entry);
-        masks->erase(mask_entry);
-        if (forced->empty()) {
-            forced.reset();
-            masks.reset();
-        }
+    if (forced->empty()) {
+        forced.reset();
+        masks.reset();
     }
     refresh_direct_single_driver_route(signal_id);
     auto resolved = resolved_driver_value(signal_id);
@@ -1578,12 +1598,16 @@ void Interpreter::Impl::release_driver_slice(
 
 void Interpreter::Impl::force_slice_from_process(const ProcessId process,
     const SignalId signal_id, PackedLogic4 value, const std::size_t offset,
-    const bool driving_value, const bool port_segment)
+    const bool driving_value, const bool port_segment,
+    const bool one_driver)
 {
-    const auto apply = [this, process, signal_id, driving_value](
+    const auto apply = [this, process, signal_id, driving_value, one_driver](
                            PackedLogic4 forced, const std::size_t at) {
         if (driving_value) {
-            force_driver_slice(process, signal_id, std::move(forced), at);
+            force_driver_slice(process, signal_id, std::move(forced), at,
+                !one_driver
+                    && processes.scheduling_domain(process)
+                        != ProcessSchedulingDomain::systemverilog);
         } else {
             force_slice(signal_id, std::move(forced), at);
         }
@@ -2371,6 +2395,7 @@ bool Interpreter::Impl::run_vhdl_conversion_drivers(
                     driven_values[signal_id] = whole;
                 }
                 signals[signal_id].initial_value = std::move(whole);
+                settle_last_value(signal_id, signals[signal_id].initial_value);
                 refresh_direct_signal_planes(signal_id);
             } else {
                 commit_driver_slice(
@@ -2569,6 +2594,7 @@ bool Interpreter::Impl::publish_vhdl_formal_driving_value(
             driven_values[mirror] = value;
         }
         signals[mirror].initial_value = std::move(value);
+        settle_last_value(mirror, signals[mirror].initial_value);
         refresh_direct_signal_planes(mirror);
         return true;
     }
@@ -2714,6 +2740,8 @@ void Interpreter::Impl::drain_vhdl_resolutions()
             vhdl_next_cycle_resolutions.push_back(signal_id);
         }
         vhdl_resolved_values.insert_or_assign(signal_id, value);
+        value = apply_driver_force(
+            signal_id, signal_driving_force, std::move(value));
         commit(signal_id, apply_force(signal_id, std::move(value)));
     }
     pending_vhdl_resolutions.clear();
@@ -2743,6 +2771,7 @@ void Interpreter::Impl::initialize_vhdl_resolutions()
     // decision 11-14). The resolved signals below take their resolution.
     for (auto& [signal_id, before] : vhdl_values_before_initialization) {
         signals[signal_id].initial_value = std::move(before);
+        settle_last_value(signal_id, signals[signal_id].initial_value);
         refresh_direct_signal_planes(signal_id);
         ++signal_value_revisions[signal_id];
     }
@@ -2761,6 +2790,7 @@ void Interpreter::Impl::initialize_vhdl_resolutions()
             driven_values[signal_id] = value;
         }
         signals[signal_id].initial_value = std::move(value);
+        settle_last_value(signal_id, signals[signal_id].initial_value);
         refresh_direct_signal_planes(signal_id);
     };
     std::vector<SignalId> converted;
@@ -3262,7 +3292,12 @@ PackedLogic4 Interpreter::Impl::resolved_driver_value(
     const SignalId signal_id) const
 {
     if (!switch_network_member(signal_id)) {
-        return resolved_local_driver_value(signal_id);
+        auto local = resolved_local_driver_value(signal_id);
+        if (forced_driver_values.at(signal_id) == nullptr) {
+            return local;
+        }
+        return apply_driver_force(
+            signal_id, signal_driving_force, std::move(local));
     }
     auto result = PackedLogic4 {
         get_signal(signal_id).initial_value.width(), Logic4::z
@@ -3332,7 +3367,17 @@ Interpreter::Impl::switch_network_bit_strength(
             auto logic = local.get(node.bit);
             auto strength = resolved_signal_strength(node.signal);
             // A forced bit drives the network with its forced value in
-            // place of its own drivers.
+            // place of its own drivers, and so does a forced driving value.
+            if (const auto& masks = forced_driver_masks[node.signal]; masks) {
+                if (const auto mask = masks->find(signal_driving_force);
+                    mask != masks->end() && node.bit < mask->second.width()
+                    && mask->second.get(node.bit) == Logic4::one) {
+                    logic = driver_force_logic4_at(node.signal,
+                        signal_driving_force, local, node.bit);
+                    strength = DriveStrength {
+                        StrengthRank::strong, StrengthRank::strong };
+                }
+            }
             if (forced_values[node.signal]
                 && node.bit < forced_masks[node.signal]->width()
                 && forced_masks[node.signal]->get(node.bit) == Logic4::one) {

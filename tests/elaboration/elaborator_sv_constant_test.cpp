@@ -380,7 +380,7 @@ module typed_constant_top import wide_constant_values::*; #(
           : 128'h80000000000000000000000000000003,
   parameter logic WIDE_INSIDE =
       WIDE_VALUE inside {128'h8???????????????????????????????},
-  parameter logic [127:0] WIDE_POSITIONAL_PATTERN =
+  parameter logic [1:0][63:0] WIDE_POSITIONAL_PATTERN =
       '{64'h8000000000000000, 64'h0000000000000001},
   parameter logic [127:0] WIDE_DEFAULT_PATTERN = '{default: 1'b1},
   parameter int WIDE_BITS = $bits(WIDE_VALUE),

@@ -944,6 +944,10 @@ struct Expression {
     /// declaration. The receiver is referenced_name->selected (the mirror
     /// object, selected_parts > 0). Unset for any other node.
     std::optional<std::uint16_t> served_method;
+    /// With served_method: the methods called without actuals between the
+    /// receiver and it (`m.get_subtype_mirror.get_type_class`, 8.3, 9.3.4),
+    /// the first in bits 0 to 15, each as its row + 1; 0 for none.
+    std::uint64_t served_receiver_methods { };
     /// The implicit dereferences typing decided for this node (IEEE
     /// 1076-2019 8.1: a prefix of an access type is appropriate for the
     /// designated type; 8.3, 8.4, 8.5, 16.2): bit 0, the prefix of this

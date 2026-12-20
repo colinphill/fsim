@@ -36,10 +36,39 @@ void SystemVerilogPackageMembers::add(const DesignUnit& package) {
     member(signal.name, SystemVerilogPackageMember::value);
     literals(signal.type);
   }
+  // A typedef of a class, of a specialization of one, or of such a typedef
+  // names a class (6.18, 8.25).
+  const auto names_class = [&](const Type& type) {
+    if (type.systemverilog_virtual_interface || type.named_type.empty()) {
+      return false;
+    }
+    const auto written = named_type_name(type);
+    // (The actuals of `C#(8)::t` are those of C, whatever t is.)
+    if (!type.systemverilog_class_declaration.empty()
+        || (!written.scoped()
+            && !type.systemverilog_class_parameter_actuals.empty())) {
+      return true;
+    }
+    if (written.scoped()) {
+      return written.size() == 2U
+          && find(written.first(), written.last(), {})
+              == SystemVerilogPackageMember::class_type;
+    }
+    if (const auto earlier = record.members.find(written.last());
+        earlier != record.members.end()) {
+      return earlier->second == SystemVerilogPackageMember::class_type;
+    }
+    return std::ranges::any_of(package.systemverilog_classes,
+        [&](const SystemVerilogClassDeclaration& declared) {
+          return !declared.is_forward_declaration
+              && declared.name == written.last();
+        });
+  };
   for (const auto& alias : package.type_aliases) {
     member(alias.name, alias.type.systemverilog_container
             ? SystemVerilogPackageMember::unpacked_type
-            : SystemVerilogPackageMember::type);
+            : names_class(alias.type) ? SystemVerilogPackageMember::class_type
+                                      : SystemVerilogPackageMember::type);
     literals(alias.type);
     for (const auto& literal : alias.enum_literals) {
       member(literal.name, SystemVerilogPackageMember::value);

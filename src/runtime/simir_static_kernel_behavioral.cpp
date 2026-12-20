@@ -35,6 +35,7 @@
 #include <bit>
 #include <list>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2465,13 +2466,27 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                         other[reg] = 1U;
                     }
                 };
+                const auto elements_in_place = [&](const auto& object) {
+                    const auto at = planned_object(object);
+                    if (at >= container_of_object_.size()
+                        || container_of_object_[at] == no_container) {
+                        return false;
+                    }
+                    const auto storage = containers_[container_of_object_[at]].storage;
+                    return storage != StaticKernelContainerStorage::dynamic
+                        && storage != StaticKernelContainerStorage::strings;
+                };
                 for (const auto& operation : std::as_const(member).operations()) {
                     if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
                         if (bind->destination >= binds.size()) {
                             continue;
                         }
-                        if (bind->object.is_slot()) {
-                            // (A contextual program's per-activation object.)
+                        // (A contextual program's object is known at each
+                        // activation only. A queue, dynamic, associative or
+                        // sparse array, and an object the host holds, has no
+                        // elements in place to read: the register holds its
+                        // value.)
+                        if (bind->object.is_slot() || !elements_in_place(bind->object)) {
                             other[bind->destination] = 1U;
                         } else {
                             binds[bind->destination] = 1U;
@@ -2939,19 +2954,73 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
         return reg < member.register_kinds.size() ? member.register_kinds[reg]
                                                   : ValueKind::logic4;
     };
-    // The value register `reg` holds at operation `at` of `member`, when the
-    // straight-line operations before it in its block load a constant into
-    // it (through copies).
+    // What the searches below ask of the invoking body: where each register
+    // and container is written or named, and how far back the straight-line
+    // operations before a position reach. Made once for a body, so a long
+    // block with many invocations is not walked again for every actual
+    // (UVVM's rand_multi_method_tb: minutes).
     std::vector<std::uint8_t> leader;
-    std::vector<WrittenRegister> written;
-    const auto constant_at = [&](const Member& member, std::uint32_t at,
-                                 RegisterId reg) -> std::optional<PackedLogic4> {
+    struct BodyIndex {
+        struct Write {
+            RegisterId reg { };
+            std::uint32_t at { };
+            std::uint32_t width { };
+        };
+        struct Touch {
+            ContainerRegisterId container { };
+            std::uint32_t at { };
+        };
+        // By register (container), then position.
+        std::vector<Write> writes;
+        std::vector<Touch> touches;
+        // The first operation the ones before `at` run on from in order: the
+        // start of its block, or the end of the last operation that runs
+        // other code, which may write any register.
+        std::vector<std::uint32_t> floor;
+        // The width all writers of a register give it, by register.
+        std::unordered_map<RegisterId, std::uint32_t> widths;
+
+        [[nodiscard]] std::span<const Write> writes_of(const RegisterId reg) const
+        {
+            const auto found = std::ranges::equal_range(writes, reg, { }, &Write::reg);
+            return { found.begin(), found.end() };
+        }
+        // The last write of `reg` in [floor[at], at).
+        [[nodiscard]] std::optional<std::uint32_t> last_write(
+            const RegisterId reg, const std::uint32_t at) const
+        {
+            const auto of = writes_of(reg);
+            const auto next = std::ranges::lower_bound(of, at, { }, &Write::at);
+            return next != of.begin() && std::prev(next)->at >= floor[at]
+                ? std::optional { std::prev(next)->at }
+                : std::nullopt;
+        }
+        // The last operation naming `container` in [floor[at], at).
+        [[nodiscard]] std::optional<std::uint32_t> last_touch(
+            const ContainerRegisterId container, const std::uint32_t at) const
+        {
+            const auto of = std::ranges::equal_range(
+                touches, container, { }, &Touch::container);
+            const auto next = std::ranges::lower_bound(of, at, { }, &Touch::at);
+            return next != of.begin() && std::prev(next)->at >= floor[at]
+                ? std::optional { std::prev(next)->at }
+                : std::nullopt;
+        }
+    } body;
+    const auto index_body = [&](const Member& member) {
+        body = { };
         const auto& operations = member.operations();
-        while (at > 0U && leader[at] == 0U) {
-            --at;
+        const auto size = static_cast<std::uint32_t>(operations.size());
+        body.floor.resize(std::size_t { size } + 1U);
+        std::vector<WrittenRegister> written;
+        std::uint32_t floor = 0U;
+        for (std::uint32_t at = 0U; at <= size; ++at) {
+            floor = leader[at] != 0U ? at : floor;
+            body.floor[at] = floor;
+            if (at == size) {
+                break;
+            }
             const auto& operation = operations[at];
-            // (Its block's operations reach `at` in order; one that runs
-            // other code, which may write the register, ends the search.)
             const bool runs_other = visit_operation([](const auto& op) {
                 using T = std::decay_t<decltype(op)>;
                 return std::is_same_v<T, Call> || std::is_same_v<T, Return>
@@ -2960,14 +3029,27 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     || std::is_same_v<T, ForkEnd>;
             }, operation);
             if (runs_other) {
-                return std::nullopt;
+                floor = at + 1U;
             }
             static_kernel_compiled_detail::operation_written_registers(operation, written);
-            if (std::ranges::none_of(written, [&](const WrittenRegister& entry) {
-                    return entry.reg == reg;
-                })) {
-                continue;
+            for (const auto& entry : written) {
+                body.writes.push_back({ entry.reg, at, entry.width });
             }
+            static_kernel_for_each_container_register(operation,
+                [&](const ContainerRegisterId id) { body.touches.push_back({ id, at }); });
+        }
+        std::ranges::stable_sort(body.writes, { }, &BodyIndex::Write::reg);
+        std::ranges::stable_sort(body.touches, { }, &BodyIndex::Touch::container);
+    };
+    // The value register `reg` holds at operation `at` of the indexed
+    // `member`, when the straight-line operations before it in its block
+    // load a constant into it (through copies).
+    const auto constant_at = [&](const Member& member, std::uint32_t at,
+                                 RegisterId reg) -> std::optional<PackedLogic4> {
+        const auto& operations = member.operations();
+        while (const auto write = body.last_write(reg, at)) {
+            at = *write;
+            const auto& operation = operations[at];
             if (const auto* load = operation_get_if<LoadConstant>(&operation);
                 load != nullptr && load->destination == reg) {
                 return load->value;
@@ -3035,22 +3117,24 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
         found.containers.push_back(actual);
         auto current = actual;
         bool have_value = false;
-        std::vector<RegisterId> written_after;
+        if (leader[body.floor[at]] == 0U) {
+            why = "runs_other";
+        }
         std::uint32_t pos = at;
-        while (pos > 0U && leader[pos] == 0U) {
-            --pos;
-            const auto& operation = operations[pos];
-            const bool runs_other = visit_operation([](const auto& op) {
-                using T = std::decay_t<decltype(op)>;
-                return std::is_same_v<T, Call> || std::is_same_v<T, Return>
-                    || std::is_same_v<T, InvokeSubprogram>
-                    || std::is_same_v<T, ReturnSubprogram> || std::is_same_v<T, Fork>
-                    || std::is_same_v<T, ForkEnd>;
-            }, operation);
-            if (runs_other) {
-                why = "runs_other";
+        for (;;) {
+            // The operations between name none of the containers.
+            std::optional<std::uint32_t> touch;
+            for (const auto container : found.containers) {
+                if (const auto last = body.last_touch(container, pos);
+                    last && (!touch || *last > *touch)) {
+                    touch = last;
+                }
+            }
+            if (!touch) {
                 return std::nullopt;
             }
+            pos = *touch;
+            const auto& operation = operations[pos];
             if (const auto* copy = operation_get_if<CopyContainerRegister>(&operation);
                 copy != nullptr && copy->destination == current && !have_value) {
                 found.builds.push_back(pos);
@@ -3061,8 +3145,8 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
             if (const auto* shaped = operation_get_if<VhdlShaped>(&operation);
                 shaped != nullptr && shaped->target == current) {
                 if (!have_value && shaped->operation == VhdlShapedOperation::from_packed) {
-                    if (std::ranges::find(written_after, shaped->value)
-                        != written_after.end()) {
+                    if (const auto later = body.last_write(shaped->value, at);
+                        later && *later > pos) {
                         why = "value_rewritten";
                         return std::nullopt;
                     }
@@ -3134,24 +3218,16 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                         std::uint32_t agreed = 0U;
                         bool any = false;
                         bool known = true;
-                        for (const auto& writer : operations) {
-                            std::vector<WrittenRegister> writes;
-                            static_kernel_compiled_detail::operation_written_registers(
-                                writer, writes);
-                            for (const auto& entry : writes) {
-                                if (entry.reg != reg) {
-                                    continue;
-                                }
-                                const auto width = entry.width != 0U
-                                    ? entry.width
-                                    : self_stated(self_stated, writer, depth + 1U);
-                                if (width == pending) {
-                                    continue;
-                                }
-                                known = known && width != 0U && (!any || width == agreed);
-                                agreed = width;
-                                any = true;
+                        for (const auto& entry : body.writes_of(reg)) {
+                            const auto width = entry.width != 0U
+                                ? entry.width
+                                : self_stated(self_stated, operations[entry.at], depth + 1U);
+                            if (width == pending) {
+                                continue;
                             }
+                            known = known && width != 0U && (!any || width == agreed);
+                            agreed = width;
+                            any = true;
                         }
                         visiting.pop_back();
                         if (!known) {
@@ -3169,59 +3245,67 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     };
                     const auto stated_width = [&](const auto& self, const Operation& writer,
                                                   const std::uint32_t depth) -> std::uint32_t {
+                        // (A search that starts here, not within another
+                        // one's, gives the same width each time.)
+                        const auto width_of = [&](const RegisterId reg) {
+                            if (depth != 0U) {
+                                return register_width_of(register_width_of, self, reg, depth);
+                            }
+                            if (const auto known = body.widths.find(reg);
+                                known != body.widths.end()) {
+                                return known->second;
+                            }
+                            const auto width
+                                = register_width_of(register_width_of, self, reg, depth);
+                            body.widths.emplace(reg, width);
+                            return width;
+                        };
                         if (const auto* copy = operation_get_if<CopyRegister>(&writer)) {
-                            return register_width_of(register_width_of, self, copy->source,
-                                depth);
+                            return width_of(copy->source);
                         }
                         if (const auto* load = operation_get_if<LoadConstant>(&writer)) {
                             return static_cast<std::uint32_t>(load->value.width());
                         }
                         if (const auto* insert = operation_get_if<Insert>(&writer)) {
-                            return register_width_of(register_width_of, self, insert->target,
-                                depth);
+                            return width_of(insert->target);
                         }
                         if (const auto* insert = operation_get_if<DynamicInsert>(&writer)) {
-                            return register_width_of(register_width_of, self, insert->target,
-                                depth);
+                            return width_of(insert->target);
                         }
                         if (const auto* insert = operation_get_if<DynamicPartInsert>(&writer)) {
-                            return register_width_of(register_width_of, self, insert->target,
-                                depth);
+                            return width_of(insert->target);
                         }
                         return 0U;
                     };
-                    for (const auto& other : operations) {
-                        static_kernel_compiled_detail::operation_written_registers(
-                            other, written);
+                    for (const auto& entry : body.writes_of(found.value)) {
+                        const auto& other = operations[entry.at];
+                        auto width = entry.width;
                         // A signal read writes the signal's width, as
                         // compile_once defines it.
-                        const auto* read = operation_get_if<ReadSignal>(&other);
-                        for (auto& entry : written) {
-                            if (read != nullptr && entry.width == 0U && !read->signal.is_slot()
-                                && entry.reg == read->destination) {
-                                entry.width = static_kernel_compiled_detail::sampled_read_width(
-                                    *read, signal_width_of(read->signal.id()));
+                        if (const auto* read = operation_get_if<ReadSignal>(&other);
+                            read != nullptr && width == 0U && !read->signal.is_slot()
+                            && entry.reg == read->destination) {
+                            width = static_kernel_compiled_detail::sampled_read_width(
+                                *read, signal_width_of(read->signal.id()));
+                        }
+                        // (An operation that states no width, 0, writes
+                        // the width the kernel compile gives it: a copy
+                        // its source's, a constant its value's, an
+                        // insert its target's; stated_width.)
+                        const auto resolved = width != 0U
+                            ? width
+                            : stated_width(stated_width, other, 0U);
+                        if (resolved != found.width && resolved != pending) {
+                            why = "value_width";
+                            if (profile_) {
+                                ++packed_refusals["value_width detail written="
+                                    + std::to_string(width) + " resolved="
+                                    + std::to_string(resolved) + " actual="
+                                    + std::to_string(found.width) + " element="
+                                    + std::to_string(element) + " writer="
+                                    + operation_type_name(other)];
                             }
-                            // (An operation that states no width, 0, writes
-                            // the width the kernel compile gives it: a copy
-                            // its source's, a constant its value's, an
-                            // insert its target's; stated_width.)
-                            const auto resolved = entry.width != 0U
-                                ? entry.width
-                                : stated_width(stated_width, other, 0U);
-                            if (entry.reg == found.value && resolved != found.width
-                                && resolved != pending) {
-                                why = "value_width";
-                                if (profile_) {
-                                    ++packed_refusals["value_width detail written="
-                                        + std::to_string(entry.width) + " resolved="
-                                        + std::to_string(resolved) + " actual="
-                                        + std::to_string(found.width) + " element="
-                                        + std::to_string(element) + " writer="
-                                        + operation_type_name(other)];
-                                }
-                                return std::nullopt;
-                            }
+                            return std::nullopt;
                         }
                     }
                     found.builds.push_back(pos);
@@ -3233,22 +3317,9 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     : "other_shaped_write";
                 return std::nullopt;
             }
-            bool touches = false;
-            static_kernel_for_each_container_register(operation,
-                [&](const ContainerRegisterId id) {
-                    touches = touches
-                        || std::ranges::find(found.containers, id) != found.containers.end();
-                });
-            if (touches) {
-                why = "touched";
-                return std::nullopt;
-            }
-            static_kernel_compiled_detail::operation_written_registers(operation, written);
-            for (const auto& entry : written) {
-                written_after.push_back(entry.reg);
-            }
+            why = "touched";
+            return std::nullopt;
         }
-        return std::nullopt;
     };
     // Kernel-plan trace: why invocations of an eligible program were not
     // grouped.
@@ -3309,6 +3380,7 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                 }
             }, operations[at]);
         }
+        index_body(caller);
         for (std::uint32_t at = 0U; at < operations.size(); ++at) {
             const auto* invoke = operation_get_if<InvokeSubprogram>(&operations[at]);
             if (invoke == nullptr || invoke->callee >= count
@@ -4339,9 +4411,18 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
     // the running activation (bind_contextual_fields, bind_activation).
     auto& operations = member.edit_operations();
     const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
+    // A driving program's member stands in its own process's actuals (step
+    // 4d), also when none of them fits.
+    const auto own = member.driver == no_slot ? sites.end()
+        : std::ranges::find_if(sites, [&](const auto& site) {
+              return members_[site.first].process == member.process;
+          });
+    const auto& representative = own == sites.end() ? sites.front() : *own;
     const auto& first = operation_get<InvokeSubprogram>(
-        std::as_const(members_[sites.front().first]).operations()[sites.front().second]);
+        std::as_const(members_[representative.first]).operations()[representative.second]);
     const auto slots = first.signals.size();
+    // The slots the program assigns.
+    std::unordered_set<std::size_t> assigned;
     // The design signals the program names itself.
     std::unordered_set<SignalId> direct;
     const auto note_ref = [&](const SignalRef ref) {
@@ -4356,6 +4437,11 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
                 using Field = std::decay_t<decltype(op.signal)>;
                 if constexpr (std::is_same_v<Field, SignalRef>) {
                     note_ref(op.signal);
+                    if constexpr (signal_assignment_operation<T>) {
+                        if (op.signal.is_slot()) {
+                            assigned.insert(op.signal.slot_index().index);
+                        }
+                    }
                 } else if constexpr (std::is_same_v<Field, SignalId>) {
                     direct.insert(op.signal);
                 }
@@ -4391,6 +4477,17 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             if (signal >= signal_count || slot_of_signal_[signal] == no_slot
                 || family_of_signal_[signal] != no_slot || direct.contains(signal)
                 || !used.insert(slot_of_signal_[signal]).second) {
+                fits = false;
+                break;
+            }
+            // A resolved slot the program assigns takes the process's own
+            // source of it: the process must be one of them. (A nested
+            // invocation's actual is a stand-in of its own program's, which
+            // may be another process's signal.)
+            const auto& shape = slots_[slot_of_signal_[signal]];
+            if (assigned.contains(candidate.size()) && shape.resolved
+                && std::ranges::find(shape.net_processes, member.process)
+                    == shape.net_processes.end()) {
                 fits = false;
                 break;
             }
@@ -6938,8 +7035,8 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
         member.dynamic_containers.resize(id + 1U);
     }
     // A lent register that aliases a design object (HeldContainerLoan): the
-    // loan's commit leaves the object as it is, so the object takes the
-    // value now as well.
+    // object takes the value now as well, and the loan's commit has nothing
+    // of it to put back.
     if (member.kernel_dynamic_lent && id < member.container_registers.size()) {
         const auto held = member.container_registers[id];
         if (held < containers_.size()
@@ -6947,6 +7044,7 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
             && containers_[held].object != no_container_object) {
             static_kernel_detail::assign_dynamic_value(
                 dynamic_headers_[containers_[held].dynamic_header], *value);
+            note_loan_synced(static_cast<std::uint32_t>(&member - members_.data()), id);
         }
     }
     member.dynamic_containers[id] = std::move(value);
@@ -7634,6 +7732,7 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
     void write_container(const ContainerRegisterId id, ContainerValue value) override
     {
         if (auto* dynamic = kernel.member_dynamic(member, id)) {
+            kernel.note_loan_change(member, id);
             *dynamic = std::make_shared<ContainerValue>(std::move(value));
             return;
         }
@@ -8440,6 +8539,7 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
         if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
+        kernel.note_loan_change(member, id);
         *dynamic = std::make_shared<ContainerValue>(std::move(value));
     }
     [[nodiscard]] ProcessProgramView program() override
@@ -8521,6 +8621,7 @@ struct Interpreter::Impl::StaticKernel::MemberRandomizeStorage final
         if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
+        kernel.note_loan_change(member, id);
         *dynamic = std::make_shared<ContainerValue>(std::move(value));
     }
     [[nodiscard]] std::uint32_t next_random() override
@@ -8577,6 +8678,7 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
         if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
+        kernel.note_loan_change(member, id);
         auto& storage = *dynamic;
         // (A protected object's variable its one view edits in place:
         // writes_object_in_place.)
@@ -8731,6 +8833,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 // The object's value (IEEE 1800-2023 7.6): a kernel array's
                 // elements in ordinal order, else the host's.
                 auto& storage = *member_dynamic(member_index, op.destination);
+                note_loan_synced(member_index, op.destination);
                 if (const auto shared = reference_of(container_object_of(member, op.object));
                     shared != no_container) {
                     // An object the kernel holds as a shared value: the
@@ -8954,6 +9057,12 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             if (member.dynamic_container(op.source)) {
                 const auto& source = *member_dynamic(member_index, op.source);
                 const auto& value = *source;
+                if (op.source < member.container_registers.size()
+                    && container_object_of(member, op.object) < container_of_object_.size()
+                    && member.container_registers[op.source]
+                        == container_of_object_[container_object_of(member, op.object)]) {
+                    note_loan_synced(member_index, op.source);
+                }
                 if (const auto shared = reference_of(container_object_of(member, op.object));
                     shared != no_container) {
                     // An object the kernel holds as a shared value (a VHDL
@@ -10347,6 +10456,17 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
                             SignalUpdateDomain::systemverilog_nba);
                     }
                 }
+                outcome = Boundary::advance;
+                break;
+            case EventArrayOperation::object:
+                // The host's object for the event (15.5.5).
+                if (!op.destination) {
+                    fail(member_index, pc,
+                        "EventArrayElement event object has no destination");
+                }
+                set_thread_register(member_index, pc, *op.destination,
+                    PackedLogic4::from_aval_bval(64,
+                        signal ? impl_.named_event_object(*signal) : 0U, 0));
                 outcome = Boundary::advance;
                 break;
             case EventArrayOperation::triggered:
@@ -12940,7 +13060,7 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
             : std::string { };
     };
     // The replay's queues and dynamic arrays: the kernel's at the start.
-    const ReferenceContainerScope reference_containers { member, before.containers };
+    const ReferenceContainerScope reference_containers { *this, member, before.containers };
     // The replay's design queues and arrays (storage dynamic): theirs at the
     // start; the compiled run's values stand.
     auto replay_objects = before.objects;

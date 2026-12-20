@@ -239,6 +239,49 @@ struct SystemVerilogClassPropertyValue {
   std::optional<SystemVerilogClassRandomState> random_state;
 };
 
+/// The properties a stretch of execution reached for writing, each with the
+/// value it held at the first reach, so that the end of the stretch tells
+/// whether one of them changed (a wait on a class property, IEEE 1800-2023
+/// 9.4.2, 9.4.3).
+class SystemVerilogClassValueWatch final {
+ public:
+  using Key = std::pair<std::uintptr_t, std::size_t>;
+
+  void begin() {
+    held_.clear();
+    active_ = true;
+  }
+  [[nodiscard]] bool active() const noexcept { return active_; }
+  void reach(Key key, const SystemVerilogClassPropertyValue& value);
+  /// Ends the stretch; `current` gives a key's property now, null when its
+  /// object is gone. True when a value differs from the one held.
+  template <typename Current>
+  [[nodiscard]] bool finish(Current&& current) {
+    active_ = false;
+    const auto held = std::exchange(held_, {});
+    for (const auto& [key, value] : held) {
+      const SystemVerilogClassPropertyValue* const now = current(key);
+      if (now != nullptr && !same(value, *now)) return true;
+    }
+    return false;
+  }
+
+ private:
+  struct Held {
+    PackedLogic4 packed;
+    SystemVerilogClassHandle handle{};
+    std::string string;
+    std::optional<SystemVerilogClassHandleContainer> handle_container;
+    std::optional<simir::ContainerValue> container;
+  };
+
+  [[nodiscard]] static bool same(
+      const Held& held, const SystemVerilogClassPropertyValue& now);
+
+  std::map<Key, Held> held_;
+  bool active_{};
+};
+
 struct SystemVerilogClassObject {
   std::string declared_type;
   std::string dynamic_type;
@@ -410,6 +453,15 @@ class SystemVerilogClassHeap final {
     return left == right;
   }
 
+  /// Records the properties reached for writing (property, member,
+  /// watch_object) from now to end_value_watch, which tells whether one
+  /// changed.
+  void begin_value_watch() { value_watch_.begin(); }
+  [[nodiscard]] bool end_value_watch();
+  /// Reaches every property of the object, for a writer that takes the
+  /// whole object (a randomization).
+  void watch_object(SystemVerilogClassHandle handle);
+
   [[nodiscard]] std::size_t live_objects() const noexcept {
     return live_objects_;
   }
@@ -493,6 +545,7 @@ class SystemVerilogClassHeap final {
   std::uint64_t simulation_seed_{1};
   std::map<std::string, std::uint64_t, std::less<>> next_object_ordinals_;
   std::optional<std::uint64_t> next_object_seed_;
+  SystemVerilogClassValueWatch value_watch_;
 };
 
 }  // namespace fsim::runtime

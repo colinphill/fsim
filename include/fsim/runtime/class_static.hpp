@@ -94,6 +94,9 @@ class SystemVerilogClassStaticStore final {
   /// initializes the specialization again (IEEE 1800-2023 D.8 $reset: all
   /// variables contain their initial values).
   void reset_values();
+  /// As SystemVerilogClassHeap::begin_value_watch, for the static properties.
+  void begin_value_watch() { value_watch_.begin(); }
+  [[nodiscard]] bool end_value_watch();
 
  private:
   struct Entry {
@@ -124,6 +127,7 @@ class SystemVerilogClassStaticStore final {
   MissingSpecializationResolver missing_specialization_resolver_;
   std::size_t property_count_{};
   std::size_t storage_bytes_{};
+  SystemVerilogClassValueWatch value_watch_;
 };
 
 }  // namespace fsim::runtime

@@ -189,10 +189,10 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
     ContainerMap& container_objects,
-    const std::optional<runtime::simir::VhdlShapedAttribute> bound,
-    VhdlElaborationReports* const reports)
+    VhdlElaborationReports* const reports,
+    VhdlElaborationResult* const result)
 {
-    if (destination >= design_.signals_.size()) {
+    if (result == nullptr && destination >= design_.signals_.size()) {
         return std::nullopt;
     }
     // A failed attempt leaves no diagnostics or generated processes.
@@ -232,9 +232,9 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
             return compiled_vhdl_package_protected_object(
                 specialization, object);
         });
-    auto process = bound
-        ? lowerer.lower_hir_vhdl_result_bound(
-              expression, destination, *bound, path)
+    auto process = result != nullptr
+        ? lowerer.lower_hir_vhdl_result_object(
+              expression, result->object, path)
         : lowerer.lower_hir_input_actual(expression, destination,
               frontend::Language::Vhdl2008, path, 0U, subtype);
     // A part of the program that could not be lowered (a callable body
@@ -273,8 +273,14 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         }
         std::optional<PackedLogic4> value;
         static_cast<void>(run_compiled_vhdl_elaboration_program(
-            interpreter, std::move(*process), destination, &value,
+            interpreter, std::move(*process),
+            result != nullptr ? std::nullopt : std::optional { destination },
+            result != nullptr ? nullptr : &value,
             reports != nullptr ? &issued : nullptr));
+        if (result != nullptr) {
+            result->value = interpreter.container_object_value_snapshot(
+                result->object);
+        }
         diagnostics_.resize(diagnostics_before);
         if (reports != nullptr) {
             *reports = std::move(issued);
@@ -818,12 +824,10 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     ReadOnlySignalSet& read_only_signals,
     ContainerMap& container_objects,
     const frontend::ValueDomain domain,
-    const std::optional<runtime::simir::VhdlShapedAttribute> bound,
     VhdlElaborationReports* const reports)
 {
-    if (const auto folded = bound
-            ? std::nullopt
-            : specialization.evaluate_integral_expression(expression)) {
+    if (const auto folded
+        = specialization.evaluate_integral_expression(expression)) {
         return folded;
     }
     const bool boolean = domain == frontend::ValueDomain::Boolean;
@@ -861,7 +865,7 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     });
     const auto value = evaluate_compiled_vhdl_value(specialization,
         expression, scratch, std::nullopt, path, signals, read_only_signals,
-        container_objects, bound, reports);
+        container_objects, reports);
     if (design_.signals_.size() != design_.signal_info_.size()) {
         throw std::logic_error(
             "VHDL elaboration-time evaluation left signal records unpaired");
@@ -882,6 +886,109 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
         trace_evaluation("run", "integer value has unknown bits");
     }
     return result;
+}
+
+namespace {
+
+/// The initial value of the constant `expression` names, followed through
+/// constants initialized with constants, when only pure functions compute it
+/// (IEEE 1076-2008 4.2): evaluated again it is the constant's value.
+/// `expression` itself when it names no such constant.
+semantic::ExpressionId constant_initial_value(
+    const semantic::SpecializedHirUnit& specialization, semantic::ExpressionId expression)
+{
+    const auto pure = [&](const auto& self, const semantic::ExpressionId id,
+                          const unsigned depth) -> bool {
+        const auto node = specialization.find_expression(id);
+        if (depth > 64U || !node || node->vhdl == nullptr) {
+            return false;
+        }
+        const auto& source = *node->vhdl;
+        const auto callee = source.referenced_name ? source.referenced_name->selected
+                                                   : source.resolved_declaration;
+        const auto declaration
+            = callee ? specialization.find_declaration(*callee) : std::nullopt;
+        if (declaration && declaration->vhdl != nullptr && declaration->vhdl->callable
+            && (!declaration->vhdl->callable->pure || declaration->vhdl->callable->foreign)) {
+            return false;
+        }
+        return std::ranges::all_of(source.operands,
+                   [&](const auto operand) { return self(self, operand, depth + 1U); })
+            && std::ranges::all_of(source.associations, [&](const auto& association) {
+                   return self(self, association.value, depth + 1U);
+               });
+    };
+    for (unsigned steps { }; steps < 64U; ++steps) {
+        const auto node = specialization.find_expression(expression);
+        const auto constant = node && node->vhdl != nullptr
+                && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                && node->vhdl->referenced_name && node->vhdl->referenced_name->selected
+                && node->vhdl->operands.empty()
+            ? specialization.find_declaration(*node->vhdl->referenced_name->selected)
+            : std::nullopt;
+        if (!constant || constant->vhdl == nullptr
+            || constant->vhdl->form != semantic::vhdl::DeclarationForm::constant
+            || !constant->vhdl->subtype || !constant->vhdl->subtype->constraints.empty()
+            || !constant->vhdl->initializer || !pure(pure, *constant->vhdl->initializer, 0U)) {
+            return expression;
+        }
+        expression = *constant->vhdl->initializer;
+    }
+    return expression;
+}
+
+} // namespace
+
+std::optional<std::pair<semantic::vhdl::RangeConstraint, PackedLogic4>>
+HierarchyBuilder::evaluate_compiled_vhdl_call_result(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId call,
+    const std::string& path,
+    SignalMap& signals,
+    ReadOnlySignalSet& read_only_signals,
+    ContainerMap& container_objects)
+{
+    call = constant_initial_value(specialization, call);
+    // The value runs into a scratch container object that nothing else refers
+    // to. It is removed again unless the evaluation materialized objects
+    // after it (a package's protected object used for the first time,
+    // 14.4.2.1); then it stays as an unnamed object no process names.
+    VhdlElaborationResult result;
+    result.object = static_cast<ContainerObjectId>(
+        design_.container_objects_.size());
+    const auto name = path + ".@elaboration-result";
+    ElaboratedDesign::record_owner(design_.container_owners_,
+        design_.container_object_info_.size(), std::optional<OccurrenceId> { });
+    ContainerObjectInfo info;
+    info.id = result.object;
+    info.name = name;
+    info.origin = support::GeneratedObjectOrigin::vhdl_support_storage;
+    design_.container_object_info_.push_back(std::move(info));
+    design_.container_objects_.push_back(ContainerObject {
+        name, runtime::simir::ContainerValue { }, std::nullopt });
+    VhdlElaborationReports reports;
+    static_cast<void>(evaluate_compiled_vhdl_value(specialization, call, 0U,
+        std::nullopt, path, signals, read_only_signals, container_objects,
+        &reports, &result));
+    if (design_.container_objects_.size() == result.object + 1U) {
+        design_.container_objects_.pop_back();
+        design_.container_object_info_.pop_back();
+    }
+    const bool returned = result.value.type.vhdl_shaped
+        && result.value.shape.size() == 1U
+        && result.value.elements.size() == 1U;
+    if (issue_compiled_vhdl_value_reports(reports, returned) || !returned) {
+        return std::nullopt;
+    }
+    const auto& bounds = result.value.shape.front();
+    semantic::vhdl::RangeConstraint range;
+    range.kind = semantic::vhdl::RangeKind::array_index;
+    range.left = bounds.left;
+    range.right = bounds.right;
+    range.descending = bounds.descending;
+    range.null = range.descending ? *range.left < *range.right
+                                  : *range.left > *range.right;
+    return std::pair { range, std::move(result.value.elements.front()) };
 }
 
 std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(

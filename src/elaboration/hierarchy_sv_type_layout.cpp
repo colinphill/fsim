@@ -2188,6 +2188,13 @@ std::optional<ContainerType> systemverilog_container_type(
                     = result.element_nominal_type_id;
             }
             return base;
+        } else if (candidate.builtin
+            == support::SystemVerilogBuiltinType::event) {
+            // An event element holds a handle to its synchronization object
+            // (6.17), as an event variable does.
+            result.element_kind = ContainerElementKind::Packed;
+            result.element_width = 64U;
+            result.two_state = true;
         } else {
             std::optional<std::uint64_t> width
                 = candidate.executable_width;

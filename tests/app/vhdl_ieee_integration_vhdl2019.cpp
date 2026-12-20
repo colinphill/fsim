@@ -841,7 +841,7 @@ void verify_vhdl2019_environment_api(const std::filesystem::path& directory)
     const auto source_text = std::string { R"FSIM(
 entity environment_api is end entity;
 architecture rtl of environment_api is
-  function capture_call_path(ignore : integer) return string is
+  impure function capture_call_path(ignore : integer) return string is
   begin
     return std.env.to_string(
         call_path => std.env.get_call_path,

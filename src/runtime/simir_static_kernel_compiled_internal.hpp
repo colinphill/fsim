@@ -606,7 +606,9 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             case Shaped::numeric_relation:
                 // A NUMERIC_STD body also writes its status (the bridge's
                 // execute_container_operation), read at its own width.
-                write = op.value;
+                if (!vhdl_shaped_result_is_container(op)) {
+                    write = op.value;
+                }
                 break;
             case Shaped::slice:
             case Shaped::assign:

@@ -130,7 +130,7 @@ fsim_require_nested_portable_tokens("${FSIM_SCHEMA_HEADER}"
   "kSystemVerilogConstraintHirStateSchema = 59"
   "kSystemVerilogCoverageStateSchema = 11"
   "kSystemVerilogUvmStateSchema = 4"
-  "kVhdlHirStateSchema = 42")
+  "kVhdlHirStateSchema = 43")
 fsim_require_nested_portable_tokens("${FSIM_DESIGN_CODEC_INTERNAL}"
   "support::with_stack([&] { const StackLimitScope scope { stack_limit_ }; write(value); })"
   "design state string exceeds the payload"
@@ -150,7 +150,7 @@ fsim_require_nested_portable_tokens("${FSIM_DESIGN_TEST}"
   "kSystemVerilogConstraintHirStateSchema == 59"
   "kSystemVerilogCoverageStateSchema == 11"
   "kSystemVerilogUvmStateSchema == 4"
-  "kVhdlHirStateSchema == 42"
+  "kVhdlHirStateSchema == 43"
   "future-coverage-state.bin"
   "truncated-coverage-state.bin"
   "future_uvm")

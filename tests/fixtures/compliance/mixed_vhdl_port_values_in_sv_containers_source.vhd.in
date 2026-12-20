@@ -1,0 +1,25 @@
+-- Compiled before mixed_vhdl_port_values_in_sv_containers.sv into the same library.
+-- SPDX-License-Identifier: Apache-2.0
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity mixed_container_source is
+  port (clk   : in  std_logic;
+        value : out std_logic_vector(7 downto 0));
+end entity;
+
+architecture test of mixed_container_source is
+begin
+  process (clk) is
+    variable cycle : natural := 0;
+  begin
+    if falling_edge(clk) then
+      cycle := cycle + 1;
+      case cycle is
+        when 1 => value <= "0000HL01";
+        when 2 => value <= "00000W11";
+        when others => value <= "0000ZU-1";
+      end case;
+    end if;
+  end process;
+end architecture;

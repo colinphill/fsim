@@ -705,6 +705,14 @@ bool Lowerer::hir_vhdl_null_value(
         && hir_vhdl_null_value(value->vhdl->operands.front())) {
         return true;
     }
+    // So has an array type conversion the elements of its operand (9.3.6):
+    // `std_logic_vector(v)` of a null v.
+    if (value->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && value->vhdl->interpretation == semantic::vhdl::Interpretation::conversion
+        && value->vhdl->operands.size() == 1U
+        && hir_vhdl_null_value(value->vhdl->operands.front())) {
+        return true;
+    }
     // An aggregate whose named choices are all static null ranges has no
     // elements (IEEE 1076-2008 9.3.3.3).
     if (value->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
@@ -757,6 +765,25 @@ bool Lowerer::hir_vhdl_null_value(
 }
 
 std::optional<semantic::vhdl::SubtypeIndication>
+Lowerer::hir_vhdl_concatenation_operand_subtype(
+    const semantic::ExpressionId operand) const
+{
+    if (auto subtype = hir_vhdl_expression_subtype(operand)) {
+        return subtype;
+    }
+    // `a & b & c` of a declared array type: the inner concatenation has the
+    // type its own operands give it (9.2.5).
+    const auto inner = specialized_hir_unit_->find_expression(operand);
+    const bool concatenation = inner && inner->vhdl != nullptr
+        && ((inner->vhdl->kind == semantic::vhdl::ExpressionKind::concatenation
+                && inner->vhdl->operands.size() >= 2U)
+            || (inner->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                && inner->vhdl->operator_symbol == support::VhdlOperator::concat
+                && inner->vhdl->operands.size() == 2U));
+    return concatenation ? hir_vhdl_concatenation_subtype(operand) : std::nullopt;
+}
+
+std::optional<semantic::vhdl::SubtypeIndication>
 Lowerer::hir_vhdl_concatenation_subtype(
     const semantic::ExpressionId expression_id) const
 {
@@ -779,6 +806,9 @@ Lowerer::hir_vhdl_concatenation_subtype(
         semantic::TypeId element_root;
     };
     std::vector<ArrayOperand> operands;
+    // The types of record operands, elements of an array of records
+    // (`v & item'(3, '1')`).
+    std::vector<semantic::TypeId> record_elements;
     // A string literal or aggregate takes its type from this context
     // (IEEE 1076-2008 9.3.2, 9.3.3.1); only the other operands fix it.
     const auto context_typed = [&](const semantic::ExpressionId operand) {
@@ -797,7 +827,7 @@ Lowerer::hir_vhdl_concatenation_subtype(
         if (typed_operand && context_typed(operand)) {
             continue;
         }
-        const auto subtype = hir_vhdl_expression_subtype(operand);
+        const auto subtype = hir_vhdl_concatenation_operand_subtype(operand);
         if (!subtype || !subtype->type_mark.target.valid()) {
             continue;
         }
@@ -806,6 +836,11 @@ Lowerer::hir_vhdl_concatenation_subtype(
         const auto definition = operand_root.valid()
             ? specialized_hir_unit_->find_type(operand_root)
             : std::nullopt;
+        if (definition && definition->vhdl != nullptr
+            && definition->vhdl->form == semantic::vhdl::TypeForm::record) {
+            record_elements.push_back(operand_root);
+            continue;
+        }
         if (!definition || definition->vhdl == nullptr
             || definition->vhdl->form != semantic::vhdl::TypeForm::array) {
             continue;
@@ -878,8 +913,12 @@ Lowerer::hir_vhdl_concatenation_subtype(
         const auto context_operands = typed_operand
             ? std::ranges::count_if(source.operands, context_typed)
             : 0;
+        const auto element_root = std::ranges::find(operands, root,
+            &ArrayOperand::root)->element_root;
+        const auto elements = element_root.valid()
+            ? std::ranges::count(record_elements, element_root) : 0;
         if (arrays == 0U
-            || operands.size() + static_cast<std::size_t>(context_operands)
+            || operands.size() + static_cast<std::size_t>(context_operands + elements)
                 < 2U) {
             return std::nullopt;
         }
@@ -953,6 +992,14 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     const auto& source = *expression->vhdl;
     const auto scope = source.scope;
     using Kind = semantic::vhdl::ExpressionKind;
+
+    // The text a mirror's method returns has its length from run time; the
+    // mirror its name begins with gives it no index range (16.12).
+    if (is_hir_vhdl_reflection_string_expression(expression_id)) {
+        HirVhdlShape text;
+        text.ranges.resize(1U);
+        return text;
+    }
 
     // What the expression's subtype declares.
     std::optional<HirVhdlShape> result;
@@ -1067,6 +1114,24 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
         HirVhdlShape called;
         called.element_constraints = record_result->element_constraints;
         result = std::move(called);
+    } else if (source.kind == Kind::call && !source.operands.empty()
+        && (source.predefined_attribute
+                == semantic::vhdl::PredefinedAttribute::last_value
+            || source.predefined_attribute
+                == semantic::vhdl::PredefinedAttribute::driving_value
+            || source.predefined_attribute
+                == semantic::vhdl::PredefinedAttribute::delayed)) {
+        // A value of the signal (16.2.4): a formal's has the bounds of its
+        // actual too.
+        facts = hir_vhdl_shape(source.operands.front());
+    } else if (source.kind == Kind::call && source.operands.size() == 1U
+        && source.interpretation == semantic::vhdl::Interpretation::conversion
+        && source.marker != support::ExpressionMarker::vhdl_qualified
+        && (!result || result->ranges.empty() || !result->ranges.front())) {
+        // A conversion to an unconstrained array type has the operand's
+        // index bounds (9.3.6): those of a call's result, or of a formal's
+        // actual, as well.
+        facts = hir_vhdl_shape(source.operands.front());
     } else if (source.kind == Kind::name) {
         if (const auto target = hir_vhdl_alias_target_expression(
                 expression_id)) {
@@ -1547,7 +1612,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 result->ranges.front().reset();
                 for (const auto operand : source.operands) {
                     const auto operand_subtype
-                        = hir_vhdl_expression_subtype(operand);
+                        = hir_vhdl_concatenation_operand_subtype(operand);
                     const auto operand_shape = operand_subtype
                             && operand_subtype->type_mark.target
                                 == array->type_mark.target
@@ -1839,6 +1904,19 @@ Lowerer::hir_vhdl_initialized_object_subtype(
             HirVhdlShape contextual;
             contextual.ranges.push_back(*named);
             shape = std::move(contextual);
+        } else if (!aggregate && open && open->ranges.size() == 1U
+            && !open->ranges.front() && hir_vhdl_null_value(initializer)) {
+            // A null literal starts at the index subtype's 'LEFT too, and
+            // ends before it (9.3.2).
+            if (const auto one = hir_vhdl_open_array_range(
+                    declared, scope, hir_process_scope_, 1U, 1U)) {
+                const auto left = one->range.left;
+                HirVhdlShape contextual;
+                contextual.ranges.push_back(HirPackedRange { left,
+                    one->range.descending ? left + 1 : left - 1,
+                    one->range.descending });
+                shape = std::move(contextual);
+            }
         } else if (open && open->ranges.size() == 1U && !open->ranges.front()
             && width && *width != 0U) {
             semantic::vhdl::Declaration inferred;
@@ -1985,55 +2063,89 @@ std::optional<Lowerer::HirConstantSelection> Lowerer::hir_vhdl_value_slice(
     };
 }
 
+namespace {
+
+    // A level of two static shapes, or of their elements, of different
+    // lengths. Every element of an array has the same shape; the levels both
+    // sides constrain are compared.
+    template <typename Shape>
+    [[nodiscard]] bool static_shapes_differ(const Shape& left, const Shape& right)
+    {
+        if (left.ranges.size() != right.ranges.size() || !left.complete()
+            || !right.complete()) {
+            return false;
+        }
+        const auto length = [](const std::int64_t from, const std::int64_t to,
+                                const bool descending) {
+            return std::max<std::int64_t>(
+                descending ? from - to + 1 : to - from + 1, 0);
+        };
+        for (std::size_t dimension { }; dimension < left.ranges.size();
+             ++dimension) {
+            const auto& a = *left.ranges[dimension];
+            const auto& b = *right.ranges[dimension];
+            if (length(a.left, a.right, a.descending)
+                != length(b.left, b.right, b.descending)) {
+                return true;
+            }
+        }
+        for (const auto& constraint : left.element_constraints) {
+            const auto other = std::ranges::find(right.element_constraints,
+                constraint.path, &ElementConstraint::path);
+            if (other == right.element_constraints.end()
+                || other->constraints.size() != constraint.constraints.size()) {
+                continue;
+            }
+            for (std::size_t index { }; index < constraint.constraints.size();
+                 ++index) {
+                const auto& a = constraint.constraints[index];
+                const auto& b = other->constraints[index];
+                if (a.kind == RangeKind::array_index
+                    && b.kind == RangeKind::array_index && a.left && a.right
+                    && b.left && b.right
+                    && length(*a.left, *a.right, a.descending)
+                        != length(*b.left, *b.right, b.descending)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+} // namespace
+
 bool Lowerer::hir_vhdl_shapes_differ(const semantic::ExpressionId left_id,
     const semantic::ExpressionId right_id) const
 {
     const auto left = hir_vhdl_shape(left_id);
     const auto right = hir_vhdl_shape(right_id);
-    if (!left || !right || left->ranges.empty()
-        || left->ranges.size() != right->ranges.size() || !left->complete()
-        || !right->complete()) {
+    return left && right && !left->ranges.empty()
+        && static_shapes_differ(*left, *right);
+}
+
+bool Lowerer::hir_vhdl_value_misshaped(const semantic::ExpressionId value,
+    const HirVhdlShape& expected) const
+{
+    const auto source = specialized_hir_unit_ != nullptr && value.valid()
+        ? specialized_hir_unit_->find_expression(value)
+        : std::nullopt;
+    if (!source || source->vhdl == nullptr
+        || source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        || source->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
+        || !hir_vhdl_array_valued(value)) {
         return false;
     }
-    const auto length = [](const auto& range) {
-        return range.descending ? range.left - range.right + 1
-                                : range.right - range.left + 1;
-    };
-    const auto lengths_differ = [&](const auto& a, const auto& b) {
-        return std::max<std::int64_t>(length(a), 0)
-            != std::max<std::int64_t>(length(b), 0);
-    };
-    for (std::size_t dimension { }; dimension < left->ranges.size();
-        ++dimension) {
-        if (lengths_differ(*left->ranges[dimension],
-                *right->ranges[dimension])) {
-            return true;
-        }
-    }
-    // Every element of an array has the same shape; compare the levels both
-    // sides constrain.
-    for (const auto& constraint : left->element_constraints) {
-        const auto other = std::ranges::find(right->element_constraints,
-            constraint.path, &ElementConstraint::path);
-        if (other == right->element_constraints.end()
-            || other->constraints.size() != constraint.constraints.size()) {
-            continue;
-        }
-        for (std::size_t index { }; index < constraint.constraints.size();
-            ++index) {
-            const auto& a = constraint.constraints[index];
-            const auto& b = other->constraints[index];
-            if (a.kind == RangeKind::array_index
-                && b.kind == RangeKind::array_index && a.left && a.right
-                && b.left && b.right
-                && lengths_differ(
-                    HirPackedRange { *a.left, *a.right, a.descending },
-                    HirPackedRange { *b.left, *b.right, b.descending })) {
-                return true;
-            }
-        }
-    }
-    return false;
+    const auto shape = hir_vhdl_shape(value);
+    return shape && !shape->ranges.empty()
+        && static_shapes_differ(*shape, expected);
+}
+
+bool Lowerer::hir_vhdl_value_misshaped(const semantic::ExpressionId value,
+    const semantic::vhdl::SubtypeIndication& expected,
+    const semantic::ScopeId scope) const
+{
+    const auto shape = hir_vhdl_subtype_shape(expected, scope);
+    return shape && hir_vhdl_value_misshaped(value, *shape);
 }
 
 bool Lowerer::hir_vhdl_context_sized(

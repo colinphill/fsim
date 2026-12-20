@@ -3734,6 +3734,29 @@ private:
         return true;
     }
 
+    // The position of a literal typing gave one of those STANDARD types
+    // (12.5), also where a literal of the design has the same name.
+    [[nodiscard]] static std::optional<std::int64_t>
+    vhdl_typed_standard_ordinal(const vhdl::Expression& expression)
+    {
+        if (expression.kind != vhdl::ExpressionKind::name
+            || expression.interpretation
+                != vhdl::Interpretation::enumeration_literal
+            || expression.type.kind != vhdl::TypeIdentity::Kind::standard) {
+            return std::nullopt;
+        }
+        const auto* const type
+            = support::vhdl_standard_enumeration_of(expression.type.standard);
+        auto designator = std::string_view { expression.text };
+        if (const auto dot = designator.rfind('.');
+            dot != std::string_view::npos) {
+            designator.remove_prefix(dot + 1U);
+        }
+        return type != nullptr
+            ? support::vhdl_standard_enumeration_position(*type, designator)
+            : std::nullopt;
+    }
+
     // A literal of SEVERITY_LEVEL, FILE_OPEN_KIND, FILE_OPEN_STATUS,
     // FILE_ORIGIN_KIND or FILE_OPEN_STATE that no declaration claims (IEEE
     // 1076-2019 16.3).
@@ -8833,6 +8856,13 @@ private:
                     && local->vhdl->form
                         != vhdl::DeclarationForm::constant)) {
                 continue;
+            }
+            // An index range outside its index subtype (5.3.2.2, 14.4.2) is
+            // left to run time, which checks it.
+            if (local->vhdl->subtype
+                && vhdl_index_range_outside(*local->vhdl->subtype)) {
+                call_frames_.pop_back();
+                return std::nullopt;
             }
             VhdlConstantValue local_value;
             const auto subtype
@@ -13944,6 +13974,12 @@ private:
                 || local->vhdl->form != vhdl::DeclarationForm::variable) {
                 continue;
             }
+            // An index range outside its index subtype is an error when the
+            // declaration is elaborated (5.3.2.2, 14.4.2): left to run time,
+            // which checks it.
+            if (local->vhdl->subtype && vhdl_index_range_outside(*local->vhdl->subtype)) {
+                return refuse();
+            }
             // A variable without an initial value starts at its subtype's
             // left bound (6.4.2.4); one whose left bound is not known here
             // has no value until it is assigned.
@@ -13992,6 +14028,52 @@ private:
     // without evaluating its elements: a string literal, a positional
     // aggregate, a constant with such a value, or a call of a parameterless
     // function whose return statements all have such values.
+    /// Whether the index constraint `written` of a one-dimensional array type
+    /// has bounds known here that are not values of its index subtype.
+    [[nodiscard]] bool vhdl_index_range_outside(const vhdl::SubtypeIndication& written)
+    {
+        if (written.constraints.size() != 1U
+            || written.constraints.front().kind != vhdl::RangeKind::array_index
+            || written.constraints.front().null
+            || written.constraints.front().direction_from_bounds) {
+            return false;
+        }
+        const auto value = [this](const std::optional<std::int64_t> known,
+                               const std::optional<ExpressionId> expression) {
+            return known || !expression ? known : evaluate(*expression);
+        };
+        const auto& range = written.constraints.front();
+        const auto left = value(range.left, range.left_expression);
+        const auto right = value(range.right, range.right_expression);
+        if (!left || !right || (range.descending ? *left < *right : *left > *right)) {
+            return false;
+        }
+        const auto* const definition = written.type_mark.target.valid()
+            ? vhdl_base_type_definition(unit_, written.type_mark.target)
+            : nullptr;
+        const auto start = index_subtype_start(&written, definition);
+        if (!start) {
+            return false;
+        }
+        const auto [low, high] = std::minmax(*left, *right);
+        if (start->second ? high > start->first : low < start->first) {
+            return true;
+        }
+        // The other bound of an index subtype declared with a range
+        // (POSITIVE and NATURAL are bounded below only).
+        const auto mark = definition != nullptr && definition->array_dimensions.size() == 1U
+            ? definition->array_dimensions.front().index_subtype.selected
+            : std::nullopt;
+        const auto declared = mark ? unit_.find_declaration(*mark) : std::nullopt;
+        if (!declared || declared->vhdl == nullptr || !declared->vhdl->subtype
+            || declared->vhdl->subtype->constraints.size() != 1U) {
+            return false;
+        }
+        const auto& limits = declared->vhdl->subtype->constraints.front();
+        const auto end = value(limits.right, limits.right_expression);
+        return end && (start->second ? low < *end : high > *end);
+    }
+
     /// The left bound and direction (true: descending) of the index subtype
     /// of the one-dimensional array type `subtype` names (5.3.2.2): a
     /// STD.STANDARD array type's POSITIVE or NATURAL (16.3) by its stored
@@ -15676,6 +15758,10 @@ private:
                 }
             }
             if constexpr (!systemverilog) {
+                if (const auto position
+                    = vhdl_typed_standard_ordinal(expression)) {
+                    return position;
+                }
                 const CompiledDeclarationPredicate value_declaration
                     = [](const CompiledDeclarationView& candidate) {
                           return candidate.vhdl != nullptr
@@ -23543,7 +23629,7 @@ SpecializedHirUnit::find_type(const TypeId id) const noexcept
 }
 
 std::optional<CompiledExpressionView>
-SpecializedHirUnit::find_expression(const ExpressionId id) const noexcept
+SpecializedHirUnit::find_expression(const ExpressionId id) const
 {
     if (specialization_.language == Language::system_verilog) {
         if (const auto* replacement = find_replacement(

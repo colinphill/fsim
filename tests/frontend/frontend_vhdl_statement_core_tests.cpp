@@ -243,13 +243,32 @@ end architecture;
             && sequential[4].label == "suspended",
         "labeled sequential selected/if/case/simple statement HIR");
 
+    const auto postponed_assignment = parse_text(
+        "postponed_assignment.vhd",
+        R"(
+architecture rtl of postponed_assignment is
+  signal result : std_logic;
+begin
+  postponed result <= '1';
+end architecture;
+)",
+        Language::Vhdl2008);
+    require(
+        postponed_assignment.ok()
+            && postponed_assignment.design.units.front()
+                   .concurrent_statements.front()
+                   .vhdl_postponed,
+        "postponed concurrent signal assignment HIR");
+
     const auto invalid_postponed = parse_text(
         "invalid_postponed.vhd",
         R"(
 architecture rtl of invalid_postponed is
   signal result : std_logic;
 begin
-  postponed result <= '1';
+  region: postponed block
+  begin
+  end block;
 end architecture;
 )",
         Language::Vhdl2008);

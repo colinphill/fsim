@@ -632,11 +632,11 @@ namespace codec_detail {
         } else if constexpr (
             std::same_as<T, runtime::simir::DynamicEventOperation>) {
             return value >= runtime::simir::DynamicEventOperation::create
-                && value <= runtime::simir::DynamicEventOperation::triggered;
+                && value <= runtime::simir::DynamicEventOperation::count;
         } else if constexpr (
             std::same_as<T, runtime::simir::EventArrayOperation>) {
             return value >= runtime::simir::EventArrayOperation::wait
-                && value <= runtime::simir::EventArrayOperation::triggered;
+                && value <= runtime::simir::EventArrayOperation::object;
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlShapedOperation>) {
             return value >= runtime::simir::VhdlShapedOperation::create
@@ -658,7 +658,7 @@ namespace codec_detail {
             std::same_as<T, runtime::simir::StringMethodOperator>) {
             return value >= runtime::simir::StringMethodOperator::getc
                 && value
-                    <= runtime::simir::StringMethodOperator::vhdl_logic9_compare;
+                    <= runtime::simir::StringMethodOperator::vhdl_string_image;
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlReflectionClass>) {
             return value >= runtime::simir::VhdlReflectionClass::enumeration

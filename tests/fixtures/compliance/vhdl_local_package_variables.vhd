@@ -48,7 +48,7 @@ architecture a of vhdl_local_package_variables is
 
   -- A package body variable of a function, initialized from the formal on
   -- each call and updated by a function of the package body.
-  function body_state (n : integer) return integer is
+  impure function body_state (n : integer) return integer is
     package spkg is
       impure function take return integer;
     end package;

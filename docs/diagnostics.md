@@ -875,7 +875,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-TYPE-004` | error | A VHDL call names an uninstantiated subprogram outside its own body (IEEE 1076-2019 4.2.1). |
 | `FSIM-VHDL-TYPE-005` | error | A range constraint is applied to a VHDL type mark whose base type is an array type (IEEE 1076-2019 5.2.1, 6.3: a range is of a scalar type; an array subtype takes an index constraint, 5.3.2.2). |
 | `FSIM-VHDL-TYPE-006` | error | An index constraint follows a VHDL type mark that takes none: an array type or subtype already index constrained (`subtype b8 is b4(7 downto 0)`), an access type or subtype whose designated subtype is already index constrained (`access BIT_VECTOR(3 downto 0)`, or an access subtype that constrains it; the constraint applies to the designated subtype), or a scalar type (`T(0 to 3)`): an index constraint follows only a type mark of an unconstrained array type or of an access type designating one (IEEE 1076-2019 5.3.2.2, 5.4.1, 6.3; 1076-1993 3.2.1.1, 3.3). |
-| `FSIM-VHDL-TYPE-007` | error | The prefix of a VHDL attribute name is a type conversion (`BIT_VECTOR(u)'LENGTH`), which is neither a name nor a function call (IEEE 1076-2019 8.1, 16.2.1; F-K-V181). |
+| `FSIM-VHDL-TYPE-007` | error | The prefix of a VHDL attribute, indexed or slice name is a type conversion (`BIT_VECTOR(u)'LENGTH`, `STRING(s)(2 to 3)`), which is neither a name nor a function call (IEEE 1076-2019 8.1, 16.2.1; F-K-V181). |
 | `FSIM-VHDL-ASSOC-001` | error | The actual associated with a formal parameter of class variable in a VHDL subprogram call is not a variable (IEEE 1076-2019 4.2.2.2, 6.5.7.1). |
 | `FSIM-VHDL-ASSOC-002` | error | The actual associated with a formal parameter of class signal in a VHDL subprogram call is not a name denoting a signal (IEEE 1076-2019 4.2.2.2, 6.5.7.1). |
 | `FSIM-VHDL-ASSOC-003` | error | The actual associated with a VHDL formal parameter that is not of a fully constrained array subtype is an array aggregate with an `others` choice (IEEE 1076-2019 9.3.3.3). |
@@ -967,7 +967,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-SEM-101` | error | A VHDL group instance references a template not declared earlier in the region. |
 | `FSIM-VHDL-SEM-102` | error | A VHDL force or release assignment appears outside a sequential statement region. |
 | `FSIM-VHDL-SEM-103` | error | An ordinary VHDL process uses `postponed` in its closing clause. |
-| `FSIM-VHDL-SEM-104` | error | A VHDL `postponed` prefix appears on a concurrent statement other than a process, assertion, or procedure call. |
+| `FSIM-VHDL-SEM-104` | error | A VHDL `postponed` prefix appears on a concurrent statement other than a process, assertion, procedure call, or signal assignment (IEEE 1076-2008 11.6). |
 | `FSIM-VHDL-SEM-105` | error | A VHDL disconnection specification's type mark does not match an explicitly selected signal. |
 | `FSIM-VHDL-SEM-106` | error | VHDL disconnection specifications overlap or repeat one guarded signal. |
 | `FSIM-VHDL-SEM-107` | error | A VHDL mode view name or element is repeated, or its optional ending name does not match. |
@@ -2071,7 +2071,7 @@ scheduler.
 | `FSIM-ELAB-SVFOREACH-003` | error | A `foreach` loop variable has the same identifier as its array (IEEE 1800-2023 12.7.3). |
 | `FSIM-ELAB-SVFOREACH-004` | error | A `foreach` loop body assigns one of its read-only loop variables (IEEE 1800-2023 12.7.3). |
 | `FSIM-ELAB-SVEVENT-001` | error | A packed event expression has no readable signal dependencies. |
-| `FSIM-ELAB-SVEVENT-003` | error | A packed event expression does not have an executable width from 1 through 64 bits. |
+| `FSIM-ELAB-SVEVENT-003` | error | A packed event expression does not have an executable width. |
 | `FSIM-ELAB-SVEVENT-005` | error | A `wait_order` statement has no valid named-event operands. |
 | `FSIM-ELAB-SVEVENT-006` | error | A `wait_order` operand names no visible event. |
 | `FSIM-ELAB-SVEVENT-007` | error | A `wait_order` operand names an object that is not an event. |
@@ -2145,6 +2145,7 @@ scheduler.
 | `FSIM-ELAB-VHLEGAL-008` | error | A VHDL procedure formal default does not match its subtype. |
 | `FSIM-ELAB-VHLEGAL-009` | error | A VHDL function contains a wait or calls a suspending procedure. |
 | `FSIM-ELAB-VHLEGAL-010` | error | A pure VHDL function references a variable or file declared outside it (IEEE 1076-2008 4.3). |
+| `FSIM-ELAB-VHLEGAL-011` | error | A pure VHDL function calls an impure function (IEEE 1076-2008 4.3). |
 | `FSIM-ELAB-VHIMAGE-001` | error | A runtime VHDL 'IMAGE or TO_STRING operand is not a statically sized scalar or one-dimensional array, or its type has no runtime image yet. |
 | `FSIM-ELAB-VHREPORT-001` | error | A VHDL report expression does not have string type. |
 | `FSIM-ELAB-VHREPORT-002` | error | A VHDL severity expression does not have severity_level type. |
@@ -2180,6 +2181,7 @@ scheduler.
 | `FSIM-ELAB-VHRESOLVE-002` | error | A VHDL resolution function does not have the required pure array-input/base-result profile. |
 | `FSIM-ELAB-VHRESOLVE-003` | error | A VHDL resolution function is ambiguous or conflicts with another visible body. |
 | `FSIM-ELAB-VHRESOLVE-004` | error | A VHDL resolution function body is outside the bounded OR/AND reduction subset. |
+| `FSIM-ELAB-VHRESOLVE-005` | error | A VHDL guarded signal (`bus` or `register`) is of an unresolved subtype (IEEE 1076-2008 6.4.2.3). |
 | `FSIM-ELAB-VHSTATIC-002` | error | A locally static VHDL type attribute or integer-subtype conversion is outside the representable or declared range. |
 | `FSIM-ELAB-VHPROC-002` | error | An interface-procedure association or selected actual is not same-language VHDL. |
 | `FSIM-ELAB-VHPROC-003` | error | An interface-procedure actual is not a simple visible procedure name. |

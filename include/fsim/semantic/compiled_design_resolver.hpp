@@ -459,6 +459,12 @@ public:
         const CompiledDeclarationPredicate& predicate = { },
         std::string_view generic_interface = { }) const;
 
+    /// The type of an object that may designate an interface: the virtual
+    /// interface type a typedef names (IEEE 1800-2023 6.18, 25.9), else the
+    /// declared type.
+    [[nodiscard]] std::optional<sv::TypeReference> interface_object_type(
+        const sv::Declaration& declaration) const;
+
     /// Resolve the constant-expression declaration classes with their shared
     /// semantic rank: enumeration literals hide parameters/localparams;
     /// duplicate declarations at the winning rank remain ambiguous.

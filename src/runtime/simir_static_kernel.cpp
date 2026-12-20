@@ -655,11 +655,12 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         host_written = true;
                     } else if constexpr (std::is_same_v<T, DynamicEvent>) {
                         // `->>` triggers the event in the host's NBA region of
-                        // the host's time step (IEEE 1800-2023 15.5.1): no time
-                        // warp.
+                        // the host's time step (IEEE 1800-2023 15.5.1), and an
+                        // object may stand for a named event of the host or
+                        // be one the host reports to the waits that count its
+                        // triggers (trigger_event_object): no time warp.
                         host_written = host_written
-                            || (op.operation == DynamicEventOperation::trigger
-                                && op.nonblocking);
+                            || op.operation == DynamicEventOperation::trigger;
                     } else if constexpr (std::is_same_v<T, ClassAllocate>
                         || std::is_same_v<T, ClassPropertyWrite>
                         || std::is_same_v<T, ClassStaticPropertyWrite>
@@ -1573,17 +1574,22 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
     for (const auto& [signal, resolver] : impl_.vhdl_resolvers) {
         static_cast<void>(signal);
         resolver_processes.insert(resolver.process);
+        resolver_outputs_.emplace(resolver.process, resolver.output);
         for (const auto& variant : resolver.variants) {
             resolver_processes.insert(variant.process);
+            resolver_outputs_.emplace(variant.process, variant.output);
         }
         if (resolver.driving_resolver) {
             resolver_processes.insert(resolver.driving_resolver->process);
+            resolver_outputs_.emplace(resolver.driving_resolver->process,
+                resolver.driving_resolver->output);
         }
     }
     for (const auto& [signal, drivers] : impl_.vhdl_conversion_drivers) {
         static_cast<void>(signal);
         for (const auto& driver : drivers) {
             resolver_processes.insert(driver.program);
+            resolver_outputs_.emplace(driver.program, driver.output);
         }
     }
     const bool keep_names = profile_ || trace_
@@ -5995,7 +6001,6 @@ void Interpreter::Impl::StaticKernel::build_histories()
         key.whole = !selection;
         key.offset = selection ? selection->offset : 0U;
         key.width = selection ? selection->width : state.width;
-        key.element = selection && selection->composite_element;
         if (key.width != 0U && key.offset <= state.width
             && key.width <= state.width - key.offset) {
             keys.push_back(key);
@@ -6046,7 +6051,6 @@ void Interpreter::Impl::StaticKernel::build_histories()
                     key.whole = !op.selection;
                     key.offset = op.selection ? op.selection->offset : 0U;
                     key.width = op.selection ? op.selection->width : state.width;
-                    key.element = op.selection && op.selection->composite_element;
                     if (key.width != 0U && key.offset <= state.width
                         && key.width <= state.width - key.offset) {
                         keys.push_back(key);
@@ -6056,10 +6060,8 @@ void Interpreter::Impl::StaticKernel::build_histories()
         }
     }
     const auto order = [](const SlotHistory& left, const SlotHistory& right) {
-        return std::tuple { left.slot, !left.whole, left.offset, left.width,
-                   left.element }
-            < std::tuple { right.slot, !right.whole, right.offset, right.width,
-                  right.element };
+        return std::tuple { left.slot, !left.whole, left.offset, left.width }
+            < std::tuple { right.slot, !right.whole, right.offset, right.width };
     };
     std::ranges::sort(keys, order);
     const auto [dup_begin, dup_end] = std::ranges::unique(keys,
@@ -6175,9 +6177,7 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
                     && entry.selection.has_value() == selection.has_value()
                     && (!selection
                         || (entry.selection->offset == selection->offset
-                            && entry.selection->width == selection->width
-                            && entry.selection->composite_element
-                                == selection->composite_element));
+                            && entry.selection->width == selection->width));
             };
             auto found = std::ranges::find_if(member.contextual_derived, same);
             if (found == member.contextual_derived.end()) {
@@ -6224,11 +6224,10 @@ std::uint32_t Interpreter::Impl::StaticKernel::history_index(
     }
     const auto offset = selection ? selection->offset : 0U;
     const auto width = selection ? selection->width : slots_[slot].width;
-    const bool element = selection && selection->composite_element;
     for (auto at = slot_history_[slot]; at < slot_history_end_[slot]; ++at) {
         const auto& history = histories_[at];
         if (history.whole == !selection && history.offset == offset
-            && history.width == width && history.element == element) {
+            && history.width == width) {
             return at;
         }
     }
@@ -6269,10 +6268,6 @@ void Interpreter::Impl::StaticKernel::history_event(
         const bool changed = history.whole
             || word_range_changed(old.data(), now_words, state.words,
                 state.planes, history.offset, history.width);
-        // An event on the signal updates the last value of the element it
-        // assigns, changed or not (16.2.4).
-        const bool assigned = history.element && (record[0] & 2U) != 0U
-            && record[3] == now && record[4] == now_cycle;
         // Parts of one signal that change in the same cycle may arrive one
         // after another: they are one event, and the last value is the one
         // before the first of them.
@@ -6283,7 +6278,7 @@ void Interpreter::Impl::StaticKernel::history_event(
             record[1] = now;
             record[2] = now_cycle;
         }
-        if ((changed || assigned) && !recorded) {
+        if (changed && !recorded) {
             const auto& hidden = slots_[history.last_value_slot];
             for (std::uint32_t plane = 0U; plane < state.planes; ++plane) {
                 for (std::uint32_t done = 0U; done < history.width; done += 64U) {
@@ -10366,9 +10361,11 @@ void Interpreter::Impl::StaticKernel::set_dynamic_object_value(
 }
 
 Interpreter::Impl::StaticKernel::ReferenceContainerScope::ReferenceContainerScope(
-    Member& owner, const NativeContainerValues& values)
+    StaticKernel& kernel, Member& owner, const NativeContainerValues& values)
     : member { owner }
     , active { !values.empty() }
+    , changes { kernel.loan_changes_ }
+    , changes_before { kernel.loan_changes_.size() }
 {
     if (!active) {
         return;
@@ -10391,6 +10388,7 @@ Interpreter::Impl::StaticKernel::ReferenceContainerScope::~ReferenceContainerSco
         return;
     }
     member.kernel_dynamic_lent = lent_before;
+    changes.resize(std::min(changes.size(), changes_before));
     bool kept = false;
     for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
         if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
@@ -10544,7 +10542,7 @@ void Interpreter::Impl::StaticKernel::verify_run(const std::uint32_t member_inde
                   reg < member.register_kinds.size() ? member.register_kinds[reg]
                                                      : ValueKind::logic4);
     }
-    const ReferenceContainerScope reference_containers { member, native_containers };
+    const ReferenceContainerScope reference_containers { *this, member, native_containers };
     std::string replay_mismatch;
     {
         // The compiled run emitted the run's reports; the replay's are the
@@ -12235,10 +12233,28 @@ void Interpreter::Impl::StaticKernel::initialize()
         input.event_seen = impl_.signal_events[input.signal];
         input.transaction_seen = impl_.signal_transactions[input.signal];
         // The mirror starts at the host's value.
-        auto value = impl_.logical_signal_value(input.signal);
-        input.cached = vhdl_ ? std::move(value)
-                             : Impl::coerce_value_kind(value, ValueKind::logic4);
-        write_mirror(input);
+        const auto take = [&](PackedLogic4 value) {
+            input.cached = vhdl_ ? std::move(value)
+                                 : Impl::coerce_value_kind(value, ValueKind::logic4);
+            write_mirror(input);
+        };
+        const bool history = input.mirror != no_slot && input.mirror < slot_history_.size()
+            && slot_history_[input.mirror] != no_slot;
+        // Until its first event a signal's last value is its current one,
+        // that of its drivers' initial values (IEEE 1076-2019 14.7.3.4,
+        // 16.2.4); an event before this activation left its own.
+        if (history && input.event_seen) {
+            take(impl_.logical_signal_last_value(input.signal));
+            history_sync(input.mirror);
+        }
+        take(impl_.logical_signal_value(input.signal));
+        if (history) {
+            if (input.event_seen) {
+                history_event(input.mirror, nullptr);
+            } else {
+                history_sync(input.mirror);
+            }
+        }
     }
     // The mirrors of split formals follow the other outputs, the innermost
     // formal's first (the order the update commit computes them in).

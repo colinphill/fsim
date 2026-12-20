@@ -1549,6 +1549,26 @@ std::optional<Statement> VhdlParser::split_vhdl_aggregate_assignment(
   return block;
 }
 
+std::optional<Statement> VhdlParser::parse_vhdl_postponed_assignment(
+    const Token& postponed, const std::optional<Token>& label) {
+  std::optional<Statement> statement;
+  if (match_keyword("with", true)) {
+    statement = parse_vhdl_selected_assignment(previous(), true);
+  } else if (at(TokenKind::LeftParen) || at(TokenKind::ShiftLeft)
+      || vhdl_assignment_target_ahead()) {
+    statement = parse_assignment(true);
+  }
+  if (statement) {
+    statement->vhdl_postponed = true;
+    statement->span = cover(postponed.span, statement->span);
+    if (label) {
+      statement->label = vhdl_name(label->text);
+      statement->span = cover(label->span, statement->span);
+    }
+  }
+  return statement;
+}
+
 Statement VhdlParser::parse_vhdl_selected_assignment(
     const Token& start,
     const bool concurrent) {

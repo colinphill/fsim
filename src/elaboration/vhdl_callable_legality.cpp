@@ -184,20 +184,25 @@ namespace {
             // A variable declared outside the function: one of a region that
             // contains it, or a shared one. No file at all (4.3).
             std::optional<std::string> outside;
-            const auto declared_outside = [&](const semantic::vhdl::Declaration& object) {
-                if (formals.contains(object.id.value()) || object.callable) {
-                    return false;
-                }
-                const auto scopes = specialization_.design().semantics.scopes();
+            // An impure function the pure one calls (4.3).
+            std::optional<std::string> impure_child;
+            // Whether the function is declared in the region `scope` or in one
+            // within it.
+            const auto encloses_function = [&](const semantic::ScopeId scope) {
+                const auto& scopes = specialization_.design().semantics.scopes();
                 auto region = std::optional { function.scope };
                 for (std::size_t depth { }; region && region->valid()
                     && region->value() < scopes.size() && depth < scopes.size(); ++depth) {
-                    if (*region == object.scope) {
+                    if (*region == scope) {
                         return true;
                     }
                     region = scopes[region->value()].parent;
                 }
                 return false;
+            };
+            const auto declared_outside = [&](const semantic::vhdl::Declaration& object) {
+                return !formals.contains(object.id.value()) && !object.callable
+                    && encloses_function(object.scope);
             };
             bool calls_procedure { };
             // A procedure declared in the function and called by it: the
@@ -268,6 +273,12 @@ namespace {
                     : std::nullopt;
                 const bool impure_method = method && method->vhdl != nullptr
                     && method->vhdl->callable && !method->vhdl->callable->pure;
+                const bool calls_impure = declaration && declaration->vhdl != nullptr
+                    && declaration->vhdl->callable && !declaration->vhdl->callable->pure
+                    && declaration->vhdl->form == semantic::vhdl::DeclarationForm::function;
+                if (!impure_child && calls_impure) {
+                    impure_child = declaration->vhdl->name;
+                }
                 if (declaration && declaration->vhdl != nullptr && !outside && !impure_method
                     && (file || is_variable(*declaration->vhdl))) {
                     const bool outer = declared_outside(*declaration->vhdl);
@@ -389,6 +400,14 @@ namespace {
                     "FSIM-ELAB-VHLEGAL-010",
                     "pure VHDL function '" + function.name + "' references "
                         + *outside,
+                    function.source,
+                });
+            }
+            if (impure_child) {
+                failures_.push_back({
+                    "FSIM-ELAB-VHLEGAL-011",
+                    "pure VHDL function '" + function.name
+                        + "' calls impure function '" + *impure_child + "'",
                     function.source,
                 });
             }

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+// Compiled before sv_library_class_typedefs.sv.
+package sv_library_class_typedefs_pkg;
+  typedef class pool_t;
+  class holder;
+    pool_t early = new("early");
+    function int length();
+      return early.size;
+    endfunction
+  endclass
+
+  class item;
+    string name;
+    int size;
+    function new(string name = "");
+      this.name = name;
+      size = name.len();
+    endfunction
+    virtual function string full();
+      return {"item.", name};
+    endfunction
+    function int scaled(int factor = 3);
+      return factor * size;
+    endfunction
+  endclass
+
+  class pool #(type T = item) extends item;
+    T kept;
+    function new(string name = "");
+      super.new(name);
+      kept = new({name, "-kept"});
+    endfunction
+    virtual function string full();
+      return {"pool.", name};
+    endfunction
+  endclass
+
+  // Completes the forward declaration above.
+  typedef pool#(item) pool_t;
+  typedef item plain_t;
+endpackage

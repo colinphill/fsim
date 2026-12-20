@@ -280,13 +280,8 @@ bool Interpreter::trigger_dynamic_event(const std::uint64_t handle)
   if (encoded == 0U || encoded > impl_->dynamic_events.size()) {
     return false;
   }
-  auto& state = impl_->dynamic_events[static_cast<std::size_t>(encoded - 1U)];
-  state.last_trigger = impl_->scheduler.now();
-  auto waiters = std::move(state.waiters);
-  state.waiters.clear();
-  for (const auto waiter : waiters) {
-    impl_->synchronization_event_wake(waiter, handle);
-  }
+  impl_->trigger_event_object(
+      static_cast<std::size_t>(encoded - 1U), impl_->scheduler.now());
   return true;
 }
 
@@ -297,6 +292,80 @@ std::uint64_t Interpreter::create_dynamic_event()
   }
   impl_->dynamic_events.emplace_back();
   return event_handle_tag | impl_->dynamic_events.size();
+}
+
+std::uint64_t Interpreter::Impl::named_event_object(const SignalId signal)
+{
+  const auto identity = get_signal(signal).event_variable
+      ? event_identities.at(signal)
+      : std::optional<SignalId> { signal };
+  if (!identity) {
+    return 0U;
+  }
+  const auto [found, added]
+      = event_objects.try_emplace(*identity, dynamic_events.size());
+  if (added) {
+    if (dynamic_events.size() >= maximum_synchronization_objects) {
+      event_objects.erase(found);
+      throw std::runtime_error { "event object limit is exhausted" };
+    }
+    dynamic_events.emplace_back();
+    dynamic_events.back().signal = *identity;
+  }
+  return event_handle_tag | (found->second + 1U);
+}
+
+void Interpreter::Impl::trigger_event_object(
+    const std::size_t index, const SimulationTick now)
+{
+  if (const auto signal = dynamic_events[index].signal) {
+    // Any variable that names the event now; without one, only the object's
+    // holders still know it (15.5.5.1).
+    const auto& members = event_identity_members.at(*signal);
+    if (!members.empty()) {
+      const auto member = members.front();
+      commit(member, unary_not(logical_signal_value(member)),
+          SignalChangeOrigin {
+              ProcessSchedulingDomain::generic, SchedulerPhase::active });
+      if (static_kernel && started) {
+        static_kernel->host_deposit(member);
+      }
+      return;
+    }
+  }
+  wake_event_object(index, now);
+}
+
+void Interpreter::Impl::wake_event_object(
+    const std::size_t index, const SimulationTick now)
+{
+  auto& state = dynamic_events[index];
+  state.last_trigger = now;
+  ++state.triggers;
+  const bool counted = state.counted;
+  const auto waiters = std::exchange(state.waiters, { });
+  const auto handle = event_handle_tag | (index + 1U);
+  for (const auto waiter : waiters) {
+    synchronization_event_wake(waiter, handle);
+  }
+  if (counted && event_object_hook) {
+    event_object_hook();
+  }
+}
+
+void Interpreter::Impl::wake_signal_event_object(const SignalId signal)
+{
+  const auto identity = event_identities.at(signal);
+  // Several variables may name the event; it is triggered once.
+  if (!identity
+      || (signal != *identity
+          && event_identity_members.at(*identity).front() != signal)) {
+    return;
+  }
+  if (const auto found = event_objects.find(*identity);
+      found != event_objects.end()) {
+    wake_event_object(static_cast<std::size_t>(found->second), scheduler.now());
+  }
 }
 
 void Interpreter::Impl::synchronization_event_wake(const ProcessId id,
@@ -804,15 +873,8 @@ Interpreter::Impl::SynchronizationResult Interpreter::Impl::run_synchronization(
       if (event_from_handle(event->receiver) != nullptr) {
         const auto index = static_cast<std::size_t>(
             (handle & synchronization_handle_payload_mask) - 1U);
-        const auto trigger = [this, handle, index](
-                                 const SimulationTick now) {
-          auto& state = dynamic_events[index];
-          state.last_trigger = now;
-          auto waiters = std::move(state.waiters);
-          state.waiters.clear();
-          for (const auto waiter : waiters) {
-            synchronization_event_wake(waiter, handle);
-          }
+        const auto trigger = [this, index](const SimulationTick now) {
+          trigger_event_object(index, now);
         };
         if (!event->nonblocking
             || !client.defer_trigger([this, trigger](Scheduler&) {
@@ -835,10 +897,21 @@ Interpreter::Impl::SynchronizationResult Interpreter::Impl::run_synchronization(
     }
     case DynamicEventOperation::triggered: {
       const auto* state = event_from_handle(event->receiver);
-      const bool triggered = state != nullptr && state->last_trigger
-          && *state->last_trigger == client.now();
+      const bool triggered = state != nullptr
+          && ((state->last_trigger && *state->last_trigger == client.now())
+              || (state->signal && event_triggered_now(*state->signal)));
       client.write(event->destination,
           PackedLogic4::from_aval_bval(1, triggered ? 1U : 0U, 0));
+      return Result::completed;
+    }
+    case DynamicEventOperation::count: {
+      auto* state = event_from_handle(event->receiver);
+      if (state != nullptr) {
+        state->counted = true;
+      }
+      client.write(event->destination,
+          PackedLogic4::from_aval_bval(
+              64, state != nullptr ? state->triggers : 0U, 0));
       return Result::completed;
     }
     }

@@ -226,7 +226,8 @@ inline constinit std::atomic<std::uint64_t> mask { unconfigured };
 /// Writes one record, `fsim-trace <channel> <path>:<line>:<column>: <message>`
 /// (no location part for an empty path), as one line written whole, to
 /// FSIM_TRACE_FILE (appended) or stderr. A newline in `message` becomes a
-/// blank. Call it only when trace_enabled(channel).
+/// blank. A channel that is off writes nothing; a caller asks
+/// trace_enabled(channel) first so that it does not build the message.
 void trace(TraceChannel channel, const TraceLocation& location,
     std::string_view message);
 void trace(TraceChannel channel, std::string_view message);

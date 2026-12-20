@@ -571,11 +571,52 @@ struct Simulation::Impl {
 
     [[nodiscard]] PackedSnapshot packed_class_snapshot() const;
 
+    /// Reports the packed properties that differ from `before`.
     void notify_class_changes(const PackedSnapshot& before);
 
     [[nodiscard]] StaticPackedSnapshot packed_static_snapshot() const;
 
     void notify_static_changes(const StaticPackedSnapshot& before);
+
+    /// What a wait or a change hook sees of a class property: its packed
+    /// value or the handle it holds; none for another kind.
+    [[nodiscard]] static std::optional<runtime::PackedLogic4>
+    observed_property_value(
+        const runtime::SystemVerilogClassPropertyValue& property);
+
+    /// The class properties before a stretch of execution that may change
+    /// them (an outermost class method call, constructor or process-level
+    /// property write); publish() reports the changes and wakes the waits on
+    /// class properties once (IEEE 1800-2023 9.4.2, 9.4.3).
+    class ClassChangeWatch {
+    public:
+        ClassChangeWatch(Impl& impl, bool outermost);
+        ClassChangeWatch(const ClassChangeWatch&) = delete;
+        ClassChangeWatch& operator=(const ClassChangeWatch&) = delete;
+        ~ClassChangeWatch();
+        void publish();
+        /// As publish, for a path that is leaving with an exception.
+        void publish_quietly() noexcept;
+        /// A change hook was set during the stretch: it sees the changes
+        /// from now on.
+        void observe();
+        /// A change of simulation-held state (a UVM service's) inside the
+        /// stretch: publish() announces it with the rest.
+        void announce() noexcept { values_changed_ = true; }
+
+    private:
+        [[nodiscard]] bool end_values();
+
+        Impl& impl_;
+        PackedSnapshot packed_;
+        StaticPackedSnapshot static_packed_;
+        bool active_ { };
+        bool values_ { };
+        bool observed_ { };
+        bool values_changed_ { };
+    };
+    /// The ClassChangeWatch that watches now; one inside it is part of it.
+    ClassChangeWatch* class_change_watch { };
 
     [[nodiscard]] runtime::SystemVerilogClassInvocationResult
     invoke_class_method(
@@ -1907,7 +1948,11 @@ struct Simulation::Impl {
     // The elaborated notifier that waits on class properties depend on; it
     // toggles whenever a class property changes.
     std::optional<runtime::simir::SignalId> class_heap_change_signal;
+    /// Wakes the waits on class properties: at once, or at the end of the
+    /// stretch a ClassChangeWatch watches.
     void toggle_class_heap_change();
+    /// The notifier's change itself, at once (the API dispatch process).
+    void change_class_heap_signal();
 
     std::size_t source_function_dispatch_depth { };
 

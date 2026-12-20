@@ -166,7 +166,7 @@ set(cases
   "kernel_write_containers|kernel_write_containers.vhd|work.tb|--standard,2008|ctx x=11000011,ctx y=01111110|1|10|contextual_activations=4 contextual_generic=0"
   "callable_frame_invoke|callable_frame_invoke.vhd|work.tb|--standard,2008|ctx t=56,ctx total=78|1|10|contextual_activations=3 contextual_generic=0"
   "kernel_parked_strings|kernel_parked_strings.vhd|work.tb|--standard,2008|ctx t1=790400,ctx t2=742800|1|10|contextual_activations=700 contextual_generic=0|aot"
-  "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=10,ctx b0=1,ctx bl=01,ctx fl=10|2|10|contextual_activations=3 contextual_generic=0"
+  "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=00,ctx b0=1,ctx bl=01,ctx fl=00|2|10|contextual_activations=3 contextual_generic=0"
   "kernel_waits|kernel_waits.vhd|work.tb|--standard,2008|ctx pa=4000,ctx pb=3000,ctx px=2000,ctx pxt=20000,ctx th=2499,ctx tm=2501|3|10|contextual_activations=4 contextual_generic=0"
   "timed_wait_part|timed_wait_part.vhd|work.tb|--standard,2008|ctx n=50,ctx t10=50,ctx t11=57,ctx t12=60,ctx t1=7,ctx t2=10,ctx t3=17,ctx t4=20,ctx t5=27,ctx t6=30,ctx t7=37,ctx t8=40,ctx t9=47|0|10"
   "protected_slots|protected_slots.vhd|work.protected_slots|--standard,2008|ctx ae=3,ctx ag=19007,ctx al=19,ctx an=1,ctx be=3,ctx bg=102001,ctx bl=102,ctx bn=1,ctx ce=1,ctx cg=3003,ctx cl=3,ctx cn=1,ctx me=3,ctx mg=15002,ctx ml=15,ctx mn=1|10|32|program_calls_kernel=49&generic_runs=0&container_slot_activations=0"

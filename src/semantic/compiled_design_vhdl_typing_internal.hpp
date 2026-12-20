@@ -262,6 +262,8 @@ struct Profile {
     support::VhdlReflectionMember served { support::VhdlReflectionMember::none };
     /// served method: its row of support::vhdl_reflection_methods.
     std::optional<std::uint16_t> served_method;
+    /// served method: vhdl::Expression::served_receiver_methods.
+    std::uint64_t served_receiver_methods { };
     /// standard: the function row.
     support::StandardDeclaration standard { support::StandardDeclaration::none };
     /// implicit: the operation.

@@ -280,19 +280,97 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
         return value;
     }
 
+    // An element's constant as stored: extended or cut to its width, its x
+    // and z bits 0 where the element type is two-state (IEEE 1800-2017
+    // 6.3.1, 10.7).
+    [[nodiscard]] PackedLogic4 constant_element_bits(
+        const HirSystemVerilogConstant& constant, const std::uint32_t width,
+        const bool two_state)
+    {
+        const auto constant_width = constant.packed.width();
+        const auto fill = constant.signed_value && constant_width != 0U
+            ? runtime::to_logic4(
+                  constant.packed.get_logic9(constant_width - 1U))
+            : Logic4::zero;
+        PackedLogic4 result(width, Logic4::zero);
+        for (std::uint32_t bit { }; bit < width; ++bit) {
+            const auto state = bit < constant_width
+                ? runtime::to_logic4(constant.packed.get_logic9(bit))
+                : fill;
+            if (!two_state || state == Logic4::one) {
+                result.set(bit, state);
+            }
+        }
+        return result;
+    }
+
     // The constant value of a container declaration initializer: a positional
     // assignment pattern, nested patterns for the dimensions of a fixed
     // array, `default:`, or for a queue or dynamic array an unpacked
-    // concatenation (IEEE 1800-2017 10.9, 10.10, 6.8).
+    // concatenation (IEEE 1800-2017 10.9, 10.10, 6.8). `declared` is the
+    // container's type: an element that is an assignment pattern takes the
+    // element type's layout (10.9).
     [[nodiscard]] std::optional<ContainerValue>
     constant_container_initializer(
         const semantic::SpecializedHirUnit& specialization,
         const ContainerType& type,
         const semantic::ExpressionId initializer,
-        const semantic::sv::TypeReference* const element_type = nullptr,
+        const semantic::sv::TypeReference* const declared = nullptr,
         std::string* const failure = nullptr)
     {
         using semantic::sv::ExpressionKind;
+        // A positional pattern gives each element of a fixed array one item
+        // (IEEE 1800-2023 10.9.1).
+        if (type.fixed && !type.associative && !type.aggregate_value
+            && type.dimensions.size() <= 1U) {
+            const auto pattern = specialization.find_expression(initializer);
+            const auto left = static_cast<std::int64_t>(type.index_left);
+            const auto right = static_cast<std::int64_t>(type.index_right);
+            const auto count = static_cast<std::uint64_t>(
+                (left > right ? left - right : right - left) + 1);
+            if (pattern && pattern->systemverilog != nullptr
+                && pattern->systemverilog->kind
+                    == ExpressionKind::assignment_pattern
+                && !pattern->systemverilog->associations.empty()
+                && pattern->systemverilog->associations.size() != count
+                && std::ranges::all_of(pattern->systemverilog->associations,
+                    [&](const auto& association) {
+                        // `'{3{x}}` gives as many items as its replication.
+                        const auto item
+                            = specialization.find_expression(association.value);
+                        return unkeyed_choice(association) && item
+                            && item->systemverilog != nullptr
+                            && item->systemverilog->kind
+                                != ExpressionKind::replication;
+                    })) {
+                if (failure != nullptr) {
+                    *failure = "an assignment pattern has "
+                        + std::to_string(
+                            pattern->systemverilog->associations.size())
+                        + " items for " + std::to_string(count)
+                        + " array elements (IEEE 1800-2023 10.9.1)";
+                }
+                return std::nullopt;
+            }
+        }
+        const auto element_constant
+            = [&](const semantic::ExpressionId id, std::string& error)
+            -> std::optional<HirSystemVerilogConstant> {
+            auto constant
+                = evaluate_hir_systemverilog_constant(specialization, id, error);
+            if (!constant && declared != nullptr) {
+                std::string typed_error;
+                constant = evaluate_hir_systemverilog_element_constant(
+                    specialization, id, *declared, typed_error);
+                if (!constant && !typed_error.empty()) {
+                    error = std::move(typed_error);
+                }
+            }
+            if (constant && constant->unbounded) {
+                constant.reset();
+            }
+            return constant;
+        };
         // `'{key: value, ...}` for an associative array (7.9.11, 10.9.2).
         if (type.associative && !type.aggregate_value
             && (type.element_kind == ContainerElementKind::Packed
@@ -305,27 +383,22 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
             }
             auto value = default_container_value(type);
             std::string error;
-            const auto packed_of = [&](const semantic::ExpressionId id,
-                                       const std::uint32_t width)
+            const auto packed_key = [&](const semantic::ExpressionId id)
                 -> std::optional<PackedLogic4> {
                 const auto constant = evaluate_hir_systemverilog_constant(
                     specialization, id, error);
-                if (!constant || constant->unbounded) {
-                    return std::nullopt;
-                }
-                PackedLogic4 result(width, Logic4::zero);
-                const auto sign = constant->packed.width() != 0U
-                    && constant->signed_value
-                    ? runtime::to_logic4(constant->packed.get_logic9(
-                          constant->packed.width() - 1U))
-                    : Logic4::zero;
-                for (std::uint32_t bit = 0; bit < width; ++bit) {
-                    result.set(bit, bit < constant->packed.width()
-                            ? runtime::to_logic4(
-                                  constant->packed.get_logic9(bit))
-                            : sign);
-                }
-                return result;
+                return constant && !constant->unbounded
+                    ? std::optional { constant_element_bits(*constant,
+                          type.index_width, type.two_state_indices) }
+                    : std::nullopt;
+            };
+            const auto packed_element = [&](const semantic::ExpressionId id)
+                -> std::optional<PackedLogic4> {
+                const auto constant = element_constant(id, error);
+                return constant
+                    ? std::optional { constant_element_bits(*constant,
+                          type.element_width, type.two_state) }
+                    : std::nullopt;
             };
             for (const auto& association : pattern->systemverilog->associations) {
                 // `default: value` is the array's default, the value a read
@@ -340,8 +413,7 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                         }
                         value.associative_default_text = *text;
                     } else {
-                        const auto element = packed_of(
-                            association.value, type.element_width);
+                        const auto element = packed_element(association.value);
                         if (!element) {
                             return std::nullopt;
                         }
@@ -380,7 +452,7 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                         }
                     }
                 } else {
-                    const auto key = packed_of(key_id, type.index_width);
+                    const auto key = packed_key(key_id);
                     if (!key || key->is_logic9()) {
                         return std::nullopt;
                     }
@@ -414,8 +486,7 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                     }
                     value.string_elements[position] = *text;
                 } else {
-                    const auto element = packed_of(
-                        association.value, type.element_width);
+                    const auto element = packed_element(association.value);
                     if (!element) {
                         return std::nullopt;
                     }
@@ -458,20 +529,8 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                 if (!constant || constant->unbounded) {
                     return false;
                 }
-                const auto width = leaf.type.element_width;
-                const auto sign = constant->packed.width() != 0U
-                        && constant->signed_value
-                    ? runtime::to_logic4(constant->packed.get_logic9(
-                          constant->packed.width() - 1U))
-                    : Logic4::zero;
-                PackedLogic4 bits(width, Logic4::zero);
-                for (std::size_t bit = 0; bit < width; ++bit) {
-                    bits.set(bit, bit < constant->packed.width()
-                            ? runtime::to_logic4(
-                                  constant->packed.get_logic9(bit))
-                            : sign);
-                }
-                leaf.elements.front() = std::move(bits);
+                leaf.elements.front() = constant_element_bits(
+                    *constant, leaf.type.element_width, leaf.type.two_state);
                 return true;
             };
             const auto fill_structure = [&](ContainerValue& box,
@@ -620,16 +679,8 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                     type.element_width, scalar->bits, 0U);
                 return true;
             }
-            auto constant = evaluate_hir_systemverilog_constant(
-                specialization, id, element_error);
-            // A keyed pattern for a packed structure element takes the
-            // element type's layout (10.9.2).
-            if ((!constant || constant->unbounded) && element_type != nullptr) {
-                std::string typed_error;
-                constant = evaluate_hir_systemverilog_typed_constant(
-                    specialization, id, *element_type, typed_error);
-            }
-            if (!constant || constant->unbounded) {
+            const auto constant = element_constant(id, element_error);
+            if (!constant) {
                 // A string literal is its characters, eight bits each,
                 // right-justified in the element (5.9).
                 const auto literal = specialization.find_expression(id);
@@ -659,22 +710,8 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                 into.elements[at] = std::move(element);
                 return true;
             }
-            PackedLogic4 element(type.element_width,
-                type.two_state ? Logic4::zero : Logic4::x);
-            const auto fill = constant->signed_value && constant->width != 0U
-                ? constant->packed.get(constant->width - 1U)
-                : Logic4::zero;
-            for (std::size_t bit = 0; bit < type.element_width; ++bit) {
-                auto state = bit < constant->packed.width()
-                    ? runtime::to_logic4(constant->packed.get_logic9(bit))
-                    : fill;
-                if (type.two_state
-                    && state != Logic4::zero && state != Logic4::one) {
-                    state = Logic4::zero;
-                }
-                element.set(bit, state);
-            }
-            into.elements[at] = std::move(element);
+            into.elements[at] = constant_element_bits(
+                *constant, type.element_width, type.two_state);
             return true;
         };
         // An array too large to hold densely keeps only the elements that
@@ -878,7 +915,8 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                 && initializer_source->operands.size() == 2U) {
                 // `new[n](init)` copies init and resizes it to n elements.
                 auto initial = constant_container_initializer(
-                    specialization, type, initializer_source->operands.back());
+                    specialization, type, initializer_source->operands.back(),
+                    declared);
                 if (!initial) {
                     return std::nullopt;
                 }
@@ -889,106 +927,142 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
                     type.two_state ? Logic4::zero : Logic4::x));
             return value;
         }
-        // An index-keyed pattern for a one-dimensional fixed array places
-        // each value at its index; `default:` fills the rest (10.9.1).
+        // An index-keyed pattern for a dimension of a fixed array places
+        // each value at its index; `default:` fills the rest of its
+        // dimension (10.9.1).
+        const auto pattern_of = [&](const semantic::ExpressionId id)
+            -> const semantic::sv::Expression* {
+            const auto expression = specialization.find_expression(id);
+            return expression && expression->systemverilog != nullptr
+                    && expression->systemverilog->kind
+                        == ExpressionKind::assignment_pattern
+                ? expression->systemverilog
+                : nullptr;
+        };
+        const auto keyed = [&](const auto& self,
+                               const semantic::ExpressionId id,
+                               const std::size_t depth) -> bool {
+            const auto* const pattern = pattern_of(id);
+            return pattern != nullptr && depth < type.dimensions.size()
+                && std::ranges::any_of(pattern->associations,
+                    [&](const auto& association) {
+                        return association.choice_marker
+                                == support::ExpressionMarker::key
+                            || (association.value.valid()
+                                && self(self, association.value, depth + 1U));
+                    });
+        };
         if (initializer_source != nullptr && type.fixed
-            && type.dimensions.size() == 1U
-            && initializer_source->kind == ExpressionKind::assignment_pattern
-            && std::ranges::any_of(initializer_source->associations,
-                [](const auto& association) {
-                    return association.choice_marker
-                        == support::ExpressionMarker::key;
-                })) {
-            const auto [left, right] = type.dimensions.front();
-            std::vector<std::optional<semantic::ExpressionId>> slots(
-                *leaf_count);
-            std::optional<semantic::ExpressionId> keyed_default;
-            std::string key_error;
-            for (const auto& association : initializer_source->associations) {
-                if (default_choice(association)) {
-                    keyed_default = association.value;
-                    continue;
-                }
-                if (association.choice_marker
-                        != support::ExpressionMarker::key
-                    || association.choices.size() != 1U) {
-                    return std::nullopt;
-                }
-                const auto key = evaluate_hir_systemverilog_constant(
-                    specialization, association.choices.front(), key_error);
-                // An unsigned key such as 4'd8 keeps its unsigned value.
-                const auto unsigned_key = key && !key->unbounded
-                        && !key->signed_value
-                    ? key->packed.known_unsigned_value()
-                    : std::nullopt;
-                const auto index = key && !key->unbounded
-                    ? (key->signed_value
-                          ? key->packed.known_signed_value()
-                          : unsigned_key
-                              && *unsigned_key <= static_cast<std::uint64_t>(
-                                  std::numeric_limits<std::int64_t>::max())
-                          ? std::optional<std::int64_t> {
-                                static_cast<std::int64_t>(*unsigned_key) }
-                          : std::nullopt)
-                    : std::nullopt;
-                if (!index || *index < std::min(left, right)
-                    || *index > std::max(left, right)) {
-                    return std::nullopt;
-                }
-                const auto ordinal = static_cast<std::size_t>(left >= right
-                        ? left - *index
-                        : *index - left);
-                slots[ordinal] = association.value;
-            }
-            std::vector<semantic::ExpressionId> keyed_leaves;
-            for (const auto& slot : slots) {
-                if (!slot && !keyed_default) {
-                    return std::nullopt;
-                }
-                keyed_leaves.push_back(slot ? *slot : *keyed_default);
-            }
+            && keyed(keyed, initializer, 0U)) {
             auto value = default_container_value(type);
-            std::string leaf_error;
-            for (std::size_t at = 0; at < keyed_leaves.size(); ++at) {
-                if (type.element_kind == ContainerElementKind::String) {
-                    const auto text = specialization.evaluate_string_expression(
-                        keyed_leaves[at]);
-                    if (!text) {
-                        return std::nullopt;
-                    }
-                    value.string_elements[at] = *text;
-                    continue;
-                }
-                if (type.element_kind != ContainerElementKind::Packed) {
-                    return std::nullopt;
-                }
-                const auto constant = evaluate_hir_systemverilog_constant(
-                    specialization, keyed_leaves[at], leaf_error);
-                if (!constant || constant->unbounded) {
+            const auto place_leaf = [&](const semantic::ExpressionId id,
+                                        const std::size_t at) {
+                if (type.element_kind == ContainerElementKind::Packed) {
                     // `'0`, `'1`: an unsized fill of the element.
-                    const auto fill = specialization.find_expression(
-                        keyed_leaves[at]);
+                    const auto fill = specialization.find_expression(id);
                     const auto literal = fill && fill->systemverilog != nullptr
                         ? fill->systemverilog->unbased_unsized
                         : support::UnbasedUnsizedLiteral::none;
-                    if (literal != support::UnbasedUnsizedLiteral::zero
-                        && literal != support::UnbasedUnsizedLiteral::one) {
-                        return std::nullopt;
+                    if (literal == support::UnbasedUnsizedLiteral::zero
+                        || literal == support::UnbasedUnsizedLiteral::one) {
+                        value.elements[at] = PackedLogic4(type.element_width,
+                            literal == support::UnbasedUnsizedLiteral::one
+                                ? Logic4::one
+                                : Logic4::zero);
+                        return true;
                     }
-                    value.elements[at] = PackedLogic4(type.element_width,
-                        literal == support::UnbasedUnsizedLiteral::one ? Logic4::one
-                                                    : Logic4::zero);
-                    continue;
                 }
-                PackedLogic4 element(type.element_width,
-                    type.two_state ? Logic4::zero : Logic4::x);
-                for (std::size_t bit = 0; bit < type.element_width; ++bit) {
-                    element.set(bit, bit < constant->packed.width()
-                            ? runtime::to_logic4(
-                                  constant->packed.get_logic9(bit))
-                            : Logic4::zero);
+                return leaf_value(value, id, at);
+            };
+            const auto place = [&](const auto& self,
+                                   const semantic::ExpressionId id,
+                                   const std::size_t depth,
+                                   const std::size_t first,
+                                   const std::size_t count) -> bool {
+                if (depth == type.dimensions.size()) {
+                    return place_leaf(id, first);
                 }
-                value.elements[at] = std::move(element);
+                const auto* const pattern = pattern_of(id);
+                if (pattern == nullptr) {
+                    return false;
+                }
+                const auto [left, right] = type.dimensions[depth];
+                const auto extent = static_cast<std::size_t>(left >= right
+                        ? static_cast<std::int64_t>(left) - right
+                        : static_cast<std::int64_t>(right) - left) + 1U;
+                const auto stride = count / extent;
+                std::vector<std::optional<semantic::ExpressionId>> slots(extent);
+                std::optional<semantic::ExpressionId> fallback;
+                std::size_t position { };
+                for (const auto& association : pattern->associations) {
+                    if (default_choice(association)) {
+                        fallback = association.value;
+                        continue;
+                    }
+                    if (unkeyed_choice(association)) {
+                        if (position == extent) {
+                            return false;
+                        }
+                        slots[position++] = association.value;
+                        continue;
+                    }
+                    if (association.choice_marker
+                            != support::ExpressionMarker::key
+                        || association.choices.size() != 1U) {
+                        return false;
+                    }
+                    const auto key = evaluate_hir_systemverilog_constant(
+                        specialization, association.choices.front(),
+                        element_error);
+                    // An unsigned key such as 4'd8 keeps its unsigned value.
+                    const auto unsigned_key = key && !key->unbounded
+                            && !key->signed_value
+                        ? key->packed.known_unsigned_value()
+                        : std::nullopt;
+                    const auto index = key && !key->unbounded
+                        ? (key->signed_value
+                              ? key->packed.known_signed_value()
+                              : unsigned_key
+                                  && *unsigned_key
+                                      <= static_cast<std::uint64_t>(
+                                          std::numeric_limits<
+                                              std::int64_t>::max())
+                              ? std::optional<std::int64_t> {
+                                    static_cast<std::int64_t>(*unsigned_key) }
+                              : std::nullopt)
+                        : std::nullopt;
+                    if (!index || *index < std::min(left, right)
+                        || *index > std::max(left, right)) {
+                        return false;
+                    }
+                    slots[static_cast<std::size_t>(left >= right
+                            ? left - *index
+                            : *index - left)] = association.value;
+                }
+                for (std::size_t slot { }; slot < extent; ++slot) {
+                    const auto item = slots[slot] ? slots[slot] : fallback;
+                    if (!item) {
+                        return false;
+                    }
+                    const auto base = first + slot * stride;
+                    if (!slots[slot] && pattern_of(*item) == nullptr) {
+                        // A default for the elements of a nested array.
+                        for (std::size_t at = base; at < base + stride; ++at) {
+                            if (!place_leaf(*item, at)) {
+                                return false;
+                            }
+                        }
+                    } else if (!support::with_stack([&] {
+                                   return self(self, *item, depth + 1U, base,
+                                       stride);
+                               })) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!place(place, initializer, 0U, 0U, *leaf_count)) {
+                return std::nullopt;
             }
             return value;
         }
@@ -1095,10 +1169,10 @@ hierarchy_sv_type_layout_detail::systemverilog_constant_container_initializer(
     const semantic::SpecializedHirUnit& specialization,
     const ContainerType& type,
     const semantic::ExpressionId initializer,
-    const semantic::sv::TypeReference* const element_type)
+    const semantic::sv::TypeReference* const declared)
 {
     return constant_container_initializer(
-        specialization, type, initializer, element_type);
+        specialization, type, initializer, declared);
 }
 
 HierarchyBuilder::LocalScopeOwner::LocalScopeOwner(HierarchyBuilder& builder,
@@ -1205,13 +1279,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_static_storage(
                 runtime_initializer = !specialization.evaluate_string_expression(
                     *source.initializer);
             } else if (container) {
-                auto element_type = *source.type;
-                element_type.unpacked_dimensions.clear();
-                element_type.container_form.reset();
-                element_type.container_element_types.clear();
                 runtime_initializer = !constant_container_initializer(
                     specialization, *container, *source.initializer,
-                    &element_type);
+                    &*source.type);
             } else if (frontend::is_real_scalar_kind(
                            hir_systemverilog_declared_scalar_kind(
                                specialization, *source.type, source.scope))) {
@@ -2309,13 +2379,10 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             }
         } else if (declaration.initializer && executable_container_type
             && !package_object_initializer_forced_) {
-            auto element_type = *declaration.type;
-            element_type.unpacked_dimensions.clear();
-            element_type.container_form.reset();
-            element_type.container_element_types.clear();
             initial_container = constant_container_initializer(
                 working_specialization, *executable_container_type,
-                *declaration.initializer, &element_type, &initializer_failure);
+                *declaration.initializer, &*declaration.type,
+                &initializer_failure);
         }
         const bool procedural_initializer = !initial_container
             && declaration_initializer_process;

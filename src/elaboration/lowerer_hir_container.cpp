@@ -539,6 +539,12 @@ Lowerer::lower_hir_systemverilog_container_expression(
             span);
         return invalid_result();
     }
+    // The popped queue is read and written back: its indices are evaluated
+    // once, before both.
+    const HirCapturedIndicesRestore captured_indices { *this };
+    if (pop_element && !capture_hir_place_indices(call.operands.front())) {
+        return std::nullopt;
+    }
     const auto source = class_source
         ? class_source
         : lower_hir_static_container_value(call.operands.front());
@@ -837,8 +843,24 @@ Lowerer::lower_hir_systemverilog_container_expression(
                 source->type.index_width,
                 source->type.signed_indices);
         }
+        // The argument has the index type: x and z bits are 0 where that is
+        // two-state, and otherwise name no entry (7.8.6, 7.9.3).
+        std::optional<RegisterId> known;
+        if (!string_index && !is_two_state_domain(register_domain(converted))) {
+            const auto key = convert_to_two_state(converted);
+            if (!source->type.two_state_indices) {
+                known = allocate_register(1U, frontend::ValueDomain::Bit2);
+                process_.operations.emplace_back(Binary {
+                    BinaryOperator::case_equal, *known, converted, key });
+            }
+            converted = key;
+        }
         process_.operations.emplace_back(ContainerExists {
             destination, source->value, converted, string_index });
+        if (known) {
+            process_.operations.emplace_back(Binary { BinaryOperator::bit_and, destination,
+                destination, resize_register(*known, 32U, false) });
+        }
         return expected_width != 0U && expected_width != 32U
             ? std::optional {
                   resize_register(destination, expected_width, false)
@@ -1586,7 +1608,8 @@ bool Lowerer::lower_hir_container_ordered_locator_loop(
                 *element.text });
         } else {
             process_.operations.emplace_back(PushContainer {
-                destination, *element.value, false, std::nullopt });
+                destination, container_element_value(*element.value, source_type),
+                false, std::nullopt });
         }
     };
     const auto step = [&](const RegisterId counter) {
@@ -1782,7 +1805,8 @@ bool Lowerer::lower_hir_container_keyed_order_loop(
                 { }, false });
         } else {
             process_.operations.emplace_back(ContainerWrite {
-                destination, ordinal, *element.value, true, linear, false });
+                destination, ordinal, container_element_value(*element.value, type), true,
+                linear, false });
         }
     };
     // The keys, one per element in element order, and the merge buffers:
@@ -1828,7 +1852,8 @@ bool Lowerer::lower_hir_container_keyed_order_loop(
                 { }, false });
         } else {
             process_.operations.emplace_back(ContainerWrite {
-                destination, ordinal, *value.value, true, false, false });
+                destination, ordinal, container_element_value(*value.value, type), true, false,
+                false });
         }
     };
     // for (i = 0; i < size; ++i) fill the buffer and the key queues

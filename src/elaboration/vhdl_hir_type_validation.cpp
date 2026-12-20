@@ -2386,6 +2386,87 @@ private:
         (void)fallback;
     }
 
+    // The lowest index of a STD.STANDARD array type, whose index subtype is
+    // POSITIVE (STRING) or NATURAL (IEEE 1076-2008 16.3).
+    static std::optional<std::int64_t> standard_array_index_minimum(
+        const SubtypeIndication& subtype)
+    {
+        const auto row = semantic::standard_declaration_of(subtype.provided_type);
+        if (!row) {
+            return std::nullopt;
+        }
+        switch (semantic::vhdl::standard_array_index(*row)) {
+        case support::StandardDeclaration::positive:
+            return 1;
+        case support::StandardDeclaration::natural:
+            return 0;
+        default:
+            return std::nullopt;
+        }
+    }
+
+    // The constraints `original` gives subelements of its type
+    // (`rec(a(-1 to 2))`, `rows(1 to 2)(7 downto 0)`, IEEE 1076-2008 5.3.2.2,
+    // 5.3.3, 6.3), each against its subelement's own subtype.
+    void validate_element_constraints(
+        const SubtypeIndication& original,
+        const semantic::SourceSpanId fallback,
+        const semantic::ScopeId constraint_scope)
+    {
+        for (const auto& element : original.element_constraints) {
+            if (element.constraints.empty() || !element.constraints.front().source.valid()
+                || (fallback.valid()
+                    && !source_is_within(element.constraints.front().source, fallback))) {
+                continue;
+            }
+            auto subelement = std::optional { original };
+            for (const std::string_view step : element.path) {
+                const auto* const definition = root_definition(*subelement);
+                subelement.reset();
+                if (definition == nullptr) {
+                    break;
+                }
+                if (step.empty()) {
+                    if (definition->form == TypeForm::array) {
+                        subelement = definition->element_subtype;
+                    }
+                } else if (definition->form == TypeForm::record) {
+                    const auto named = std::ranges::find_if(definition->record_elements,
+                        [&](const auto& candidate) {
+                            return semantic::vhdl::step_names_element(step, candidate);
+                        });
+                    if (named != definition->record_elements.end()) {
+                        subelement = named->subtype;
+                    }
+                }
+                if (!subelement) {
+                    break;
+                }
+            }
+            if (!subelement) {
+                continue;
+            }
+            if (const auto minimum = standard_array_index_minimum(*subelement);
+                minimum && element.constraints.size() == 1U) {
+                const auto& range = element.constraints.front();
+                const auto left = bound(range.left, range.left_expression);
+                const auto right = bound(range.right, range.right_expression);
+                if (left && right && !range.null && !range.direction_from_bounds
+                    && !(range.descending ? *left < *right : *left > *right)
+                    && std::min(*left, *right) < *minimum) {
+                    report("FSIM-ELAB-VHARRAY-003",
+                        "VHDL array constraint lies outside its index subtype",
+                        range.source);
+                    continue;
+                }
+            }
+            subelement->constraints = element.constraints;
+            subelement->element_constraints.clear();
+            validate_constraints(*subelement,
+                element.constraints.front().source, constraint_scope);
+        }
+    }
+
     void validate_constraints(
         const SubtypeIndication& original,
         const semantic::SourceSpanId fallback,
@@ -2396,6 +2477,7 @@ private:
             : specialization_.scope();
         validate_ambiguous_type_mark(
             original, fallback, constraint_scope);
+        validate_element_constraints(original, fallback, constraint_scope);
         // Constraints inherited while resolving a named subtype describe the
         // referenced subtype itself, not a second constraint at this use.
         // Only syntax-owned constraints participate in reconstraining
@@ -3141,10 +3223,15 @@ private:
                         mark.source.valid() ? mark.source : type.source);
                 }
                 earlier.insert(type.record_elements[index].symbol.index());
+                validate_constraints(subtype, type.source, type_declaration_scope(type));
             }
         }
         if (type.form != TypeForm::array) {
             return;
+        }
+        if (type.element_subtype) {
+            validate_constraints(
+                *type.element_subtype, type.source, type_declaration_scope(type));
         }
         if (!type.element_subtype) {
             // An element subtype this unit does not retain is unknown at
@@ -8079,11 +8166,7 @@ private:
             }
         }
         // Index constraints of the predefined NATURAL/POSITIVE-indexed arrays.
-        using Provided = semantic::CompiledVhdlProvidedType;
-        const std::optional<std::int64_t> minimum
-            = subtype.provided_type == Provided::bit_vector ? std::optional<std::int64_t> { 0 }
-            : subtype.provided_type == Provided::string     ? std::optional<std::int64_t> { 1 }
-                                             : std::nullopt;
+        const auto minimum = standard_array_index_minimum(subtype);
         if (minimum && subtype.constraints.size() == 1U) {
             // A range written as a name (`string(idx)`, `string(x'range)`)
             // has the named range's direction, which only the resolved
@@ -8254,7 +8337,19 @@ private:
                 *selector->vhdl->referenced_name->selected);
             if (declaration && declaration->vhdl != nullptr && declaration->vhdl->subtype) {
                 selector_subtype = specialized_subtype(*declaration->vhdl->subtype);
-                for (const auto& constraint : declaration->vhdl->subtype->constraints) {
+                // The subtype as declared: an unconstrained generic has its
+                // actual's bounds here, which are only globally static.
+                const auto written = specialization_.design().find_declaration(
+                    *selector->vhdl->referenced_name->selected);
+                const auto& indication = written && written->vhdl != nullptr
+                        && written->vhdl->subtype
+                    ? *written->vhdl->subtype
+                    : *declaration->vhdl->subtype;
+                if (const auto shape = profile(indication);
+                    !shape.dimensions.empty() && !shape.dimensions.front().constrained) {
+                    selector_locally_static = false;
+                }
+                for (const auto& constraint : indication.constraints) {
                     for (const auto bound : { constraint.left_expression,
                              constraint.right_expression }) {
                         if (bound
@@ -8321,7 +8416,9 @@ private:
         std::optional<std::int64_t> selector_length;
         if (selector_subtype && selector_type.kind == OperandClass::array) {
             if (const auto shape = profile(*selector_subtype);
-                shape.dimensions.size() == 1U && shape.dimensions.front().minimum
+                shape.dimensions.size() == 1U && shape.dimensions.front().constrained
+                && !shape.dimensions.front().null
+                && shape.dimensions.front().minimum
                 && shape.dimensions.front().maximum) {
                 selector_length = *shape.dimensions.front().maximum
                     - *shape.dimensions.front().minimum + 1;
@@ -8980,6 +9077,24 @@ private:
         }
         if (!context) {
             return std::nullopt;
+        }
+        // The prefix may be an access value, implicitly dereferenced (8.1):
+        // the slice is one of the designated array, a STRING for a LINE.
+        if (const auto* const root = root_definition(*context);
+            root != nullptr && root->form == TypeForm::access) {
+            if (!root->designated_subtype) {
+                return std::nullopt;
+            }
+            context = specialized_subtype(*root->designated_subtype);
+        } else if (root == nullptr
+            && subtype_operand_type(*context, 0U).kind == OperandClass::access) {
+            context = SubtypeIndication { };
+            context->type_mark.spelling = "std.standard.string";
+            context->provided_type = semantic::CompiledVhdlProvidedType::string;
+            if (const auto row = semantic::standard_declaration_of(
+                    semantic::CompiledVhdlProvidedType::string)) {
+                semantic::vhdl::set_standard_mark(*context, *row);
+            }
         }
         RangeConstraint selected_range;
         selected_range.kind = semantic::vhdl::RangeKind::array_index;
@@ -15459,6 +15574,13 @@ bool vhdl_locally_static_expression(
     const semantic::ExpressionId expression)
 {
     return Validator { specialization }.locally_static(expression);
+}
+
+bool vhdl_globally_static_expression(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression)
+{
+    return Validator { specialization }.globally_static(expression);
 }
 
 std::unordered_set<std::uint32_t> vhdl_expressions_evaluated_before_run(

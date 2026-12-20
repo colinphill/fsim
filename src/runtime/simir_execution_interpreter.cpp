@@ -766,11 +766,15 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             if (op.kind == SignalReadKind::current) {
                 // A SystemVerilog reader sees a std_logic value through the
                 // Logic4 mapping (IEEE 1800-2023 21.2.1.3): 'H' is 1, 'L' is
-                // 0, 'U', 'W' and '-' are x.
+                // 0, 'U', 'W' and '-' are x. The driver of a VHDL implicit
+                // signal runs in the same regions but copies the value
+                // itself (S'DELAYED, IEEE 1076-2008 16.2.4).
                 auto value = logical_signal_value(signal_of(process, op.signal));
                 if (value.is_logic9()
                     && process.program().scheduling_domain()
-                        == ProcessSchedulingDomain::systemverilog) {
+                        == ProcessSchedulingDomain::systemverilog
+                    && process.program().origin()
+                        != support::GeneratedObjectOrigin::implicit_driver) {
                     value = coerce_value_kind(value, ValueKind::logic4);
                 }
                 get_register(process, op.destination) = coerce_value_kind(

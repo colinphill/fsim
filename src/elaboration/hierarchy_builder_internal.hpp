@@ -104,16 +104,22 @@ template <typename Map>
 }
 
 /// A package class-handle initializer that runs as a startup process, in
-/// declaration order (IEEE 1800-2023 6.21, 8.7): a `new`, a call of a native
-/// UVM singleton getter (`uvm_root::get()`, which the native services answer)
-/// or another variable's handle. Any other initializer of a class handle is
-/// an error, never a null handle.
+/// declaration order (IEEE 1800-2023 6.21, 8.7): every expression but `null`,
+/// which is the handle's elaborated value. One the startup process cannot
+/// lower is an error, never a null handle.
 [[nodiscard]] inline bool package_class_handle_startup_initializer(
+    const semantic::sv::Expression& expression) noexcept
+{
+    return expression.kind != semantic::sv::ExpressionKind::class_null;
+}
+
+/// A package variable's initializer whose value is always a class handle: a
+/// `new` or a call of a native UVM singleton getter (`uvm_root::get()`).
+[[nodiscard]] inline bool package_class_allocation_initializer(
     const semantic::sv::Expression& expression) noexcept
 {
     using Kind = semantic::sv::ExpressionKind;
     return expression.kind == Kind::class_allocation
-        || expression.kind == Kind::name
         || ((expression.kind == Kind::call
                 || expression.kind == Kind::class_static_method_call)
             && expression.class_member_identity.starts_with(
@@ -1121,6 +1127,14 @@ private:
     // With `reports`, the reports the run issued are kept there, and an
     // assertion of severity failure that ends the run too (the value is
     // then nullopt); without, they are dropped.
+    // With `result`, the expression is a call whose result has the bounds of
+    // the value it returns (4.2.1): the run stores that value in the
+    // container object `result` names, it is returned in `result`, and
+    // `destination` is unused.
+    struct VhdlElaborationResult {
+        ContainerObjectId object { };
+        runtime::simir::ContainerValue value;
+    };
     std::optional<PackedLogic4> evaluate_compiled_vhdl_value(
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId expression,
@@ -1130,13 +1144,10 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
-        std::optional<runtime::simir::VhdlShapedAttribute> bound
-        = std::nullopt,
-        VhdlElaborationReports* reports = nullptr);
+        VhdlElaborationReports* reports = nullptr,
+        VhdlElaborationResult* result = nullptr);
     // An INTEGER-valued expression (an index bound) folded, or else run at
-    // elaboration in a scratch signal of `width` bits. With `bound`, that
-    // bound of the call `expression` whose result has the bounds of the
-    // value it returns (IEEE 1076-2008 4.2.1), run at elaboration.
+    // elaboration in a scratch signal of `width` bits.
     std::optional<std::int64_t> evaluate_compiled_vhdl_integer(
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId expression,
@@ -1146,15 +1157,14 @@ private:
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
         frontend::ValueDomain domain = frontend::ValueDomain::Integer,
-        std::optional<runtime::simir::VhdlShapedAttribute> bound
-        = std::nullopt,
         VhdlElaborationReports* reports = nullptr);
-    // The index range of the value a call of a function whose result
-    // subtype is an unconstrained one-dimensional array returns, the call
-    // run at elaboration (IEEE 1076-2008 4.2.1, 14.4.2.5); nullopt when it
-    // cannot be run then.
-    std::optional<semantic::vhdl::RangeConstraint>
-    evaluate_compiled_vhdl_result_range(
+    // The value a call of a function whose result subtype is an
+    // unconstrained one-dimensional array returns, and its index range, the
+    // call run once, at elaboration (IEEE 1076-2008 4.2.1, 14.4.2.5), and
+    // its reports issued; nullopt when it cannot be run then.
+    std::optional<
+        std::pair<semantic::vhdl::RangeConstraint, PackedLogic4>>
+    evaluate_compiled_vhdl_call_result(
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId call,
         const std::string& path,

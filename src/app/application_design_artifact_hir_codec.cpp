@@ -131,6 +131,14 @@ namespace codec_detail {
                     == nullptr) {
                 return false;
             }
+            for (auto rows = value.served_receiver_methods; rows != 0U; rows >>= 16U) {
+                const auto row = static_cast<std::uint16_t>(rows);
+                if (!value.served_method || row == 0U
+                    || support::vhdl_reflection_method(
+                           static_cast<std::uint16_t>(row - 1U)) == nullptr) {
+                    return false;
+                }
+            }
             // A record element position is stored only in a group of the
             // individual associations of a record formal (6.5.7.1).
             if ((value.kind != semantic::vhdl::ExpressionKind::aggregate

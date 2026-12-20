@@ -32,6 +32,12 @@ struct VhdlHirTypeValidationIssue {
     const semantic::SpecializedHirUnit& specialization,
     semantic::ExpressionId expression);
 
+/// Whether a VHDL expression is globally static (IEEE 1076-2019 9.4.3), by
+/// the same rule with the primaries 9.4.3 adds.
+[[nodiscard]] bool vhdl_globally_static_expression(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression);
+
 /// The expressions of an architecture (with its entity) or of a package
 /// (the unit as both) that are evaluated before the run (owner decision
 /// 11-26, option B; IEEE 1076-2019 14.3, 14.4, 14.5.3, 14.5.5, 14.7.5.2),

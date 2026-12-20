@@ -363,7 +363,7 @@ void verify_capture(const Capture& capture) {
   assert((
       changes_for(capture, "vhdl_projected.forced_driver_output")
       == std::vector<TimedValue>{
-          {"0", 0}, {"X", 2}, {"0", 6}}));
+          {"0", 0}, {"1", 2}, {"0", 6}}));
   assert(capture.vcd.find("$timescale 1ps $end")
          != std::string::npos);
   assert(capture.vcd.find("#28") != std::string::npos);

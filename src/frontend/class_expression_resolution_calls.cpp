@@ -611,8 +611,9 @@ void Resolver::retain_task_profile(
   }
   if (expression.marker == support::ExpressionMarker::sv_select
       && expression.operands.size() == 1U) {
-    const auto receiver_type = resolve_expression(
+    auto receiver_type = resolve_expression(
         expression.operands.front(), scope);
+    name_virtual_interface(receiver_type, scope);
     const auto identity = receiver_type
         ? class_identity(*receiver_type) : std::nullopt;
     const auto member = expression.marker_argument;
@@ -2598,13 +2599,25 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     // The parameter's class is known only there, so the call keeps the
     // member-call form with the receiver first, and as a statement it
     // discards its result (13.4.1).
-    if (receiver_type && !class_identity(*receiver_type)
-        && scope.class_owner != nullptr && scope.method_body
-        && !support::uvm_library(scope.class_owner->uvm_role)
-        && !receiver_type->named_type.empty()
-        // The innermost declaration of the name decides (6.18, 26.3).
-        && class_type_parameter_binding(receiver_type->named_type, scope)
-            != nullptr) {
+    const bool dependent_receiver = receiver_type
+        ? !class_identity(*receiver_type)
+            && specialization_type(*receiver_type, scope)
+        : receiver.kind == ExpressionKind::Call
+            && receiver.marker
+                == support::ExpressionMarker::sv_dependent_select;
+    if (dependent_receiver && scope.class_owner != nullptr
+        && scope.method_body
+        && !support::uvm_library(scope.class_owner->uvm_role)) {
+      // A method that is no built-in one is the task or function each
+      // specialization's class declares.
+      if (const auto name = statement.task_name.substr(dot + 1U);
+          support::builtin_method_named(name) == support::BuiltinMethod::none
+          && name != "randomize" && name != "rand_mode"
+          && name != "constraint_mode" && name != "get_randstate"
+          && name != "set_randstate" && name != "srandom") {
+        mark_dependent_task(statement, name, std::move(receiver), scope);
+        return;
+      }
       Expression call{ExpressionKind::Call,
           "." + statement.task_name.substr(dot + 1U), {}, statement.span};
       call.builtin_method = support::builtin_method_named(
@@ -3030,23 +3043,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
             declaration.type, *declared_scope)) {
       declaration.type = std::move(*scoped);
     }
-    // A class typedef a block import makes visible (IEEE 1800-2023 26.3)
-    // names its class and specialization.
-    if (!statement.systemverilog_imports.empty()
-        && !declaration.type.named_type.empty()
-        && !class_identity(declaration.type)
-        && !named_type_scoped(declaration.type)
-        && !declared_scope->aliases.contains(declaration.type.named_type)) {
-      if (const auto* imported = imported_class_alias(
-              declaration.type.named_type, *declared_scope)) {
-        set_class_declaration(
-            declaration.type, class_declaration_path(*imported));
-        declaration.type.systemverilog_class_name
-            = imported->systemverilog_class_name;
-        declaration.type.systemverilog_class_parameter_actuals
-            = imported->systemverilog_class_parameter_actuals;
-      }
-    }
+    name_package_class_alias(declaration.type, *declared_scope);
     if (declaration.initializer) {
       resolve_typed_expression(
           *declaration.initializer, *declared_scope, declaration.type);

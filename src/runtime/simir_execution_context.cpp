@@ -1294,10 +1294,7 @@ void Interpreter::Impl::ExecutionContext::cancel_event(const SignalId event){
 [[nodiscard]] bool
 Interpreter::Impl::ExecutionContext::signal_event(const SignalId signal) const{
     (void)owner.get_signal(signal);
-    const auto& event = owner.signal_events[signal];
-    return event
-        && event->first == owner.scheduler.now()
-        && event->second == owner.scheduler.delta();
+    return owner.signal_event_attribute(signal, std::nullopt);
 }
 
 [[nodiscard]] Logic4Word
@@ -1326,10 +1323,7 @@ Interpreter::Impl::ExecutionContext::signal_last_event(const SignalId signal) co
 [[nodiscard]] bool
 Interpreter::Impl::ExecutionContext::signal_active(const SignalId signal) const{
     (void)owner.get_signal(signal);
-    const auto& transaction = owner.signal_transactions[signal];
-    return transaction
-        && transaction->first == owner.scheduler.now()
-        && transaction->second == owner.scheduler.delta();
+    return owner.signal_active_attribute(signal, std::nullopt);
 }
 
 [[nodiscard]] SimulationTick Interpreter::Impl::ExecutionContext::signal_last_active(

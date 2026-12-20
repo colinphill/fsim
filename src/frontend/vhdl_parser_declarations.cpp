@@ -2376,6 +2376,12 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
     return;
   }
   if (postponed_token) {
+    // A concurrent signal assignment of any form (IEEE 1076-2008 11.6).
+    if (auto statement = parse_vhdl_postponed_assignment(
+            *postponed_token, label_token)) {
+      unit.concurrent_statements.push_back(std::move(*statement));
+      return;
+    }
     if (auto procedure = parse_vhdl_procedure_call()) {
       procedure->vhdl_postponed = true;
       procedure->span = cover(postponed_token->span, procedure->span);
@@ -2390,7 +2396,7 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
         *postponed_token,
         "FSIM-VHDL-SEM-104",
         "postponed is permitted only on a process, concurrent assertion, "
-        "or concurrent procedure call");
+        "concurrent procedure call, or concurrent signal assignment");
     skip_to_semicolon();
     return;
   }

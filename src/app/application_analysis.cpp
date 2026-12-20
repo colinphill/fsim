@@ -1863,6 +1863,35 @@ void install_compiled_class_specializations(
             checked.compiled_systemverilog_class_specializations) {
             specialized_identities.insert(specialization.declaration_identity);
         }
+        // A class nested in a parameterized class exists in that class's
+        // specializations only (IEEE 1800-2023 8.23, 8.25): none where
+        // nothing specializes the enclosing class.
+        std::unordered_map<std::uint32_t, const semantic::sv::ClassDeclaration*>
+            parameterized_by_scope;
+        for (const auto& declaration : checked.systemverilog_hir.classes()) {
+            if (!declaration.forward_declaration
+                && !declaration.parameters.empty()) {
+                parameterized_by_scope.emplace(
+                    declaration.scope.value(), &declaration);
+            }
+        }
+        const auto in_unspecialized_class
+            = [&](const semantic::sv::ClassDeclaration& nested) {
+                  const auto scopes = checked.semantics.scopes();
+                  for (auto current = scopes[nested.scope.value()].parent;
+                      current && current->valid();
+                      current = scopes[current->value()].parent) {
+                      const auto enclosing
+                          = parameterized_by_scope.find(current->value());
+                      if (enclosing != parameterized_by_scope.end()
+                          && !specialized_identities.contains(
+                              semantic::sv::class_declaration_identity(
+                                  *enclosing->second))) {
+                          return true;
+                      }
+                  }
+                  return false;
+              };
         for (const auto& declaration : checked.systemverilog_hir.classes()) {
             const auto identity
                 = semantic::sv::class_declaration_identity(declaration);
@@ -1877,7 +1906,8 @@ void install_compiled_class_specializations(
                 continue;
             }
             if (specialized_identities.contains(identity)
-                || reported_classes.contains(identity)) {
+                || reported_classes.contains(identity)
+                || in_unspecialized_class(declaration)) {
                 continue;
             }
             std::string reason = "the class or one of its bases has a member "

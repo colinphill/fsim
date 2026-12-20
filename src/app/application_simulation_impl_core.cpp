@@ -1186,6 +1186,7 @@ void Simulation::Impl::add_constraint_state_variables(
                 std::move(specialization), property.name);
         }
     }
+    class_heap.watch_object(handle);
     auto& object = class_heap.object(handle);
     const auto prior_properties = object.properties;
     const auto callback_on = [&](const runtime::SystemVerilogClassHandle target,
@@ -1214,6 +1215,7 @@ void Simulation::Impl::add_constraint_state_variables(
         prior_members;
     try {
         for (const auto& member : members) {
+            class_heap.watch_object(member.handle);
             prior_members.emplace_back(member.handle,
                 class_heap.object(member.handle).properties);
             if (member.randomized && lowered == nullptr) {
@@ -3114,7 +3116,7 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
         && !api_chain) {
         constructed_classes.push_back(handle);
     }
-    const auto before = packed_class_snapshot();
+    ClassChangeWatch changes { *this, source_function_dispatch_depth == 0U };
     // The library's root is a uvm_component, but it is the hierarchy's root,
     // not a top component of it (IEEE 1800.2-2020 13.2): the native
     // hierarchy answers its methods and never lists it among the children.
@@ -3232,16 +3234,10 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
         // HIR writes are not rolled back on this path. At the outermost
         // construction boundary, publish the current live-state diff; an
         // enclosing source call owns the snapshot when construction was nested.
-        if (source_function_dispatch_depth == 0U) {
-            try {
-                notify_class_changes(before);
-            } catch (...) {
-            }
-        }
+        changes.publish_quietly();
         throw;
     }
-    if (source_function_dispatch_depth == 0U)
-        notify_class_changes(before);
+    changes.publish();
     // The constructor the simulation ran itself has completed (cbCreateObj,
     // IEEE 1800-2023 38.36.1).
     if (foreign_probes && class_created_hook
@@ -3486,27 +3482,129 @@ Simulation::Impl::packed_class_snapshot() const
     for (const auto handle : class_heap.live_handles()) {
         const auto& object = class_heap.object(handle);
         for (std::size_t index = 0; index < object.properties.size(); ++index) {
-            const auto& property = object.properties[index];
-            if (property.kind
-                == runtime::SystemVerilogClassPropertyKind::ClassHandle) {
-                // A handle property changes when it refers to another
-                // object (IEEE 1800-2017 9.4.2); the change hook sees only
-                // packed values.
+            if (auto value
+                = observed_property_value(object.properties[index])) {
                 result.emplace(
                     std::pair { handle, object.property_names[index] },
-                    runtime::PackedLogic4::from_aval_bval(
-                        64U, property.handle, 0U));
-            } else if (property.packed.width() != 0) {
-                result.emplace(
-                    std::pair { handle, object.property_names[index] },
-                    property.packed);
+                    std::move(*value));
             }
         }
     }
     return result;
 }
 
+[[nodiscard]] std::optional<runtime::PackedLogic4>
+Simulation::Impl::observed_property_value(
+    const runtime::SystemVerilogClassPropertyValue& property)
+{
+    if (property.kind
+        == runtime::SystemVerilogClassPropertyKind::ClassHandle) {
+        // A handle property changes when it refers to another object (IEEE
+        // 1800-2017 9.4.2); the change hooks see only packed values.
+        return runtime::PackedLogic4::from_aval_bval(
+            64U, property.handle, 0U);
+    }
+    if (property.packed.width() != 0) {
+        return property.packed;
+    }
+    return std::nullopt;
+}
+
+Simulation::Impl::ClassChangeWatch::ClassChangeWatch(
+    Impl& impl, const bool outermost)
+    : impl_(impl)
+    , active_(outermost && impl.class_change_watch == nullptr)
+{
+    if (!active_) {
+        return;
+    }
+    impl_.class_change_watch = this;
+    // The change hooks name each changed property of every object; the waits
+    // need only whether one of the reached properties changed.
+    if (impl_.class_property_change_hook
+        || impl_.class_static_property_change_hook) {
+        observe();
+    }
+    if (impl_.class_heap_change_signal) {
+        impl_.class_heap.begin_value_watch();
+        impl_.class_static_store.begin_value_watch();
+        values_ = true;
+    }
+}
+
+Simulation::Impl::ClassChangeWatch::~ClassChangeWatch()
+{
+    if (!active_) {
+        return;
+    }
+    impl_.class_change_watch = nullptr;
+    try {
+        static_cast<void>(end_values());
+        if (values_changed_) {
+            impl_.toggle_class_heap_change();
+        }
+    } catch (...) {
+    }
+}
+
+void Simulation::Impl::ClassChangeWatch::observe()
+{
+    if (!std::exchange(observed_, true)) {
+        packed_ = impl_.packed_class_snapshot();
+        static_packed_ = impl_.packed_static_snapshot();
+    }
+}
+
+bool Simulation::Impl::ClassChangeWatch::end_values()
+{
+    if (!std::exchange(values_, false)) {
+        return false;
+    }
+    const bool object = impl_.class_heap.end_value_watch();
+    const bool shared = impl_.class_static_store.end_value_watch();
+    return object || shared;
+}
+
+void Simulation::Impl::ClassChangeWatch::publish()
+{
+    if (!std::exchange(active_, false)) {
+        return;
+    }
+    impl_.class_change_watch = nullptr;
+    const bool values = end_values() || values_changed_;
+    if (observed_) {
+        impl_.notify_class_changes(packed_);
+        impl_.notify_static_changes(static_packed_);
+    }
+    // One change of the signal, however many properties changed: a second
+    // one would give it its first value back.
+    if (values
+        && !impl_.interpreter->package_static_initialization_active()) {
+        impl_.toggle_class_heap_change();
+    }
+}
+
+void Simulation::Impl::ClassChangeWatch::publish_quietly() noexcept
+{
+    try {
+        publish();
+    } catch (...) {
+    }
+}
+
 void Simulation::Impl::toggle_class_heap_change()
+{
+    if (!class_heap_change_signal) {
+        return;
+    }
+    if (class_change_watch != nullptr) {
+        class_change_watch->announce();
+        return;
+    }
+    change_class_heap_signal();
+}
+
+void Simulation::Impl::change_class_heap_signal()
 {
     if (!class_heap_change_signal) {
         return;
@@ -3521,15 +3619,13 @@ void Simulation::Impl::toggle_class_heap_change()
 
 void Simulation::Impl::notify_class_changes(const PackedSnapshot& before)
 {
-    if ((!class_property_change_hook && !class_heap_change_signal)
+    if (!class_property_change_hook
         || interpreter->package_static_initialization_active())
         return;
     const auto after = packed_class_snapshot();
-    bool changed = false;
     for (const auto& [identity, value] : after) {
         const auto prior = before.find(identity);
         if (prior == before.end() || prior->second != value) {
-            changed = true;
             if (class_property_change_hook
                 && class_heap.property(identity.first, identity.second).kind
                     != runtime::SystemVerilogClassPropertyKind::ClassHandle) {
@@ -3540,9 +3636,6 @@ void Simulation::Impl::notify_class_changes(const PackedSnapshot& before)
             }
         }
     }
-    if (changed) {
-        toggle_class_heap_change();
-    }
 }
 
 [[nodiscard]] Simulation::Impl::StaticPackedSnapshot
@@ -3551,11 +3644,12 @@ Simulation::Impl::packed_static_snapshot() const
     StaticPackedSnapshot result;
     for (const auto& state : class_static_store.snapshots()) {
         for (std::size_t index = 0; index < state.properties.size(); ++index) {
-            if (state.properties[index].packed.width() != 0) {
+            if (auto value
+                = observed_property_value(state.properties[index])) {
                 result.emplace(
                     std::pair { state.specialization_identity,
                         state.property_names[index] },
-                    state.properties[index].packed);
+                    std::move(*value));
             }
         }
     }
@@ -3564,24 +3658,22 @@ Simulation::Impl::packed_static_snapshot() const
 
 void Simulation::Impl::notify_static_changes(const StaticPackedSnapshot& before)
 {
-    if ((!class_static_property_change_hook && !class_heap_change_signal)
+    if (!class_static_property_change_hook
         || interpreter->package_static_initialization_active())
         return;
-    bool changed = false;
     for (const auto& [identity, value] : packed_static_snapshot()) {
         const auto prior = before.find(identity);
         if (prior == before.end() || prior->second != value) {
-            changed = true;
-            if (class_static_property_change_hook) {
+            if (class_static_property_change_hook
+                && class_static_store.property(identity.first, identity.second)
+                        .kind
+                    != runtime::SystemVerilogClassPropertyKind::ClassHandle) {
                 class_static_property_change_hook(
                     identity.first, identity.second, value,
                     interpreter->scheduler().now(),
                     interpreter->scheduler().delta());
             }
         }
-    }
-    if (changed) {
-        toggle_class_heap_change();
     }
 }
 
@@ -3592,13 +3684,11 @@ Simulation::Impl::invoke_class_method(
     std::vector<runtime::SystemVerilogClassMethodValue>& actuals,
     const std::optional<std::uint32_t> virtual_slot)
 {
-    const auto before = packed_class_snapshot();
-    const auto static_before = packed_static_snapshot();
+    ClassChangeWatch changes { *this, source_function_dispatch_depth == 0U };
     auto result = virtual_slot
         ? class_methods.invoke_virtual(*virtual_slot, this_handle, actuals)
         : class_methods.invoke(canonical_method, this_handle, actuals);
-    notify_class_changes(before);
-    notify_static_changes(static_before);
+    changes.publish();
     return result;
 }
 

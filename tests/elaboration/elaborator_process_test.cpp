@@ -298,16 +298,14 @@ endmodule
                     .operator()<fsim::runtime::simir::WaitOn>(
                         operations);
             assert(wait_debug_index(operations) < wait_index);
-            // A nonblocking assignment evaluates its value before the
-            // intra-assignment event and waits in a join_none branch
-            // (IEEE 1800-2017 10.4.2); a blocking one waits first in this
-            // lowering.
+            // An assignment evaluates its value before the intra-assignment
+            // event (IEEE 1800-2017 9.4.5); a nonblocking one waits in a
+            // join_none branch (10.4.2).
             const auto read_index
                 = operation_index
                       .operator()<fsim::runtime::simir::ReadSignal>(
                           operations);
-            assert(nonblocking ? read_index < wait_index
-                               : wait_index < read_index);
+            assert(read_index < wait_index);
             if (nonblocking) {
                 assert(
                     operation_index

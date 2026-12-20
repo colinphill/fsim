@@ -867,6 +867,15 @@ void verify_index_members(const Expression& expression, const char* site);
         && expression.operands.size() == 2U;
 }
 
+/// A conditional expression `c ? a : b` (IEEE 1800-2023 11.4.11): its
+/// operands are the condition and the two values.
+[[nodiscard]] inline bool is_conditional(
+    const Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::call
+        && expression.text == "?:" && expression.operands.size() == 3U;
+}
+
 [[nodiscard]] inline std::optional<ExpressionId>
 systemverilog_cast_value_operand(const Expression& expression) noexcept
 {

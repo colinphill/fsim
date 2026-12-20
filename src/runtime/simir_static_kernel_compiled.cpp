@@ -1057,11 +1057,13 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
         }
         const auto& container = containers_[member.container_registers[id]];
         // A register aliasing a design object (hold_dynamic_containers) is
-        // that object: it keeps its own value. A program member compiles
-        // lazily, after its object may already hold data (a protected
-        // object's heap filled by an earlier method call): its register's
-        // activation default must not replace it.
-        if (container.object == no_container_object) {
+        // that object: it keeps its own value, with what a reference
+        // operation changed in the lent one (loan_changes_). A program
+        // member compiles lazily, after its object may already hold data (a
+        // protected object's heap filled by an earlier method call): its
+        // register's activation default must not replace it.
+        if (container.object == no_container_object
+            || take_loan_change(index, static_cast<ContainerRegisterId>(id))) {
             static_kernel_detail::assign_dynamic_value(
                 dynamic_headers_[container.dynamic_header], *value);
         }
@@ -1072,6 +1074,43 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
         member.dynamic_containers.clear();
     }
     member.kernel_dynamic_lent = false;
+}
+
+void Interpreter::Impl::StaticKernel::note_loan_change(
+    const std::uint32_t member, const ContainerRegisterId id)
+{
+    const auto& state = members_[member];
+    if (!state.kernel_dynamic_lent || id >= state.container_registers.size()) {
+        return;
+    }
+    const auto held = state.container_registers[id];
+    if (held >= containers_.size()
+        || containers_[held].storage != StaticKernelContainerStorage::dynamic
+        || containers_[held].object == no_container_object
+        || state.reference_container(id)) {
+        return;
+    }
+    const std::pair entry { member, id };
+    if (std::ranges::find(loan_changes_, entry) == loan_changes_.end()) {
+        loan_changes_.push_back(entry);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::note_loan_synced(
+    const std::uint32_t member, const ContainerRegisterId id)
+{
+    static_cast<void>(take_loan_change(member, id));
+}
+
+bool Interpreter::Impl::StaticKernel::take_loan_change(
+    const std::uint32_t member, const ContainerRegisterId id)
+{
+    const auto found = std::ranges::find(loan_changes_, std::pair { member, id });
+    if (found == loan_changes_.end()) {
+        return false;
+    }
+    loan_changes_.erase(found);
+    return true;
 }
 
 void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint32_t index,
@@ -1085,7 +1124,7 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
         }
         auto& value = member.dynamic_containers[id];
         const auto& container = containers_[member.container_registers[id]];
-        if (container.object == no_container_object) {
+        if (container.object == no_container_object || take_loan_change(index, id)) {
             static_kernel_detail::assign_dynamic_value(
                 dynamic_headers_[container.dynamic_header], *value);
         }
@@ -1236,6 +1275,7 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::~HeldContainerLoan()
         auto& state = kernel.members_[member];
         for (std::size_t id = 0U; id < state.dynamic_containers.size(); ++id) {
             if (!state.reference_container(static_cast<ContainerRegisterId>(id))) {
+                kernel.note_loan_synced(member, static_cast<ContainerRegisterId>(id));
                 state.dynamic_containers[id].reset();
             }
         }
@@ -3854,7 +3894,6 @@ Interpreter::Impl::StaticKernel::copy_compiled_body(
             const auto& x = histories_[ha];
             const auto& y = histories_[hb];
             if (x.offset != y.offset || x.width != y.width || x.whole != y.whole
-                || x.element != y.element
                 || !map_slot(map_slot, x.last_value_slot, y.last_value_slot)) {
                 return refuse("history");
             }
@@ -5045,7 +5084,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // Without a context width the value's width is the
                         // array's at run time: a reference value every
                         // instruction touching it runs generically.
-                        define(op.value, op.width != 0U ? op.width : polymorphic);
+                        if (!vhdl_shaped_result_is_container(op)) {
+                            define(op.value, op.width != 0U ? op.width : polymorphic);
+                        }
                         break;
                     default:
                         break;
@@ -5319,8 +5360,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // An event handle is 64 bits; triggered is one bit.
                     if (op.operation == DynamicEventOperation::create) {
                         define(op.destination, 64U);
-                    } else if (op.operation == DynamicEventOperation::triggered) {
-                        define(op.destination, 1U);
+                    } else if (op.operation == DynamicEventOperation::triggered
+                        || op.operation == DynamicEventOperation::count) {
+                        define(op.destination,
+                            op.operation == DynamicEventOperation::count
+                                ? 64U : 1U);
                         define(op.receiver, 64U);
                     } else {
                         define(op.receiver, 64U);
@@ -7084,7 +7128,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             case StringMethodOperator::vhdl_composite_element:
             case StringMethodOperator::vhdl_character_element:
             case StringMethodOperator::vhdl_string_fill:
-            case StringMethodOperator::vhdl_string_value: {
+            case StringMethodOperator::vhdl_string_value:
+            case StringMethodOperator::vhdl_string_image: {
                 // The reference's pure parse and split routines
                 // (execute_string_method), with its operands: the argument
                 // string of an enumeration's literals or a physical type's
@@ -7121,7 +7166,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         | static_cast<std::uint64_t>(w(op.second)) << 16U;
                     inst.offset = op.string_destination;
                     flags |= str_method_first | str_method_second | str_method_string;
-                } else if (op.operation == M::vhdl_string_value) {
+                } else if (op.operation == M::vhdl_string_value
+                    || op.operation == M::vhdl_string_image) {
                     // A string result of the source string alone.
                     if (!string(op.string_destination)) {
                         return false;
@@ -7694,6 +7740,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         std::vector<std::uint32_t> written_families;
         std::vector<std::uint32_t> definitions(register_count, 0U);
         std::vector<std::uint8_t> other_use(register_count, 0U);
+        // An update-commit program's result is read after its pass
+        // (run_resolver): the register keeps the whole value, though no
+        // operation reads it (a 128-bit port's driving value, `r0 := port`).
+        if (const auto result = member.resolver
+                ? resolver_outputs_.find(member.process) : resolver_outputs_.end();
+            result != resolver_outputs_.end() && result->second < register_count) {
+            other_use[result->second] = 1U;
+        }
         // Registers read by a wide static Extract (more than 64 bits): read
         // in place only from a two-plane slot (KOp::wide_load sub 0 of the
         // field, inst.offset its first bit).

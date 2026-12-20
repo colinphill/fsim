@@ -2838,15 +2838,16 @@ void Interpreter::Impl::update_selected_signal_value_history(
             history.selection.offset, history.selection.width);
         const auto after = current.extract_bits(
             history.selection.offset, history.selection.width);
-        // An event on S updates the last value of each subelement that S's
-        // update assigns, changed or not (IEEE 1076-2008 16.2.4).
-        const bool updated = history.selection.composite_element
-            && (history.transaction_pending
-                || history.last_transaction == std::optional { stamp });
-        if (before != after || updated) {
-            history.last_value = before;
-        }
+        // Parts of one signal that a VHDL cycle updates arrive one after
+        // another and are one event: the last value is the one before the
+        // first of them (StaticKernel::history_event does the same).
+        const bool recorded = history.last_event == std::optional { stamp }
+            && !history.last_event_systemverilog
+            && origin.process_domain != ProcessSchedulingDomain::systemverilog;
         if (before != after) {
+            if (!recorded) {
+                history.last_value = before;
+            }
             history.last_event = stamp;
             history.last_event_systemverilog = origin.process_domain
                 == ProcessSchedulingDomain::systemverilog;
@@ -3562,6 +3563,22 @@ void Interpreter::Impl::publish_normalized(
     publish_value_change(signal_id, notify_fanout, origin);
 }
 
+void Interpreter::Impl::settle_last_value(
+    const SignalId signal_id, const PackedLogic4& value)
+{
+    if (!signal_events[signal_id]) {
+        signal_last_values[signal_id] = value;
+    }
+    if (signal_id < signal_selection_histories.size()) {
+        for (auto& history : signal_selection_histories[signal_id]) {
+            if (!history.last_event) {
+                history.last_value = value.extract_bits(
+                    history.selection.offset, history.selection.width);
+            }
+        }
+    }
+}
+
 void Interpreter::Impl::publish_settled(
     const SignalId signal_id, PackedLogic4 value)
 {
@@ -3579,12 +3596,14 @@ void Interpreter::Impl::publish_settled(
         decltype(finish_refresh)> refresh_scope(
         &active_refresh, finish_refresh);
     auto& signal = signals[signal_id];
+    // 'LAST_VALUE is the value before the last event, the current value when
+    // there was none (IEEE 1076-2019 16.2.4), also where this value is the
+    // one the signal was declared with.
+    settle_last_value(signal_id, value);
     if (signal.initial_value == value) {
         synchronize_container_value_references(changed_signals, reference_refresh);
         return;
     }
-    // 'LAST_VALUE is the value before the last event (IEEE 1076-2019
-    // 16.2.4): signal_last_values keeps it.
     signal.initial_value = std::move(value);
     refresh_direct_signal_planes(signal_id);
     synchronize_container_value_references(changed_signals, reference_refresh);
@@ -4224,7 +4243,8 @@ void Interpreter::Impl::note_signal_transaction(
         }
     }
     const bool group_static_fanout = fanout_cohort_grouping_enabled;
-    signal_transactions[signal_id] = std::pair { scheduler.now(), signal_event_delta(origin) };
+    last_update_stamp = std::pair { scheduler.now(), signal_event_delta(origin) };
+    signal_transactions[signal_id] = last_update_stamp;
     if (vhdl_stamp_origins) {
         signal_transaction_systemverilog[signal_id] = static_cast<std::uint8_t>(
             origin.process_domain == ProcessSchedulingDomain::systemverilog

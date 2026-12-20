@@ -878,6 +878,11 @@ void VhdlParser::parse_vhdl_generate_branch(
       continue;
     }
     if (postponed_token) {
+      if (auto statement = parse_vhdl_postponed_assignment(
+              *postponed_token, label)) {
+        body.concurrent_statements.push_back(std::move(*statement));
+        continue;
+      }
       if (auto procedure = parse_vhdl_procedure_call()) {
         procedure->vhdl_postponed = true;
         procedure->span = cover(postponed_token->span, procedure->span);
@@ -892,7 +897,7 @@ void VhdlParser::parse_vhdl_generate_branch(
           *postponed_token,
           "FSIM-VHDL-SEM-104",
           "postponed is permitted only on a process, concurrent assertion, "
-          "or concurrent procedure call");
+          "concurrent procedure call, or concurrent signal assignment");
       skip_to_semicolon();
       continue;
     }

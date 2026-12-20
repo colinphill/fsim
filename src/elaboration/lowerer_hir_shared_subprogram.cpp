@@ -1459,6 +1459,15 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
             // (REPLAN R3), so no copy reads an undefined register.
             continue;
         }
+        if (index < frame.formals.size()
+            && frame.vhdl_protected_formals.contains(frame.formals[index].value())) {
+            // Nor is a protected-type formal's: the formal denotes the
+            // actual object, which the container slots bind (REPLAN R4). Its
+            // copy's actual had no value, which kept the invoking process
+            // off the compiled tier and ran the program's activation on the
+            // reference evaluator.
+            continue;
+        }
         if (!frame.argument_is_container.empty()
             && frame.argument_is_container[index]) {
             interface.push_back({ SubprogramRegisterKind::container, out, 0U,
@@ -1671,29 +1680,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
     auto& shared = hir_callable_frames_[callable];
     shared.shared_subprogram = program;
     shared.shared_container_operands = std::move(container_operands);
-    // What the body reads is read by every call (IEEE 1076-2008 11.3,
-    // IEEE 1800-2023 9.2.2.2.1).
     const auto& record = design_.subprogram_records_[*program];
-    for (const auto& read : record.reads) {
-        append_implicit_signal_dependency(read, true);
-    }
-    // What it reads of a slot, of the signal this call binds the slot to.
+    record_hir_shared_reads(shared);
     if (record.signal_slots != 0U) {
         const auto operands = hir_frame_signal_operands(shared);
-        if (!operands || operands->size() != record.signal_slots) {
-            throw std::logic_error {
-                "a contextual subprogram frame does not match its program"
-            };
-        }
-        for (const auto& [slot, read] : record.slot_reads) {
-            if (const auto operand = (*operands)[slot]; operand.is_slot()) {
-                record_implicit_signal_dependency(operand, read.offset, read.width);
-            } else if (!hir_static_storage_signals_.contains(operand.id())) {
-                append_implicit_signal_dependency(
-                    { operand.id(), runtime::simir::EdgeKind::any,
-                        read.offset, read.width }, true);
-            }
-        }
         // What it drives through a slot, this call drives of the signal it
         // binds the slot to (as the invoking process, IEEE 1076-2008
         // 10.5.2.1); through a slot of the body being lowered, that body
@@ -3101,6 +3091,7 @@ Lowerer::lower_hir_shared_subprogram(
         trace_shared("protected slots " + std::to_string(slots->size())
             + " key=" + key.debug_text());
     }
+    child.verify_two_state_writes();
     auto& program = child.process_;
     // The body is complete: its growth slack is not kept for the run (C4).
     program.operations.shrink_to_fit();
@@ -3110,7 +3101,7 @@ Lowerer::lower_hir_shared_subprogram(
     program.container_register_count = child.next_container_register_;
     program.register_value_kinds.reserve(child.register_domains_.size());
     for (const auto domain : child.register_domains_) {
-        program.register_value_kinds.push_back(value_kind(domain));
+        program.register_value_kinds.push_back(child.program_register_kind(domain));
     }
     return HirSharedSubprogram {
         std::move(program),
@@ -3312,9 +3303,41 @@ std::optional<std::string_view> Lowerer::hir_activation_heap_refusal(
     return std::nullopt;
 }
 
+void Lowerer::record_hir_shared_reads(const HirCallableFrame& frame)
+{
+    // What the body reads is read by every call (IEEE 1076-2008 11.3,
+    // IEEE 1800-2023 9.2.2.2.1).
+    const auto& record = design_.subprogram_records_[*frame.shared_subprogram];
+    for (const auto& read : record.reads) {
+        append_implicit_signal_dependency(read, true);
+    }
+    // What it reads of a slot, of the signal this call binds the slot to.
+    if (record.signal_slots == 0U) {
+        return;
+    }
+    const auto operands = hir_frame_signal_operands(frame);
+    if (!operands || operands->size() != record.signal_slots) {
+        throw std::logic_error {
+            "a contextual subprogram frame does not match its program"
+        };
+    }
+    for (const auto& [slot, read] : record.slot_reads) {
+        if (const auto operand = (*operands)[slot]; operand.is_slot()) {
+            record_implicit_signal_dependency(operand, read.offset, read.width);
+        } else if (!hir_static_storage_signals_.contains(operand.id())) {
+            append_implicit_signal_dependency(
+                { operand.id(), runtime::simir::EdgeKind::any,
+                    read.offset, read.width }, true);
+        }
+    }
+}
+
 void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
 {
     const auto program = *frame.shared_subprogram;
+    if (hir_wait_condition_) {
+        record_hir_shared_reads(frame);
+    }
     auto caller = hir_shared_frame_interface(frame);
     const auto& callee = design_.subprogram_records_.at(program).interface;
     // A program naming a LINE heap takes this process's (its interface's

@@ -1165,8 +1165,7 @@ void Simulation::Impl::invoke_source_constructor(
         return;
     }
     const bool outermost = source_function_dispatch_depth == 0U;
-    const auto static_before = outermost
-        ? packed_static_snapshot() : StaticPackedSnapshot { };
+    ClassChangeWatch changes { *this, outermost };
     ++source_function_dispatch_depth;
     bool invoked { };
     try {
@@ -1175,14 +1174,9 @@ void Simulation::Impl::invoke_source_constructor(
             string_actuals, actual_names, report_process);
     } catch (...) {
         --source_function_dispatch_depth;
-        if (outermost) {
-            // Constructor writes to static class storage survive a failed
-            // construction, just as writes made by a function do.
-            try {
-                notify_static_changes(static_before);
-            } catch (...) {
-            }
-        }
+        // Constructor writes to static class storage survive a failed
+        // construction, just as writes made by a function do.
+        changes.publish_quietly();
         throw;
     }
     --source_function_dispatch_depth;
@@ -1192,7 +1186,6 @@ void Simulation::Impl::invoke_source_constructor(
             + "' is not executable"
         };
     }
-    if (outermost)
-        notify_static_changes(static_before);
+    changes.publish();
 }
 } // namespace fsim::app

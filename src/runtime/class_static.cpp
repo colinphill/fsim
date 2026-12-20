@@ -276,7 +276,14 @@ SystemVerilogClassPropertyValue& SystemVerilogClassStaticStore::property(
   if (!retained.initialized && !retained.initializing) {
     initialize(specialization_or_alias);
   }
-  if (auto* found = find_property(retained, name)) return *found;
+  if (auto* found = find_property(retained, name)) {
+    if (value_watch_.active()) {
+      value_watch_.reach({reinterpret_cast<std::uintptr_t>(&retained),
+          static_cast<std::size_t>(found - retained.values.data())},
+          *found);
+    }
+    return *found;
+  }
   throw std::out_of_range{
       "SystemVerilog class static property '" + std::string{name}
       + "' does not exist"};
@@ -294,6 +301,16 @@ SystemVerilogClassStaticStore::property(
   throw std::out_of_range{
       "SystemVerilog class static property '" + std::string{name}
       + "' does not exist"};
+}
+
+bool SystemVerilogClassStaticStore::end_value_watch() {
+  // An entry stays at its address while the store lives (a map's node).
+  return value_watch_.finish(
+      [](const SystemVerilogClassValueWatch::Key& key)
+          -> const SystemVerilogClassPropertyValue* {
+        const auto& values = reinterpret_cast<const Entry*>(key.first)->values;
+        return key.second < values.size() ? &values[key.second] : nullptr;
+      });
 }
 
 bool SystemVerilogClassStaticStore::initialized(

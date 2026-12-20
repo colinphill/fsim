@@ -13,6 +13,24 @@ template <typename Owner, typename Stamp>
                        std::numeric_limits<std::int64_t>::max());
 }
 
+/// The delta the current simulation cycle's events are stamped with. Updates
+/// are stamped with the delta after theirs, the one of the processes they
+/// wake; when they wake none the scheduler never reaches it, and a postponed
+/// process, which runs in the last cycle of its time, is still in the cycle
+/// of those updates (IEEE 1076-2019 14.7.5.3).
+template <typename Owner>
+[[nodiscard]] std::uint64_t current_cycle_delta(const Owner& owner) {
+    const std::uint64_t delta = owner.scheduler.delta();
+    if constexpr (requires { owner.last_update_stamp; }) {
+        if (owner.last_update_stamp.second > delta
+            && owner.last_update_stamp.first == owner.scheduler.now()
+            && owner.scheduler.current_phase() == SchedulerPhase::postponed) {
+            return owner.last_update_stamp.second;
+        }
+    }
+    return delta;
+}
+
 /// Whether a (tick, delta) stamp is in the current simulation cycle. A
 /// program the update commit runs after the cycle's updates (a port
 /// conversion or an implicit signal's value, IEEE 1076-2019 14.7.4) is part
@@ -23,7 +41,7 @@ template <typename Owner, typename Stamp>
 /// carries, so the stamp's origin tells them apart. Such a change is past in
 /// the next cycle, which no update of its own starts: the program that read
 /// it is marked to run again then. Outside the update commit a stamp is
-/// current when it carries the scheduler's delta.
+/// current when it carries the cycle's delta (current_cycle_delta).
 template <typename Owner, typename Stamp>
 [[nodiscard]] bool in_current_delta(const Owner& owner, const Stamp& stamp,
     const bool systemverilog_origin = false) {
@@ -48,7 +66,7 @@ template <typename Owner, typename Stamp>
         }
     }
     return stamp && stamp->first == owner.scheduler.now()
-        && stamp->second == delta;
+        && stamp->second == current_cycle_delta(owner);
 }
 
 template <typename Owner>

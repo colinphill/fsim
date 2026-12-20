@@ -2728,8 +2728,10 @@ CompiledDesignResolver::resolve_systemverilog(
         // A class a package declares (`P::C::t`, IEEE 1800-2023 8.23,
         // 26.3): the qualifier `P::C` selects the class through the
         // package, and the class is then the one of that identity
-        // (F-K-SV49); a class name is never the whole qualifier.
-        if (!bound_class && package_name.scoped()) {
+        // (F-K-SV49). One identifier names the class visible from the
+        // reference: a class of that name in another unit is none of it
+        // (23.9).
+        if (!bound_class) {
             if (const auto* selected = resolve_systemverilog_class(
                     package_name, use_scope, false, source_order)
                         .unique()) {
@@ -2782,13 +2784,13 @@ CompiledDesignResolver::resolve_systemverilog(
                 return old_positions;
             });
         for (const auto scope_position : scope_positions) {
-            const auto& declaration = classes[scope_position];
-            std::vector<const sv::ClassDeclaration*> visited;
-            for (const auto* current = &declaration; current != nullptr;) {
-                if (std::ranges::find(visited, current) != visited.end()) {
-                    break;
-                }
-                visited.push_back(current);
+            // An interface class inherits from every interface class it
+            // extends (8.26.3); two different types of the name are
+            // ambiguous (8.26.6.2).
+            std::vector<const sv::ClassDeclaration*> visited {
+                &classes[scope_position] };
+            for (std::size_t index { }; index < visited.size(); ++index) {
+                const auto* const current = visited[index];
                 bool found { };
                 for (const auto id : current->type_aliases) {
                     const auto view = find_declaration(
@@ -2796,18 +2798,33 @@ CompiledDesignResolver::resolve_systemverilog(
                     if (view && view->systemverilog != nullptr
                         && view->systemverilog->name == member
                         && (!predicate || predicate(*view))) {
-                        class_candidates.push_back(id);
+                        if (std::ranges::find(class_candidates, id)
+                            == class_candidates.end()) {
+                            class_candidates.push_back(id);
+                        }
                         found = true;
                     }
                 }
-                if (found || current->base_declaration_identity.empty()) {
-                    break;
+                if (found) {
+                    continue;
                 }
                 // BD2 E1 R1: the first class of the base identity (index).
-                const auto bases
-                    = design_->systemverilog_classes_with_identity(
-                        current->base_declaration_identity);
-                current = bases.empty() ? nullptr : &classes[bases.front()];
+                const auto inherit = [&](const std::string& identity) {
+                    if (identity.empty()) {
+                        return;
+                    }
+                    const auto bases
+                        = design_->systemverilog_classes_with_identity(identity);
+                    if (!bases.empty()
+                        && std::ranges::find(visited, &classes[bases.front()])
+                            == visited.end()) {
+                        visited.push_back(&classes[bases.front()]);
+                    }
+                };
+                inherit(current->base_declaration_identity);
+                for (const auto& relation : current->extended_interfaces) {
+                    inherit(relation.declaration_identity);
+                }
             }
         }
         return declaration_result(std::move(class_candidates));
@@ -2863,6 +2880,26 @@ CompiledDesignResolver::resolve_systemverilog(
     return declaration_result(std::move(fallback));
 }
 
+std::optional<sv::TypeReference>
+CompiledDesignResolver::interface_object_type(
+    const sv::Declaration& declaration) const
+{
+    if (!declaration.type) {
+        return std::nullopt;
+    }
+    // A typedef of a virtual interface type names that type (6.18, 25.9).
+    if (!declaration.type->virtual_interface
+        && declaration.type->interface_type.empty()
+        && declaration.type->names_type()) {
+        if (auto named = underlying_systemverilog_type(
+                *declaration.type, declaration.scope);
+            named && named->virtual_interface) {
+            return named;
+        }
+    }
+    return *declaration.type;
+}
+
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_interface_member(
     const std::string_view receiver, const std::string_view member,
@@ -2880,7 +2917,7 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         const auto& declaration = *view.systemverilog;
         return !declaration.interface_type.empty()
             || (declaration.type
-                && !declaration.type->interface_type.empty())
+                && !interface_object_type(declaration)->interface_type.empty())
             || (!generic_interface.empty() && declaration.type
                 && declaration.type->target.spelling == "interface");
     };
@@ -2925,15 +2962,16 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         return { CompiledResolutionStatus::not_found, { } };
     }
     const auto& declaration = *receiver_view->systemverilog;
+    const auto object_type = interface_object_type(declaration);
     const auto interface_name = !declaration.interface_type.empty()
         ? std::string_view { declaration.interface_type }
-        : declaration.type && !declaration.type->interface_type.empty()
-        ? std::string_view { declaration.type->interface_type }
+        : object_type && !object_type->interface_type.empty()
+        ? std::string_view { object_type->interface_type }
         : generic_interface;
     const auto modport = !declaration.modport.empty()
         ? std::string_view { declaration.modport }
-        : declaration.type
-            ? std::string_view { declaration.type->interface_modport }
+        : object_type
+            ? std::string_view { object_type->interface_modport }
             : std::string_view { };
 
     auto library = std::string_view { "work" };

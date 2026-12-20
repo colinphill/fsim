@@ -27157,6 +27157,22 @@ private:
         return key;
     }
 
+    /// A library for one stored object, linked as the code compiled here.
+    /// Runs that share a cache group the same templates differently, so two
+    /// objects, or an object and a module compiled here, may define the same
+    /// function: in one library that is a duplicate definition, which ended
+    /// the run (UVVM's rand_multi_method_tb, four runs at a time).
+    [[nodiscard]] llvm::orc::JITDylib& object_library()
+    {
+        auto& library = jit_->getExecutionSession().createBareJITDylib(
+            "fsim-static-kernel-object-" + std::to_string(object_libraries_++));
+        jit_->getMainJITDylib().withLinkOrderDo(
+            [&](const llvm::orc::JITDylibSearchOrder& order) {
+                library.setLinkOrder(order, true);
+            });
+        return library;
+    }
+
     /// The template's function: compiled in this process or built ahead
     /// of time (loaded from the cache); null otherwise.
     [[nodiscard]] StaticKernelNativeEntry find(
@@ -27183,7 +27199,8 @@ private:
         known.resume_points = record->second.resume_points;
         std::error_code error;
         bool loaded_now = false;
-        if (!loaded_objects_.contains(object_key)) {
+        auto loaded = loaded_objects_.find(object_key);
+        if (loaded == loaded_objects_.end()) {
             const auto object = cache_->load(object_key, error);
             if (!object) {
                 note_load_error(object_key, error);
@@ -27197,14 +27214,15 @@ private:
                 note_symbol_sizes(buffer->getMemBufferRef());
                 loaded_now = true;
             }
-            if (auto failure = jit_->addObjectFile(std::move(buffer))) {
+            auto& library = object_library();
+            if (auto failure = jit_->addObjectFile(library, std::move(buffer))) {
                 llvm::consumeError(std::move(failure));
                 cache_load_failures_.fetch_add(1U, std::memory_order_relaxed);
                 return nullptr;
             }
-            loaded_objects_.insert(object_key);
+            loaded = loaded_objects_.emplace(object_key, &library).first;
         }
-        auto symbol = jit_->lookup(symbol_name(key));
+        auto symbol = jit_->lookup(*loaded->second, symbol_name(key));
         if (!symbol) {
             llvm::consumeError(symbol.takeError());
             cache_load_failures_.fetch_add(1U, std::memory_order_relaxed);
@@ -27454,7 +27472,9 @@ private:
     std::string index_key_;
     /// static_kernel_index_marker_key stored by this run's own compilation.
     bool marker_stored_ { };
-    std::unordered_set<std::string> loaded_objects_;
+    /// The library of each stored object loaded.
+    std::unordered_map<std::string, llvm::orc::JITDylib*> loaded_objects_;
+    std::size_t object_libraries_ { };
     ObjectCapture capture_;
     /// FSIM_STATIC_KERNEL_PERF_MAP: compiled function sizes by symbol, and
     /// by entry once bound.

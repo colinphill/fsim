@@ -76,6 +76,7 @@ struct Meaning {
     /// A method of a STD.REFLECTION protected type (2019 16.12): its row of
     /// support::vhdl_reflection_methods (Profile::served_method).
     std::optional<std::uint16_t> served_method;
+    std::uint64_t served_receiver_methods { };
     /// The type each operand must have (none: the operand is typed without
     /// a context, or not at all), parallel to the node's operands.
     std::vector<Type> operands;
@@ -1979,6 +1980,7 @@ private:
             meaning.kind = profile.served_method ? Interpretation::function_call
                                                  : Interpretation::enumeration_literal;
             meaning.served_method = profile.served_method;
+            meaning.served_receiver_methods = profile.served_receiver_methods;
             break;
         }
         // 9.3.6: P / P of one physical type (universal_integer) is a
@@ -2432,6 +2434,20 @@ private:
                                 result.unmodeled = true;
                             }
                             return result;
+                        }
+                        // A mirror's method in the middle of the name is called
+                        // without actuals, and the next suffix selects from the
+                        // mirror it returns (8.3, 9.3.4, 2019 16.12).
+                        if (object_itself && type.kind == Type::Kind::served
+                            && types_.class_of(type) == TypeClass::protected_type) {
+                            const auto step = served_receiver_method(type, parts[index]);
+                            if (!step) {
+                                report_missing_element(e, index);
+                                result.unmodeled = true;
+                                return result;
+                            }
+                            type = step->result;
+                            continue;
                         }
                         object_itself = false;
                         ++element_suffixes;
@@ -3395,6 +3411,19 @@ private:
         return !signature.result || types_.of_subtype(*signature.result) == profile.result;
     }
 
+    /// The method `designator` of a protected type of STD.REFLECTION that a
+    /// name may call without actuals in front of another suffix.
+    [[nodiscard]] std::optional<Profile> served_receiver_method(const Type& type,
+        const support::SymbolId designator) const
+    {
+        for (auto& profile : operations_.served_methods(type.served, designator)) {
+            if (profile.result && std::ranges::all_of(profile.defaults, std::identity { })) {
+                return std::move(profile);
+            }
+        }
+        return std::nullopt;
+    }
+
     /// The methods `designator` of the protected type of the object a
     /// method name's prefix denotes (5.6.2), each as a profile, or the one
     /// method a method alias's signature names (6.6.3); empty when the
@@ -3446,10 +3475,41 @@ private:
             type = types_.designated(type);
         }
         if (type.kind == Type::Kind::served) {
-            if (types_.class_of(type) != TypeClass::protected_type) {
+            // The mirrors' methods the name calls before its last one.
+            std::uint64_t receiver_methods { };
+            const auto& written = signature != nullptr
+                ? *declaration(*name.selected)->alias_target
+                : name;
+            const auto parts = selected_parts(written);
+            static const auto all = support::vhdl_symbol("all"); // interned once
+            unsigned shift { };
+            for (std::size_t index = written.selected_parts;
+                 index != 0U && index + 1U < parts.size(); ++index) {
+                if (types_.class_of(type) == TypeClass::access) {
+                    type = types_.designated(type);
+                }
+                if (parts[index] == all) {
+                    continue;
+                }
+                const auto step = types_.class_of(type) == TypeClass::protected_type
+                    ? served_receiver_method(type, parts[index])
+                    : std::nullopt;
+                if (!step || shift == 64U || signature != nullptr) {
+                    return result;
+                }
+                receiver_methods |= (std::uint64_t { *step->served_method } + 1U) << shift;
+                shift += 16U;
+                type = step->result;
+            }
+            if (types_.class_of(type) == TypeClass::access) {
+                type = types_.designated(type);
+            }
+            if (type.kind != Type::Kind::served
+                || types_.class_of(type) != TypeClass::protected_type) {
                 return result;
             }
             for (auto& profile : operations_.served_methods(type.served, member_designator)) {
+                profile.served_receiver_methods = receiver_methods;
                 if (signature == nullptr || alias_signature_matches(*signature, profile)) {
                     result.push_back(std::move(profile));
                 }
@@ -4212,6 +4272,7 @@ private:
             // A parameterless STD.REFLECTION method (2019 16.12) has no
             // declaration: the call node stores its method row (store()).
             meaning.served_method = profile.served_method;
+            meaning.served_receiver_methods = profile.served_receiver_methods;
             bool ok = true;
             for (std::size_t dimension { }; dimension < e.operands.size(); ++dimension) {
                 const auto want = index_of(profile.result, dimension);
@@ -4231,6 +4292,21 @@ private:
         return without_open(std::move(result));
     }
 
+    /// Whether the prefix of an indexed or slice name is a type conversion
+    /// (9.3.6), which is neither a name nor a function call (8.1): reported.
+    bool conversion_prefix(const Expression& e, const Interpretations& prefix)
+    {
+        if (prefix.list.size() != 1U
+            || prefix.list.front().kind != Interpretation::conversion) {
+            return false;
+        }
+        report_once(e.id.value(), "FSIM-VHDL-TYPE-007",
+            "the prefix of an indexed or slice name is a type conversion, which "
+            "is neither a name nor a function call (IEEE 1076-2019 8.1)",
+            e.source);
+        return true;
+    }
+
     Interpretations index(const Expression& e)
     {
         Interpretations result;
@@ -4239,7 +4315,7 @@ private:
             return result;
         }
         const auto& prefix = interpret(e.operands.front());
-        if (prefix.unmodeled) {
+        if (prefix.unmodeled || conversion_prefix(e, prefix)) {
             result.unmodeled = true;
             return result;
         }
@@ -4309,7 +4385,7 @@ private:
             return result;
         }
         const auto& prefix = interpret(e.operands.front());
-        if (prefix.unmodeled) {
+        if (prefix.unmodeled || conversion_prefix(e, prefix)) {
             result.unmodeled = true;
             return result;
         }
@@ -6253,6 +6329,7 @@ private:
         // After the operands are typed in written order (chosen.operands is
         // parallel to it).
         operator_call(*node(id), chosen);
+        first_dimension(*node(id), chosen);
         if (chosen.kind == Interpretation::function_call) {
             store_call_group_elements(chosen, node(id)->operands);
         }
@@ -6845,6 +6922,7 @@ private:
         // The STD.REFLECTION method the call selected (16.12): no
         // declaration exists for it; the lowering decides by the row.
         e.served_method = meaning.served_method;
+        e.served_receiver_methods = meaning.served_receiver_methods;
         e.implicit_dereferences = meaning.dereferences;
         e.resolved_formals.clear();
         if (meaning.kind != Interpretation::operation
@@ -6945,7 +7023,20 @@ private:
     /// predefined_attribute hold it.
     void record_on_name(Expression& e, const Meaning& meaning)
     {
-        if (!e.referenced_name || e.referenced_name->analyzed) {
+        if (!e.referenced_name) {
+            return;
+        }
+        if (e.referenced_name->analyzed) {
+            // The name's visible declarations were stored before its context
+            // was known: a literal of STANDARD the context selected (SOH of
+            // CHARACTER, ERROR of SEVERITY_LEVEL; 12.5, 16.3) isn't the
+            // declared literal that overloads it.
+            if (meaning.kind == Interpretation::enumeration_literal
+                && !meaning.declaration.valid()
+                && meaning.standard != support::StandardDeclaration::none) {
+                e.referenced_name->selected.reset();
+                e.referenced_name->overloads.clear();
+            }
             return;
         }
         auto& name = *e.referenced_name;
@@ -7075,6 +7166,54 @@ private:
         e.argument_symbols.clear();
         e.resolved_formals.clear();
         e.referenced_name.reset();
+    }
+
+    /// The dimension of an array attribute is 1 when it is left out (16.2.3):
+    /// `A'LENGTH(1)` is stored as `A'LENGTH`, the one form later phases read.
+    void first_dimension(Expression& e, const Meaning& meaning)
+    {
+        using A = vhdl::PredefinedAttribute;
+        if (meaning.kind != Interpretation::attribute || !meaning.attribute
+            || e.operands.size() != 2U || e.marker != support::ExpressionMarker::none) {
+            return;
+        }
+        switch (*meaning.attribute) {
+        case A::left:
+        case A::right:
+        case A::high:
+        case A::low:
+        case A::range:
+        case A::reverse_range:
+        case A::length:
+        case A::ascending:
+            break;
+        default:
+            return;
+        }
+        const auto* const argument = node(e.operands[1]);
+        if (argument == nullptr || argument->kind != ExpressionKind::integer_literal
+            || argument->text != "1") {
+            return;
+        }
+        // A scalar prefix has no dimensions: `T'LEFT(1)` stays as written and
+        // is an error (16.2.2).
+        const auto& prefix = interpret(e.operands.front());
+        if (std::ranges::none_of(prefix.list, [&](const Meaning& candidate) {
+                const auto type_class = types_.class_of(candidate.type);
+                return type_class == TypeClass::array || type_class == TypeClass::access;
+            })) {
+            return;
+        }
+        e.operands.resize(1U);
+        if (e.argument_names.size() > 1U) {
+            e.argument_names.resize(1U);
+        }
+        if (e.argument_symbols.size() > 1U) {
+            e.argument_symbols.resize(1U);
+        }
+        if (e.resolved_formals.size() > 1U) {
+            e.resolved_formals.resize(1U);
+        }
     }
 
     // ---- contexts ---------------------------------------------------------

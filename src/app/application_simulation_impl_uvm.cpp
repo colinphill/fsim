@@ -117,7 +117,7 @@ void Simulation::Impl::start_uvm_api_dispatch()
     // The first change of the notifier after the start is taken as part of
     // the start's baseline and wakes no process: wake the dispatch process
     // once with no request, so every request after it is a change.
-    toggle_class_heap_change();
+    change_class_heap_signal();
     (void)interpreter->run_host_activation();
 }
 
@@ -126,7 +126,7 @@ bool Simulation::Impl::dispatch_uvm_api_construct(
 {
     start_uvm_api_dispatch();
     uvm_api_request = { support::uvm_api_construct_kind, component, 0U, false, nullptr };
-    toggle_class_heap_change();
+    change_class_heap_signal();
     (void)interpreter->run_host_activation();
     const bool taken = uvm_api_request.taken;
     const auto error = std::exchange(uvm_api_request.error, nullptr);
@@ -153,7 +153,7 @@ void Simulation::Impl::dispatch_uvm_api_function(
     // class heap notifier while the design's time-zero processes are held
     // (start_uvm_api_dispatch).
     uvm_api_request = { *kind, component, phase, false, nullptr };
-    toggle_class_heap_change();
+    change_class_heap_signal();
     (void)interpreter->run_host_activation();
     // Every design that declares a library class has the process.
     const bool taken = uvm_api_request.taken;

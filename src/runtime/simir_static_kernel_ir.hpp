@@ -774,7 +774,8 @@ string_format_record(const StringMethod& method, const ValueKind value_kind,
     return operation == M::vhdl_integer_value || operation == M::vhdl_enumeration_value
         || operation == M::vhdl_physical_value || operation == M::atoreal
         || operation == M::vhdl_composite_element || operation == M::vhdl_character_element
-        || operation == M::vhdl_string_fill || operation == M::vhdl_string_value;
+        || operation == M::vhdl_string_fill || operation == M::vhdl_string_value
+        || operation == M::vhdl_string_image;
 }
 
 /// The StringMethod format operations KOp::str format carries out.

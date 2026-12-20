@@ -425,18 +425,16 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
                     declared->signed_value = source.signed_value;
                 }
             }
-        } else if (source.kind == semantic::sv::ExpressionKind::call
-            && source.marker == support::ExpressionMarker::none) {
-            callee = hir_referenced_declaration(message);
-        } else if (source.kind == semantic::sv::ExpressionKind::class_method_call
-            || source.kind
-                == semantic::sv::ExpressionKind::class_static_method_call) {
+        } else if (hir_is_class_method_call(source)) {
             if (const auto profile
                 = hir_class_method_profile(message, hir_process_scope_);
                 profile
                 && profile->builtin == runtime::simir::ClassMethodHook::none) {
                 callee = profile->declaration;
             }
+        } else if (source.kind == semantic::sv::ExpressionKind::call
+            && source.marker == support::ExpressionMarker::none) {
+            callee = hir_referenced_declaration(message);
         }
         const auto function = callee && callee->valid()
             ? specialized_hir_unit_->find_declaration(*callee)
@@ -928,7 +926,7 @@ Lowerer::lower_hir_synchronization_expression(
             const bool string_element = mailbox_element->string;
             const auto width = mailbox_element->width;
             process_.operations.emplace_back(MailboxCreate {
-                destination, *count,
+                destination, convert_to_two_state(*count),
                 width,
                 mailbox_element->dynamic      ? MailboxElementKind::dynamic
                     : mailbox_element->container ? MailboxElementKind::container
@@ -936,7 +934,7 @@ Lowerer::lower_hir_synchronization_expression(
                                               : MailboxElementKind::packed });
         } else {
             process_.operations.emplace_back(
-                SemaphoreCreate { destination, *count });
+                SemaphoreCreate { destination, convert_to_two_state(*count) });
         }
         return { true, true, destination };
     }
@@ -1372,7 +1370,7 @@ Lowerer::HirSynchronizationAttempt Lowerer::lower_hir_synchronization_method(
 
     if ((method == Method::get || method == Method::try_get || method == Method::put)
         && argument_count <= 1U) {
-        const auto keys = argument_count == 0U
+        auto keys = argument_count == 0U
             ? std::optional { allocate_register(
                   32U, frontend::ValueDomain::Integer) }
             : lower_hir_expression(arguments[0], 32U);
@@ -1383,6 +1381,8 @@ Lowerer::HirSynchronizationAttempt Lowerer::lower_hir_synchronization_method(
             process_.operations.emplace_back(LoadConstant {
                 *keys, PackedLogic4::from_aval_bval(32U, 1U, 0U) });
         }
+        // The count is an int (15.3): x and z bits are 0.
+        keys = convert_to_two_state(*keys);
         if (method == Method::put) {
             process_.operations.emplace_back(SemaphorePut {
                 receiver, *keys });

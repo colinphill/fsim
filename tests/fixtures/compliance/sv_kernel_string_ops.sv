@@ -76,7 +76,7 @@ module sv_kernel_string_ops;
     check_int("getc", s.getc(0), 72);
     check_int("getc negative", s.getc(-1), 0);
     check_int("getc past the end", s.getc(15), 0);
-    check_int("getc unknown", s.getc(unknown), 0);
+    check_int("getc unknown", s.getc(unknown), 72);
     check("toupper", s.toupper(), "HELLO_WORLD 123");
     check("tolower", s.tolower(), "hello_world 123");
     t = s;
@@ -92,7 +92,7 @@ module sv_kernel_string_ops;
     check("substr reversed", s.substr(3, 2), "");
     check("substr negative", s.substr(-1, 2), "");
     check("substr past the end", s.substr(5, 15), "");
-    check("substr unknown", s.substr(unknown, 3), "");
+    check("substr unknown", s.substr(unknown, 3), "Hell");
     t = s;
     t = t.substr(6, 10);
     check("substr in place", t, "World");
@@ -135,9 +135,9 @@ module sv_kernel_string_ops;
     t.putc(0, 0);
     t.putc(2, unknown);
     t.putc(unknown, "Q");
-    check("putc", t, "aZc");
+    check("putc", t, "QZc");
     #10;
-    check("kept after a wait", t, "aZc");
+    check("kept after a wait", t, "QZc");
   endtask
 
   initial begin

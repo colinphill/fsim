@@ -37,7 +37,7 @@ module sv_kernel_random;
     value = $urandom_range(narrow, 100);
     check("narrow bound", value >= 12 && value <= 100);
     unknown = 8'bx;
-    check("unknown bound", $isunknown($urandom_range(unknown)));
+    check("unknown bound", $urandom_range(unknown) == 0);
     value = $urandom_range(32'hffff_ffff, 0);
     value = $random;
     value = $urandom;

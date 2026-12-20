@@ -2517,6 +2517,16 @@ void Interpreter::Impl::handle_boundary(
             }
             process.status = ProcessStatus::running;
             return;
+        case EventArrayOperation::object:
+            if (!element->destination) {
+                process.pc = instruction;
+                fail(process, "EventArrayElement event object has no destination");
+            }
+            write_process_register(process, *element->destination,
+                PackedLogic4::from_aval_bval(
+                    64, signal ? named_event_object(*signal) : 0U, 0));
+            process.status = ProcessStatus::running;
+            return;
         case EventArrayOperation::triggered:
             // `e[i].triggered` (15.5.3).
             if (!element->destination) {

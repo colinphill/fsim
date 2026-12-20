@@ -177,6 +177,24 @@ ReadRegisterFlow build_read_register_flow(const OperationList& operations)
                 use(value.source);
             } else if constexpr (std::is_same_v<T, IntegerCheck>) {
                 use(value.source);
+            } else if constexpr (std::is_same_v<T, Assert>) {
+                use(value.condition);
+            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                // The copies name every caller register the program reads
+                // or writes but those a window denotes.
+                if (!value.windows.empty()) {
+                    flow.complete = false;
+                }
+                for (const auto& copy : value.copies) {
+                    if (copy.kind != SubprogramRegisterKind::packed) {
+                        continue;
+                    }
+                    if (copy.out) {
+                        define(copy.caller);
+                    } else {
+                        use(copy.caller);
+                    }
+                }
             } else if constexpr (std::is_same_v<T, Shift>) {
                 define(value.destination);
                 use(value.value);
@@ -295,17 +313,30 @@ infer_static_read_ranges(
         return ranges;
     }
 
+    const auto current_read = [](const ReadSignal& read) {
+        return read.kind == SignalReadKind::current && read.ticks == 1U
+            && !read.clock && !read.gate;
+    };
     for (const auto& [instruction, read] : flow.reads) {
-        if (read.kind != SignalReadKind::current || read.ticks != 1U
-            || read.clock || read.gate) {
+        if (!current_read(read)) {
             continue;
         }
+        // Every definition of the register reads this signal: a process's
+        // first run and its loop are two copies of one body that share
+        // their registers. The ranges below are then those of every use of
+        // either copy.
         const auto definition = flow.definitions.find(read.destination);
         if (definition == flow.definitions.end()
-            || definition->second.size() != 1U
-            || definition->second.front().instruction != instruction
-            || definition->second.front().kind
-                != ReadRegisterDefinitionKind::read_signal) {
+            || !std::ranges::all_of(definition->second,
+                [&](const ReadRegisterDefinition& entry) {
+                    if (entry.kind != ReadRegisterDefinitionKind::read_signal) {
+                        return false;
+                    }
+                    const auto& other = flow.reads.at(entry.instruction);
+                    return current_read(other)
+                        && operations.signal(other.signal.id())
+                            == operations.signal(read.signal.id());
+                })) {
             continue;
         }
 
@@ -321,8 +352,7 @@ infer_static_read_ranges(
             const auto source = pending.back();
             pending.pop_back();
             if (std::ranges::find(visited, source) != visited.end()) {
-                exact = false;
-                break;
+                continue;
             }
             visited.push_back(source);
 
@@ -347,12 +377,18 @@ infer_static_read_ranges(
                 }
                 const auto destination
                     = flow.definitions.find(use.destination);
+                // Every definition of the destination copies this register.
                 if (destination == flow.definitions.end()
-                    || destination->second.size() != 1U
-                    || destination->second.front().instruction
-                        != use.instruction
-                    || destination->second.front().kind
-                        != ReadRegisterDefinitionKind::copy_register) {
+                    || !std::ranges::all_of(destination->second,
+                        [&](const ReadRegisterDefinition& entry) {
+                            return entry.kind
+                                    == ReadRegisterDefinitionKind::copy_register
+                                && std::ranges::any_of(uses->second,
+                                    [&](const ReadRegisterUse& copy) {
+                                        return copy.instruction
+                                            == entry.instruction;
+                                    });
+                        })) {
                     exact = false;
                     break;
                 }
@@ -500,6 +536,10 @@ bool visit_known_region_accesses(
                 if (trigger) {
                     observe(signal, RegionObservation::current);
                     record_write(signal);
+                } else if (value.operation == EventArrayOperation::object) {
+                    // Any holder of the handle triggers the event.
+                    observe(signal,
+                        RegionObservation::events | RegionObservation::mutation);
                 } else {
                     observe(signal, RegionObservation::events);
                 }

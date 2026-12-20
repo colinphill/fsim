@@ -630,11 +630,66 @@ const SystemVerilogClassObject& SystemVerilogClassHeap::object(
   return slot->object;
 }
 
+void SystemVerilogClassValueWatch::reach(
+    const Key key, const SystemVerilogClassPropertyValue& value) {
+  if (!active_) return;
+  const auto place = held_.lower_bound(key);
+  if (place != held_.end() && place->first == key) return;
+  held_.emplace_hint(place, key,
+      Held{value.packed, value.handle, value.string, value.handle_container,
+          value.container});
+}
+
+bool SystemVerilogClassValueWatch::same(
+    const Held& held, const SystemVerilogClassPropertyValue& now) {
+  if (held.packed != now.packed || held.handle != now.handle
+      || held.string != now.string || held.container != now.container
+      || held.handle_container.has_value()
+          != now.handle_container.has_value()) {
+    return false;
+  }
+  return !held.handle_container
+      || (std::ranges::equal(
+              held.handle_container->sequential_values(),
+              now.handle_container->sequential_values())
+          && held.handle_container->keyed_values()
+              == now.handle_container->keyed_values());
+}
+
+bool SystemVerilogClassHeap::end_value_watch() {
+  return value_watch_.finish(
+      [this](const SystemVerilogClassValueWatch::Key& key)
+          -> const SystemVerilogClassPropertyValue* {
+        const auto handle = static_cast<SystemVerilogClassHandle>(key.first);
+        if (!contains(handle)) return nullptr;
+        const auto& properties = std::as_const(*this).object(handle).properties;
+        return key.second < properties.size() ? &properties[key.second]
+                                              : nullptr;
+      });
+}
+
+void SystemVerilogClassHeap::watch_object(
+    const SystemVerilogClassHandle handle) {
+  if (!value_watch_.active()) return;
+  const auto& properties = std::as_const(*this).object(handle).properties;
+  for (std::size_t slot = 0U; slot < properties.size(); ++slot) {
+    value_watch_.reach(
+        {static_cast<std::uintptr_t>(handle), slot}, properties[slot]);
+  }
+}
+
 SystemVerilogClassPropertyValue& SystemVerilogClassHeap::property(
     const SystemVerilogClassHandle handle,
     const std::string_view name) {
-  return const_cast<SystemVerilogClassPropertyValue&>(
+  auto& value = const_cast<SystemVerilogClassPropertyValue&>(
       std::as_const(*this).property(handle, name));
+  if (value_watch_.active()) {
+    value_watch_.reach({static_cast<std::uintptr_t>(handle),
+        static_cast<std::size_t>(
+            &value - std::as_const(*this).object(handle).properties.data())},
+        value);
+  }
+  return value;
 }
 
 const SystemVerilogClassPropertyValue& SystemVerilogClassHeap::property(
@@ -711,8 +766,15 @@ SystemVerilogClassPropertyValue* SystemVerilogClassHeap::member(
     const SystemVerilogClassHandle handle,
     const std::string_view name,
     const std::string_view scope) {
-  return const_cast<SystemVerilogClassPropertyValue*>(
+  auto* const value = const_cast<SystemVerilogClassPropertyValue*>(
       std::as_const(*this).member(handle, name, scope));
+  if (value != nullptr && value_watch_.active()) {
+    value_watch_.reach({static_cast<std::uintptr_t>(handle),
+        static_cast<std::size_t>(
+            value - std::as_const(*this).object(handle).properties.data())},
+        *value);
+  }
+  return value;
 }
 
 SystemVerilogClassRandomState& SystemVerilogClassHeap::random_state(

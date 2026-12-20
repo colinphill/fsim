@@ -2072,6 +2072,9 @@ void Simulation::set_class_property_change_hook(
     ClassPropertyChangeHook hook)
 {
     impl_->class_property_change_hook = std::move(hook);
+    if (impl_->class_change_watch != nullptr) {
+        impl_->class_change_watch->observe();
+    }
 }
 
 void Simulation::set_class_property_container_change_hook(
@@ -2164,6 +2167,9 @@ void Simulation::set_class_static_property_change_hook(
     ClassStaticPropertyChangeHook hook)
 {
     impl_->class_static_property_change_hook = std::move(hook);
+    if (impl_->class_change_watch != nullptr) {
+        impl_->class_change_watch->observe();
+    }
 }
 
 } // namespace fsim::app

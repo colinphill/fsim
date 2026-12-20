@@ -999,11 +999,28 @@ public:
                     return false;
                 }
             };
+            // The alias's own index range, or the one of the subtype its mark
+            // names (6.3), whose elaboration took the bounds (14.4.2.3).
             const auto one_written_range = [&](const vhdl::SubtypeIndication& subtype) {
-                return std::ranges::count(subtype.constraints, vhdl::RangeKind::array_index,
-                           &vhdl::RangeConstraint::kind)
-                    == 1
-                    && !view_range->direction_from_bounds;
+                const auto* indicated = &subtype;
+                for (unsigned step { }; step < 64U; ++step) {
+                    if (const auto ranges = std::ranges::count(indicated->constraints,
+                            vhdl::RangeKind::array_index, &vhdl::RangeConstraint::kind);
+                        ranges != 0) {
+                        return ranges == 1 && !view_range->direction_from_bounds;
+                    }
+                    const auto& mark = indicated->written_type_mark;
+                    const auto* const named = mark && mark->analyzed && mark->selected
+                            && mark->selected_parts == 0U
+                        ? hir.find_declaration(*mark->selected)
+                        : nullptr;
+                    if (named == nullptr || named->form != vhdl::DeclarationForm::subtype
+                        || !named->subtype) {
+                        return false;
+                    }
+                    indicated = &*named->subtype;
+                }
+                return false;
             };
             if (viewed->alias && !view_of.left && view_of.left_expression
                 && one_written_range(*viewed->view)

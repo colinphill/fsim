@@ -143,6 +143,11 @@ enum class DynamicEventOperation : std::uint8_t {
     // destination := whether receiver's event was triggered in the current
     // time step (15.5.3).
     triggered,
+    // destination := how many times receiver's event has been triggered, 64
+    // bits; 0 for null. Each later trigger is reported to the embedder
+    // (Interpreter::set_event_object_hook), so a wait on several events, or on
+    // an expression with a triggered state, resumes and compares the count.
+    count,
 };
 
 struct DynamicEvent {

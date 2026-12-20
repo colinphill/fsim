@@ -736,6 +736,13 @@ StringMethodResult execute_string_method(
         return { std::nullopt, std::nullopt,
             std::string { vhdl_value_trim(source) } };
     }
+    if (operation == StringMethodOperator::vhdl_string_image) {
+        std::string image = "\"";
+        for (const auto character : source) {
+            image.append(character == '"' ? 2U : 1U, character);
+        }
+        return { std::nullopt, std::nullopt, image + '"' };
+    }
     if (operation == StringMethodOperator::vhdl_composite_element
         || operation == StringMethodOperator::vhdl_character_element) {
         const auto elements = vhdl_composite_value_elements(source,

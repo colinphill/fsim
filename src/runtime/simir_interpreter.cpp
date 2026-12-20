@@ -218,6 +218,11 @@ void Interpreter::set_class_property_write_hook(ClassPropertyWriteHook hook)
     impl_->class_property_write_hook = std::move(hook);
 }
 
+void Interpreter::set_event_object_hook(EventObjectHook hook)
+{
+    impl_->event_object_hook = std::move(hook);
+}
+
 void Interpreter::set_class_property_container_hook(
     ClassPropertyContainerHook hook)
 {
@@ -5146,7 +5151,7 @@ void Interpreter::force_host_driver(const ProcessId process,
     note_external_signal_write(signal);
     if (propagate) {
         impl_->force_slice_from_process(
-            process, signal, std::move(value), offset, true);
+            process, signal, std::move(value), offset, true, false, true);
     } else {
         impl_->force_driver_slice(process, signal, std::move(value), offset);
     }

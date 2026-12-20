@@ -260,9 +260,11 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
                 class_root_type.get(), false };
             break;
         }
-        if (source.kind == semantic::sv::ExpressionKind::call
-            && source.marker
-                == support::ExpressionMarker::sv_static_container_property
+        if (((source.kind == semantic::sv::ExpressionKind::call
+                 && source.marker
+                     == support::ExpressionMarker::sv_static_container_property)
+                || source.kind
+                    == semantic::sv::ExpressionKind::class_static_property)
             && source.operands.empty()) {
             root = hir_class_static_container_binding(current);
             break;
@@ -455,94 +457,13 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
                 path.packed_tail = HirSvValuePath::PackedTail {
                     0U, path.type.element_width, false, { } };
             }
-            if (leaf_dimensions->empty()) {
+            if (!append_hir_sv_packed_select(*path.packed_tail,
+                    *leaf_dimensions,
+                    step.select ? *step.select : step.indices.front(),
+                    step.select.has_value())) {
                 return rejected(__LINE__);
             }
-            auto& tail = *path.packed_tail;
-            const auto dimension = leaf_dimensions->front();
-            leaf_dimensions->erase(leaf_dimensions->begin());
-            const auto elements
-                = index_distance(dimension.left, dimension.right) + 1U;
-            if (elements == 0U || tail.width % elements != 0U) {
-                return rejected(__LINE__);
-            }
-            const auto stride = tail.width / elements;
-            // The element's distance from the dimension's right bound.
-            const auto ordinal_of = [&](const std::int64_t index)
-                -> std::optional<std::size_t> {
-                if (index < std::min(dimension.left, dimension.right)
-                    || index > std::max(dimension.left, dimension.right)) {
-                    return std::nullopt;
-                }
-                return static_cast<std::size_t>(dimension.descending
-                        ? index - dimension.right
-                        : dimension.right - index);
-            };
-            if (!step.select) {
-                if (const auto constant
-                    = hir_constant_integer(step.indices.front())) {
-                    const auto position = ordinal_of(*constant);
-                    if (!position) {
-                        return rejected(__LINE__);
-                    }
-                    tail.offset += *position * stride;
-                } else {
-                    tail.selects.push_back(HirSvValuePath::PackedSelect {
-                        HirSvValuePath::PackedSelect::Kind::index,
-                        step.indices.front(), dimension, stride, 1U });
-                }
-                tail.width = stride;
-                continue;
-            }
-            const auto selection
-                = specialized_hir_unit_->find_expression(*step.select);
-            const auto& slice = *selection->systemverilog;
-            part_selected = true;
-            leaf_dimensions->clear();
-            const auto first = hir_constant_integer(slice.operands[1]);
-            const auto second = hir_constant_integer(slice.operands[2]);
-            if (slice.text != "+:" && slice.text != "-:") {
-                // `[a:b]` has constant bounds (IEEE 1800-2017 11.5.1).
-                const auto left = first ? ordinal_of(*first) : std::nullopt;
-                const auto right = second ? ordinal_of(*second)
-                                          : std::nullopt;
-                if (!left || !right
-                    || (dimension.left != dimension.right
-                        && (*first > *second) != dimension.descending)) {
-                    return rejected(__LINE__);
-                }
-                tail.offset += std::min(*left, *right) * stride;
-                tail.width = (std::max(*left, *right)
-                                 - std::min(*left, *right) + 1U)
-                    * stride;
-                continue;
-            }
-            if (!second || *second <= 0
-                || static_cast<std::uint64_t>(*second) > elements) {
-                return rejected(__LINE__);
-            }
-            const auto count = static_cast<std::size_t>(*second);
-            // `b +: n` spans b upward and `b -: n` downward; the lowest
-            // bit is at the element nearest the right bound.
-            const bool up = slice.text == "+:";
-            if (first) {
-                const auto low = up == dimension.descending
-                    ? *first
-                    : up ? *first + (*second - 1) : *first - (*second - 1);
-                const auto high = up ? *first + (*second - 1)
-                                     : *first - (*second - 1);
-                const auto low_position = ordinal_of(low);
-                if (!low_position || !ordinal_of(high)) {
-                    return rejected(__LINE__);
-                }
-                tail.offset += *low_position * stride;
-            } else {
-                tail.selects.push_back(HirSvValuePath::PackedSelect {
-                    up ? HirSvValuePath::PackedSelect::Kind::up
-                       : HirSvValuePath::PackedSelect::Kind::down,
-                    slice.operands[1], dimension, stride, count });
-            }
-            tail.width = count * stride;
+            part_selected = step.select.has_value();
             continue;
         }
         if (path.leaf) {
@@ -552,14 +473,13 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
                 return rejected(__LINE__);
             }
             std::string members;
-            for (auto rest = ordinal; rest < pending.size(); ++rest) {
-                if (!pending[rest].member) {
-                    return rejected(__LINE__);
-                }
+            auto last_member = ordinal;
+            for (auto rest = ordinal; rest < pending.size() && pending[rest].member; ++rest) {
                 if (!members.empty()) {
                     members += '.';
                 }
                 members += *pending[rest].member;
+                last_member = rest;
             }
             const auto nominal = semantic::sv::nominal_index_type(
                 path.type.element_nominal_type_id);
@@ -581,7 +501,16 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             path.packed_tail = HirSvValuePath::PackedTail {
                 selected->offset, selected->width, selected->signed_value,
                 { } };
-            break;
+            // Selects of the member (`q[0].b[i]`) continue from its packed
+            // dimensions (7.4.5, 11.5.1).
+            leaf_dimensions.emplace();
+            if (!selected->shape.empty()) {
+                *leaf_dimensions = selected->shape;
+            } else if (selected->range) {
+                leaf_dimensions->push_back(*selected->range);
+            }
+            ordinal = last_member;
+            continue;
         }
         if (step.member) {
             if (!aggregate_value_type(path.type)
@@ -1287,9 +1216,12 @@ std::vector<Lowerer::HirPackedRange> Lowerer::hir_sv_value_path_leaf_shape(
                    = hir_resolver().underlying_systemverilog_type(
                        element, scope)) {
             const auto append = [&](const semantic::sv::PackedRange& range) {
-                if (range.left && range.right) {
-                    shape.push_back(HirPackedRange { *range.left,
-                        *range.right, *range.left >= *range.right });
+                // (A class property's bounds are kept as expressions.)
+                const auto left = hir_range_left(range);
+                const auto right = hir_range_right(range);
+                if (left && right) {
+                    shape.push_back(
+                        HirPackedRange { *left, *right, *left >= *right });
                 } else {
                     shape.clear();
                 }
@@ -1328,18 +1260,249 @@ std::vector<Lowerer::HirPackedRange> Lowerer::hir_sv_value_path_leaf_shape(
     return shape;
 }
 
-std::optional<RegisterId> Lowerer::lower_hir_sv_value_path_tail_offset(
+RegisterId Lowerer::select_dynamic_part(const RegisterId source,
+    const DynamicPartIndex& part, const bool two_state)
+{
+    const auto selected = allocate_register(part.width, register_domain(source));
+    process_.operations.emplace_back(DynamicPartSelect { selected, source,
+        part.base, part.left, part.right, part.width, part.increasing,
+        part.source_descending, two_state, part.base_offset });
+    return selected;
+}
+
+bool Lowerer::append_hir_sv_packed_select(HirSvValuePath::PackedTail& tail,
+    std::vector<HirPackedRange>& dimensions,
+    const semantic::ExpressionId selector, const bool part_select) const
+{
+    if (dimensions.empty()) {
+        return false;
+    }
+    const auto dimension = dimensions.front();
+    dimensions.erase(dimensions.begin());
+    const auto elements
+        = index_distance(dimension.left, dimension.right) + 1U;
+    if (elements == 0U || tail.width % elements != 0U) {
+        return false;
+    }
+    const auto stride = tail.width / elements;
+    // A select is unsigned, whatever its member is (11.8.1).
+    tail.signed_value = false;
+    // The element's distance from the dimension's right bound.
+    const auto ordinal_of = [&](const std::int64_t index)
+        -> std::optional<std::size_t> {
+        if (index < std::min(dimension.left, dimension.right)
+            || index > std::max(dimension.left, dimension.right)) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(dimension.descending
+                ? index - dimension.right
+                : dimension.right - index);
+    };
+    if (!part_select) {
+        // (A constant index outside the dimension is placed at run
+        // time like any other one: it reads X and writes nothing,
+        // 11.5.1.)
+        const auto constant = hir_constant_integer(selector);
+        if (const auto position = constant ? ordinal_of(*constant)
+                                           : std::nullopt) {
+            tail.offset += *position * stride;
+        } else {
+            tail.selects.push_back(HirSvValuePath::PackedSelect {
+                HirSvValuePath::PackedSelect::Kind::index,
+                selector, dimension, stride, 1U });
+        }
+        tail.width = stride;
+        return true;
+    }
+    const auto selection
+        = specialized_hir_unit_->find_expression(selector);
+    const auto& slice = *selection->systemverilog;
+    dimensions.clear();
+    const auto first = hir_constant_integer(slice.operands[1]);
+    const auto second = hir_constant_integer(slice.operands[2]);
+    if (slice.text != "+:" && slice.text != "-:") {
+        // `[a:b]` has constant bounds (IEEE 1800-2017 11.5.1).
+        const auto left = first ? ordinal_of(*first) : std::nullopt;
+        const auto right = second ? ordinal_of(*second)
+                                  : std::nullopt;
+        if (!first || !second
+            || (dimension.left != dimension.right && *first != *second
+                && (*first > *second) != dimension.descending)) {
+            return false;
+        }
+        if (!left || !right) {
+            // Only the elements inside the dimension are read or
+            // written (11.5.1), as for a run-time base.
+            const auto count = index_distance(*first, *second) + 1U;
+            if (count > elements) {
+                return false;
+            }
+            tail.selects.push_back(HirSvValuePath::PackedSelect {
+                dimension.descending ? HirSvValuePath::PackedSelect::Kind::down
+                                     : HirSvValuePath::PackedSelect::Kind::up,
+                slice.operands[1], dimension, stride, count });
+            tail.width = count * stride;
+            return true;
+        }
+        tail.offset += std::min(*left, *right) * stride;
+        tail.width = (std::max(*left, *right)
+                         - std::min(*left, *right) + 1U)
+            * stride;
+        return true;
+    }
+    if (!second || *second <= 0
+        || static_cast<std::uint64_t>(*second) > elements) {
+        return false;
+    }
+    const auto count = static_cast<std::size_t>(*second);
+    // `b +: n` spans b upward and `b -: n` downward; the lowest
+    // bit is at the element nearest the right bound.
+    const bool up = slice.text == "+:";
+    const auto low_position = [&]() -> std::optional<std::size_t> {
+        if (!first) {
+            return std::nullopt;
+        }
+        const auto far = up ? *first + (*second - 1)
+                            : *first - (*second - 1);
+        const auto near_position = ordinal_of(*first);
+        const auto far_position = ordinal_of(far);
+        return near_position && far_position
+            ? std::optional { std::min(*near_position, *far_position) }
+            : std::nullopt;
+    }();
+    if (low_position) {
+        tail.offset += *low_position * stride;
+    } else {
+        tail.selects.push_back(HirSvValuePath::PackedSelect {
+            up ? HirSvValuePath::PackedSelect::Kind::up
+               : HirSvValuePath::PackedSelect::Kind::down,
+            slice.operands[1], dimension, stride, count });
+    }
+    tail.width = count * stride;
+    return true;
+}
+
+std::optional<Lowerer::HirSvValuePath::PackedTail>
+Lowerer::hir_sv_packed_target_tail(const semantic::ExpressionId target,
+    const std::size_t root_width) const
+{
+    struct Select {
+        semantic::ExpressionId selector;
+        bool part { };
+    };
+    std::vector<Select> selects;
+    auto current = target;
+    for (;;) {
+        const auto expression = specialized_hir_unit_->find_expression(current);
+        if (!expression || expression->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& source = *expression->systemverilog;
+        if (source.kind == semantic::sv::ExpressionKind::slice
+            && source.operands.size() == 3U) {
+            selects.push_back(Select { current, true });
+        } else if (source.kind == semantic::sv::ExpressionKind::index
+            && source.operands.size() == 2U
+            && !semantic::sv::index_selects_members(source)) {
+            selects.push_back(Select { source.operands[1], false });
+        } else {
+            break;
+        }
+        current = source.operands.front();
+    }
+    const auto width = hir_expression_width(current, hir_process_scope_);
+    if (selects.empty() || !width || *width != root_width) {
+        return std::nullopt;
+    }
+    auto dimensions = hir_systemverilog_packed_shape(current);
+    if (dimensions.empty()) {
+        const auto range = hir_expression_range(current, hir_process_scope_);
+        if (!range
+            || index_distance(range->left, range->right) + 1U != root_width) {
+            return std::nullopt;
+        }
+        dimensions.push_back(*range);
+    }
+    HirSvValuePath::PackedTail tail { 0U, root_width, false, { } };
+    for (auto select = selects.rbegin(); select != selects.rend(); ++select) {
+        if (!append_hir_sv_packed_select(
+                tail, dimensions, select->selector, select->part)) {
+            return std::nullopt;
+        }
+    }
+    return tail;
+}
+
+// Elements of a dimension placed at run time, each with its own place; one
+// outside the dimension has an unknown place, where nothing is written
+// (IEEE 1800-2017 11.5.1).
+std::vector<std::pair<RegisterId, runtime::simir::DynamicPartIndex>>
+Lowerer::lower_hir_sv_nested_part_elements(
+    const HirSvTailPart& nested_part, const RegisterId source)
+{
+    std::vector<std::pair<RegisterId, DynamicPartIndex>> elements;
+    const auto offset_domain = frontend::ValueDomain::Logic4;
+    const auto add = [&](const RegisterId lhs, const RegisterId rhs) {
+        const auto sum = allocate_register(32U, offset_domain);
+        process_.operations.emplace_back(
+            Binary { BinaryOperator::add_signed, sum, lhs, rhs });
+        return sum;
+    };
+    const auto& outer = *nested_part.outer;
+    const auto stride = static_cast<std::uint32_t>(nested_part.stride);
+    const auto unknown = load_constant(PackedLogic4(32U, Logic4::x), offset_domain);
+    const auto span = load_integer(
+        static_cast<std::int64_t>(outer.width), 32U, offset_domain);
+    for (std::size_t element { }; element < nested_part.count; ++element) {
+        const auto position = add(nested_part.part.base,
+            load_integer(static_cast<std::int64_t>(element * stride), 32U,
+                offset_domain));
+        const auto within = allocate_register(1U, offset_domain);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::less_unsigned, within, position, span });
+        const auto offset = allocate_register(32U, offset_domain);
+        process_.operations.emplace_back(ConditionalSelect {
+            offset, within, add(outer.base, position), unknown });
+        const auto bits = allocate_register(stride, register_domain(source));
+        process_.operations.emplace_back(Extract { bits, source,
+            static_cast<std::uint32_t>(element * stride), stride });
+        elements.emplace_back(bits, DynamicPartIndex { offset, outer.left, 0,
+            outer.base_offset, stride, true, true });
+    }
+    return elements;
+}
+
+std::optional<Lowerer::HirSvTailPart> Lowerer::lower_hir_sv_value_path_tail_part(
     const HirSvValuePath& path)
 {
-    if (!path.packed_tail) {
+    return path.packed_tail
+        ? lower_hir_sv_packed_tail_part(
+              *path.packed_tail, path.type.element_width)
+        : std::nullopt;
+}
+
+std::optional<Lowerer::HirSvTailPart> Lowerer::lower_hir_sv_packed_tail_part(
+    const HirSvValuePath::PackedTail& tail, const std::size_t leaf_width)
+{
+    if (tail.selects.empty()) {
         return std::nullopt;
     }
     const auto domain = frontend::ValueDomain::Logic4;
-    auto offset = load_integer(
-        static_cast<std::int64_t>(path.packed_tail->offset), 32U, domain);
-    for (const auto& select : path.packed_tail->selects) {
-        auto position = lower_hir_systemverilog_element_offset(
-            select.index, select.dimension, select.stride);
+    const auto span_of = [](const HirSvValuePath::PackedSelect& select) {
+        return (index_distance(select.dimension.left, select.dimension.right) + 1U)
+            * select.stride;
+    };
+    const auto& last = tail.selects.back();
+    const bool nested = tail.selects.size() > 1U;
+    const bool ranged = last.kind != HirSvValuePath::PackedSelect::Kind::index;
+    // The selects before the last, each within its own dimension.
+    std::optional<RegisterId> prefix;
+    std::optional<RegisterId> offset;
+    for (const auto& select : tail.selects) {
+        const bool inner = &select == &last;
+        auto position = lower_hir_systemverilog_element_offset(select.index,
+            select.dimension, select.stride,
+            inner ? nested && !ranged : span_of(select) != leaf_width);
         if (!position) {
             return std::nullopt;
         }
@@ -1356,12 +1519,45 @@ std::optional<RegisterId> Lowerer::lower_hir_sv_value_path_tail_offset(
                     32U, domain) });
             position = adjusted;
         }
-        const auto sum = allocate_register(32U, domain);
-        process_.operations.emplace_back(Binary {
-            BinaryOperator::add_signed, sum, offset, *position });
-        offset = sum;
+        if (inner) {
+            offset = position;
+        } else if (prefix) {
+            const auto sum = allocate_register(32U, domain);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::add_signed, sum, *prefix, *position });
+            prefix = sum;
+        } else {
+            prefix = position;
+        }
     }
-    return offset;
+    const auto width = static_cast<std::uint32_t>(tail.width);
+    const auto base_offset = static_cast<std::uint32_t>(tail.offset);
+    const auto last_bit = [](const std::size_t bits) {
+        return static_cast<std::int64_t>(bits) - 1;
+    };
+    HirSvTailPart result;
+    result.count = last.count;
+    result.stride = ranged ? last.stride : tail.width;
+    if (!nested) {
+        // Positions are relative to the selected dimension, whose own bits
+        // bound them (11.5.1).
+        result.part = DynamicPartIndex { *offset, last_bit(span_of(last)), 0,
+            base_offset, width, true, true };
+        return result;
+    }
+    if (ranged) {
+        result.part = DynamicPartIndex {
+            *offset, last_bit(span_of(last)), 0, 0U, width, true, true };
+        result.outer = DynamicPartIndex { *prefix, last_bit(leaf_width), 0,
+            base_offset, static_cast<std::uint32_t>(span_of(last)), true, true };
+        return result;
+    }
+    const auto sum = allocate_register(32U, domain);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::add_signed, sum, *prefix, *offset });
+    result.part = DynamicPartIndex { sum, last_bit(leaf_width), 0, base_offset,
+        width, true, true };
+    return result;
 }
 
 std::optional<RegisterId> Lowerer::lower_hir_sv_value_path_value(
@@ -1371,22 +1567,20 @@ std::optional<RegisterId> Lowerer::lower_hir_sv_value_path_value(
     if (!leaf || !path.packed_tail) {
         return leaf;
     }
-    const auto selected = allocate_register(
-        path.packed_tail->width, register_domain(*leaf));
     if (!path.packed_tail->selects.empty()) {
         // Out-of-range bits read as X, or 0 for a two-state leaf (IEEE
         // 1800-2017 11.5.1).
-        const auto offset = lower_hir_sv_value_path_tail_offset(path);
-        if (!offset) {
+        const auto part = lower_hir_sv_value_path_tail_part(path);
+        if (!part) {
             return std::nullopt;
         }
-        process_.operations.emplace_back(DynamicPartSelect {
-            selected, *leaf, *offset,
-            static_cast<std::int64_t>(register_width(*leaf)) - 1, 0,
-            static_cast<std::uint32_t>(path.packed_tail->width), true, true,
-            path.type.two_state, 0U });
-        return selected;
+        const auto dimension = part->outer
+            ? select_dynamic_part(*leaf, *part->outer, path.type.two_state)
+            : *leaf;
+        return select_dynamic_part(dimension, part->part, path.type.two_state);
     }
+    const auto selected = allocate_register(
+        path.packed_tail->width, register_domain(*leaf));
     process_.operations.emplace_back(Extract {
         selected, *leaf, static_cast<std::uint32_t>(path.packed_tail->offset),
         static_cast<std::uint32_t>(path.packed_tail->width) });
@@ -1587,30 +1781,31 @@ bool Lowerer::lower_hir_sv_value_path_write(
                 value = resize_register(
                     value, path.packed_tail->width, false);
             }
-            if (register_domain(value) != register_domain(*current)) {
-                const auto converted = allocate_register(
-                    register_width(value), register_domain(*current));
-                process_.operations.emplace_back(CopyRegister {
-                    converted, value });
-                value = converted;
-            }
+            value = convert_register_domain(value, register_domain(*current));
             const auto updated = allocate_register(
                 register_width(*current), register_domain(*current));
             if (!path.packed_tail->selects.empty()) {
                 // A wholly out-of-range select writes nothing (IEEE
                 // 1800-2017 11.5.1).
-                const auto offset = lower_hir_sv_value_path_tail_offset(path);
-                if (!offset) {
+                const auto part = lower_hir_sv_value_path_tail_part(path);
+                if (!part) {
                     return write_rejected(__LINE__);
                 }
-                process_.operations.emplace_back(DynamicPartInsert {
-                    updated, *current, value,
-                    DynamicPartIndex { *offset,
-                        static_cast<std::int64_t>(register_width(*current))
-                            - 1,
-                        0, 0U,
-                        static_cast<std::uint32_t>(path.packed_tail->width),
-                        true, true } });
+                if (part->outer) {
+                    // The bits inside the dimension the part selects from,
+                    // then that dimension in the leaf.
+                    const auto dimension = select_dynamic_part(
+                        *current, *part->outer, path.type.two_state);
+                    const auto replaced = allocate_register(
+                        register_width(dimension), register_domain(dimension));
+                    process_.operations.emplace_back(DynamicPartInsert {
+                        replaced, dimension, value, part->part });
+                    process_.operations.emplace_back(DynamicPartInsert {
+                        updated, *current, replaced, *part->outer });
+                } else {
+                    process_.operations.emplace_back(DynamicPartInsert {
+                        updated, *current, value, part->part });
+                }
             } else {
                 process_.operations.emplace_back(CopyRegister {
                     updated, *current });
@@ -1623,6 +1818,9 @@ bool Lowerer::lower_hir_sv_value_path_write(
         if (register_width(value) != path.type.element_width) {
             value = resize_register(value, path.type.element_width, false);
         }
+        value = container_element_value(value, step.container,
+            step.member ? std::span<const std::uint32_t> { &*step.member, 1U }
+                        : std::span<const std::uint32_t> { });
         if (step.member) {
             process_.operations.emplace_back(ContainerAggregateWrite {
                 cursor->container, *index, value, { *step.member }, true,
@@ -1758,12 +1956,11 @@ std::optional<ContainerRegisterId> Lowerer::unpack_hir_aggregate_value(
     auto remaining = width;
     for (const auto& leaf : *leaves) {
         remaining -= leaf.width;
-        const auto part = allocate_register(leaf.width,
+        const auto part = extract_member_value(packed,
+            static_cast<std::uint32_t>(remaining),
+            static_cast<std::uint32_t>(leaf.width),
             leaf.two_state ? frontend::ValueDomain::Bit2
                            : frontend::ValueDomain::Logic4);
-        process_.operations.emplace_back(Extract {
-            part, packed, static_cast<std::uint32_t>(remaining),
-            static_cast<std::uint32_t>(leaf.width) });
         process_.operations.emplace_back(ContainerAggregateWrite {
             destination, zero, part, leaf.members, true, false });
     }
@@ -1940,26 +2137,29 @@ bool Lowerer::lower_hir_sv_value_path_nonblocking_write(
     }
     auto source = value;
     std::optional<DynamicPartIndex> part;
+    std::optional<HirSvTailPart> nested_part;
     if (path.packed_tail) {
         if (register_width(source) != path.packed_tail->width) {
             source = resize_register(source, path.packed_tail->width, false);
         }
-        const auto offset = path.packed_tail->selects.empty()
-            ? load_integer(
-                  static_cast<std::int64_t>(path.packed_tail->offset), 32U,
-                  frontend::ValueDomain::Logic4)
-            : lower_hir_sv_value_path_tail_offset(path);
-        if (!offset) {
+        if (path.packed_tail->selects.empty()) {
+            part = DynamicPartIndex {
+                load_integer(static_cast<std::int64_t>(path.packed_tail->offset),
+                    32U, frontend::ValueDomain::Logic4),
+                static_cast<std::int64_t>(path.type.element_width) - 1, 0, 0U,
+                static_cast<std::uint32_t>(path.packed_tail->width), true, true };
+        } else if (const auto tail = lower_hir_sv_value_path_tail_part(path)) {
+            part = tail->part;
+            if (tail->outer) {
+                nested_part = tail;
+            }
+        } else {
             return write_rejected(__LINE__);
         }
-        const DynamicPartIndex selection { *offset,
-            static_cast<std::int64_t>(path.type.element_width) - 1, 0, 0U,
-            static_cast<std::uint32_t>(path.packed_tail->width), true, true };
         // The selected bits of the element or packed member leaf are
         // replaced when the update is published, so other updates of the
         // leaf before then keep theirs (IEEE 1800-2023 7.2.1, 10.4.2; gate
         // BE F-BE-H6-UPKMEM).
-        part = selection;
     }
     const auto element_width = part ? path.packed_tail->width
                                     : path.type.element_width;
@@ -1968,11 +2168,7 @@ bool Lowerer::lower_hir_sv_value_path_nonblocking_write(
     }
     const auto domain = path.type.two_state ? frontend::ValueDomain::Bit2
                                             : frontend::ValueDomain::Logic4;
-    if (register_domain(source) != domain) {
-        const auto converted = allocate_register(element_width, domain);
-        process_.operations.emplace_back(CopyRegister { converted, source });
-        source = converted;
-    }
+    source = convert_register_domain(source, domain);
     if (before_write && !before_write()) {
         return write_rejected(__LINE__);
     }
@@ -1986,7 +2182,17 @@ bool Lowerer::lower_hir_sv_value_path_nonblocking_write(
     write.dynamic_part = part;
     write.members = std::move(members);
     write.levels = std::move(levels);
-    process_.operations.emplace_back(std::move(write));
+    if (!nested_part) {
+        process_.operations.emplace_back(std::move(write));
+        return true;
+    }
+    for (const auto& [bits, place] :
+        lower_hir_sv_nested_part_elements(*nested_part, source)) {
+        auto update = write;
+        update.source = bits;
+        update.dynamic_part = place;
+        process_.operations.emplace_back(std::move(update));
+    }
     return true;
 }
 

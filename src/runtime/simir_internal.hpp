@@ -1909,6 +1909,11 @@ struct Interpreter::Impl : SchedulerBatchTask {
         const ForcedDriverMap* values { };
         const ForcedDriverMap* masks { };
     };
+    // The key of a driving-value force of the signal itself (VHDL `s <=
+    // force out v`): it replaces the value its drivers resolve to (IEEE
+    // 1076-2019 14.7.3.2 b). Other keys force one driver (VHPI).
+    static constexpr ProcessId signal_driving_force
+        = std::numeric_limits<ProcessId>::max();
     std::vector<std::unique_ptr<ForcedDriverMap>> forced_driver_values;
     std::vector<std::unique_ptr<ForcedDriverMap>> forced_driver_masks;
     std::vector<std::unique_ptr<PackedLogic4>> external_driver_values;
@@ -1976,6 +1981,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
             std::ranges::fill(container_materialized_revisions, std::nullopt);
         }
         note_signal_revision(signal);
+        if (!event_objects.empty()) {
+            wake_signal_event_object(signal);
+        }
     }
     std::vector<PackedLogic4> sampled_values;
     std::vector<PackedLogic4> sampled_defaults;
@@ -2142,8 +2150,16 @@ struct Interpreter::Impl : SchedulerBatchTask {
     struct DynamicEventState {
         std::vector<ProcessId> waiters;
         std::optional<SimulationTick> last_trigger;
+        // The named event this object stands for, by its identity.
+        std::optional<SignalId> signal;
+        std::uint64_t triggers { };
+        // A wait compares `triggers`: each trigger calls event_object_hook.
+        bool counted { };
     };
     std::vector<DynamicEventState> dynamic_events;
+    // The position in dynamic_events of the object that stands for a named
+    // event, by the event's identity (EventArrayOperation::object).
+    std::unordered_map<SignalId, std::uint64_t> event_objects;
     std::vector<SemaphoreState> semaphores;
     std::unordered_map<std::int32_t, StochasticQueueState>
         stochastic_queues;
@@ -2311,6 +2327,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
     // (vhdl_stamp_origins), see signal_attribute_detail::in_current_delta.
     std::vector<std::uint8_t> signal_transaction_systemverilog;
     bool vhdl_stamp_origins { };
+    // The stamp of the last signal transaction (signal_transactions), for
+    // the postponed processes of its cycle (current_cycle_delta).
+    std::pair<SimulationTick, std::uint64_t> last_update_stamp { };
     std::vector<PendingUpdate> pending_updates;
     std::vector<PackedLogic4> pending_update_values;
     // Update-phase scratch is indexed by the dense signal identity and reused
@@ -2614,6 +2633,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     };
     ClassPropertyReadHook class_property_read_hook;
     ClassPropertyWriteHook class_property_write_hook;
+    EventObjectHook event_object_hook;
     ClassPropertyContainerHook class_property_container_hook;
     // Set only while an embedder callback watches the elements of an
     // object's array property (Interpreter::set_class_container_watched_hook).
@@ -4243,6 +4263,16 @@ struct Interpreter::Impl : SchedulerBatchTask {
         const ContainerValue& value);
     bool synchronization_wake(ProcessId id);
     // A dynamic-event waiter resumes if it still waits on `handle`.
+    /// The handle of the event object that stands for the named event
+    /// `signal`, made on first use; 0 for a null event (IEEE 1800-2023
+    /// 15.5.5).
+    [[nodiscard]] std::uint64_t named_event_object(SignalId signal);
+    /// Triggers an event object (15.5.1): the named event it stands for,
+    /// whose trigger then wakes the object's waiters, or the object itself.
+    void trigger_event_object(std::size_t index, SimulationTick now);
+    void wake_event_object(std::size_t index, SimulationTick now);
+    /// The named event `signal` was triggered: so was its object, if any.
+    void wake_signal_event_object(SignalId signal);
     void synchronization_event_wake(ProcessId id, std::uint64_t handle);
     void complete_process(
         ProcessState& process,
@@ -4391,6 +4421,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
     /// event (deposit_current_value): the value, its planes and revision and
     /// the change observers; no stamp, last value or fanout.
     void publish_settled(SignalId signal_id, PackedLogic4 value);
+    /// Until its first event a signal's last value, and that of each selected
+    /// part, is its current one, `value` (IEEE 1076-2019 16.2.4).
+    void settle_last_value(SignalId signal_id, const PackedLogic4& value);
     [[nodiscard]] bool can_publish_native_word(
         SignalId signal_id, ProcessId process) noexcept;
     [[nodiscard]] bool native_word_publication_phase_eligible() noexcept;
@@ -4545,7 +4578,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
 
     void force_driver_slice(
         ProcessId process, SignalId signal_id,
-        PackedLogic4 value, std::size_t offset);
+        PackedLogic4 value, std::size_t offset, bool whole_signal = false);
 
     void release_driver_slice(
         ProcessId process, SignalId signal_id,
@@ -4555,7 +4588,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     // for the update phase for VHDL (IEEE 1076-2019 10.5.2.1, 14.7.5.3).
     void force_slice_from_process(ProcessId process, SignalId signal_id,
         PackedLogic4 value, std::size_t offset, bool driving_value,
-        bool port_segment = false);
+        bool port_segment = false, bool one_driver = false);
     void release_slice_from_process(ProcessId process, SignalId signal_id,
         std::size_t offset, std::size_t width, bool driving_value,
         bool port_segment = false);

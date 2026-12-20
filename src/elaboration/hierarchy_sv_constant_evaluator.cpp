@@ -1738,6 +1738,31 @@ public:
         return result;
     }
 
+    /// evaluate_for_type with the type of the innermost elements of an
+    /// unpacked array, queue, dynamic or associative array type, through its
+    /// typedefs (6.18).
+    [[nodiscard]] std::optional<Value> evaluate_for_element(
+        const semantic::ExpressionId expression,
+        semantic::sv::TypeReference type)
+    {
+        for (unsigned depth { }; depth < 64U; ++depth) {
+            if (type.container_element_types.size() == 1U) {
+                auto element = type.container_element_types.front();
+                type = std::move(element);
+                continue;
+            }
+            type.unpacked_dimensions.clear();
+            type.container_form.reset();
+            auto effective = effective_aggregate_type(type);
+            if (effective.unpacked_dimensions.empty()
+                && !effective.container_form) {
+                return evaluate_for_type(expression, type);
+            }
+            type = std::move(effective);
+        }
+        return std::nullopt;
+    }
+
     /// The bits `path` (`.m`, `[n]`, ...) selects in the bit stream of a
     /// value of `type` (IEEE 1800-2017 6.24.3, 7.2.1, 7.4).
     [[nodiscard]] std::optional<HirSystemVerilogAggregateSlice>
@@ -2344,8 +2369,7 @@ private:
                 }
             }
         }
-        if (record.kind == ExpressionKind::call
-            && record.text == "?:" && record.operands.size() == 3U) {
+        if (semantic::sv::is_conditional(record)) {
             const auto when_true = expression_width(
                 record.operands[1], visiting);
             const auto when_false = expression_width(
@@ -5434,10 +5458,10 @@ private:
         return std::nullopt;
     }
 
-    /// The unpacked structure or array type an explicitly typed assignment
-    /// pattern (`foo_t'{...}`) names (IEEE 1800-2017 10.9.1, 10.9.2).
+    /// The type an explicitly typed assignment pattern (`foo_t'{...}`)
+    /// names (IEEE 1800-2017 10.9.1, 10.9.2).
     [[nodiscard]] std::optional<semantic::sv::TypeReference>
-    typed_pattern_aggregate(const semantic::sv::Expression& record)
+    pattern_type(const semantic::sv::Expression& record)
     {
         if (record.kind != ExpressionKind::assignment_pattern
             || record.nominal_type.empty()) {
@@ -5458,8 +5482,16 @@ private:
                   .unique()) {
             type = declaration_type(*selected);
         }
-        if (!type || !unpacked_aggregate(*type)) {
-            return std::nullopt;
+        return type;
+    }
+
+    /// pattern_type of an unpacked structure or array.
+    [[nodiscard]] std::optional<semantic::sv::TypeReference>
+    typed_pattern_aggregate(const semantic::sv::Expression& record)
+    {
+        auto type = pattern_type(record);
+        if (type && !unpacked_aggregate(*type)) {
+            type.reset();
         }
         return type;
     }
@@ -5477,30 +5509,13 @@ private:
                     + " target="
                     + std::to_string(record.nominal_type_target.has_value()));
         }
-        if (record.associations.size() == 1U
-            && record.associations.front().choice_marker == support::ExpressionMarker::sv_default_choice) {
-            auto value = evaluate(record.associations.front().value);
-            if (!value) {
-                return std::nullopt;
-            }
-            auto packed = PackedLogic4 { 1U, Logic4::x };
-            packed.set(0U, runtime::to_logic4(
-                value->packed.get_logic9(0U)));
-            return make_value(
-                std::move(packed), true, true, value->domain);
+        if (const auto type = pattern_type(record)) {
+            return evaluate_pattern_for_type(record, *type);
         }
-        if (std::ranges::all_of(record.associations,
-                [](const auto& association) {
-                    return unkeyed_choice(association);
-                })) {
-            semantic::sv::Expression concatenation = record;
-            concatenation.kind = ExpressionKind::concatenation;
-            return evaluate_concatenation(concatenation);
-        }
-        if (record.associations.size() == 1U) {
-            return evaluate(record.associations.front().value);
-        }
-        error_ = "keyed assignment pattern requires resolved aggregate layout";
+        // The items convert to the members or elements of the type the
+        // context gives (10.9); they are no concatenation.
+        error_ = "an assignment pattern takes its layout from its context's "
+                 "type, which is not known here (IEEE 1800-2023 10.9)";
         return std::nullopt;
     }
 
@@ -6058,8 +6073,9 @@ private:
             }
             for (std::size_t index = 0; index < result->elements.size();
                  ++index) {
-                auto element = evaluate(
-                    positional.empty() ? *fallback : positional[index]);
+                auto element = evaluate_typed(
+                    positional.empty() ? *fallback : positional[index],
+                    result->element_type);
                 if (!element) {
                     return std::nullopt;
                 }
@@ -6862,158 +6878,252 @@ private:
         return std::nullopt;
     }
 
-    /// An expression evaluated for a packed structure type: an assignment
-    /// pattern keyed by member names and `default:` places each value in
-    /// its member (IEEE 1800-2017 10.9.2); anything else evaluates as usual.
+    /// The elements of a packed array type, for an assignment pattern
+    /// (IEEE 1800-2023 7.4.1, 10.9.1): their type, where it is itself an
+    /// array or a structure, and their range and width. The elements of a
+    /// vector are its bits.
+    struct PackedElements {
+        std::optional<semantic::sv::TypeReference> type;
+        std::int64_t left { };
+        std::int64_t right { };
+        std::uint64_t width { };
+    };
+    [[nodiscard]] std::optional<PackedElements> packed_elements(
+        const semantic::sv::TypeReference& input)
+    {
+        if (auto array = packed_structure_array(input)) {
+            return PackedElements { std::move(array->element), array->left,
+                array->right, array->element_width };
+        }
+        std::unordered_set<std::uint32_t> visiting;
+        const auto width
+            = resolved_type_width(input, &specialization_, visiting);
+        if (!width || *width == 0U || *width > (1U << 20U)) {
+            return std::nullopt;
+        }
+        auto type = input;
+        if (type.packed_dimensions.size() < 2U) {
+            type = effective_aggregate_type(input);
+        }
+        if (type.packed_dimensions.size() < 2U) {
+            // The element order of a vector is that of its bits.
+            return PackedElements { std::nullopt,
+                static_cast<std::int64_t>(*width) - 1, 0, 1U };
+        }
+        const auto outer = type.packed_dimensions.front();
+        const auto bound = [&](const std::optional<std::int64_t> value,
+                               const std::optional<semantic::ExpressionId>
+                                   expression) {
+            if (value || !expression) {
+                return value;
+            }
+            const auto folded = evaluate(*expression);
+            return folded ? folded->integer_value() : std::nullopt;
+        };
+        const auto left = bound(outer.left, outer.left_expression);
+        const auto right = bound(outer.right, outer.right_expression);
+        if (!left || !right) {
+            return std::nullopt;
+        }
+        type.packed_dimensions.erase(type.packed_dimensions.begin());
+        if (type.packed_dimensions.size() == 1U) {
+            type.packed_range = type.packed_dimensions.front();
+            type.packed_dimensions.clear();
+        } else {
+            type.packed_range.reset();
+        }
+        type.executable_width.reset();
+        type.signed_value = false;
+        const auto count = support::index_distance(*left, *right) + 1U;
+        if (count == 0U || *width % count != 0U) {
+            return std::nullopt;
+        }
+        return PackedElements { std::move(type), *left, *right,
+            *width / count };
+    }
+
+    /// An assignment pattern for a packed array: its items by position from
+    /// the left bound, by index, or one `default:` for the elements no other
+    /// item names, each converted to the element type (10.9.1).
+    [[nodiscard]] std::optional<Value> evaluate_packed_array_pattern(
+        const semantic::sv::Expression& pattern,
+        const semantic::sv::TypeReference& type,
+        const PackedElements& elements)
+    {
+        const auto count
+            = support::index_distance(elements.left, elements.right) + 1U;
+        const bool positional = std::ranges::all_of(pattern.associations,
+            [](const auto& association) { return unkeyed_choice(association); });
+        if (positional && pattern.associations.size() != count) {
+            error_ = "an assignment pattern has "
+                + std::to_string(pattern.associations.size())
+                + " items for " + std::to_string(count)
+                + " array elements (IEEE 1800-2023 10.9.1)";
+            return std::nullopt;
+        }
+        std::optional<semantic::ExpressionId> fallback;
+        std::map<std::int64_t, semantic::ExpressionId> keyed;
+        for (const auto& association : pattern.associations) {
+            if (positional) {
+                break;
+            }
+            if (association.choice_marker
+                == support::ExpressionMarker::sv_default_choice) {
+                fallback = association.value;
+                continue;
+            }
+            const auto key = association.choices.size() == 1U
+                ? evaluate(association.choices.front())
+                : std::nullopt;
+            const auto index = key ? key->integer_value() : std::nullopt;
+            if (!index) {
+                error_ = "packed array pattern key is not an index";
+                return std::nullopt;
+            }
+            keyed.insert_or_assign(*index, association.value);
+        }
+        const auto item_value = [&](const semantic::ExpressionId item)
+            -> std::optional<Value> {
+            if (elements.type) {
+                return evaluate_for_type(item, *elements.type);
+            }
+            if (auto value = evaluate(item)) {
+                return value;
+            }
+            // A real item rounds to an integer (6.12.2).
+            std::string scalar_error;
+            const auto scalar = evaluate_hir_systemverilog_scalar_constant(
+                specialization_, item, scalar_error);
+            const auto real = scalar ? scalar->real() : std::nullopt;
+            if (!real || !std::isfinite(*real)) {
+                return std::nullopt;
+            }
+            error_.clear();
+            const auto rounded
+                = static_cast<std::int64_t>(std::llround(*real));
+            return make_value(PackedLogic4::from_aval_bval(64U,
+                                  static_cast<std::uint64_t>(rounded), 0U),
+                true, false, frontend::ValueDomain::Bit2);
+        };
+        PackedLogic4 packed {
+            static_cast<std::size_t>(count * elements.width), Logic4::x };
+        std::optional<Value> fallback_value;
+        const auto step = elements.left >= elements.right ? -1 : 1;
+        for (std::uint64_t position { }; position < count; ++position) {
+            std::optional<Value> value;
+            if (positional) {
+                value = item_value(pattern.associations[position].value);
+            } else if (const auto found = keyed.find(elements.left
+                           + step * static_cast<std::int64_t>(position));
+                found != keyed.end()) {
+                value = item_value(found->second);
+            } else if (fallback) {
+                if (!fallback_value) {
+                    fallback_value = item_value(*fallback);
+                }
+                value = fallback_value;
+            } else {
+                error_ = "packed array pattern leaves an element "
+                         "unassigned";
+            }
+            if (!value) {
+                return std::nullopt;
+            }
+            const auto fitted = resized(std::move(*value),
+                static_cast<std::uint32_t>(elements.width));
+            const auto base = (count - 1U - position) * elements.width;
+            for (std::uint64_t bit { }; bit < elements.width; ++bit) {
+                packed.set(base + bit,
+                    runtime::to_logic4(fitted.packed.get_logic9(bit)));
+            }
+        }
+        return make_value(std::move(packed), type.signed_value, false,
+            type.four_state ? frontend::ValueDomain::Logic4
+                            : frontend::ValueDomain::Bit2);
+    }
+
+    /// Whether a value takes its form from its context's type: an assignment
+    /// pattern, or a conditional expression that selects one (10.9, 11.4.11).
+    [[nodiscard]] bool context_typed(const semantic::ExpressionId id) const
+    {
+        const auto view = specialization_.find_expression(id);
+        if (!view || view->systemverilog == nullptr) {
+            return false;
+        }
+        const auto& record = *view->systemverilog;
+        return record.kind == ExpressionKind::assignment_pattern
+            || (semantic::sv::is_conditional(record)
+                && (context_typed(record.operands[1])
+                    || context_typed(record.operands[2])));
+    }
+
+    /// An expression evaluated for a type: the items of an assignment
+    /// pattern convert to the type's members or elements (IEEE 1800-2017
+    /// 10.9); anything else evaluates as usual.
     [[nodiscard]] std::optional<Value> evaluate_typed(
         const semantic::ExpressionId expression,
         const semantic::sv::TypeReference& type)
     {
-        const auto view = specialization_.find_expression(expression);
-        // Only an assignment pattern takes its form from the type (10.9).
-        if (!view || view->systemverilog == nullptr
-            || view->systemverilog->kind
-                != ExpressionKind::assignment_pattern) {
+        if (!context_typed(expression)) {
             return evaluate(expression);
         }
+        const auto view = specialization_.find_expression(expression);
+        const auto& record = *view->systemverilog;
+        if (record.kind == ExpressionKind::assignment_pattern) {
+            const auto own = pattern_type(record);
+            return evaluate_pattern_for_type(record, own ? *own : type);
+        }
+        const auto condition = evaluate(record.operands.front());
+        if (!condition) {
+            return std::nullopt;
+        }
+        const auto state = truth(*condition);
+        if (state == Truth::unknown) {
+            error_ = "the condition that selects an assignment pattern is "
+                     "unknown";
+            return std::nullopt;
+        }
+        return evaluate_typed(
+            record.operands[state == Truth::true_value ? 1U : 2U], type);
+    }
+
+    [[nodiscard]] std::optional<Value> evaluate_pattern_for_type(
+        const semantic::sv::Expression& pattern,
+        const semantic::sv::TypeReference& type)
+    {
         if (unpacked_aggregate(type)) {
-            if (auto image
-                = evaluate_unpacked_pattern(*view->systemverilog, type)) {
+            if (auto image = evaluate_unpacked_pattern(pattern, type)) {
                 return image;
             }
             error_.clear();
+        }
+        if (pattern.associations.empty()) {
+            error_ = "an assignment pattern has no items";
+            return std::nullopt;
         }
         bool union_form { };
         semantic::sv::TypeReference aggregate;
         const auto* const members
             = packed_members(type, &union_form, &aggregate);
-        // An index-keyed or `default:` pattern for a packed array of
-        // structures gives each element its own structure pattern (IEEE
-        // 1800-2023 10.9.1).
-        if (view && view->systemverilog != nullptr
-            && view->systemverilog->kind == ExpressionKind::assignment_pattern
-            && !view->systemverilog->associations.empty()
-            && std::ranges::none_of(view->systemverilog->associations,
-                [](const auto& association) {
-                    return unkeyed_choice(association);
-                })) {
-            if (const auto array = packed_structure_array(type)) {
-                std::optional<semantic::ExpressionId> fallback;
-                std::map<std::int64_t, semantic::ExpressionId> keyed;
-                for (const auto& association :
-                    view->systemverilog->associations) {
-                    if (association.choice_marker == support::ExpressionMarker::sv_default_choice) {
-                        fallback = association.value;
-                        continue;
-                    }
-                    const auto key = association.choices.size() == 1U
-                        ? evaluate(association.choices.front())
-                        : std::nullopt;
-                    const auto index = key ? key->integer_value()
-                                           : std::nullopt;
-                    if (!index) {
-                        error_ = "packed array pattern key is not an index";
-                        return std::nullopt;
-                    }
-                    keyed.insert_or_assign(*index, association.value);
-                }
-                const auto count = array->count();
-                PackedLogic4 packed { static_cast<std::size_t>(
-                                          count * array->element_width),
-                    Logic4::x };
-                const auto step = array->left >= array->right ? -1 : 1;
-                for (std::uint64_t position { }; position < count;
-                     ++position) {
-                    const auto index = array->left
-                        + step * static_cast<std::int64_t>(position);
-                    const auto found = keyed.find(index);
-                    const auto item = found != keyed.end()
-                        ? std::optional { found->second } : fallback;
-                    if (!item) {
-                        error_ = "packed array pattern leaves an element "
-                                 "unassigned";
-                        return std::nullopt;
-                    }
-                    auto value = evaluate_typed(*item, array->element);
-                    if (!value) return std::nullopt;
-                    const auto fitted = resized(std::move(*value),
-                        static_cast<std::uint32_t>(array->element_width));
-                    const auto base
-                        = (count - 1U - position) * array->element_width;
-                    for (std::uint64_t bit { }; bit < array->element_width;
-                         ++bit) {
-                        packed.set(base + bit, runtime::to_logic4(
-                            fitted.packed.get_logic9(bit)));
-                    }
-                }
-                return make_value(std::move(packed), false, false);
+        if (members == nullptr || packed_structure_array(type)) {
+            const auto elements = packed_elements(type);
+            if (!elements) {
+                error_ = "an assignment pattern requires a resolved aggregate "
+                         "layout";
+                return std::nullopt;
             }
-        }
-        // A positional pattern for a packed array: each item converts to
-        // the element width, the first item the leftmost (10.9.1).
-        if (view && view->systemverilog != nullptr && members == nullptr
-            && view->systemverilog->kind == ExpressionKind::assignment_pattern
-            && !view->systemverilog->associations.empty()
-            && std::ranges::all_of(view->systemverilog->associations,
-                [](const auto& association) {
-                    return unkeyed_choice(association);
-                })) {
-            std::unordered_set<std::uint32_t> visiting;
-            const auto width = resolved_type_width(
-                type, &specialization_, visiting);
-            const auto count = view->systemverilog->associations.size();
-            if (width && *width != 0U && *width % count == 0U
-                && *width <= (1U << 20U)) {
-                const auto element_width = *width / count;
-                PackedLogic4 packed { static_cast<std::size_t>(*width),
-                    Logic4::zero };
-                for (std::size_t index { }; index < count; ++index) {
-                    const auto item_id
-                        = view->systemverilog->associations[index].value;
-                    auto item = evaluate(item_id);
-                    if (!item) {
-                        // A real item rounds to an integer (6.12.2).
-                        std::string scalar_error;
-                        const auto scalar = evaluate_hir_systemverilog_scalar_constant(
-                            specialization_, item_id, scalar_error);
-                        const auto real = scalar ? scalar->real() : std::nullopt;
-                        if (!real || !std::isfinite(*real)) {
-                            return std::nullopt;
-                        }
-                        error_.clear();
-                        const auto rounded = static_cast<std::int64_t>(
-                            std::llround(*real));
-                        item = make_value(PackedLogic4::from_aval_bval(64U,
-                                              static_cast<std::uint64_t>(rounded), 0U),
-                            true, false, frontend::ValueDomain::Bit2);
-                    }
-                    const auto resized_item = resized(
-                        std::move(*item),
-                        static_cast<std::uint32_t>(element_width));
-                    const auto base = (count - 1U - index) * element_width;
-                    for (std::size_t bit { }; bit < element_width; ++bit) {
-                        packed.set(base + bit, runtime::to_logic4(
-                            resized_item.packed.get_logic9(bit)));
-                    }
-                }
-                return make_value(std::move(packed), type.signed_value, false,
-                    type.four_state ? frontend::ValueDomain::Logic4
-                                    : frontend::ValueDomain::Bit2);
-            }
+            return evaluate_packed_array_pattern(pattern, type, *elements);
         }
         // A positional pattern for a packed structure gives its members in
         // declaration order, each converted to the member's type (10.9.1).
-        const bool positional = view && view->systemverilog != nullptr
-            && std::ranges::all_of(view->systemverilog->associations,
-                [](const auto& association) {
-                    return unkeyed_choice(association);
-                });
-        if (!view || view->systemverilog == nullptr || members == nullptr
-            || view->systemverilog->kind != ExpressionKind::assignment_pattern
-            || (positional
-                && view->systemverilog->associations.size()
-                    != members->size())) {
-            return evaluate(expression);
+        const bool positional = std::ranges::all_of(pattern.associations,
+            [](const auto& association) { return unkeyed_choice(association); });
+        if (positional && pattern.associations.size() != members->size()) {
+            error_ = "an assignment pattern has "
+                + std::to_string(pattern.associations.size())
+                + " items for " + std::to_string(members->size())
+                + " structure members (IEEE 1800-2023 10.9.2)";
+            return std::nullopt;
         }
         std::unordered_set<std::uint32_t> visiting;
         const auto width = resolved_type_width(
@@ -7051,7 +7161,7 @@ private:
                 aggregate, member.type };
             const auto member_width = resolved_type_width(
                 *member_type, &specialization_, member_visiting);
-            auto value = evaluate_typed(value_id, *member_type);
+            auto value = evaluate_for_type(value_id, *member_type);
             if (!value || !member_width) {
                 if (sv_const_trace()) {
                     sv_const_printf(
@@ -7074,7 +7184,7 @@ private:
             return true;
         };
         for (std::size_t index { };
-            const auto& association : view->systemverilog->associations) {
+            const auto& association : pattern.associations) {
             if (positional) {
                 if (!place((*members)[index++], association.value)) {
                     return std::nullopt;
@@ -11301,6 +11411,18 @@ evaluate_hir_systemverilog_typed_constant(
         return std::nullopt;
     }
     return value;
+}
+
+std::optional<HirSystemVerilogConstant>
+evaluate_hir_systemverilog_element_constant(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression,
+    const semantic::sv::TypeReference& container,
+    std::string& error)
+{
+    error.clear();
+    return HirConstantEvaluator { specialization, error }
+        .evaluate_for_element(expression, container);
 }
 
 std::optional<HirSystemVerilogAggregateSlice>

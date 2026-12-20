@@ -1058,8 +1058,10 @@ std::optional<sv::TypeReference> systemverilog_class_property_type(
 {
     // A property access names its member identity; a container property
     // node, and an element select of one, carry it as their marker argument.
-    const bool container
-        = record.marker == support::ExpressionMarker::sv_container_property
+    const bool static_container
+        = record.marker == support::ExpressionMarker::sv_static_container_property;
+    const bool container = static_container
+        || record.marker == support::ExpressionMarker::sv_container_property
         || record.marker == support::ExpressionMarker::sv_container_index;
     const auto& identity = !record.class_member_identity.empty()
         ? record.class_member_identity
@@ -1071,7 +1073,8 @@ std::optional<sv::TypeReference> systemverilog_class_property_type(
     const auto* property
         = resolver
               .resolve_systemverilog_class_property(identity,
-                  record.kind == sv::ExpressionKind::class_static_property)
+                  static_container
+                      || record.kind == sv::ExpressionKind::class_static_property)
               .unique();
     return property != nullptr
         ? std::optional<sv::TypeReference> { property->type }
@@ -1116,11 +1119,12 @@ std::optional<sv::TypeReference> systemverilog_expression_type(
         }
         break;
     case sv::ExpressionKind::call:
-        // A container property through a class handle (`h.m`, 8.4) denotes
-        // the property's declared type, in the receiver's specialization
-        // that its member identity names; an element select of one
-        // (`h.m[i]`) its element type.
+        // A container property through a class handle (`h.m`, 8.4) or of the
+        // class itself (`C::m`, 8.9) denotes the property's declared type,
+        // in the receiver's specialization that its member identity names;
+        // an element select of one (`h.m[i]`) its element type.
         if (record->marker == support::ExpressionMarker::sv_container_property
+            || record->marker == support::ExpressionMarker::sv_static_container_property
             || record->marker == support::ExpressionMarker::sv_container_index) {
             auto property = context.class_property
                 ? context.class_property(*record)
@@ -1541,6 +1545,50 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
                         + member + "'"
                     : "its receiver is not of a structure, union, "
                       "interface or class type in this specialization");
+        }
+        // A member of a data object (`x.f`, `x.f.g`) is the name analysis
+        // records for one of a known structure (23.7).
+        const auto object = unit.find_expression(record.operands.front());
+        if (!receiver->virtual_interface && object
+            && object->systemverilog != nullptr
+            && object->systemverilog->kind == sv::ExpressionKind::name
+            && object->systemverilog->referenced_name
+            && object->systemverilog->referenced_name->components.empty()) {
+            const auto& source = *object->systemverilog;
+            std::optional<sv::HierarchicalName> path;
+            if (source.hierarchical
+                && source.hierarchical->start
+                    == sv::HierarchicalStart::data_object) {
+                path = source.hierarchical;
+            } else if (!source.hierarchical && !source.member_select
+                && source.referenced_name->selected) {
+                path.emplace();
+                path->start = sv::HierarchicalStart::data_object;
+                path->declaration = *source.referenced_name->selected;
+                path->components.push_back({ *source.referenced_name, { } });
+            }
+            if (path) {
+                sv::HierarchicalComponent selected;
+                selected.name.spelling = member;
+                selected.name.symbol = support::systemverilog_symbol(member);
+                selected.name.source = record.source;
+                path->components.push_back(std::move(selected));
+                bound.kind = sv::ExpressionKind::name;
+                bound.text = source.text + "." + member;
+                bound.marker = support::ExpressionMarker::none;
+                bound.marker_argument.clear();
+                bound.operands.clear();
+                bound.call_arguments.clear();
+                bound.argument_names.clear();
+                bound.referenced_name = source.referenced_name;
+                bound.referenced_name->spelling = bound.text;
+                bound.referenced_name->symbol
+                    = support::systemverilog_symbol(bound.text);
+                bound.referenced_name->selected.reset();
+                bound.referenced_name->overloads.clear();
+                bound.hierarchical = std::move(path);
+                return bound;
+            }
         }
         bound.marker = support::ExpressionMarker::sv_select;
         return bound;

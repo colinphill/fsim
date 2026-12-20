@@ -1333,37 +1333,22 @@ Simulation::Impl::Impl(
         });
     const auto invoke_source_with_notifications = [this](auto&& invoke) {
         const bool outermost = source_function_dispatch_depth == 0U;
-        const auto before = outermost
-            ? packed_class_snapshot() : PackedSnapshot { };
-        const auto static_before = outermost
-            ? packed_static_snapshot() : StaticPackedSnapshot { };
+        ClassChangeWatch changes { *this, outermost };
         ++source_function_dispatch_depth;
         runtime::PackedLogic4 result;
         try {
             result = invoke();
         } catch (...) {
             --source_function_dispatch_depth;
-            if (outermost) {
-                // HIR property writes are direct store updates. If a nested
-                // invocation failed after changing state, publish the final
-                // diff once at the outer dispatch boundary while preserving
-                // the original invocation exception.
-                try {
-                    notify_class_changes(before);
-                } catch (...) {
-                }
-                try {
-                    notify_static_changes(static_before);
-                } catch (...) {
-                }
-            }
+            // HIR property writes are direct store updates. If a nested
+            // invocation failed after changing state, publish the final
+            // diff once at the outer dispatch boundary while preserving
+            // the original invocation exception.
+            changes.publish_quietly();
             throw;
         }
         --source_function_dispatch_depth;
-        if (outermost) {
-            notify_class_changes(before);
-            notify_static_changes(static_before);
-        }
+        changes.publish();
         return result;
     };
     class_hir_execution.set_runtime_services(
@@ -1849,9 +1834,9 @@ Simulation::Impl::Impl(
               }
               return runtime::PackedLogic4(1U, runtime::Logic4::zero);
           };
-    interpreter->set_class_property_container_hook(
-        [this](const std::uint64_t handle, const std::string_view property,
-            runtime::simir::ContainerValue& value, const bool write) {
+    const auto access_container_property
+        = [this](const std::uint64_t handle, const std::string_view property,
+              runtime::simir::ContainerValue& value, const bool write) {
             if (!class_heap.contains(handle)) {
                 throw std::invalid_argument {
                     "class container property access through a null or "
@@ -1889,6 +1874,28 @@ Simulation::Impl::Impl(
                 }
                 value = *stored;
             }
+        };
+    interpreter->set_class_property_container_hook(
+        [this, access_container_property](const std::uint64_t handle,
+            const std::string_view property,
+            runtime::simir::ContainerValue& value, const bool write) {
+            // Outside a class method, the write itself tells the waits on
+            // class properties when it changes the array.
+            if (!write || !class_heap_change_signal || class_change_watch != nullptr
+                || interpreter->package_static_initialization_active()) {
+                access_container_property(handle, property, value, write);
+                return;
+            }
+            class_heap.begin_value_watch();
+            try {
+                access_container_property(handle, property, value, write);
+            } catch (...) {
+                static_cast<void>(class_heap.end_value_watch());
+                throw;
+            }
+            if (class_heap.end_value_watch()) {
+                toggle_class_heap_change();
+            }
         });
     interpreter->set_class_property_read_hook(
         [this](const std::uint64_t handle, const std::string_view property) {
@@ -1896,15 +1903,36 @@ Simulation::Impl::Impl(
         });
     class_heap_change_signal = built.design.find_signal(
         "$sv_class_heap_change");
+    if (class_heap_change_signal) {
+        // A wait on several event objects, or on an expression with one's
+        // triggered state, waits on the same signal.
+        interpreter->set_event_object_hook([this] {
+            toggle_class_heap_change();
+        });
+    }
     interpreter->set_class_property_write_hook(
         [this](const std::uint64_t handle,
             const std::string_view property,
             const runtime::PackedLogic4& value) {
-            const auto before = packed_class_snapshot();
-            assign_property_value(
-                class_heap.property(handle, property), property, value,
+            auto& held = class_heap.property(handle, property);
+            const auto before = observed_property_value(held);
+            assign_property_value(held, property, value,
                 class_heap.object(handle).specialization_identity);
-            notify_class_changes(before);
+            const auto after = observed_property_value(held);
+            if (before == after
+                || interpreter->package_static_initialization_active()) {
+                return;
+            }
+            if (class_property_change_hook
+                && held.kind
+                    != runtime::SystemVerilogClassPropertyKind::ClassHandle) {
+                class_property_change_hook(handle, property, *after,
+                    interpreter->scheduler().now(),
+                    interpreter->scheduler().delta());
+            }
+            if (class_change_watch == nullptr) {
+                toggle_class_heap_change();
+            }
         });
     interpreter->set_class_method_call_context_hook(
         [this, access_string_property, invoke_source_with_notifications](
@@ -1921,6 +1949,11 @@ Simulation::Impl::Impl(
                 inline_constraints,
             const bool virtual_dispatch,
             const bool randomize_no_properties) {
+            if (hook == runtime::simir::ClassMethodHook::string_property_read) {
+                // A read changes nothing a wait or a change hook could see.
+                return access_string_property(
+                    class_heap.property(handle, method), hook, string_actuals);
+            }
             return invoke_source_with_notifications([&] {
                 // A lowered randomize() step (18.6.1).
                 if (hook == runtime::simir::ClassMethodHook::randomize_callback) {
@@ -2011,10 +2044,7 @@ Simulation::Impl::Impl(
                     return runtime::PackedLogic4(1U, runtime::Logic4::zero);
                 }
                 if (hook
-                        == runtime::simir::ClassMethodHook::string_property_read
-                    || hook
-                        == runtime::simir::ClassMethodHook::
-                            string_property_write) {
+                    == runtime::simir::ClassMethodHook::string_property_write) {
                     auto result = access_string_property(
                         class_heap.property(handle, method),
                         hook, string_actuals);
@@ -2060,11 +2090,24 @@ Simulation::Impl::Impl(
     interpreter->set_class_static_property_write_hook(
         [this](const std::string_view property,
             const runtime::PackedLogic4& value) {
-            const auto before = packed_static_snapshot();
             const auto [owner, name] = static_property_parts(property);
-            assign_property_value(
-                class_static_store.property(owner, name), property, value);
-            notify_static_changes(before);
+            // The hook names the specialization that holds the property,
+            // which only the store's whole view tells.
+            const auto snapshot = class_static_property_change_hook
+                ? packed_static_snapshot() : StaticPackedSnapshot { };
+            auto& held = class_static_store.property(owner, name);
+            const auto before = observed_property_value(held);
+            assign_property_value(held, property, value);
+            if (before == observed_property_value(held)
+                || interpreter->package_static_initialization_active()) {
+                return;
+            }
+            if (class_static_property_change_hook) {
+                notify_static_changes(snapshot);
+            }
+            if (class_change_watch == nullptr) {
+                toggle_class_heap_change();
+            }
         });
     interpreter->set_class_static_method_call_context_hook(
         [this, access_string_property, invoke_source_with_notifications](
@@ -2077,12 +2120,15 @@ Simulation::Impl::Impl(
             const std::span<const runtime::simir::CallActualRole> roles,
             const std::span<const std::uint8_t> directions,
             const std::string_view static_specialization) {
+            if (hook == runtime::simir::ClassMethodHook::string_property_read) {
+                const auto [owner, name] = static_property_parts(method);
+                return access_string_property(
+                    class_static_store.property(owner, name), hook,
+                    string_actuals);
+            }
             return invoke_source_with_notifications([&] {
                 if (hook
-                        == runtime::simir::ClassMethodHook::string_property_read
-                    || hook
-                        == runtime::simir::ClassMethodHook::
-                            string_property_write) {
+                    == runtime::simir::ClassMethodHook::string_property_write) {
                     const auto [owner, name] = static_property_parts(method);
                     auto result = access_string_property(
                         class_static_store.property(owner, name),

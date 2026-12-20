@@ -609,6 +609,11 @@ private:
 
   Statement parse_vhdl_selected_assignment(const Token &start, bool concurrent);
 
+  // The concurrent signal assignment after `postponed` (IEEE 1076-2008
+  // 11.6); nothing when another statement follows.
+  std::optional<Statement> parse_vhdl_postponed_assignment(
+      const Token &postponed, const std::optional<Token> &label);
+
   Expression parse_vhdl_case_choice();
 
   Statement parse_conditional_signal_assignment(Statement assignment);
@@ -747,6 +752,10 @@ private:
   // the designated object (IEEE 1076-2019 5.4.1), not a record element.
   std::unordered_set<std::string> vhdl_protected_access_type_names_;
   std::unordered_set<std::string> vhdl_protected_access_object_names_;
+  // Objects of a mirror type of STD.REFLECTION (IEEE 1076-2019 16.12): every
+  // suffix of a name such an object begins is a method returning a value or
+  // another mirror, or `all`.
+  std::unordered_set<std::string> vhdl_mirror_object_names_;
   // Names of signals declared guarded (bus or register, IEEE 1076-2008
   // 6.4.2.3), for the guarded-target rule of 11.6.
   std::unordered_set<std::string> vhdl_guarded_signal_names_;
