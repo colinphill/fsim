@@ -31,7 +31,7 @@ LOWER_BY = 10
 SUFFIXES = (".vhd", ".vhdl", ".sv", ".svh", ".v", ".vh")
 EXCLUDED_DIRS: tuple[str, ...] = ()
 
-CEILING = 1642
+CEILING = 1538
 
 
 def corpus(root: Path) -> list[str]:
