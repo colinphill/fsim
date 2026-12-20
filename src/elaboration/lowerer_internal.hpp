@@ -6957,6 +6957,11 @@ private:
         const semantic::vhdl::SubtypeIndication& declared,
         const semantic::vhdl::SubtypeIndication& given,
         const SourceLocation& location);
+    // The same check for each element of `value`, the array of run-time
+    // length that `conversion` makes of an operand of `profile`.
+    void emit_hir_vhdl_shaped_conversion_check(
+        semantic::ExpressionId conversion, ContainerRegisterId value,
+        const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span);
     // A run-time check that nine-value scalar `value` is one of the values
     // at positions `range` (5.2.2.1; failure is the subtype check failure,
     // reported at `location`).

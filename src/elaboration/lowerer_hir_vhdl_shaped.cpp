@@ -5399,6 +5399,87 @@ Lowerer::hir_vhdl_shaped_conversion(
     return std::pair { operand, std::move(*profile) };
 }
 
+void Lowerer::emit_hir_vhdl_shaped_conversion_check(
+    const semantic::ExpressionId conversion, const ContainerRegisterId value,
+    const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span)
+{
+    using frontend::ValueDomain;
+    const auto target = hir_referenced_declaration(conversion);
+    const auto declaration = target
+        ? specialized_hir_unit_->find_declaration(*target) : std::nullopt;
+    const auto element_of = [&](const semantic::vhdl::SubtypeIndication& array)
+        -> std::optional<semantic::vhdl::SubtypeIndication> {
+        const auto* definition = array.type_mark.target.valid()
+            ? semantic::vhdl_base_type_definition(
+                  *specialized_hir_unit_, array.type_mark.target)
+            : nullptr;
+        return definition != nullptr && definition->element_subtype
+            ? std::optional { *definition->element_subtype } : std::nullopt;
+    };
+    const auto declared = declaration && declaration->vhdl != nullptr
+            && declaration->vhdl->subtype
+        ? element_of(*declaration->vhdl->subtype) : std::nullopt;
+    if (!declared || profile.element_width == 0U || profile.element_width > 64U) {
+        return;
+    }
+    const auto given = element_of(profile.subtype).value_or(profile.element_subtype);
+    const auto bounds
+        = hir_vhdl_element_bounds(*declared, &given, profile.element_width);
+    if (!bounds) {
+        return;
+    }
+    const auto binary = [&](const BinaryOperator operation, const RegisterId lhs,
+                            const RegisterId rhs, const std::size_t width,
+                            const ValueDomain domain) {
+        const auto destination = allocate_register(width, domain);
+        process_.operations.emplace_back(Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto query = [&](const VhdlShapedAttribute attribute) {
+        const auto destination = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, value, destination, { }, { }, { },
+            0U, attribute, 64U, { } });
+        return destination;
+    };
+    const auto zero = load_integer(0, 64U, ValueDomain::Integer);
+    const auto one = load_integer(1, 64U, ValueDomain::Integer);
+    const auto left = query(VhdlShapedAttribute::left);
+    const auto length = query(VhdlShapedAttribute::length);
+    const auto ascending = binary(BinaryOperator::not_equal,
+        query(VhdlShapedAttribute::ascending), zero, 1U, ValueDomain::Boolean);
+    const auto position = allocate_register(64U, ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister { position, zero });
+    const auto head = static_cast<InstructionIndex>(process_.operations.size());
+    const auto more = binary(
+        BinaryOperator::less_signed, position, length, 1U, ValueDomain::Boolean);
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch { });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    const auto up = binary(
+        BinaryOperator::add_signed, left, position, 64U, ValueDomain::Integer);
+    const auto down = binary(BinaryOperator::subtract_signed, left, position, 64U,
+        ValueDomain::Integer);
+    const auto index = allocate_register(64U, ValueDomain::Integer);
+    process_.operations.emplace_back(
+        ConditionalSelect { index, ascending, up, down });
+    const auto element = allocate_register(profile.element_width,
+        shaped_scalar_domain(profile.element_domain));
+    process_.operations.emplace_back(VhdlShaped {
+        VhdlShapedOperation::element_read, value, value, element, { index }, { },
+        { }, 0U, VhdlShapedAttribute::length,
+        static_cast<std::uint32_t>(profile.element_width), { } });
+    emit_hir_vhdl_element_bounds_check(
+        element, *bounds, runtime_source_location(span));
+    process_.operations.emplace_back(CopyRegister { position,
+        binary(BinaryOperator::add_signed, position, one, 64U,
+            ValueDomain::Integer) });
+    process_.operations.emplace_back(Jump { head });
+    process_.operations[branch] = Branch { more, body,
+        static_cast<InstructionIndex>(process_.operations.size()),
+        UnknownBranchPolicy::when_false };
+}
+
 std::optional<Lowerer::HirVhdlShapedProfile>
 Lowerer::hir_vhdl_shaped_value_profile(
     const semantic::ExpressionId expression_id) const
@@ -5677,6 +5758,15 @@ Lowerer::lower_hir_vhdl_shaped_container(
     // shaped one (a shaped formal or a slice of one, KF-1217-63) as its
     // container does.
     if (const auto conversion = hir_vhdl_shaped_conversion(expression_id)) {
+        // Each element of the result belongs to the target's element subtype
+        // (9.3.6).
+        const auto checked = [&](auto converted) {
+            if (converted) {
+                emit_hir_vhdl_shaped_conversion_check(
+                    expression_id, converted->first, converted->second, span);
+            }
+            return converted;
+        };
         const bool string_operand
             = hir_expression_is_string(conversion->first, hir_process_scope_);
         const auto text = string_operand
@@ -5685,7 +5775,7 @@ Lowerer::lower_hir_vhdl_shaped_container(
             : std::nullopt;
         if (string_operand && !text
             && hir_vhdl_shaped_value_profile(conversion->first)) {
-            return lower_hir_vhdl_shaped_container(conversion->first, span);
+            return checked(lower_hir_vhdl_shaped_container(conversion->first, span));
         }
         if (string_operand) {
             if (!text || !*text) {
@@ -5700,9 +5790,9 @@ Lowerer::lower_hir_vhdl_shaped_container(
                 }
                 return std::nullopt;
             }
-            return std::pair { **text, conversion->second };
+            return checked(std::optional { std::pair { **text, conversion->second } });
         }
-        return lower_hir_vhdl_shaped_container(conversion->first, span);
+        return checked(lower_hir_vhdl_shaped_container(conversion->first, span));
     }
     if (source.kind == semantic::vhdl::ExpressionKind::aggregate) {
         // `(l to r => e)`: every element of the range is e (9.3.3.3).

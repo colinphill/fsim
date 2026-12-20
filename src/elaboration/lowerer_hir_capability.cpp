@@ -31351,6 +31351,26 @@ Lowerer::hir_vhdl_conversion_profile(
             return std::nullopt;
         }
         width = hir_expression_width(source.operands.front(), source.scope);
+        // Elements of a REAL and an integer type convert one by one and
+        // differ in size: the result has the operand's element count.
+        if (width && operand_base != nullptr && operand_base->element_subtype
+            && composite_definition->element_subtype) {
+            const auto element_bits
+                = [&](const semantic::vhdl::SubtypeIndication& element) {
+                      const auto effective = hir_effective_vhdl_subtype(element);
+                      const bool real = effective && hir_vhdl_subtype_is_real(*effective);
+                      return std::pair { real,
+                          real ? std::size_t { 64U }
+                               : effective ? vhdl_subtype_width(*effective).value_or(0U)
+                                           : std::size_t { } };
+                  };
+            const auto from = element_bits(*operand_base->element_subtype);
+            const auto to = element_bits(*composite_definition->element_subtype);
+            if (from.first != to.first && from.second != 0U && to.second != 0U
+                && *width % from.second == 0U) {
+                width = *width / from.second * to.second;
+            }
+        }
         // A qualified positional aggregate of an unconstrained array type,
         // `t'(1, 2)`, has one element per association (9.3.3.3).
         const auto qualified = width
