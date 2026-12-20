@@ -2144,6 +2144,7 @@ scheduler.
 | `FSIM-ELAB-VHLEGAL-007` | error | A VHDL function formal default does not match its subtype. |
 | `FSIM-ELAB-VHLEGAL-008` | error | A VHDL procedure formal default does not match its subtype. |
 | `FSIM-ELAB-VHLEGAL-009` | error | A VHDL function contains a wait or calls a suspending procedure. |
+| `FSIM-ELAB-VHLEGAL-010` | error | A pure VHDL function references a variable or file declared outside it (IEEE 1076-2008 4.3). |
 | `FSIM-ELAB-VHIMAGE-001` | error | A runtime VHDL 'IMAGE or TO_STRING operand is not a statically sized scalar or one-dimensional array, or its type has no runtime image yet. |
 | `FSIM-ELAB-VHREPORT-001` | error | A VHDL report expression does not have string type. |
 | `FSIM-ELAB-VHREPORT-002` | error | A VHDL severity expression does not have severity_level type. |

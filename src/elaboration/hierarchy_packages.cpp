@@ -37267,15 +37267,35 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         return false;
     }
 
-    if (path == active_root_) {
+    // Another instance with the same actuals already validated cleanly.
+    if (!clean_vhdl_validation(architecture.id, entity, actuals, true)) {
         std::vector<semantic::DeclarationId> callable_declarations;
-        callable_declarations.reserve(
-            entity->declarations.size() + architecture.declarations.size());
-        callable_declarations.insert(callable_declarations.end(),
-            entity->declarations.begin(), entity->declarations.end());
-        callable_declarations.insert(callable_declarations.end(),
-            architecture.declarations.begin(),
-            architecture.declarations.end());
+        const auto add = [&](const std::vector<semantic::DeclarationId>& declarations) {
+            callable_declarations.insert(callable_declarations.end(),
+                declarations.begin(), declarations.end());
+        };
+        const auto add_processes = [&](const std::vector<semantic::ProcessId>& processes) {
+            for (const auto id : processes) {
+                if (const auto process = specialized->find_process(id);
+                    process && process->vhdl != nullptr) {
+                    add(process->vhdl->declarations);
+                }
+            }
+        };
+        const auto add_regions = [&](const auto& self,
+                                     const std::vector<semantic::vhdl::GenerateRegion>& regions)
+            -> void {
+            for (const auto& region : regions) {
+                add(region.declarations);
+                add_processes(region.processes);
+                self(self, region.nested);
+            }
+        };
+        add(entity->declarations);
+        add_processes(entity->processes);
+        add(architecture.declarations);
+        add_processes(architecture.processes);
+        add_regions(add_regions, architecture.generates);
         const auto legality_failures = validate_vhdl_callable_legality(
             *specialized, callable_declarations);
         for (const auto& failure : legality_failures) {

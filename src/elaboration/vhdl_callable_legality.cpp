@@ -152,6 +152,23 @@ namespace {
             }
         }
 
+        // Whether operand `index` is an object that `expression` names only
+        // for its bounds (`s'length`): no reference to its value.
+        [[nodiscard]] bool names_bounds(const semantic::vhdl::Expression& expression,
+            const std::size_t index) const
+        {
+            using Attribute = semantic::vhdl::PredefinedAttribute;
+            if (index != 0U || !expression.predefined_attribute
+                || (*expression.predefined_attribute > Attribute::ascending
+                    && *expression.predefined_attribute != Attribute::element
+                    && *expression.predefined_attribute != Attribute::subtype)) {
+                return false;
+            }
+            const auto prefix = specialization_.find_expression(expression.operands.front());
+            return prefix && prefix->vhdl != nullptr
+                && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name;
+        }
+
         void validate_purity(
             const semantic::vhdl::Declaration& function)
         {
@@ -161,6 +178,24 @@ namespace {
             }
             bool reads_signal { };
             std::string signal_name;
+            // A variable declared outside the function: one of a region that
+            // contains it, or a shared one. No file either (4.3).
+            std::optional<std::string> outside;
+            const auto declared_outside = [&](const semantic::vhdl::Declaration& object) {
+                if (formals.contains(object.id.value()) || object.callable) {
+                    return false;
+                }
+                const auto scopes = specialization_.design().semantics.scopes();
+                auto region = std::optional { function.scope };
+                for (std::size_t depth { }; region && region->valid()
+                    && region->value() < scopes.size() && depth < scopes.size(); ++depth) {
+                    if (*region == object.scope) {
+                        return true;
+                    }
+                    region = scopes[region->value()].parent;
+                }
+                return false;
+            };
             bool calls_procedure { };
             std::unordered_set<std::uint32_t> statements;
             std::unordered_set<std::uint32_t> expressions;
@@ -190,8 +225,34 @@ namespace {
                     reads_signal = true;
                     signal_name = declaration->vhdl->name;
                 }
-                for (const auto operand : expression->vhdl->operands) {
-                    self(self, operand);
+                const auto is_object = [](const semantic::vhdl::Declaration& object,
+                                           const semantic::vhdl::DeclarationForm form,
+                                           const semantic::vhdl::ObjectClass object_class) {
+                    return object.form == form || object.object_class == object_class;
+                };
+                const auto is_variable = [&](const semantic::vhdl::Declaration& object) {
+                    return is_object(object, semantic::vhdl::DeclarationForm::variable,
+                        semantic::vhdl::ObjectClass::variable);
+                };
+                const bool file = declaration && declaration->vhdl != nullptr
+                    && is_object(*declaration->vhdl, semantic::vhdl::DeclarationForm::file,
+                        semantic::vhdl::ObjectClass::file);
+                // A call of an impure method has its own error
+                // (FSIM-ELAB-VHPROTECTED-022).
+                const auto method = expression->vhdl->resolved_declaration
+                    ? specialization_.find_declaration(*expression->vhdl->resolved_declaration)
+                    : std::nullopt;
+                const bool impure_method = method && method->vhdl != nullptr
+                    && method->vhdl->callable && !method->vhdl->callable->pure;
+                if (declaration && declaration->vhdl != nullptr && !outside && !impure_method
+                    && (file || is_variable(*declaration->vhdl))
+                    && declared_outside(*declaration->vhdl)) {
+                    outside = (file ? "file '" : "variable '") + declaration->vhdl->name + "'";
+                }
+                for (std::size_t index { }; index < expression->vhdl->operands.size(); ++index) {
+                    if (!names_bounds(*expression->vhdl, index)) {
+                        self(self, expression->vhdl->operands[index]);
+                    }
                 }
                 for (const auto& association :
                     expression->vhdl->associations) {
@@ -272,6 +333,14 @@ namespace {
                     function.source,
                 });
             }
+            if (outside) {
+                failures_.push_back({
+                    "FSIM-ELAB-VHLEGAL-010",
+                    "pure VHDL function '" + function.name + "' references "
+                        + *outside + " declared outside it",
+                    function.source,
+                });
+            }
             if (calls_procedure) {
                 failures_.push_back({
                     "FSIM-ELAB-VHLEGAL-006",
@@ -325,8 +394,10 @@ namespace {
                     found = true;
                     return;
                 }
-                for (const auto operand : expression->vhdl->operands) {
-                    self(self, operand);
+                for (std::size_t index { }; index < expression->vhdl->operands.size(); ++index) {
+                    if (!names_bounds(*expression->vhdl, index)) {
+                        self(self, expression->vhdl->operands[index]);
+                    }
                 }
             };
             std::unordered_set<std::uint32_t> statements;
