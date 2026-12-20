@@ -7244,6 +7244,31 @@ if(TARGET fsim)
     PASS_REGULAR_EXPRESSION "== top 1 ga: did not print PASS.*== top 2 gb: reported an error.*== top 4 gd: did not print the expected report"
     FAIL_REGULAR_EXPRESSION "== top 3 gc"
     TIMEOUT 300)
+  # The run-time and elaboration error runners' several cases: each failing
+  # case is named, a passing case is not (test corpus consolidation).
+  add_test(
+    NAME fsim.runtime-error-runner-several-cases-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/runtime_cases_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/run_runtime_error.cmake")
+  set_tests_properties(fsim.runtime-error-runner-several-cases-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "== case 2 rb: ran without a run-time error.*== case 3 rc: failed on interpreter without"
+    FAIL_REGULAR_EXPRESSION "== case 1 ra"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.elaboration-error-runner-several-cases-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/elaboration_cases_fail.vhd"
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/run_elaboration_error.cmake")
+  set_tests_properties(fsim.elaboration-error-runner-several-cases-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "== case 2 eb: was accepted at elaboration.*== case 3 ec: reported FSIM-ELAB-VHARRAYSEL-003 without.*== case 4 ed: failed without error"
+    FAIL_REGULAR_EXPRESSION "== case 1 ea"
+    TIMEOUT 300)
   # The bytecode tier deoptimizes at the 12th write-back the kernel elided
   # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
   # fixture's second activation, after arr and cnt changed): the reference
