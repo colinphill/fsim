@@ -567,9 +567,11 @@ Lowerer::hir_vhdl_shaped_profile(
         if (element
             && std::ranges::any_of(element->constraints,
                 [&](const semantic::vhdl::RangeConstraint& constraint) {
+                    // `s'range` of a signal formal folds in each call, but
+                    // gives the declared subtype no width.
                     return constraint.kind
                             == semantic::vhdl::RangeKind::array_index
-                        && !folds(constraint);
+                        && (!folds(constraint) || !element->executable_width);
                 })) {
             runtime_element = std::move(declared_element);
         }
@@ -657,7 +659,8 @@ Lowerer::hir_vhdl_shaped_profile(
         // from each object as well (5.3.2.2): an object's shape is its own
         // ranges then its element's, and `v(i)(j)` names a leaf (8.4).
         if (runtime_element) {
-            if (auto nested = hir_vhdl_shaped_profile(*runtime_element, false)) {
+            if (auto nested = hir_vhdl_shaped_profile(
+                    *runtime_element, false, false, true)) {
                 nested->subtype = subtype;
                 nested->outer_rank = profile.constraints.size();
                 nested->constraints.insert(nested->constraints.begin(),
@@ -2928,6 +2931,14 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
         });
         return true;
     }
+    // An aggregate of rows (`(others => a)`, `(0 => a, 1 => b)`).
+    if (value && value->vhdl != nullptr
+        && value->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate) {
+        if (const auto assigned = lower_hir_vhdl_shaped_rows_aggregate(
+                target, profile, *value->vhdl)) {
+            return *assigned;
+        }
+    }
     // `(others => e)` takes the target's bounds (9.3.3.3): the target is
     // refilled in its own shape.
     if (value && value->vhdl != nullptr
@@ -4711,6 +4722,170 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_open_rows(
     process_.operations[inner_branch] = Branch {
         inner_more, inner_body, outer_next, UnknownBranchPolicy::when_false };
     return result;
+}
+
+std::optional<bool> Lowerer::lower_hir_vhdl_shaped_rows_aggregate(
+    const ContainerRegisterId target, const HirVhdlShapedProfile& profile,
+    const semantic::vhdl::Expression& aggregate)
+{
+    using frontend::ValueDomain;
+    if (profile.outer_rank != 1U || profile.constraints.size() != 2U
+        || !profile.members.empty() || !profile.inner.empty()
+        || aggregate.associations.empty()) {
+        return std::nullopt;
+    }
+    const auto& associations = aggregate.associations;
+    const auto others_choice = [](const semantic::vhdl::AggregateAssociation& association) {
+        return association.choice_marker == support::ExpressionMarker::vhdl_others_choice;
+    };
+    const auto sole_others = [&](const semantic::ExpressionId id) {
+        const auto row = specialized_hir_unit_->find_expression(id);
+        return row && row->vhdl != nullptr
+            && row->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+            && row->vhdl->associations.size() == 1U
+            && others_choice(row->vhdl->associations.front());
+    };
+    // A row `(others => e)` has the target's index range, known only there.
+    if (std::ranges::any_of(associations,
+            [&](const auto& association) { return sole_others(association.value); })) {
+        return std::nullopt;
+    }
+    const bool has_others = others_choice(associations.back());
+    const auto named = associations.size() - (has_others ? 1U : 0U);
+    // The target positions of each association but `others`: from its
+    // leftmost index, or its index values when `others` gives the aggregate
+    // the target's range (9.3.3.3).
+    std::vector<std::vector<std::int64_t>> places(named);
+    const bool positional = associations.front().positional();
+    std::int64_t count { };
+    for (std::size_t at { }; at < named; ++at) {
+        if (positional) {
+            places[at].push_back(count++);
+            continue;
+        }
+        for (const auto choice : associations[at].choices) {
+            const auto node = specialized_hir_unit_->find_expression(choice);
+            auto first = choice;
+            auto last = choice;
+            if (node && node->vhdl != nullptr && node->vhdl->range_direction
+                    != semantic::vhdl::WrittenRangeDirection::none
+                && node->vhdl->operands.size() == 2U) {
+                const bool descending = node->vhdl->range_direction
+                    == semantic::vhdl::WrittenRangeDirection::downto;
+                first = node->vhdl->operands[descending ? 1U : 0U];
+                last = node->vhdl->operands[descending ? 0U : 1U];
+            }
+            const auto low = hir_constant_integer(first);
+            const auto high = hir_constant_integer(last);
+            if (!low || !high || *high - *low >= 64) {
+                return std::nullopt;
+            }
+            for (auto index = *low; index <= *high; ++index, ++count) {
+                places[at].push_back(index);
+            }
+        }
+    }
+    if (!positional && !has_others) {
+        auto lowest = std::numeric_limits<std::int64_t>::max();
+        for (const auto& indices : places) {
+            for (const auto index : indices) {
+                lowest = std::min(lowest, index);
+            }
+        }
+        for (auto& indices : places) {
+            for (auto& index : indices) {
+                index -= lowest;
+            }
+        }
+    }
+    // Every row's value before any row is written: a row may read the target.
+    const auto span = hir_source_span(aggregate.source);
+    const auto row_profile = hir_vhdl_shaped_row_profile(profile);
+    std::vector<ContainerRegisterId> rows;
+    for (const auto& association : associations) {
+        const auto row = lower_hir_vhdl_shaped_materialize(
+            row_profile, association.value, span);
+        if (!row) {
+            return shaped_rejected("rows aggregate: row");
+        }
+        rows.push_back(*row);
+    }
+    const auto binary = [&](const BinaryOperator operation, const RegisterId lhs,
+                            const RegisterId rhs, const std::size_t width,
+                            const ValueDomain domain) {
+        const auto destination = allocate_register(width, domain);
+        process_.operations.emplace_back(Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto query = [&](const VhdlShapedAttribute attribute) {
+        const auto destination = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, target, destination, { }, { },
+            { }, 0U, attribute, 64U, { } });
+        return destination;
+    };
+    const auto left = query(VhdlShapedAttribute::left);
+    const auto length = query(VhdlShapedAttribute::length);
+    const auto zero = load_integer(0, 64U, ValueDomain::Integer);
+    const auto ascending = binary(BinaryOperator::not_equal,
+        query(VhdlShapedAttribute::ascending), zero, 1U, ValueDomain::Boolean);
+    const auto write = [&](const RegisterId index, const ContainerRegisterId row) {
+        lower_hir_vhdl_shaped_row_copy(VhdlShaped {
+            VhdlShapedOperation::element_write, target, target, { }, { index },
+            { }, { }, 0U, VhdlShapedAttribute::length, 0U, { } },
+            profile, row, span);
+    };
+    const auto index_at = [&](const RegisterId position) {
+        const auto index = allocate_register(64U, ValueDomain::Integer);
+        const auto up = binary(BinaryOperator::add_signed, left, position, 64U,
+            ValueDomain::Integer);
+        const auto down = binary(BinaryOperator::subtract_signed, left, position,
+            64U, ValueDomain::Integer);
+        process_.operations.emplace_back(
+            ConditionalSelect { index, ascending, up, down });
+        return index;
+    };
+    if (has_others) {
+        const auto one = load_integer(1, 64U, ValueDomain::Integer);
+        const auto position = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(CopyRegister { position, zero });
+        const auto head = static_cast<InstructionIndex>(process_.operations.size());
+        const auto more = binary(BinaryOperator::less_signed, position, length,
+            1U, ValueDomain::Boolean);
+        const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            more, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto body = static_cast<InstructionIndex>(process_.operations.size());
+        write(index_at(position), rows.back());
+        process_.operations.emplace_back(CopyRegister { position,
+            binary(BinaryOperator::add_signed, position, one, 64U,
+                ValueDomain::Integer) });
+        process_.operations.emplace_back(Jump { head });
+        process_.operations[branch] = Branch { more, body,
+            static_cast<InstructionIndex>(process_.operations.size()),
+            UnknownBranchPolicy::when_false };
+    } else {
+        // The aggregate has the target's length (10.6.2.1).
+        const auto same = binary(BinaryOperator::case_equal, length,
+            load_integer(count, 64U, ValueDomain::Integer), 1U, ValueDomain::Bit2);
+        const auto check = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            same, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto mismatch = static_cast<InstructionIndex>(process_.operations.size());
+        lower_hir_vhdl_statement_failure(
+            "VHDL array length does not match its target's length", span,
+            runtime::simir::RunTimeCheck::length);
+        process_.operations[check] = Branch { same,
+            static_cast<InstructionIndex>(process_.operations.size()), mismatch,
+            UnknownBranchPolicy::when_false };
+    }
+    for (std::size_t at { }; at < named; ++at) {
+        for (const auto place : places[at]) {
+            const auto position = load_integer(place, 64U, ValueDomain::Integer);
+            write(has_others && !positional ? position : index_at(position), rows[at]);
+        }
+    }
+    return true;
 }
 
 std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_shaped_ordering(

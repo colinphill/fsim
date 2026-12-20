@@ -8745,6 +8745,17 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
     };
     auto element_width = element ? vhdl_subtype_width(*element)
                                  : std::nullopt;
+    // An element range such as `s'range` of a signal formal, which gives the
+    // declared subtype no width: the context's width and length give it.
+    if (element && !element_width && !element->constraints.empty()
+        && dimensions.size() <= 1U && range != nullptr && !range->null
+        && range->left && range->right) {
+        const auto count = index_distance(*range->left, *range->right) + 1U;
+        if (count != 0U && aggregate_expected_width % count == 0U) {
+            element_width = aggregate_expected_width / count;
+            element->executable_width = element_width;
+        }
+    }
     const bool open_array_element = element
         && is_unconstrained_rank_one_array(*element);
     if ((!element_width || open_array_element) && element

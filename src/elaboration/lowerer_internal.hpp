@@ -2496,6 +2496,12 @@ private:
     [[nodiscard]] std::optional<VhdlShaped> lower_hir_vhdl_shaped_slice(
         const HirVhdlShapedSlice& slice, VhdlShapedOperation operation);
     void emplace_hir_vhdl_shaped_slice(VhdlShaped operation);
+    // Assigns an aggregate of rows to `target`, an array whose element index
+    // range is known only at run time (IEEE 1076-2008 9.3.3.3); none when the
+    // aggregate has another form.
+    std::optional<bool> lower_hir_vhdl_shaped_rows_aggregate(
+        ContainerRegisterId target, const HirVhdlShapedProfile& profile,
+        const semantic::vhdl::Expression& aggregate);
     // `v(i) := s`, a one-dimensional row of run-time length of a shaped
     // array (an array of open arrays, or of elements whose index range is
     // known only at run time) from a shaped one-dimensional value: the
