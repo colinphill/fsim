@@ -9850,9 +9850,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             }, operation);
             // A concatenation's null-range operands contribute no bits
             // (they are dropped where it lowers).
+            // So does the null value a shaped one is made of (`f(b"")`,
+            // IEEE 1076-2008 4.2.2.2; the helper writes no element).
+            const auto* const shaped = operation_get_if<VhdlShaped>(&operation);
+            const bool null_shaped = shaped != nullptr
+                && shaped->operation == VhdlShapedOperation::from_packed;
             const bool null_operands = operation_holds<Concatenate>(operation);
             const auto check = [&](const RegisterId reg) {
-                if (null_operands && reg < register_count && null_register[reg] != 0U
+                if ((null_operands || (null_shaped && reg == shaped->value)) && reg < register_count && null_register[reg] != 0U
                     && (!operand_write || *operand_write != reg)) {
                     return;
                 }
@@ -10121,6 +10126,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     const bool packed = op.operation == VhdlShapedOperation::to_packed
                         || op.operation == VhdlShapedOperation::to_result
                         || op.operation == VhdlShapedOperation::from_packed;
+                    if (op.operation == VhdlShapedOperation::from_packed
+                        && op.value < register_count && null_register[op.value] != 0U) {
+                        std::erase(reads, op.value);
+                    }
                     for (const auto reg : reads) {
                         if (reg >= register_count || width[reg] == 0U
                             || width[reg] == polymorphic

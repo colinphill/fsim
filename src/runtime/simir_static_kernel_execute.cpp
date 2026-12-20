@@ -1318,6 +1318,13 @@ PackedLogic4 Interpreter::Impl::StaticKernel::register_operand(
     const auto& member = members_[member_index];
     const auto index = base + reg;
     const auto width = body.register_widths[index];
+    if (width == 0U) {
+        // A null array's value has no element (IEEE 1076-2008 5.3.2.2).
+        PackedLogic4 null;
+        return reg < member.register_kinds.size()
+                && member.register_kinds[reg] == ValueKind::logic9
+            ? null.promoted_to_logic9() : null;
+    }
     if (width <= 64U) {
         const auto kind = reg < member.register_kinds.size()
             ? member.register_kinds[reg] : ValueKind::logic4;
@@ -3613,8 +3620,12 @@ bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
     case VhdlShapedOperation::from_packed: {
         auto& target = header(op.target);
         const auto bits = width_of(op.value);
-        if (!shaped(target) || target.size * target.element_width != bits || bits == 0U) {
+        if (!shaped(target) || target.size * target.element_width != bits) {
             deoptimize();
+        }
+        if (bits == 0U) {
+            // A null value for a null target: no element to write.
+            return false;
         }
         if (bits > 64U) {
             // The wide register's value as the reference reads it
