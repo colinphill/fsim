@@ -329,9 +329,10 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         }
         container = lower_hir_vhdl_shaped_call(range_prefix, *profile);
     } else if (hir_vhdl_shaped_active()) {
-        const auto* local = hir_vhdl_shaped_prefix(range_prefix);
+        const auto* local = hir_vhdl_shaped_slice_prefix(range_prefix);
         if (local == nullptr
-            || hir_vhdl_shaped_prefix(source.operands.front()) != nullptr) {
+            || hir_vhdl_shaped_slice_prefix(source.operands.front())
+                != nullptr) {
             return std::nullopt;
         }
         const auto bound = bind_hir_vhdl_shaped(*local, span);

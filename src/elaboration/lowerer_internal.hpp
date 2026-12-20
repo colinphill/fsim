@@ -1871,6 +1871,10 @@ private:
         // object held in this container, matched by position. Binding
         // refreshes the elements from the object; a store writes them back.
         std::optional<ContainerRegisterId> view_of;
+        // A row of an array of open arrays (`v(i)` of `v(i)(1 to 2)`, 8.4,
+        // 8.5): the row's name. Binding reads the row into a container of
+        // the row's own ranges; a store writes its elements back.
+        std::optional<semantic::ExpressionId> row_of;
     };
     // An element of a shaped record designated by an access value: its
     // object's handle, its member path, and its own shaped profile or
@@ -1896,6 +1900,10 @@ private:
         HirVhdlShapedLocal local;
         std::optional<RegisterId> handle;
         ContainerRegisterId heap_objects { };
+        // A row (HirVhdlShapedLocal::row_of): the bound object holding it
+        // and the read of the row, its index evaluated once.
+        std::shared_ptr<const HirVhdlShapedBound> row_base;
+        std::optional<runtime::simir::VhdlShaped> row_read;
     };
     // An element (`v(i)`) or a leaf of an array element (`v(i)(j)`) of a
     // shaped object; with `row`, an element of an array of open arrays,
@@ -2089,9 +2097,22 @@ private:
     // A shaped name used as the prefix of an index, slice or attribute.
     [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_prefix(
         semantic::ExpressionId expression) const;
+    // Without `load`, the bound container holds nothing until
+    // load_hir_vhdl_shaped reads the object into it: an assignment to a
+    // part loads the object after its value is evaluated, which may itself
+    // have changed other elements (10.6.2.1).
     [[nodiscard]] std::optional<HirVhdlShapedBound> bind_hir_vhdl_shaped(
-        const HirVhdlShapedLocal& local, const frontend::SourceSpan& span);
+        const HirVhdlShapedLocal& local, const frontend::SourceSpan& span,
+        bool load = true);
+    void load_hir_vhdl_shaped(const HirVhdlShapedBound& bound);
     void store_hir_vhdl_shaped(const HirVhdlShapedBound& bound);
+    // The row a name denotes, as the prefix of a slice (8.5).
+    [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_row_view(
+        semantic::ExpressionId expression) const;
+    // A shaped object or a row of one: the prefix of a slice, or of the
+    // attribute that gives a slice its range.
+    [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_slice_prefix(
+        semantic::ExpressionId expression) const;
     // `new T(r)` or `new T'(v)` for a shaped heap (IEEE 1076-2008 9.3.7);
     // `allocated` is the allocator's subtype mark.
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_shaped_allocator(
@@ -9069,6 +9090,8 @@ private:
     bool hir_static_loop_shapes_ { };
     mutable std::unordered_map<std::uint32_t, HirVhdlShapedLocal>
         hir_vhdl_shaped_heap_views_;
+    mutable std::unordered_map<std::uint32_t, HirVhdlShapedLocal>
+        hir_vhdl_shaped_row_views_;
     // Shaped array elements of designated records, by selecting expression.
     mutable std::unordered_map<std::uint32_t, HirVhdlShapedLocal>
         hir_vhdl_shaped_member_views_;

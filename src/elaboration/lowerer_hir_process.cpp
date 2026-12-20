@@ -7780,6 +7780,7 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_line_heap_.reset();
     hir_vhdl_line_native_actuals_.clear();
     hir_vhdl_shaped_heap_views_.clear();
+    hir_vhdl_shaped_row_views_.clear();
     hir_vhdl_shaped_member_views_.clear();
     hir_vhdl_shaped_heap_profiles_.clear();
     hir_vhdl_access_heaps_.clear();

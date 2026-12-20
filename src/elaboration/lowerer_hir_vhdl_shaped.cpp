@@ -838,9 +838,9 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
     // 1076-2008 14.4.2.5).
     std::vector<RegisterId> bounds;
     std::vector<std::uint8_t> directions;
-    // The one dimension whose direction is read at run time, and the
+    // The dimensions whose direction is read at run time, each with the
     // one-bit register that holds it (1 when ascending).
-    std::optional<std::pair<std::size_t, RegisterId>> runtime_ascending;
+    std::vector<std::pair<std::size_t, RegisterId>> runtime_ascending;
     const auto bound = [&](const std::optional<std::int64_t> constant,
                            const std::optional<semantic::ExpressionId> source)
         -> std::optional<RegisterId> {
@@ -876,7 +876,7 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
         const auto direction = constraint.direction_from_bounds
             ? hir_vhdl_range_direction(constraint, hir_process_scope_)
             : std::optional<bool> { constraint.descending };
-        if (!direction && !runtime_ascending) {
+        if (!direction) {
             const auto runtime = lower_hir_vhdl_shaped_range_ascending(
                 constraint,
                 hir_source_span(declaration->vhdl->source));
@@ -884,8 +884,8 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
                 return false;
             }
             if (runtime) {
-                runtime_ascending = std::pair {
-                    directions.size(), **runtime };
+                runtime_ascending.emplace_back(
+                    directions.size(), **runtime);
                 directions.push_back(0U);
                 continue;
             }
@@ -915,30 +915,36 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
             { },
         });
     };
-    if (!runtime_ascending) {
-        create(directions);
-    } else {
-        // Created ascending or descending as the direction read says.
+    // Created ascending or descending in each such dimension, as the
+    // directions read say.
+    const auto create_directed = [&](const auto& self, const std::size_t next,
+                                     std::vector<std::uint8_t> created) -> void {
+        if (next == runtime_ascending.size()) {
+            create(std::move(created));
+            return;
+        }
+        const auto [dimension, ascending] = runtime_ascending[next];
         const auto branch = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(Jump { });
         const auto ascending_arm = static_cast<InstructionIndex>(
             process_.operations.size());
-        create(directions);
+        created[dimension] = 0U;
+        self(self, next + 1U, created);
         const auto join = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(Jump { });
         const auto descending_arm = static_cast<InstructionIndex>(
             process_.operations.size());
-        auto descending = directions;
-        descending[runtime_ascending->first] = 1U;
-        create(std::move(descending));
+        created[dimension] = 1U;
+        self(self, next + 1U, std::move(created));
         const auto end = static_cast<InstructionIndex>(
             process_.operations.size());
-        process_.operations[branch] = Branch { runtime_ascending->second,
+        process_.operations[branch] = Branch { ascending,
             ascending_arm, descending_arm, UnknownBranchPolicy::when_false };
         process_.operations[join] = Jump { end };
-    }
+    };
+    create_directed(create_directed, 0U, directions);
     const auto container = local.container;
     hir_vhdl_shaped_locals_.insert_or_assign(
         declaration_id.value(), std::move(local));
@@ -977,8 +983,8 @@ Lowerer::lower_hir_vhdl_shaped_range_ascending(
         || right_call->vhdl == nullptr
         || left_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
         || right_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
-        || left_call->vhdl->operands.size() != 1U
-        || right_call->vhdl->operands.size() != 1U) {
+        || left_call->vhdl->operands.empty()
+        || right_call->vhdl->operands.empty()) {
         return std::nullopt;
     }
     // `X'right to|downto X'left` (a 'REVERSE_RANGE) runs against X: the
@@ -992,16 +998,20 @@ Lowerer::lower_hir_vhdl_shaped_range_ascending(
         && is(*right_call->vhdl, Attribute::left);
     const bool forward = is(*left_call->vhdl, Attribute::left)
         && is(*right_call->vhdl, Attribute::right);
-    const auto* const local = forward || reverse
-        ? hir_vhdl_shaped_prefix(left_call->vhdl->operands.front())
-        : nullptr;
-    const auto* const other = local != nullptr
-        ? hir_vhdl_shaped_prefix(right_call->vhdl->operands.front())
-        : nullptr;
-    if (local == nullptr || other == nullptr
-        || local->container != other->container) {
+    // X is a shaped object, or a row of one, whose range is a dimension of
+    // the object's shape (8.4, 5.3.2.2).
+    const auto left_use = forward || reverse
+        ? hir_vhdl_shaped_attribute(*range.left_expression)
+        : std::nullopt;
+    const auto right_use = left_use
+        ? hir_vhdl_shaped_attribute(*range.right_expression)
+        : std::nullopt;
+    if (!left_use || !right_use
+        || left_use->local->container != right_use->local->container
+        || left_use->dimension != right_use->dimension) {
         return lower_hir_vhdl_string_range_ascending(range);
     }
+    const auto* const local = left_use->local;
     const auto bound = bind_hir_vhdl_shaped(*local, span);
     if (!bound) {
         return std::optional<RegisterId> { };
@@ -1015,7 +1025,7 @@ Lowerer::lower_hir_vhdl_shaped_range_ascending(
         { },
         { },
         { },
-        0U,
+        left_use->dimension,
         VhdlShapedAttribute::ascending,
         1U,
         { },
@@ -1492,6 +1502,24 @@ Lowerer::hir_vhdl_shaped_attribute(
             first = local->profile.outer_rank;
         }
     }
+    // `v'element'range`: the ranges every element of v has (16.2.3).
+    if (local == nullptr) {
+        const auto prefix = specialized_hir_unit_->find_expression(
+            expression->vhdl->operands.front());
+        if (prefix && prefix->vhdl != nullptr
+            && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::call
+            && prefix->vhdl->predefined_attribute
+                == semantic::vhdl::PredefinedAttribute::element
+            && prefix->vhdl->operands.size() == 1U) {
+            local = hir_vhdl_shaped_prefix(prefix->vhdl->operands.front());
+            if (local != nullptr) {
+                first = local->profile.outer_rank;
+                if (first == 0U) {
+                    local = nullptr;
+                }
+            }
+        }
+    }
     if (local == nullptr) {
         return std::nullopt;
     }
@@ -1826,6 +1854,26 @@ std::optional<Lowerer::HirVhdlShapedAccess> Lowerer::hir_vhdl_shaped_row(
         { selectors.begin(), selectors.end() }, false, true };
 }
 
+const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_row_view(
+    const semantic::ExpressionId expression_id) const
+{
+    const auto row = hir_vhdl_shaped_row(expression_id);
+    if (!row) {
+        return nullptr;
+    }
+    auto& view = hir_vhdl_shaped_row_views_[expression_id.value()];
+    view.profile = hir_vhdl_shaped_row_profile(row->local->profile);
+    view.row_of = expression_id;
+    return &view;
+}
+
+const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_slice_prefix(
+    const semantic::ExpressionId expression_id) const
+{
+    const auto* local = hir_vhdl_shaped_prefix(expression_id);
+    return local != nullptr ? local : hir_vhdl_shaped_row_view(expression_id);
+}
+
 Lowerer::HirVhdlShapedProfile Lowerer::hir_vhdl_shaped_row_profile(
     const HirVhdlShapedProfile& profile) const
 {
@@ -1952,7 +2000,8 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
         && expression->vhdl->operands.size() == 2U
         && expression->vhdl->interpretation
             == semantic::vhdl::Interpretation::slice) {
-        const auto* local = hir_vhdl_shaped_prefix(expression->vhdl->operands[0]);
+        const auto* local = hir_vhdl_shaped_slice_prefix(
+            expression->vhdl->operands[0]);
         if (local == nullptr || local->profile.constraints.size() != 1U) {
             return std::nullopt;
         }
@@ -1978,7 +2027,7 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
         }
         // The range of a shaped one-dimensional r (its first dimension).
         const auto* range_local
-            = hir_vhdl_shaped_prefix(selector->vhdl->operands.front());
+            = hir_vhdl_shaped_slice_prefix(selector->vhdl->operands.front());
         if (selector->vhdl->operands.size() != 1U || range_local == nullptr
             || range_local->profile.constraints.size() != 1U) {
             return std::nullopt;
@@ -1991,7 +2040,8 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
         || (expression->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::none)) {
         return std::nullopt;
     }
-    const auto* local = hir_vhdl_shaped_prefix(expression->vhdl->operands[0]);
+    const auto* local
+        = hir_vhdl_shaped_slice_prefix(expression->vhdl->operands[0]);
     if (local == nullptr || local->profile.constraints.size() != 1U) {
         return std::nullopt;
     }
@@ -2058,7 +2108,7 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
         // r's range now (16.2.3): 'LEFT to|downto 'RIGHT, or for
         // 'REVERSE_RANGE 'RIGHT to|downto 'LEFT in the other direction.
         const auto* range_local
-            = hir_vhdl_shaped_prefix(selector->vhdl->operands.front());
+            = hir_vhdl_shaped_slice_prefix(selector->vhdl->operands.front());
         if (range_local == nullptr) {
             return std::nullopt;
         }
@@ -2119,6 +2169,36 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
             result.operands[0], slice.descending, std::nullopt);
     }
     return result;
+}
+
+std::optional<ContainerRegisterId>
+Lowerer::lower_hir_vhdl_shaped_slice_aggregate(const VhdlShaped& slice,
+    const HirVhdlShapedProfile& profile, const semantic::ExpressionId value_id)
+{
+    const auto value = specialized_hir_unit_->find_expression(value_id);
+    if (!value || value->vhdl == nullptr
+        || value->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
+        || hir_vhdl_shaped_sized_value(value_id)) {
+        return std::nullopt;
+    }
+    const auto container = allocate_container_register(profile.type);
+    emplace_hir_vhdl_shaped_slice(VhdlShaped {
+        VhdlShapedOperation::create,
+        container,
+        { },
+        load_constant(profile.element_default, profile.element_domain),
+        slice.operands,
+        slice.directions,
+        profile.type,
+        0U,
+        VhdlShapedAttribute::length,
+        0U,
+        { },
+    });
+    if (!lower_hir_vhdl_shaped_whole_assignment(container, profile, value_id)) {
+        return std::nullopt;
+    }
+    return container;
 }
 
 void Lowerer::emplace_hir_vhdl_shaped_slice(VhdlShaped operation)
@@ -3353,7 +3433,8 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
     // bits replaced, and the record element written back; its index is
     // evaluated once (10.6.2.1).
     if (auto member = hir_vhdl_shaped_element_member(target_id)) {
-        const auto bound = bind_hir_vhdl_shaped(*member->element.local, span);
+        const auto bound = bind_hir_vhdl_shaped(
+            *member->element.local, span, false);
         if (!bound) {
             return false;
         }
@@ -3368,11 +3449,6 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
             return false;
         }
         auto write = *read;
-        const auto element = allocate_register(
-            profile.element_width, shaped_scalar_domain(profile.element_domain));
-        read->value = element;
-        read->width = static_cast<std::uint32_t>(profile.element_width);
-        process_.operations.emplace_back(std::move(*read));
         auto value = lower_hir_expression(value_id, member->width);
         if (!value) {
             return false;
@@ -3380,6 +3456,12 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
         if (register_width(*value) != member->width) {
             value = resize_register(*value, member->width, member->signed_value);
         }
+        load_hir_vhdl_shaped(*bound);
+        const auto element = allocate_register(
+            profile.element_width, shaped_scalar_domain(profile.element_domain));
+        read->value = element;
+        read->width = static_cast<std::uint32_t>(profile.element_width);
+        process_.operations.emplace_back(std::move(*read));
         const auto updated = allocate_register(
             profile.element_width, shaped_scalar_domain(profile.element_domain));
         process_.operations.emplace_back(Insert { updated, element, *value,
@@ -3391,7 +3473,9 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
         return true;
     }
     if (auto access = hir_vhdl_shaped_access(target_id)) {
-        const auto bound = bind_hir_vhdl_shaped(*access->local, span);
+        // An element of a slice reads the object's range for its check.
+        const auto bound = bind_hir_vhdl_shaped(
+            *access->local, span, access->slice.has_value());
         if (!bound) {
             return false;
         }
@@ -3422,13 +3506,14 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
             value = resize_register(*value, width, signed_value);
         }
         operation->value = *value;
+        load_hir_vhdl_shaped(*bound);
         process_.operations.emplace_back(std::move(*operation));
         store_hir_vhdl_shaped(*bound);
         return true;
     }
     // A row of an array of open arrays takes a value of its length.
     if (auto row = hir_vhdl_shaped_row(target_id)) {
-        const auto bound = bind_hir_vhdl_shaped(*row->local, span);
+        const auto bound = bind_hir_vhdl_shaped(*row->local, span, false);
         if (!bound) {
             return false;
         }
@@ -3463,8 +3548,30 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
                 || source->second.outer_rank != 0U) {
                 return false;
             }
+            load_hir_vhdl_shaped(*bound);
             lower_hir_vhdl_shaped_row_copy(*operation, row_profile,
                 source->first, span);
+            store_hir_vhdl_shaped(*bound);
+            return true;
+        }
+        // Any other value (an aggregate with others, a call result) goes
+        // into an array of the row's own range (10.6.2.1, 9.3.3.3), then by
+        // position into the row.
+        if (operation && runtime_row && !hir_vhdl_shaped_sized_value(value_id)) {
+            const auto profile = hir_vhdl_shaped_row_profile(row_profile);
+            const auto whole = allocate_container_register(profile.type);
+            load_hir_vhdl_shaped(*bound);
+            auto read = *operation;
+            read.operation = VhdlShapedOperation::element_read;
+            read.target = whole;
+            process_.operations.emplace_back(std::move(read));
+            if (!lower_hir_vhdl_shaped_whole_assignment(
+                    whole, profile, value_id)) {
+                return false;
+            }
+            load_hir_vhdl_shaped(*bound);
+            lower_hir_vhdl_shaped_row_copy(
+                *operation, row_profile, whole, span);
             store_hir_vhdl_shaped(*bound);
             return true;
         }
@@ -3477,12 +3584,13 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
             return false;
         }
         operation->value = *value;
+        load_hir_vhdl_shaped(*bound);
         process_.operations.emplace_back(std::move(*operation));
         store_hir_vhdl_shaped(*bound);
         return true;
     }
     if (auto slice = hir_vhdl_shaped_slice(target_id)) {
-        const auto bound = bind_hir_vhdl_shaped(*slice->local, span);
+        const auto bound = bind_hir_vhdl_shaped(*slice->local, span, false);
         if (!bound) {
             return false;
         }
@@ -3508,14 +3616,21 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
                 || source->second.outer_rank != 0U) {
                 return false;
             }
-            // The copy walks the slice in its written direction.
-            if (operation->operands.size() != 2U) {
-                return false;
-            }
+            load_hir_vhdl_shaped(*bound);
             lower_hir_vhdl_shaped_slice_copy(*operation,
                 slice->local->profile, source->first, span);
             store_hir_vhdl_shaped(*bound);
             return true;
+        }
+        if (!target_width && slice->local->profile.outer_rank == 0U) {
+            if (const auto source = lower_hir_vhdl_shaped_slice_aggregate(
+                    *operation, slice->local->profile, value_id)) {
+                load_hir_vhdl_shaped(*bound);
+                lower_hir_vhdl_shaped_slice_copy(*operation,
+                    slice->local->profile, *source, span);
+                store_hir_vhdl_shaped(*bound);
+                return true;
+            }
         }
         const auto value = lower_hir_vhdl_shaped_value(value_id,
             slice->local->profile, target_width);
@@ -3523,6 +3638,7 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
             return false;
         }
         operation->value = *value;
+        load_hir_vhdl_shaped(*bound);
         emplace_hir_vhdl_shaped_slice(std::move(*operation));
         store_hir_vhdl_shaped(*bound);
         return true;
@@ -3708,12 +3824,23 @@ void Lowerer::lower_hir_vhdl_shaped_slice_copy(const VhdlShaped& slice,
     // The slice's length, from its bounds in its direction (8.5).
     const auto first = resize_register(slice.operands[0], 64U, true);
     const auto last = resize_register(slice.operands[1], 64U, true);
+    // Its direction is written, or that of a range read when the slice is
+    // evaluated, in operands[2] (lower_hir_vhdl_shaped_slice).
     const bool descending = slice.directions.front() != 0U;
+    const auto directed = [&](const RegisterId down, const RegisterId up) {
+        if (slice.operands.size() != 3U) {
+            return descending ? down : up;
+        }
+        const auto selected = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(
+            ConditionalSelect { selected, slice.operands[2], down, up });
+        return selected;
+    };
     const auto zero = load_integer(0, 64U, ValueDomain::Integer);
     const auto one = load_integer(1, 64U, ValueDomain::Integer);
     const auto span_length = binary(BinaryOperator::add_signed,
-        binary(BinaryOperator::subtract_signed, descending ? first : last,
-            descending ? last : first, 64U, ValueDomain::Integer),
+        binary(BinaryOperator::subtract_signed, directed(first, last),
+            directed(last, first), 64U, ValueDomain::Integer),
         one, 64U, ValueDomain::Integer);
     const auto negative = binary(BinaryOperator::less_signed, span_length,
         zero, 1U, ValueDomain::Boolean);
@@ -3770,9 +3897,11 @@ void Lowerer::lower_hir_vhdl_shaped_slice_copy(const VhdlShaped& slice,
         static_cast<std::uint32_t>(profile.element_width),
         { },
     });
-    const auto target_index = binary(descending
-            ? BinaryOperator::subtract_signed : BinaryOperator::add_signed,
-        first, position, 64U, ValueDomain::Integer);
+    const auto target_index = binary(BinaryOperator::add_signed, first,
+        directed(binary(BinaryOperator::subtract_signed, zero, position, 64U,
+                     ValueDomain::Integer),
+            position),
+        64U, ValueDomain::Integer);
     process_.operations.emplace_back(VhdlShaped {
         VhdlShapedOperation::element_write,
         slice.target,
@@ -7630,16 +7759,83 @@ const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_prefix(
 }
 
 std::optional<Lowerer::HirVhdlShapedBound> Lowerer::bind_hir_vhdl_shaped(
-    const HirVhdlShapedLocal& local, const frontend::SourceSpan& span)
+    const HirVhdlShapedLocal& local, const frontend::SourceSpan& span,
+    const bool load)
 {
-    HirVhdlShapedBound bound { local, std::nullopt, { } };
+    HirVhdlShapedBound bound;
+    bound.local = local;
+    // A row of an array of open arrays (8.4): a value of the row's ranges.
+    if (local.row_of) {
+        auto row = hir_vhdl_shaped_row(*local.row_of);
+        auto base = row ? bind_hir_vhdl_shaped(*row->local, span, load)
+                        : std::nullopt;
+        if (!base) {
+            return std::nullopt;
+        }
+        row->local = &base->local;
+        auto read = lower_hir_vhdl_shaped_access(
+            *row, VhdlShapedOperation::element_read);
+        if (!read) {
+            return std::nullopt;
+        }
+        bound.local.container = allocate_container_register(
+            local.profile.type);
+        read->target = bound.local.container;
+        bound.row_read = std::move(*read);
+        bound.row_base
+            = std::make_shared<const HirVhdlShapedBound>(std::move(*base));
+        if (load) {
+            process_.operations.emplace_back(*bound.row_read);
+        }
+        return bound;
+    }
+    // An element of a shaped record object (IEEE 1076-2008 8.3): read from
+    // the record's aggregate container, whose index register is ignored,
+    // and written back by store_hir_vhdl_shaped.
+    if (!local.view_of && local.record_container) {
+        bound.local.container = allocate_container_register(
+            local.profile.type);
+        bound.local.record_container.reset();
+        bound.handle = load_integer(0, 32U, frontend::ValueDomain::Bit2);
+        bound.heap_objects = *local.record_container;
+    } else if (!local.view_of
+        && (local.heap_handle || local.heap_handle_declaration)
+        && local.access_type != nullptr) {
+        auto* heap = hir_vhdl_access_heap(*local.access_type, span);
+        if (heap == nullptr || !heap->shaped) {
+            return std::nullopt;
+        }
+        HirVhdlShapedRecordPath path;
+        path.handle = local.heap_handle;
+        path.handle_declaration = local.heap_handle_declaration;
+        const auto handle = lower_hir_vhdl_shaped_handle(path, *heap, span);
+        if (!handle) {
+            return std::nullopt;
+        }
+        bound.local.container = allocate_container_register(local.profile.type);
+        bound.handle = *handle;
+        bound.heap_objects = heap->objects;
+    }
+    if (load) {
+        load_hir_vhdl_shaped(bound);
+    }
+    return bound;
+}
+
+void Lowerer::load_hir_vhdl_shaped(const HirVhdlShapedBound& bound)
+{
+    if (bound.row_read) {
+        load_hir_vhdl_shaped(*bound.row_base);
+        process_.operations.emplace_back(*bound.row_read);
+        return;
+    }
     // A view of a variable (6.6.2): the object's current elements, by
     // position, under the alias's own bounds.
-    if (local.view_of) {
+    if (bound.local.view_of) {
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::assign,
-            local.container,
-            *local.view_of,
+            bound.local.container,
+            *bound.local.view_of,
             { },
             { },
             { },
@@ -7649,48 +7845,26 @@ std::optional<Lowerer::HirVhdlShapedBound> Lowerer::bind_hir_vhdl_shaped(
             0U,
             { },
         });
-        return bound;
+        return;
     }
-    // An element of a shaped record object (IEEE 1076-2008 8.3): read from
-    // the record's aggregate container, whose index register is ignored,
-    // and written back by store_hir_vhdl_shaped.
-    if (local.record_container) {
-        bound.local.container = allocate_container_register(
-            local.profile.type);
-        bound.local.record_container.reset();
-        bound.handle = load_integer(0, 32U, frontend::ValueDomain::Bit2);
-        bound.heap_objects = *local.record_container;
+    if (bound.handle) {
         process_.operations.emplace_back(ContainerElementRead {
-            bound.local.container, *local.record_container, *bound.handle,
-            false, local.heap_members });
-        return bound;
+            bound.local.container, bound.heap_objects, *bound.handle, false,
+            bound.local.heap_members });
     }
-    if ((!local.heap_handle && !local.heap_handle_declaration)
-        || local.access_type == nullptr) {
-        return bound;
-    }
-    auto* heap = hir_vhdl_access_heap(*local.access_type, span);
-    if (heap == nullptr || !heap->shaped) {
-        return std::nullopt;
-    }
-    HirVhdlShapedRecordPath path;
-    path.handle = local.heap_handle;
-    path.handle_declaration = local.heap_handle_declaration;
-    const auto handle = lower_hir_vhdl_shaped_handle(path, *heap, span);
-    if (!handle) {
-        return std::nullopt;
-    }
-    bound.local.container = allocate_container_register(local.profile.type);
-    bound.handle = *handle;
-    bound.heap_objects = heap->objects;
-    process_.operations.emplace_back(ContainerElementRead {
-        bound.local.container, heap->objects, *handle, false,
-        local.heap_members });
-    return bound;
 }
 
 void Lowerer::store_hir_vhdl_shaped(const HirVhdlShapedBound& bound)
 {
+    if (bound.row_read) {
+        auto write = *bound.row_read;
+        write.operation = VhdlShapedOperation::element_write;
+        write.target = write.source;
+        lower_hir_vhdl_shaped_row_copy(write, bound.row_base->local.profile,
+            bound.local.container, { });
+        store_hir_vhdl_shaped(*bound.row_base);
+        return;
+    }
     // A write through a view is a write of the viewed variable's elements
     // (6.6.2), which keep the variable's bounds (10.6.2.1).
     if (bound.local.view_of) {
@@ -8867,6 +9041,9 @@ std::optional<bool> Lowerer::lower_hir_vhdl_packed_dynamic_slice_assignment(
             return false;
         }
         lower_hir_vhdl_shaped_slice_copy(write, *profile, source->first, span);
+    } else if (const auto source = lower_hir_vhdl_shaped_slice_aggregate(
+                   write, *profile, value_id)) {
+        lower_hir_vhdl_shaped_slice_copy(write, *profile, *source, span);
     } else {
         const auto value
             = lower_hir_vhdl_shaped_value(value_id, *profile, std::nullopt);

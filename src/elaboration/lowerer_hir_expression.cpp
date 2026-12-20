@@ -37513,7 +37513,8 @@ Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
         } else if (const auto* const range_local
                    = selector_node && selector_node->vhdl != nullptr
                        && selector_node->vhdl->operands.size() == 1U
-                   ? hir_vhdl_shaped_prefix(selector_node->vhdl->operands.front())
+                   ? hir_vhdl_shaped_slice_prefix(
+                         selector_node->vhdl->operands.front())
                    : nullptr;
                    range_local != nullptr
                    && range_local->profile.constraints.size() == 1U) {
