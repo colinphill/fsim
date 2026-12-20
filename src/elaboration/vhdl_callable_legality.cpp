@@ -219,10 +219,22 @@ namespace {
                 const auto selected = expression->vhdl->referenced_name
                     ? expression->vhdl->referenced_name->selected
                     : std::nullopt;
-                const auto declaration = selected
+                auto declaration = selected
                     ? specialization_.find_declaration(*selected)
                     : std::nullopt;
-                // An object alias is a reference to what it denotes (6.6.2).
+                // An object alias is a reference to what it denotes (6.6.2):
+                // a whole object by its declaration, a part of one by the
+                // aliased name.
+                std::unordered_set<std::uint32_t> aliases;
+                while (declaration && declaration->vhdl != nullptr
+                    && declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
+                    && !declaration->vhdl->initializer
+                    && declaration->vhdl->alias_target
+                    && declaration->vhdl->alias_target->selected
+                    && aliases.insert(declaration->vhdl->id.value()).second) {
+                    declaration = specialization_.find_declaration(
+                        *declaration->vhdl->alias_target->selected);
+                }
                 if (declaration && declaration->vhdl != nullptr
                     && declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
                     && declaration->vhdl->initializer) {
