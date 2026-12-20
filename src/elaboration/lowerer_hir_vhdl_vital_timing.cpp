@@ -317,7 +317,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
                 || node->vhdl->kind == semantic::vhdl::ExpressionKind::slice);
         if (indexed) {
             selection
-                = hir_root_constant_selection(*expression, hir_process_scope_);
+                = hir_object_constant_selection(*expression, hir_process_scope_);
             if (!selection) {
                 report("FSIM-ELAB-VITAL-012",
                     "VITAL timing formal '" + std::string { formal }
@@ -411,7 +411,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             if (binding && binding->local
                 && binding->domain == frontend::ValueDomain::Logic9
                 && binding->width > 1U) {
-                const auto selection = hir_root_constant_selection(
+                const auto selection = hir_object_constant_selection(
                     *expression, hir_process_scope_);
                 if (selection && selection->width == 1U
                     && selection->offset < binding->width) {

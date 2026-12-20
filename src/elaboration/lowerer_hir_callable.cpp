@@ -25778,7 +25778,7 @@ Lowerer::lower_hir_function_call_value(
             ? hir_target_declaration(actual_root_id)
             : std::nullopt;
         auto actual_selection = selected_signal_actual
-            ? hir_root_constant_selection(
+            ? hir_object_constant_selection(
                   (*actuals)[index], hir_process_scope_)
             : std::nullopt;
         const auto actual_declaration = target
@@ -30476,7 +30476,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 ? hir_runtime_binding(*target, hir_process_scope_, false)
                 : std::nullopt;
             if (binding && selected_actual) {
-                const auto selection = hir_root_constant_selection(
+                const auto selection = hir_object_constant_selection(
                     actual_id, hir_process_scope_);
                 const auto width = hir_expression_width(
                     actual_id, hir_process_scope_);

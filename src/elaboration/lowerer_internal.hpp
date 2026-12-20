@@ -2878,6 +2878,14 @@ private:
     hir_root_constant_selection(
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope) const;
+    // The bits a static VHDL name selects in the object it starts from,
+    // through indices, slices and record elements in any order (`r.a(3)`,
+    // `v(1).f(2 downto 1)`): hir_root_constant_selection stops at the
+    // innermost record element. Any other expression as that function.
+    [[nodiscard]] std::optional<HirConstantSelection>
+    hir_object_constant_selection(
+        semantic::ExpressionId expression,
+        semantic::ScopeId process_scope) const;
     [[nodiscard]] bool hir_vhdl_static_index_outside(
         semantic::ExpressionId expression) const;
     [[nodiscard]] bool hir_expression_signed(

@@ -7067,6 +7067,60 @@ Lowerer::hir_root_constant_selection(
     return selection;
 }
 
+std::optional<Lowerer::HirConstantSelection>
+Lowerer::hir_object_constant_selection(
+    const semantic::ExpressionId expression_id,
+    const semantic::ScopeId process_scope) const
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr) {
+        return hir_root_constant_selection(expression_id, process_scope);
+    }
+    const auto within = [](const std::optional<HirConstantSelection>& parent,
+                            const std::size_t offset, const std::size_t width)
+        -> std::optional<HirConstantSelection> {
+        if (!parent || offset > parent->width || width > parent->width - offset
+            || parent->offset
+                > std::numeric_limits<std::size_t>::max() - offset) {
+            return std::nullopt;
+        }
+        return HirConstantSelection { parent->offset + offset, width };
+    };
+    if (const auto member = hir_vhdl_member_selection(expression_id);
+        member && !member->index && !member->access_object_root
+        && member->width != 0U) {
+        if (!member->root.valid()) {
+            return HirConstantSelection { member->offset, member->width };
+        }
+        if (member->root != expression_id) {
+            return within(hir_object_constant_selection(
+                              member->root, process_scope),
+                member->offset, member->width);
+        }
+    }
+    const auto& source = *expression->vhdl;
+    if ((source.kind != semantic::vhdl::ExpressionKind::index
+            && source.kind != semantic::vhdl::ExpressionKind::slice)
+        || source.operands.empty()) {
+        return hir_root_constant_selection(expression_id, process_scope);
+    }
+    const auto selection = hir_constant_selection(expression_id, process_scope);
+    if (!selection) {
+        return std::nullopt;
+    }
+    const auto prefix = specialized_hir_unit_->find_expression(
+        source.operands.front());
+    const bool whole_object = prefix && prefix->vhdl != nullptr
+        && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        && !hir_vhdl_member_selection(source.operands.front());
+    return whole_object ? selection
+                        : within(hir_object_constant_selection(
+                                     source.operands.front(), process_scope),
+                              selection->offset, selection->width);
+}
+
 // IEEE 1076-2019 8.4, 8.5: whether a VHDL indexed name or slice name whose
 // indices or bounds have values known here (literals, constants, generate
 // parameters) selects outside the static index ranges of its prefix: an
@@ -22942,7 +22996,7 @@ Lowerer::hir_vhdl_signal_attribute_profile(
     }
     // (A name 'EVENT can select in its signal's storage as the others do.)
     const bool selected_event = hir_attribute_is(source, Attribute::event)
-        && hir_root_constant_selection(signal_prefix, process_scope).has_value();
+        && hir_object_constant_selection(signal_prefix, process_scope).has_value();
     if (const auto prefix = specialized_hir_unit_->find_expression(
             signal_prefix);
         hir_attribute_is(source, Attribute::event) && !selected_event
@@ -22959,7 +23013,7 @@ Lowerer::hir_vhdl_signal_attribute_profile(
         && indexed->vhdl->kind == semantic::vhdl::ExpressionKind::index
         && indexed->vhdl->operands.size() == 2U
         && hir_constant_integer(indexed->vhdl->operands.back())) {
-        active_selection = hir_root_constant_selection(
+        active_selection = hir_object_constant_selection(
             signal_prefix, process_scope);
         if (!active_selection) {
             return rejected(__LINE__);
@@ -23006,7 +23060,7 @@ Lowerer::hir_vhdl_signal_attribute_profile(
             }
             prefix_id = prefix_node->vhdl->operands.front();
         }
-        active_selection = hir_root_constant_selection(
+        active_selection = hir_object_constant_selection(
             *selected_signal_prefix, process_scope);
         if (!active_selection) {
             return rejected(__LINE__);
@@ -36427,7 +36481,7 @@ std::optional<std::size_t> Lowerer::hir_vhdl_static_part_offset(
         return std::size_t { };
     case semantic::vhdl::ExpressionKind::index:
     case semantic::vhdl::ExpressionKind::slice:
-        if (const auto selection = hir_root_constant_selection(
+        if (const auto selection = hir_object_constant_selection(
                 expression_id, hir_process_scope_)) {
             return selection->offset;
         }

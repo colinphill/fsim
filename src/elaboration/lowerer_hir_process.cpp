@@ -1186,7 +1186,7 @@ std::optional<Lowerer::HirSignalDependency> Lowerer::hir_dependency_part(
     }
     // An element or a slice with static indices of a signal name (8.4,
     // 8.5): the root name is reached through indices and slices only.
-    const auto selection = hir_root_constant_selection(expression,
+    const auto selection = hir_object_constant_selection(expression,
         process_scope);
     const auto width = hir_expression_width(expression, process_scope);
     if (!selection || !width || *width != selection->width) {
@@ -5759,7 +5759,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                     // A statically selected element or slice of a signal
                     // subscribes to its bits only (IEEE 1076-2008 11.3).
                     if (const auto selection = dependencies.size() == 1U
-                            ? hir_root_constant_selection(
+                            ? hir_object_constant_selection(
                                   expression_id, input.scope)
                             : std::nullopt;
                         selection && selection->width != 0U
@@ -6188,7 +6188,7 @@ std::optional<Process> Lowerer::lower_hir_concurrent_statement(
                 const auto dependencies = hir_signal_dependencies(
                     id, semantic::ScopeId { });
                 if (const auto selection = dependencies.size() == 1U
-                        ? hir_root_constant_selection(id, semantic::ScopeId { })
+                        ? hir_object_constant_selection(id, semantic::ScopeId { })
                         : std::nullopt;
                     selection && selection->width != 0U
                     && dependencies.front() < design_.signal_info_.size()

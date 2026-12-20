@@ -310,7 +310,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
             if (view && view->vhdl != nullptr
                 && view->vhdl->kind
                     == semantic::vhdl::ExpressionKind::index) {
-                const auto selection = hir_root_constant_selection(
+                const auto selection = hir_object_constant_selection(
                     *expression, hir_process_scope_);
                 if (selection && selection->width == 1U
                     && selection->offset < binding->width) {

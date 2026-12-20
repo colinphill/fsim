@@ -5002,7 +5002,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
                 || !process_scope) {
                 return std::nullopt;
             }
-            const auto selected = hir_root_constant_selection(
+            const auto selected = hir_object_constant_selection(
                 target, *process_scope);
             if (!selected || selected->offset > view.width
                 || selected->width > view.width - selected->offset
@@ -34037,7 +34037,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
     // 14.7.3.2).
     const auto element_width = hir_expression_width(
         element, hir_process_scope_);
-    const auto selection = hir_root_constant_selection(
+    const auto selection = hir_object_constant_selection(
         element, hir_process_scope_);
     if (element_width && selection
         && selection->width == *element_width
