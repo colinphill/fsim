@@ -2438,13 +2438,7 @@ private:
                                     && operations_.served_methods(
                                                       type.served, parts[index])
                                            .empty()) {
-                                    report_once(e.id.value(), "FSIM-VHDL-NAME-009",
-                                        "selected name '" + shown(e) + "': suffix "
-                                            + std::to_string(index + 1U)
-                                            + " is not the name of a method of the "
-                                              "mirror its prefix denotes "
-                                              "(IEEE 1076-2019 8.3, 16.12)",
-                                        e.source);
+                                    report_unknown_mirror_method(e, index);
                                 }
                             }
                             return result;
@@ -2456,7 +2450,12 @@ private:
                             && types_.class_of(type) == TypeClass::protected_type) {
                             const auto step = served_receiver_method(type, parts[index]);
                             if (!step) {
-                                report_missing_element(e, index);
+                                if (operations_.served_methods(type.served, parts[index])
+                                        .empty()) {
+                                    report_unknown_mirror_method(e, index);
+                                } else {
+                                    report_missing_element(e, index);
+                                }
                                 result.unmodeled = true;
                                 return result;
                             }
@@ -2653,6 +2652,17 @@ private:
         default:
             return !unknown_type(type);
         }
+    }
+
+    /// The suffix at `index` (0-based) of the selected name `e` is the name
+    /// of no method of the mirror its prefix denotes (8.3, 2019 16.12).
+    void report_unknown_mirror_method(const Expression& e, const std::size_t index)
+    {
+        report_once(e.id.value(), "FSIM-VHDL-NAME-009",
+            "selected name '" + shown(e) + "': suffix " + std::to_string(index + 1U)
+                + " is not the name of a method of the mirror its prefix denotes "
+                  "(IEEE 1076-2019 8.3, 16.12)",
+            e.source);
     }
 
     /// 8.3: the suffix at `index` (0-based) of the selected name `e`

@@ -4516,6 +4516,86 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_array_index_subtype_ran
     return index;
 }
 
+void Lowerer::check_hir_vhdl_conversion_index_range(
+    const semantic::vhdl::SubtypeIndication& target,
+    const semantic::vhdl::SubtypeIndication& operand_subtype,
+    const semantic::ExpressionId operand, const semantic::ScopeId scope,
+    const frontend::SourceSpan& span)
+{
+    const auto effective = hir_effective_vhdl_subtype(target);
+    if (std::ranges::any_of((effective ? *effective : target).constraints,
+            [](const semantic::vhdl::RangeConstraint& constraint) {
+                return constraint.kind == semantic::vhdl::RangeKind::array_index;
+            })) {
+        return;
+    }
+    // Index types that are not closely related (an enumeration and an
+    // integer type) give the result the target's own nominal left bound.
+    const auto enumeration_indexed
+        = [&](const semantic::vhdl::SubtypeIndication& array) {
+              const auto* const definition = array.type_mark.target.valid()
+                  ? semantic::vhdl_base_type_definition(
+                        *specialized_hir_unit_, array.type_mark.target)
+                  : nullptr;
+              if (definition == nullptr || definition->array_dimensions.empty()) {
+                  return false;
+              }
+              const auto& name = definition->array_dimensions.front().index_subtype;
+              if (name.standard != support::StandardDeclaration::none) {
+                  return name.standard != support::StandardDeclaration::natural
+                      && name.standard != support::StandardDeclaration::positive
+                      && name.standard != support::StandardDeclaration::integer;
+              }
+              const auto declaration = name.selected
+                  ? specialized_hir_unit_->find_declaration(*name.selected)
+                  : std::nullopt;
+              if (!declaration || declaration->vhdl == nullptr) {
+                  return false;
+              }
+              const auto type = declaration->vhdl->declared_type
+                  ? *declaration->vhdl->declared_type
+                  : declaration->vhdl->subtype
+                  ? declaration->vhdl->subtype->type_mark.target
+                  : semantic::TypeId { };
+              const auto* const base = type.valid()
+                  ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, type)
+                  : nullptr;
+              return base != nullptr
+                  && base->form == semantic::vhdl::TypeForm::enumeration;
+          };
+    if (enumeration_indexed(target) != enumeration_indexed(operand_subtype)) {
+        return;
+    }
+    // An IEEE fixed- or floating-point value with a negative bound is still
+    // accepted as the operand of a vector conversion, though 9.3.6 makes it
+    // an error: not checked yet (tracker Q-FIXED-CONVERSION-TESTS).
+    if (hir_vhdl_fixed_subtype(operand_subtype)
+        || hir_vhdl_float_subtype(operand_subtype)) {
+        return;
+    }
+    const auto range = hir_expression_range(operand, hir_process_scope_);
+    const auto index = range ? hir_vhdl_array_index_subtype_range(target, scope)
+                             : std::nullopt;
+    if (!index
+        || (range->descending ? range->left < range->right
+                              : range->left > range->right)) {
+        return;
+    }
+    if (std::min(range->left, range->right) >= std::min(index->left, index->right)
+        && std::max(range->left, range->right)
+            <= std::max(index->left, index->right)) {
+        return;
+    }
+    process_.operations.emplace_back(Assert {
+        load_integer(0, 1U, frontend::ValueDomain::Boolean),
+        "VHDL array index range is outside its index subtype (IEEE "
+        "1076-2008 5.3.2.2)",
+        AssertionSeverity::failure,
+        runtime_source_location(span),
+        runtime::simir::RunTimeCheck::index_range,
+    });
+}
+
 void Lowerer::check_hir_vhdl_declared_index_range(
     const semantic::vhdl::SubtypeIndication& written,
     const semantic::ScopeId scope, const frontend::SourceSpan& span,

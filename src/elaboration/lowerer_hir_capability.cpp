@@ -39252,6 +39252,9 @@ bool Lowerer::hir_vhdl_string_operands(
         if (value->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal) {
             return Form::literal;
         }
+        if (hir_vhdl_string_extremum(operand)) {
+            return Form::string;
+        }
         if (const auto subtype = hir_vhdl_expression_subtype(operand)) {
             return hir_vhdl_predefined_string_type(*subtype) ? Form::string
                                                              : Form::other;

@@ -3440,6 +3440,45 @@ private:
         expression.referenced_name = std::move(name);
     }
 
+    // Whether the typedef `id` can complete `typedef class t;`: an actual type
+    // definition of another basic data type is an error (IEEE 1800-2017
+    // 6.18). A name the typedef gives on is followed to its definition; one
+    // not known here may be a class.
+    [[nodiscard]] bool may_name_class(const semantic::DeclarationId id) const
+    {
+        const auto declaration = design_.find_declaration(id);
+        if (!declaration || declaration->systemverilog == nullptr
+            || !declaration->systemverilog->declared_type) {
+            return true;
+        }
+        auto type = *declaration->systemverilog->declared_type;
+        for (std::size_t depth { }; depth < 64U; ++depth) {
+            const auto definition = design_.find_type(type);
+            if (!definition || definition->systemverilog == nullptr) {
+                return true;
+            }
+            const auto& own = *definition->systemverilog;
+            if (own.form == sv::TypeForm::class_handle
+                || own.form == sv::TypeForm::type_parameter
+                || own.form == sv::TypeForm::unresolved
+                || !own.base.class_identity.empty()) {
+                return true;
+            }
+            if (own.form != sv::TypeForm::alias
+                || sv::names_builtin_type(own.base)
+                || own.base.container_form
+                || !own.base.unpacked_dimensions.empty()) {
+                return false;
+            }
+            if (!own.base.target.target.valid()
+                || own.base.target.target == type) {
+                return own.base.names_type();
+            }
+            type = own.base.target.target;
+        }
+        return true;
+    }
+
     void bind_type(sv::TypeReference& type, semantic::ScopeId scope)
     {
         if (type.type_of)
@@ -3467,7 +3506,8 @@ private:
                 written, scope, false, type.source_order);
             // `typedef class t; ... typedef C#(T) t;`: the typedef completes
             // the forward declaration of its name (6.18).
-            if (resolved.unique()) {
+            if (const auto completing = resolved.unique();
+                completing && may_name_class(*completing)) {
                 std::erase_if(classes.candidates,
                     [](const sv::ClassDeclaration* candidate) {
                         return candidate->forward_declaration;

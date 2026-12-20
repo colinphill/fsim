@@ -2716,6 +2716,13 @@ private:
     // Emits a failing check when a known index range of a local object's
     // subtype, or of an element of it, is outside its index subtype
     // (5.3.2.2): a declaration elaborated with the bounds one call gives.
+    // The bounds a type conversion to an array type without an index range
+    // takes from `operand` belong to the target's index subtype (9.3.6).
+    void check_hir_vhdl_conversion_index_range(
+        const semantic::vhdl::SubtypeIndication& target,
+        const semantic::vhdl::SubtypeIndication& operand_subtype,
+        semantic::ExpressionId operand, semantic::ScopeId scope,
+        const frontend::SourceSpan& span);
     void check_hir_vhdl_declared_index_range(
         const semantic::vhdl::SubtypeIndication& written,
         semantic::ScopeId scope, const frontend::SourceSpan& span,

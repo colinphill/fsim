@@ -28415,6 +28415,14 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     return converted;
                 }
             }
+            // A target whose index range is not defined gives the result the
+            // operand's bounds, which must belong to its index subtype
+            // (9.3.6); a null range is left alone, as everywhere else.
+            if (conversion_compatible && numeric_target && operand_subtype) {
+                check_hir_vhdl_conversion_index_range(*numeric_target,
+                    *operand_subtype, operand, expression->vhdl->scope,
+                    hir_source_span(expression->vhdl->source));
+            }
             if (conversion_compatible && numeric_element_conversion) {
                 return lower_hir_vhdl_numeric_array_conversion(operand,
                     numeric_element_conversion->first,
@@ -30628,8 +30636,10 @@ report(
             }
             const auto branch = static_cast<InstructionIndex>(
                 process_.operations.size());
+            // An unknown STD_ULOGIC condition, such as `x ?= y`, is FALSE
+            // (IEEE 1076-2008 9.2.9, 16.7).
             process_.operations.emplace_back(Branch {
-                *condition, 0U, 0U, UnknownBranchPolicy::error });
+                *condition, 0U, 0U, UnknownBranchPolicy::when_false });
 
             const auto when_true_start = static_cast<InstructionIndex>(
                 process_.operations.size());
@@ -30690,7 +30700,7 @@ report(
                 *condition,
                 when_true_start,
                 when_false_start,
-                UnknownBranchPolicy::error,
+                UnknownBranchPolicy::when_false,
             };
             process_.operations[finish] = Jump { end };
             result = destination;
@@ -39580,6 +39590,41 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 UnknownBranchPolicy::when_false });
             process_.operations.emplace_back(CopyStringRegister {
                 destination, *maximum ? *right : *left });
+            // The result is the value of L or of R (5.3.2.4), with its own
+            // index range: kept for a context that reads its bounds.
+            const auto left_base
+                = lower_hir_vhdl_string_actual_base(source.operands[0]);
+            const auto right_base
+                = lower_hir_vhdl_string_actual_base(source.operands[1]);
+            if (!left_base || !right_base) {
+                return std::nullopt;
+            }
+            HirVhdlStringFormalBounds kept;
+            kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
+            kept.descending
+                = allocate_register(1U, frontend::ValueDomain::Bit2);
+            const auto keep = [&](const HirVhdlStringIndexBase& base) {
+                process_.operations.emplace_back(
+                    CopyRegister { kept.left, base.left });
+                process_.operations.emplace_back(CopyRegister { kept.descending,
+                    base.descending_register
+                        ? *base.descending_register
+                        : load_constant(
+                              unsigned_value(base.descending ? 1U : 0U, 1U),
+                              frontend::ValueDomain::Bit2) });
+            };
+            keep(*maximum ? *left_base : *right_base);
+            const auto bounds_branch = static_cast<InstructionIndex>(
+                process_.operations.size());
+            process_.operations.emplace_back(Branch {
+                less, 0U, 0U, UnknownBranchPolicy::when_false });
+            keep(*maximum ? *right_base : *left_base);
+            process_.operations[bounds_branch] = Branch { less,
+                bounds_branch + 1U,
+                static_cast<InstructionIndex>(process_.operations.size()),
+                UnknownBranchPolicy::when_false };
+            hir_vhdl_string_value_bounds_.insert_or_assign(
+                expression_id.value(), kept);
             return destination;
         }
         if (source.kind == semantic::vhdl::ExpressionKind::call

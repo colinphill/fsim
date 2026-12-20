@@ -14269,6 +14269,21 @@ provided_type_of_stored_identity(
                     == semantic::sv::HierarchicalStart::data_object
                 && reference->declaration.valid()) {
                 selected = reference->declaration;
+            } else if (reference && reference->components.size() >= 2U
+                && reference->start == semantic::sv::HierarchicalStart::upward) {
+                // An object an import makes visible (26.3) is no name of the
+                // reference's own scopes.
+                selected = semantic::CompiledDesignResolver {
+                    compiled, unit.id, unit_specialized }
+                               .resolve_systemverilog(
+                                   reference->components.front().name.spelling,
+                                   written.scope,
+                                   [](const semantic::CompiledDeclarationView& view) {
+                                       return view.systemverilog != nullptr
+                                           && view.systemverilog->type.has_value();
+                                   },
+                                   false)
+                               .unique();
             } else if (const auto& members = written.item_member;
                 written.member_select && members
                 && members->components.size() >= 2U) {

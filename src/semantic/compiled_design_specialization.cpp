@@ -16440,7 +16440,8 @@ private:
             }
             if (expression.kind == Kind::conditional
                 && expression.operands.size() == 3U) {
-                const auto condition = evaluate(expression.operands[0]);
+                const auto condition
+                    = vhdl_untyped_condition(expression.operands[0]);
                 if (!condition) {
                     return std::nullopt;
                 }
@@ -16862,7 +16863,8 @@ private:
         } else {
             if (expression.kind == Kind::conditional
                 && expression.operands.size() == 3U) {
-                const auto condition = evaluate(expression.operands[0]);
+                const auto condition
+                    = vhdl_untyped_condition(expression.operands[0]);
                 return condition
                     ? evaluate_string(expression.operands[*condition != 0
                             ? 1U

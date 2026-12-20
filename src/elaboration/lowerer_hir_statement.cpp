@@ -23944,9 +23944,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             const auto branch = static_cast<InstructionIndex>(
                 process_.operations.size());
-            const auto unknown_policy = statement->vhdl != nullptr
-                ? UnknownBranchPolicy::error
-                : UnknownBranchPolicy::when_false;
+            // An unknown condition ends the loop: a SystemVerilog one is not
+            // true (IEEE 1800-2017 12.4), a VHDL STD_ULOGIC one is FALSE
+            // (IEEE 1076-2008 9.2.9, 16.7).
+            constexpr auto unknown_policy = UnknownBranchPolicy::when_false;
             process_.operations.emplace_back(Branch {
                 *active, 0U, 0U, unknown_policy });
             const auto body = static_cast<InstructionIndex>(
@@ -31588,7 +31589,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     *checked,
                     0U,
                     0U,
-                    UnknownBranchPolicy::error,
+                    UnknownBranchPolicy::when_false,
                 });
             }
             const auto rewait = static_cast<InstructionIndex>(
@@ -31717,7 +31718,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     *checked,
                     satisfied,
                     rewait,
-                    UnknownBranchPolicy::error,
+                    UnknownBranchPolicy::when_false,
                 };
             } else if (filter_branch) {
                 // No condition: an event on a part is the resumption.
