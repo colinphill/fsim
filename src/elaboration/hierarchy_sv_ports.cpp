@@ -1438,6 +1438,59 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             // first (IEEE 1800-2023 23.3.3.5): the port's object is that
             // element's storage.
             std::optional<StringObjectId> element_object;
+            bool element_refused { };
+            const auto connect_element
+                = [&](const ContainerObjectId container, const std::size_t ordinal) {
+                      const bool writable_port
+                          = direction == frontend::PortDirection::Output
+                          || direction == frontend::PortDirection::Inout
+                          || direction == frontend::PortDirection::Ref;
+                      if (writable_port
+                          && working_read_only_containers.contains(container)) {
+                          report(
+                              "FSIM-ELAB-SVPORT-011",
+                              "an input mutable string port cannot be "
+                              "connected to a descendant output or inout "
+                              "port",
+                              compiled_source_span(*compiled_, binding.source));
+                          element_refused = true;
+                          return;
+                      }
+                      const auto index = design_.string_objects_.size();
+                      const auto id = static_cast<StringObjectId>(index);
+                      if (static_cast<std::size_t>(id) != index) {
+                          throw std::length_error(
+                              "too many elaborated string objects");
+                      }
+                      const auto full_name
+                          = child_path + "." + formal_declaration.name;
+                      if (context.made_objects != nullptr) { // gate BE H5
+                          context.made_objects->strings.push_back(
+                              static_cast<StringObjectId>(
+                                  design_.string_object_info_.size()));
+                      }
+                      design_.string_object_info_.push_back(StringObjectInfo {
+                          id,
+                          full_name,
+                          compiled_source_span(*compiled_, binding.source),
+                          true,
+                          direction,
+                      });
+                      StringObject object { full_name, { } };
+                      object.element_alias = StringElementAlias {
+                          container, static_cast<std::uint32_t>(ordinal) };
+                      design_.string_objects_.push_back(std::move(object));
+                      element_object = id;
+                  };
+            // Whether each element of the object is a string this port can
+            // be the storage of.
+            const auto dense_string_array = [&](const ContainerObjectId container) {
+                const auto& object = design_.container_objects_[container];
+                const auto& type = object.initial_value.type;
+                return type.fixed && !type.queue && !type.associative && !type.sparse
+                    && type.element_kind == ContainerElementKind::String
+                    && !object.slice_alias;
+            };
             if (!actual_string && context.array_position) {
                 const auto container = bound_systemverilog_object(
                     working_containers, actual_declaration, actual_name,
@@ -1445,63 +1498,112 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 const auto [ordinal, instance_count]
                     = *context.array_position;
                 if (container
-                    && *container < design_.container_objects_.size()) {
+                    && *container < design_.container_objects_.size()
+                    && dense_string_array(*container)
+                    && design_.container_objects_[*container]
+                            .initial_value.string_elements.size()
+                        == instance_count
+                    && ordinal < instance_count) {
+                    connect_element(*container, ordinal);
+                }
+            }
+            // `.s(p[i])` and `.s(m[i][j])`: the port is that element, whose
+            // indices are constant (23.3.3.2). `.s(m[i])` of an instance
+            // array takes one element of the row per instance (23.3.3.5).
+            if (!actual_string && !element_object && !element_refused
+                && binding.expression) {
+                std::vector<semantic::ExpressionId> indices;
+                auto current = working_specialization.find_expression(
+                    *binding.expression);
+                while (current && current->systemverilog != nullptr
+                    && current->systemverilog->kind
+                        == semantic::sv::ExpressionKind::index
+                    && current->systemverilog->operands.size() == 2U) {
+                    indices.push_back(current->systemverilog->operands.back());
+                    current = working_specialization.find_expression(
+                        current->systemverilog->operands.front());
+                }
+                std::ranges::reverse(indices);
+                const bool named = !indices.empty() && current
+                    && current->systemverilog != nullptr
+                    && current->systemverilog->kind
+                        == semantic::sv::ExpressionKind::name
+                    && !current->systemverilog->hierarchical
+                    && current->systemverilog->referenced_name
+                    && current->systemverilog->referenced_name->selected;
+                const auto container = named
+                    ? bound_systemverilog_object(working_containers,
+                          current->systemverilog->referenced_name->selected,
+                          current->systemverilog->text,
+                          "port string array element actual")
+                    : std::nullopt;
+                if (container
+                    && *container < design_.container_objects_.size()
+                    && dense_string_array(*container)
+                    && indices.size()
+                        <= design_.container_objects_[*container]
+                               .initial_value.type.dimensions.size()) {
                     const auto& value
-                        = design_.container_objects_[*container]
-                              .initial_value;
-                    const bool writable_port
-                        = direction == frontend::PortDirection::Output
-                        || direction == frontend::PortDirection::Inout
-                        || direction == frontend::PortDirection::Ref;
-                    if (value.type.fixed && !value.type.queue
-                        && !value.type.associative
-                        && value.type.element_kind
-                            == ContainerElementKind::String
-                        && value.string_elements.size() == instance_count
-                        && ordinal < instance_count
-                        && !design_.container_objects_[*container]
-                                .slice_alias) {
-                        if (writable_port
-                            && working_read_only_containers.contains(
-                                *container)) {
-                            report(
-                                "FSIM-ELAB-SVPORT-011",
-                                "an input mutable string port cannot be "
-                                "connected to a descendant output or inout "
-                                "port",
-                                compiled_source_span(
-                                    *compiled_, binding.source));
-                            return false;
+                        = design_.container_objects_[*container].initial_value;
+                    // Row-major: the last dimension varies fastest, each
+                    // from its left bound (7.4.5).
+                    std::uint64_t ordinal { };
+                    std::uint64_t rest { 1U };
+                    bool constant { true };
+                    bool inside { true };
+                    for (std::size_t dimension { };
+                        dimension < value.type.dimensions.size(); ++dimension) {
+                        const auto [left, right] = value.type.dimensions[dimension];
+                        const auto low = static_cast<std::int64_t>(std::min(left, right));
+                        const auto high = static_cast<std::int64_t>(std::max(left, right));
+                        const auto extent = static_cast<std::uint64_t>(high - low) + 1U;
+                        if (dimension >= indices.size()) {
+                            rest *= extent;
+                            continue;
                         }
-                        const auto index = design_.string_objects_.size();
-                        const auto id = static_cast<StringObjectId>(index);
-                        if (static_cast<std::size_t>(id) != index) {
-                            throw std::length_error(
-                                "too many elaborated string objects");
+                        const auto index
+                            = working_specialization.evaluate_integral_expression(
+                                indices[dimension]);
+                        if (!index) {
+                            constant = false;
+                            break;
                         }
-                        const auto full_name
-                            = child_path + "." + formal_declaration.name;
-                        if (context.made_objects != nullptr) { // gate BE H5
-                            context.made_objects->strings.push_back(
-                                static_cast<StringObjectId>(design_.string_object_info_.size()));
+                        if (*index < low || *index > high) {
+                            inside = false;
+                            break;
                         }
-                        design_.string_object_info_.push_back(
-                            StringObjectInfo {
-                                id,
-                                full_name,
-                                compiled_source_span(
-                                    *compiled_, binding.source),
-                                true,
-                                direction,
-                            });
-                        StringObject object { full_name, { } };
-                        object.element_alias = StringElementAlias {
-                            *container,
-                            static_cast<std::uint32_t>(ordinal) };
-                        design_.string_objects_.push_back(std::move(object));
-                        element_object = id;
+                        ordinal = ordinal * extent
+                            + static_cast<std::uint64_t>(
+                                left >= right ? left - *index : *index - left);
+                    }
+                    if (!constant || !inside) {
+                        report(
+                            "FSIM-ELAB-SVPORT-010",
+                            !constant
+                                ? "the index of the string array element "
+                                  "connected to port '"
+                                    + formal_declaration.name + "' on instance '"
+                                    + child_path + "' is not constant"
+                                : "the string array element connected to port '"
+                                    + formal_declaration.name + "' on instance '"
+                                    + child_path + "' is outside the array",
+                            compiled_source_span(*compiled_, binding.source));
+                        return false;
+                    }
+                    if (rest != 1U && context.array_position
+                        && context.array_position->second == rest
+                        && context.array_position->first < rest) {
+                        ordinal = ordinal * rest + context.array_position->first;
+                        rest = 1U;
+                    }
+                    if (rest == 1U && ordinal < value.string_elements.size()) {
+                        connect_element(
+                            *container, static_cast<std::size_t>(ordinal));
                     }
                 }
+            }
+            if (element_refused) {
+                return false;
             }
             if (element_object) {
                 child_string_aliases.assign_storage(

@@ -2365,6 +2365,7 @@ tests/fixtures/compliance/bf_sv_associative_middle_erase.sv
 tests/fixtures/compliance/bf_sv_string_change_events.sv
 tests/fixtures/compliance/bf_sv_string_element_events.sv
 tests/fixtures/compliance/bf_sv_string_element_methods.sv
+tests/fixtures/compliance/bf_sv_string_element_port_actuals.sv
 tests/fixtures/compliance/bf_sv_string_function_inout_wide.sv
 tests/fixtures/compliance/bf_sv_string_method_argument_effects.sv
 tests/fixtures/compliance/bf_sv_wide_associative.sv
