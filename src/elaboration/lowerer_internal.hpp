@@ -4201,9 +4201,6 @@ private:
     // A function call selected from a protected object (`p.get`).
     [[nodiscard]] bool is_hir_vhdl_protected_expression(
         semantic::ExpressionId expression) const;
-    // Object members for the frame being created by the call in progress.
-    std::optional<std::vector<HirVhdlProtectedMember>>
-        pending_hir_vhdl_protected_members_;
     std::vector<HirVhdlProtectedCache> hir_vhdl_protected_caches_;
     // Storage of protected objects declared in processes and subprograms,
     // keyed by hierarchy path and declaration.
