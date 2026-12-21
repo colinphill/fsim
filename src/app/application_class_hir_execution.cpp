@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "application_class_hir_execution.hpp"
+#include "fsim/frontend/class_resolution.hpp"
 #include "application_systemverilog_hir_internal.hpp"
 #include "fsim/semantic/sva_plan.hpp"
 #include "fsim/semantic/systemverilog_type_state.hpp"
@@ -816,6 +817,8 @@ std::string SystemVerilogClassHirExecution::static_member_specialization(
         if (!named)
             return { };
         selected = std::move(*named);
+    } else if (selection.class_receiver) {
+        selected = handle_specialization(*selection.class_receiver, handle);
     } else {
         selected = std::move(running);
     }
@@ -823,6 +826,22 @@ std::string SystemVerilogClassHirExecution::static_member_specialization(
         return selected;
     // A member a base class declares lives in the base's specialization.
     return ancestor_specialization(selected, member_owner);
+}
+
+std::string SystemVerilogClassHirExecution::handle_specialization(
+    const semantic::ExpressionId receiver,
+    const runtime::SystemVerilogClassHandle handle) const
+{
+    const auto declared = declared_type(receiver, handle);
+    auto selected = declared
+        ? type_specialization(declared->type, declared->specialization)
+        : std::string { };
+    if (selected.empty()) {
+        throw std::invalid_argument {
+            "class HIR static member's handle has no executable class type"
+        };
+    }
+    return selected;
 }
 
 SystemVerilogClassHirExecution::StaticPropertySelection
@@ -1219,85 +1238,55 @@ SystemVerilogClassHirExecution::packed_select_bounds(
 
 std::string SystemVerilogClassHirExecution::target_class_specialization(
     const semantic::ExpressionId target_id,
-    const runtime::SystemVerilogClassHandle handle,
-    const PackedEnvironment& environment) const
+    const runtime::SystemVerilogClassHandle handle) const
 {
-    using semantic::sv::ExpressionKind;
-    const auto* target = expression(target_id);
-    if (target == nullptr)
-        return { };
-    const auto running = running_specialization(handle);
-    constexpr auto property_marker = support::ExpressionMarker::sv_property;
-    constexpr auto static_marker
-        = support::ExpressionMarker::sv_static_property;
-    if (target->kind == ExpressionKind::class_static_property
-        || target->marker == static_marker) {
-        const auto selected
-            = static_property_selection(*target, static_marker, handle);
-        return selected.property != nullptr
-            ? type_specialization(selected.property->type,
-                  selected.specialization.empty()
-                      ? std::string_view { running }
-                      : std::string_view { selected.specialization })
-            : std::string { };
-    }
-    if (target->kind == ExpressionKind::class_property
-        || target->marker == property_marker) {
-        auto owner = handle;
-        if (!target->operands.empty()) {
-            // Only a receiver read without side effects is followed here;
-            // the assignment reads it again.
-            const auto* receiver = expression(target->operands.front());
-            if (receiver == nullptr || receiver->kind != ExpressionKind::name)
-                return { };
-            if (receiver->text != "this") {
-                const auto found = environment.find(receiver->text);
-                if (found == environment.end()
-                    || found->second.width() != 64U
-                    || found->second.low_word().bval != 0U) {
-                    return { };
-                }
-                owner = found->second.low_word().aval;
-            }
-        }
-        const auto* property = instance_property(
-            owner, marker_payload(*target, property_marker));
-        return property != nullptr
-            ? type_specialization(property->type, running_specialization(owner))
-            : std::string { };
-    }
-    if (target->kind != ExpressionKind::name || !target->referenced_name
-        || !target->referenced_name->selected) {
-        return { };
-    }
-    const auto id = *target->referenced_name->selected;
-    if (const auto* property = instance_property(handle, id))
-        return type_specialization(property->type, running);
-    // A static property named in its class: the running specialization's
-    // own entry, or the base's that declares it.
-    std::vector<std::string_view> followed;
-    for (const auto* current = specialization(running); current != nullptr;) {
-        if (std::ranges::find(followed, current->specialization_identity)
-            != followed.end()) {
-            break;
-        }
-        followed.push_back(current->specialization_identity);
-        const auto found = std::ranges::find_if(current->properties,
-            [&](const semantic::sv::SpecializedClassProperty& candidate) {
-                return candidate.static_storage && candidate.declaration == id;
-            });
-        if (found != current->properties.end()) {
-            return type_specialization(
-                found->type, current->specialization_identity);
-        }
-        current = current->base
-            ? specialization(current->base->specialization_identity)
-            : nullptr;
-    }
-    const auto* selected = declaration(id);
-    return selected != nullptr && selected->type
-        ? type_specialization(*selected->type, running)
+    const auto declared = declared_type(target_id, handle);
+    return declared
+        ? type_specialization(declared->type, declared->specialization)
         : std::string { };
+}
+
+std::optional<ClassDeclaredType> SystemVerilogClassHirExecution::declared_type(
+    const semantic::ExpressionId id,
+    const runtime::SystemVerilogClassHandle handle) const
+{
+    const ClassDeclaredTypeSource source {
+        [this](const semantic::ExpressionId value) { return expression(value); },
+        [this](const semantic::DeclarationId value) {
+            return declaration(value);
+        },
+        [this](const std::string_view identity) {
+            return specialization(identity);
+        },
+        [this](const semantic::sv::TypeReference& type,
+            const std::string_view context) {
+            return type_specialization(type, context);
+        },
+        [this, handle](const semantic::sv::Expression& value)
+            -> std::optional<ClassDeclaredType> {
+            const auto marker = value.marker
+                    == support::ExpressionMarker::sv_static_container_property
+                ? value.marker
+                : support::ExpressionMarker::sv_static_property;
+            auto selected = static_property_selection(value, marker, handle);
+            return selected.property != nullptr
+                ? std::optional { ClassDeclaredType { selected.property->type,
+                      std::move(selected.specialization) } }
+                : std::nullopt;
+        },
+        [this, handle](const semantic::sv::Expression& value)
+            -> std::optional<ClassDeclaredType> {
+            auto called = static_call(&value,
+                marker_payload(value, support::ExpressionMarker::sv_static_method),
+                handle);
+            return called.method != nullptr && called.method->return_type
+                ? std::optional { ClassDeclaredType {
+                      *called.method->return_type,
+                      std::move(called.specialization) } }
+                : std::nullopt;
+        },
+    };
+    return class_declared_type(source, id, running_specialization(handle));
 }
 
 std::optional<runtime::PackedLogic4>
@@ -1320,7 +1309,7 @@ SystemVerilogClassHirExecution::evaluate_class_cast(
     // another specialization of the class does not convert to it (IEEE
     // 1800-2023 8.25).
     auto destination = target_class_specialization(
-        cast.operands.front(), handle, environment);
+        cast.operands.front(), handle);
     if (const auto* selected = specialization(destination)) {
         if (declaration_identity.empty())
             declaration_identity = selected->declaration_identity;
@@ -3091,7 +3080,8 @@ SystemVerilogClassHirExecution::StaticCall
 SystemVerilogClassHirExecution::static_call(
     const semantic::sv::Expression* const selection,
     const std::string_view canonical_identity,
-    const runtime::SystemVerilogClassHandle handle) const
+    const runtime::SystemVerilogClassHandle handle,
+    const std::optional<semantic::ExpressionId> receiver) const
 {
     // The class declaring the method, the same in every specialization.
     std::string_view owner;
@@ -3108,7 +3098,12 @@ SystemVerilogClassHirExecution::static_call(
     // class's specialization; a call naming no parameter values outside
     // the declaring class in the one the bare class name denotes (IEEE
     // 1800-2023 8.25.1).
-    if (selection != nullptr && !selection->class_owner.empty()) {
+    // `h.t();` runs in the one the handle's declared type names (8.25).
+    if (receiver) {
+        result.specialization = ancestor_specialization(
+            handle_specialization(*receiver, handle), owner);
+    } else if (selection != nullptr
+        && (!selection->class_owner.empty() || selection->class_receiver)) {
         result.specialization
             = static_member_specialization(*selection, owner, handle);
     } else {
@@ -6456,7 +6451,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             target_signed, true);
     }
     if (value->kind == ExpressionKind::name) {
-        if (value->text == "this" || value->text == "super") {
+        if (frontend::systemverilog_running_object(value->text)) {
             return apply_context(
                 runtime::PackedLogic4::from_aval_bval(64U, handle, 0U),
                 false);
@@ -8515,8 +8510,7 @@ SystemVerilogClassHirExecution::evaluate_pure_packed(
     // (11.5.1). A bit outside the declared range, and every bit when an
     // index has an X or Z bit, reads as X for a 4-state vector and 0 for a
     // 2-state one.
-    const bool bit_select = value.kind == ExpressionKind::index
-        && value.text == "index" && value.operands.size() == 2U;
+    const bool bit_select = semantic::systemverilog_element_select(value);
     const bool part_select = value.kind == ExpressionKind::slice
         && value.operands.size() == 3U
         && (value.text == ":" || value.text == "+:" || value.text == "-:");
@@ -9686,8 +9680,7 @@ SystemVerilogClassHirExecution::execute(
             const ScopedValue<std::string> allocation {
                 allocation_specialization_,
                 class_allocation(expression(*item->value))
-                    ? target_class_specialization(
-                          *item->target, handle, environment)
+                    ? target_class_specialization(*item->target, handle)
                     : std::string { } };
             const auto value = evaluate_packed(
                 *item->value, handle, environment,
@@ -9997,7 +9990,7 @@ SystemVerilogClassHirExecution::execute(
                 const auto static_target = static_task
                     ? static_call(item->value ? expression(*item->value)
                                               : nullptr,
-                          method_identity, handle)
+                          method_identity, handle, item->class_receiver)
                     : StaticCall { };
                 const auto* selected_method = static_task
                     ? static_target.method

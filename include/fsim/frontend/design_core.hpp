@@ -240,6 +240,11 @@ struct Expression {
     // expressions and types rather than text (IEEE 1800-2017 8.25.1). The
     // type's spelling is the selection prefix of `text` they belong to.
     std::shared_ptr<const Type> systemverilog_class_selection;
+    // Whether operand 0 of a static class member selection (sv_static_*) is
+    // the handle it is selected through (`h.s`, `h.f()`, `h.t()`; IEEE
+    // 1800-2023 8.9, 8.10): not an argument and not evaluated; the class
+    // its declared type names is the one whose member is selected (8.25).
+    bool systemverilog_static_receiver { false };
     Expression() = default;
 
     Expression(

@@ -707,6 +707,11 @@ struct Expression {
     // The parameterized class a static member selection names
     // (`C#(int)::f()`, IEEE 1800-2017 8.25.1); at most one element.
     std::vector<TypeReference> class_owner;
+    // The handle a static member is selected through (`h.s`, `h.f()`,
+    // `h.t()`; IEEE 1800-2023 8.9, 8.10): not an operand and not evaluated;
+    // the member is that of the class its type names (8.25). Set only where
+    // class_owner is empty.
+    std::optional<ExpressionId> class_receiver;
 };
 
 /// The identifiers of the name an expression refers to: its referenced
@@ -1031,6 +1036,9 @@ struct Statement {
     // expression whose class_owner names the specialization the method runs
     // in (IEEE 1800-2023 8.25.1).
     std::optional<ExpressionId> value;
+    // For a task_call of a static method through a handle (`h.t();`), the
+    // handle, as Expression::class_receiver is for `h.f()`.
+    std::optional<ExpressionId> class_receiver;
     std::optional<ExpressionId> condition;
     Name task;
     // A synthesized callee and its payload (frontend

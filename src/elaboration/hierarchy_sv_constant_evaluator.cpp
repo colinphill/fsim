@@ -5228,9 +5228,7 @@ private:
                     && declaration->systemverilog != nullptr
                     && declaration->systemverilog->form
                         == semantic::sv::DeclarationForm::function) {
-                    const auto* selection = semantic::sv::class_owner_type(
-                        specialization_.design().systemverilog_hir, record);
-                    if (!push_class_frame(candidate, selection)) {
+                    if (!push_selected_class_frame(candidate, record)) {
                         return std::nullopt;
                     }
                     struct Pop {
@@ -10647,6 +10645,22 @@ private:
         return true;
     }
 
+    // The frame of the class whose static member `record` selects, by the
+    // class scope or the handle it is selected through (8.25).
+    [[nodiscard]] bool push_selected_class_frame(
+        const semantic::sv::ClassDeclaration& owner,
+        const semantic::sv::Expression& record)
+    {
+        const auto selection = semantic::systemverilog_selected_class(
+            specialization_, record);
+        if (!selection && record.class_receiver) {
+            error_ = "the handle a class member is selected through has no "
+                     "class type";
+            return false;
+        }
+        return push_class_frame(owner, selection ? &*selection : nullptr);
+    }
+
     // A class's local parameter or enumeration literal (`C::E_A`) has its
     // initializer's value (IEEE 1800-2017 8.25.1, 6.19); a parameter of a
     // parameterized class has a value only in a specialization.
@@ -10695,9 +10709,7 @@ private:
         // A value parameter retained as a constant property takes the
         // specialization's actual, not its default (IEEE 1800-2017 8.25):
         // the lookup gives its formal with the property.
-        const auto* selection = semantic::sv::class_owner_type(
-            specialization_.design().systemverilog_hir, record);
-        if (!push_class_frame(*owner, selection)) {
+        if (!push_selected_class_frame(*owner, record)) {
             return std::nullopt;
         }
         struct Pop {

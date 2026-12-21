@@ -20,6 +20,20 @@ namespace fsim::frontend {
     ParsedDesign& design,
     std::vector<Diagnostic>& diagnostics);
 
+// Whether `name`, a simple identifier, is the reserved word `this` or
+// `super`, which name the running object (IEEE 1800-2023 8.11, 8.15).
+[[nodiscard]] constexpr bool systemverilog_running_object(
+    const std::string_view name) noexcept
+{
+    return name == "this" || name == "super";
+}
+
+// Keeps operand 0 of `selection`, a marked static member selection, as the
+// handle the member is selected through (IEEE 1800-2023 8.9, 8.10, 8.25;
+// Expression::systemverilog_static_receiver). `this` and `super` are
+// dropped: the selection denotes the running class's member without them.
+void keep_systemverilog_static_receiver(Expression& selection);
+
 /// The owner of a class scope selection `C#(...)::m` (IEEE 1800-2017
 /// 8.25.1): the parameterized selection bound to class `C`'s canonical
 /// declaration identity. Consumers outside the frontend obtain the owner

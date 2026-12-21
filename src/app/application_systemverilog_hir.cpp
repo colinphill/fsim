@@ -886,8 +886,19 @@ namespace systemverilog_hir_detail {
         output.argument_names = input.call_argument_names;
         const auto omitted = omit_systemverilog_call_arguments(
             input, output.referenced_name, hir_, output.argument_names);
+        std::size_t first_operand { };
         for (std::size_t index = 0; index < input.operands.size(); ++index) {
             if (omitted[index]) {
+                continue;
+            }
+            // The handle a static member is selected through is no argument.
+            if (index == 0U && input.systemverilog_static_receiver) {
+                output.class_receiver = expression(
+                    input.operands.front(), scope, expression_origin);
+                if (!output.argument_names.empty()) {
+                    output.argument_names.erase(output.argument_names.begin());
+                }
+                first_operand = 1U;
                 continue;
             }
             const auto& operand = input.operands[index];
@@ -901,7 +912,8 @@ namespace systemverilog_hir_detail {
                 // The kept operand's name, which an omitted argument before
                 // it may have supplied.
                 const auto kept = static_cast<std::size_t>(
-                    std::count(omitted.begin(), omitted.begin()
+                    std::count(omitted.begin()
+                        + static_cast<std::ptrdiff_t>(first_operand), omitted.begin()
                         + static_cast<std::ptrdiff_t>(index), false));
                 if (kept < output.argument_names.size()
                     && !output.argument_names[kept].empty()) {

@@ -102,6 +102,11 @@ systemverilog_type_reference(const SystemVerilogTypeDescriptor& type);
 [[nodiscard]] std::optional<sv::TypeReference>
 systemverilog_element_type(const sv::TypeReference& type);
 
+/// Whether `record` selects one element or bit, `a[i]` (IEEE 1800-2023
+/// 7.4.6, 11.5.1): operand 0 is `a`, operand 1 the index.
+[[nodiscard]] bool systemverilog_element_select(
+    const sv::Expression& record) noexcept;
+
 /// The segments of a dotted name `a.b.c`, split at each '.' outside an
 /// escaped identifier (IEEE 1800-2023 5.6.1, 23.6).
 [[nodiscard]] std::vector<std::string_view>
@@ -149,6 +154,14 @@ struct SystemVerilogExpressionTypeContext {
 /// other.
 [[nodiscard]] std::optional<sv::TypeReference> systemverilog_expression_type(
     const SystemVerilogExpressionTypeContext& context, ExpressionId expression);
+
+/// The class type whose static member `record` selects (IEEE 1800-2023
+/// 8.9, 8.10, 8.25, 8.25.1), typed in `unit`: the class its scope names
+/// (sv::class_owner_type), or the declared type of the handle it is
+/// selected through (class_receiver). None when it names neither, or when
+/// the handle has no class type here.
+[[nodiscard]] std::optional<sv::TypeReference> systemverilog_selected_class(
+    const SpecializedHirUnit& unit, const sv::Expression& record);
 
 /// The record the dependent member selection `record` (marker
 /// sv_dependent_select: member `marker_argument` of operand 0) denotes in

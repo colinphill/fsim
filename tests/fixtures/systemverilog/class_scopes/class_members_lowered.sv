@@ -13,7 +13,9 @@
 // declaration's, not names at the read (6.18, 8.25.1), and a derived
 // class reads its base specialization's localparams (8.25). A typedef of a
 // typedef keeps the actuals bound where they were written (3.12.1, 6.18);
-// a package typedef reads the names its package imports (26.3); a string
+// a package typedef reads the names its package imports (26.3), and a
+// static member through `this` or `super` is the running specialization's or
+// its base's (8.11, 8.15); a string
 // class constant has its specialization's value. The class of each
 // module instance specializes its typedefs and bases with that instance's
 // parameters, and the static properties of those specializations are
@@ -84,6 +86,24 @@ class CmV #(int W = 1);
   localparam string T = "abc";
   static int s = W * 10;
   static function int f(); return W; endfunction
+  static int q[$];
+  static event ev;
+  static task give(output int r); r = W; endtask
+  function int own(); return this.s + this.f(); endfunction
+  function int par(); return this.W; endfunction
+endclass
+
+class CmH #(int K = 1);
+  CmV #(K + 1) h;
+endclass
+
+class CmT #(type T = CmV);
+  T h;
+  task read(output int v[3]);
+    v[0] = h.s;
+    v[1] = h.f();
+    h.give(v[2]);
+  endtask
 endclass
 
 class CmD extends CmV #(4);
@@ -113,6 +133,29 @@ package cm_k;
   typedef CmV #(iw) k_t;
 endpackage
 
+package cm_base;
+  localparam int A = 3;
+  class Cb #(int P = A + 2);
+    static int s = P;
+    static function int f(); return P; endfunction
+    static task t(output int r); r = P; endtask
+  endclass
+  class Mid #(int Q = 2) extends Cb #(Q * 10 + A); endclass
+endpackage
+
+package cm_derived;
+  localparam int A = 30;
+  class Der #(int Q = 1) extends cm_base::Mid #(Q);
+    task read(output int v[5]);
+      v[0] = this.s;
+      v[1] = this.f();
+      this.t(v[2]);
+      v[3] = super.s;
+      super.t(v[4]);
+    endtask
+  endclass
+endpackage
+
 module cm_sub #(int A = 1);
   class K;
     typedef CmV #(A + 1) kt;
@@ -132,6 +175,7 @@ endmodule
 module top;
   import cm_k::*;
   localparam int CmA = 30;
+  localparam int iw = 60;
   typedef cm_u_t cm_mu_t;
   cm_sub #(5) u5();
   cm_sub #(6) u6();
@@ -196,14 +240,60 @@ module top;
   end
   initial begin : typedef_chains
     automatic k_t h = new;
+    automatic cm_derived::Der #(7) der = new;
+    int sv[5];
     string t;
     t = CmV#(5)::T;
     if (cm_mu_t::f() != 3)
       $fatal(1, "a typedef of a typedef took names at its use: %0d", cm_mu_t::f());
-    if (h.f() != 6)
-      $fatal(1, "a package typedef did not read its import: %0d", h.f());
+    if (k_t::f() != 6)
+      $fatal(1, "a package typedef did not read its import: %0d", k_t::f());
+    if (h.own() != 66)
+      $fatal(1, "a static member through this read another specialization: %0d", h.own());
+    der.read(sv);
+    foreach (sv[i])
+      if (sv[i] != 73)
+        $fatal(1, "a static member through this or super (read %0d) is not its base specialization's: %0d", i, sv[i]);
     if (t != "abc")
       $fatal(1, "a string class constant read '%s'", t);
+  end
+  // A static member through a handle is that of the class the handle's
+  // declared type names (IEEE 1800-2023 8.9, 8.10, 8.25), whatever the
+  // names in its actuals denote where the handle is used.
+  initial begin : static_through_handles
+    automatic k_t h;
+    automatic cm_k::k_t ph;
+    automatic CmV #(5) a[2];
+    automatic CmV #(8) wr;
+    automatic CmH #(6) o = new;
+    automatic CmT #(CmV #(9)) d = new;
+    automatic CmD der;
+    automatic CmV #(9) nine = new;
+    int r, dv[3];
+    if (h.f() != 6 || ph.f() != 6 || h.s != 60 || h.W != 6)
+      $fatal(1, "a static member through a typedef handle: %0d %0d %0d %0d", h.f(), ph.f(), h.s, h.W);
+    h.give(r);
+    if (r != 6)
+      $fatal(1, "a static task through a typedef handle ran with %0d", r);
+    if (a[1].f() != 5 || a[1].s != 50)
+      $fatal(1, "a static member through an element handle: %0d %0d", a[1].f(), a[1].s);
+    o.h.give(r);
+    if (o.h.f() != 7 || o.h.s != 70 || r != 7)
+      $fatal(1, "a static member through a property handle: %0d %0d %0d", o.h.f(), o.h.s, r);
+    d.read(dv);
+    if (dv[0] != 90 || dv[1] != 9 || dv[2] != 9)
+      $fatal(1, "a static member through a type parameter handle: %0d %0d %0d", dv[0], dv[1], dv[2]);
+    der.give(r);
+    if (der.f() != 4 || der.s != 40 || r != 4)
+      $fatal(1, "an inherited static member through a handle: %0d %0d %0d", der.f(), der.s, r);
+    if (nine.par() != 9)
+      $fatal(1, "a class parameter through this read %0d", nine.par());
+    wr.s = 1;
+    wr.s++;
+    wr.q.push_back(3);
+    if (CmV#(8)::s != 2 || CmV#(8)::q.size() != 1 || CmV#()::s != 10 || CmV#()::q.size() != 0)
+      $fatal(1, "a write through a handle reached another class: %0d %0d %0d %0d",
+        CmV#(8)::s, CmV#(8)::q.size(), CmV#()::s, CmV#()::q.size());
   end
   initial begin
     Square sq;

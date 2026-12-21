@@ -1713,8 +1713,11 @@ private:
             selected->canonical_identity,
             selected->owner_identity);
         output.operands.clear();
-        if (!selected->static_storage)
+        if (!selected->static_storage || !static_access) {
             output.operands.push_back(std::move(receiver));
+            if (selected->static_storage)
+                frontend::keep_systemverilog_static_receiver(output);
+        }
         auto result = compiled_type(selected->type);
         result.dependent = names_type_parameter(result, selected->owner_identity);
         annotate(output, result);
@@ -1753,7 +1756,7 @@ private:
             selected->canonical_identity,
             selected->owner_identity);
         if (selected->static_method && !static_access)
-            output.operands.erase(output.operands.begin());
+            frontend::keep_systemverilog_static_receiver(output);
         auto result = method_result(*selected);
         result.dependent = names_type_parameter(result, selected->owner_identity);
         annotate(output, result);
@@ -2391,6 +2394,17 @@ private:
                 : base_receiver ? support::ExpressionMarker::sv_base_method
                 : support::ExpressionMarker::sv_task,
             selected->canonical_identity);
+        if (selected->static_method && !static_access) {
+            frontend::Expression selection { frontend::ExpressionKind::Call,
+                "", { }, input.span };
+            selection.marker
+                = support::ExpressionMarker::sv_static_call_selection;
+            selection.systemverilog_source_order = input.systemverilog_source_order;
+            selection.operands.push_back(std::move(receiver));
+            frontend::keep_systemverilog_static_receiver(selection);
+            if (selection.systemverilog_static_receiver)
+                input.value = std::move(selection);
+        }
         if (!selected->static_method) {
             input.task_arguments.insert(input.task_arguments.begin(), std::move(receiver));
             input.task_argument_names.insert(input.task_argument_names.begin(), std::string { });
@@ -2943,7 +2957,7 @@ private:
         if (call_kind == sv::CallKind::system) {
             return system_tf_identifier(spelling);
         }
-        if (spelling == "this" || spelling == "super") {
+        if (frontend::systemverilog_running_object(spelling)) {
             return true;
         }
         const char first = spelling.front();
@@ -3975,7 +3989,7 @@ private:
         // neither; any other first segment (an instance, a generate block,
         // a class handle, `this`) makes a hierarchical reference or a
         // reference into a dynamic object.
-        if (segments.front() == "this" || segments.front() == "super")
+        if (frontend::systemverilog_running_object(segments.front()))
             return "a reference to a property of a class object";
         const auto* unit = scope_unit(node.scope);
         if (unit == nullptr)

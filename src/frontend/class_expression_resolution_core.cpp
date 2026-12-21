@@ -4050,29 +4050,19 @@ Type Resolver::class_member_result_type(
                   && candidate.name == member;
             });
         if (parameter != owner->parameters.end()) {
-          // The specialization's actual (positional or named), else the
-          // parameter's default.
-          const Expression* value = &parameter->default_value;
-          const auto& actuals = receiver_type->systemverilog_class_parameter_actuals;
-          const auto position = static_cast<std::size_t>(
-              parameter - owner->parameters.begin());
-          for (std::size_t index = 0; index < actuals.size(); ++index) {
-            const auto& actual = actuals[index];
-            if (actual.type_actual) {
-              continue;
-            }
-            if ((actual.name && *actual.name == member)
-                || (!actual.name && index == position)) {
-              value = &actual.value;
-              break;
-            }
-          }
-          if (value->kind != ExpressionKind::Identifier && !value->text.empty()) {
-            const auto span = expression.span;
-            expression = *value;
-            expression.span = span;
-            return resolve_expression(expression, scope);
-          }
+          // The parameter's value in the specialization the handle's
+          // declared type names, read as `C#(...)::P` is.
+          expression.kind = ExpressionKind::Call;
+          mark_expression(expression,
+              support::ExpressionMarker::sv_static_property,
+              support::spelled(owner->identity_path.child(member)),
+              owner->canonical_identity, member);
+          expression.operands = {std::move(receiver)};
+          keep_systemverilog_static_receiver(expression);
+          const auto type = resolve_alias_type(
+              parameter->type, owner->identity_path);
+          retain_result_type(expression, type);
+          return type;
         }
       }
       // `p.randomize` without parentheses calls the built-in method
@@ -4113,12 +4103,10 @@ Type Resolver::class_member_result_type(
               method->method->canonical_identity,
               method->owner->canonical_identity,
               method->method->name);
-          if (!receiver_type->systemverilog_class_parameter_actuals.empty()) {
-            expression.systemverilog_class_owner =
-                std::make_shared<const Type>(*receiver_type);
-          }
-          expression.operands.clear();
-          retain_call_profile(expression, *method->method, false);
+          expression.operands = {std::move(receiver)};
+          keep_systemverilog_static_receiver(expression);
+          retain_call_profile(expression, *method->method,
+              expression.systemverilog_static_receiver);
         } else {
           mark_expression(expression, support::ExpressionMarker::sv_method,
               method->method->canonical_identity,
@@ -4164,11 +4152,8 @@ Type Resolver::class_member_result_type(
               : support::ExpressionMarker::sv_static_property,
           support::spelled(match.owner->identity_path.child(member)),
           match.owner->canonical_identity, member);
-      if (!receiver_type->systemverilog_class_parameter_actuals.empty()) {
-        expression.systemverilog_class_owner =
-            std::make_shared<const Type>(*receiver_type);
-      }
-      expression.operands.clear();
+      expression.operands = {std::move(receiver)};
+      keep_systemverilog_static_receiver(expression);
     } else {
       mark_expression(expression,
           type.systemverilog_container

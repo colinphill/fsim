@@ -881,7 +881,8 @@ namespace {
 
     // The type of the class member `record` accesses as its receiver sees
     // it (context.class_member): the receiver is the selected class of a
-    // static access (`C#(A)::p`, 8.25.1), else the object operand.
+    // static access (`C#(A)::p`, 8.25.1) or the handle it is selected
+    // through (`h.p`, 8.9), else the object operand.
     [[nodiscard]] std::optional<sv::TypeReference> receiver_member(
         const SystemVerilogExpressionTypeContext& context,
         const sv::Expression& record)
@@ -892,6 +893,9 @@ namespace {
         std::optional<sv::TypeReference> receiver;
         if (!record.class_owner.empty()) {
             receiver = record.class_owner.front();
+        } else if (record.class_receiver) {
+            receiver = systemverilog_expression_type(
+                context, *record.class_receiver);
         } else if ((record.kind == sv::ExpressionKind::class_property
                        || record.kind == sv::ExpressionKind::class_method_call)
             && !record.operands.empty()) {
@@ -1071,6 +1075,12 @@ std::optional<sv::TypeReference> systemverilog_class_property_type(
         : std::nullopt;
 }
 
+bool systemverilog_element_select(const sv::Expression& record) noexcept
+{
+    return record.kind == sv::ExpressionKind::index
+        && record.operands.size() == 2U && record.text == "index";
+}
+
 std::optional<sv::TypeReference> systemverilog_expression_type(
     const SystemVerilogExpressionTypeContext& context,
     const ExpressionId expression)
@@ -1097,7 +1107,7 @@ std::optional<sv::TypeReference> systemverilog_expression_type(
         break;
     case sv::ExpressionKind::index:
         // An element select denotes the element type of its prefix.
-        if (record->operands.size() == 2U && record->text == "index") {
+        if (systemverilog_element_select(*record)) {
             const auto prefix = systemverilog_expression_type(
                 context, record->operands.front());
             auto element
@@ -1296,6 +1306,19 @@ std::optional<sv::TypeReference> systemverilog_expression_type_reference(
     return systemverilog_expression_type(context, expression);
 }
 
+std::optional<sv::TypeReference> systemverilog_selected_class(
+    const SpecializedHirUnit& unit, const sv::Expression& record)
+{
+    if (const auto* const owner = sv::class_owner_type(
+            unit.design().systemverilog_hir, record)) {
+        return *owner;
+    }
+    auto type = record.class_receiver
+        ? systemverilog_expression_type_reference(unit, *record.class_receiver)
+        : std::nullopt;
+    return type && !type->class_identity.empty() ? type : std::nullopt;
+}
+
 namespace {
 
     // Why the local or protected member `member` of class `owner` is not
@@ -1472,20 +1495,17 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
         bound.marker_member = method->name;
         bound.class_member_identity = method->canonical_identity;
         if (method->static_method) {
-            // A static method called through a handle (8.10): no receiver.
+            // A static method called through a handle (8.10): the handle
+            // is no argument, and its type selects the class (8.25).
             bound.kind = sv::ExpressionKind::class_static_method_call;
             bound.marker = support::ExpressionMarker::sv_static_method;
-            if (!bound.operands.empty()) {
-                bound.operands.erase(bound.operands.begin());
-            }
+            bound.class_receiver = bound.operands.front();
+            bound.operands.erase(bound.operands.begin());
             if (!bound.call_arguments.empty()) {
                 bound.call_arguments.erase(bound.call_arguments.begin());
             }
             if (!bound.argument_names.empty()) {
                 bound.argument_names.erase(bound.argument_names.begin());
-            }
-            if (!receiver->interface_parameter_actuals.empty()) {
-                bound.class_owner = { *receiver };
             }
         } else {
             bound.kind = sv::ExpressionKind::class_method_call;
@@ -1615,10 +1635,8 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
         bound.marker = container
             ? support::ExpressionMarker::sv_static_container_property
             : support::ExpressionMarker::sv_static_property;
+        bound.class_receiver = bound.operands.front();
         bound.operands.clear();
-        if (!receiver->interface_parameter_actuals.empty()) {
-            bound.class_owner = { *receiver };
-        }
     } else {
         bound.kind = container ? sv::ExpressionKind::call
                                : sv::ExpressionKind::class_property;
@@ -1685,8 +1703,9 @@ std::optional<sv::Statement> bind_systemverilog_dependent_task(
     bound.task_marker_argument = method->canonical_identity;
     if (method->static_method) {
         // A static method called through a handle runs without an object
-        // (8.10); the handle only names the class.
+        // (8.10); the handle names the class (8.25).
         bound.task_marker = support::ExpressionMarker::sv_static_task;
+        bound.class_receiver = bound.task_arguments.front().actual;
         bound.task_arguments.erase(bound.task_arguments.begin());
     } else {
         bound.task_marker = support::ExpressionMarker::sv_task;

@@ -2,6 +2,7 @@
 #pragma once
 
 
+#include "application_class_declared_type.hpp"
 #include "fsim/app/application.hpp"
 #include "fsim/runtime/class_heap.hpp"
 #include "fsim/runtime/packed_value.hpp"
@@ -422,7 +423,8 @@ public:
     [[nodiscard]] StaticCall static_call(
         const semantic::sv::Expression* selection,
         std::string_view canonical_identity,
-        runtime::SystemVerilogClassHandle handle) const;
+        runtime::SystemVerilogClassHandle handle,
+        std::optional<semantic::ExpressionId> receiver = std::nullopt) const;
 
     // `specialization` is the one a static method runs in (IEEE 1800-2023
     // 8.25.1); a method of an object runs in the object's.
@@ -572,13 +574,23 @@ private:
         const semantic::sv::TypeReference& type,
         std::string_view context,
         semantic::ScopeId scope = { }) const;
-    // The specialization of the class type of an assignment target: a
-    // local, an argument, a property of the running object or a static
-    // property (IEEE 1800-2023 8.7). Empty when it is not a class type.
+    // The declared type of a variable, property, element or method result
+    // `id`, with the specialization its class parameters are read in (IEEE
+    // 1800-2023 6.23, 8.25); nothing is evaluated. None for another
+    // expression.
+    [[nodiscard]] std::optional<ClassDeclaredType> declared_type(
+        semantic::ExpressionId id,
+        runtime::SystemVerilogClassHandle handle) const;
+    // The class specialization the handle `receiver` of a static member is
+    // declared with (8.9, 8.10, 8.25); throws when it has none.
+    [[nodiscard]] std::string handle_specialization(
+        semantic::ExpressionId receiver,
+        runtime::SystemVerilogClassHandle handle) const;
+    // The specialization of the class type of an assignment target (IEEE
+    // 1800-2023 8.7). Empty when it is not a class type.
     [[nodiscard]] std::string target_class_specialization(
         semantic::ExpressionId target,
-        runtime::SystemVerilogClassHandle handle,
-        const PackedEnvironment& environment) const;
+        runtime::SystemVerilogClassHandle handle) const;
     // `$cast(dest, source)` of class handles (IEEE 1800-2023 8.16): 1 and
     // the destination written when the source object is of the
     // destination's class or one derived from it, or the source is null.

@@ -796,9 +796,11 @@ void Resolver::retain_task_profile(
               method->method->canonical_identity,
               method->owner->canonical_identity,
               method->method->name);
-          expression.operands.clear();
+          expression.operands.resize(1U);
           expression.call_argument_names.clear();
-          retain_call_profile(expression, *method->method, false);
+          keep_systemverilog_static_receiver(expression);
+          retain_call_profile(expression, *method->method,
+              expression.systemverilog_static_receiver);
         } else {
           mark_expression(expression, support::ExpressionMarker::sv_method,
               method->method->canonical_identity,
@@ -843,7 +845,8 @@ void Resolver::retain_task_profile(
               : support::ExpressionMarker::sv_static_property,
           support::spelled(match.owner->identity_path.child(std::string{member})),
           match.owner->canonical_identity, std::string{member});
-      expression.operands.clear();
+      expression.operands.resize(1U);
+      keep_systemverilog_static_receiver(expression);
       retain_result_type(expression, type);
       if (const auto result_identity = class_identity(type)) {
         expression.nominal_type = *result_identity;
@@ -1567,23 +1570,15 @@ void Resolver::retain_task_profile(
       }
     }
     // A static method called through a handle runs without the handle
-    // (IEEE 1800-2017 8.10).
+    // (IEEE 1800-2017 8.10), whose class selects the method's (8.25).
     if (match->method->is_static && expression.operands.front().text != "super") {
       mark_expression(expression, support::ExpressionMarker::sv_static_method,
           match->method->canonical_identity,
           match->owner->canonical_identity,
           match->method->name);
-      // The handle's class specialization selects the method's (8.25).
-      if (!receiver_type->systemverilog_class_parameter_actuals.empty()) {
-        expression.systemverilog_class_owner =
-            std::make_shared<const Type>(*receiver_type);
-      }
-      expression.operands.erase(expression.operands.begin());
-      if (!expression.call_argument_names.empty()) {
-        expression.call_argument_names.erase(
-            expression.call_argument_names.begin());
-      }
-      retain_call_profile(expression, *match->method, false);
+      keep_systemverilog_static_receiver(expression);
+      retain_call_profile(expression, *match->method,
+          expression.systemverilog_static_receiver);
     }
     // The result type as declared, its names resolved in the class that
     // declares the method (never in the caller's scope, where a same-named
@@ -2752,7 +2747,9 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           statement.task_arguments.size(),
           statement.span);
       // A static task called through a handle runs without an object
-      // (IEEE 1800-2017 8.10); the handle only names the class.
+      // (IEEE 1800-2017 8.10); the handle names the class (8.25), and the
+      // statement keeps it as its value, as the call of a selected
+      // specialization keeps the selection.
       if (match && match->method && match->method->is_static
           && kind != SystemVerilogClassMethodKind::Constructor) {
         mark_task(statement, support::ExpressionMarker::sv_static_task,
@@ -2762,6 +2759,16 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
             *match->method,
             match->owner,
             &*receiver_type);
+        auto selection = marked_expression(
+            support::ExpressionMarker::sv_static_call_selection, {}, {},
+            statement.span);
+        selection.systemverilog_source_order
+            = statement.systemverilog_source_order;
+        selection.operands.push_back(std::move(receiver));
+        keep_systemverilog_static_receiver(selection);
+        if (selection.systemverilog_static_receiver) {
+          statement.value = std::move(selection);
+        }
         for (std::size_t index = 0;
              index < statement.task_arguments.size(); ++index) {
           if (index < match->method->arguments.size()) {

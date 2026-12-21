@@ -2149,7 +2149,7 @@ private:
         // `C#(7)::b`: a parameter of another specialization has its value
         // there (IEEE 1800-2017 8.25.1).
         if (expression->kind == ExpressionKind::class_static_property
-            && !expression->class_owner.empty()) {
+            && (!expression->class_owner.empty() || expression->class_receiver)) {
             if (auto selected = owner_parameter_value(
                     *expression, environment, owner, active)) {
                 release();
@@ -2551,7 +2551,16 @@ private:
         const Expression& expression, const Environment& environment,
         const std::string_view owner, std::set<ExpressionId>& active)
     {
-        const auto& owner_type = owner_class_type(hir_, expression.class_owner.front());
+        // The class the scope names, or the handle's declared type does.
+        auto selected_type = expression.class_receiver
+            ? systemverilog_expression_type(
+                  expression_type_context(environment, owner, expression.source),
+                  *expression.class_receiver)
+            : std::optional { owner_class_type(hir_, expression.class_owner.front()) };
+        if (!selected_type) {
+            return std::nullopt;
+        }
+        const auto& owner_type = *selected_type;
         const auto* target = class_for(owner_type.class_identity);
         if (target == nullptr) {
             return std::nullopt;
@@ -3161,24 +3170,8 @@ private:
             if (!active_type_operators_.insert(input.type_of->value()).second) {
                 return std::nullopt;
             }
-            SystemVerilogExpressionTypeContext context;
-            context.expression = [&](const ExpressionId id) {
-                return record_for(expressions_, id);
-            };
-            context.declared_type = [&](const DeclarationId id)
-                -> std::optional<TypeReference> {
-                const auto* named = record_for(declarations_, id);
-                if (named == nullptr || !named->type) {
-                    return std::nullopt;
-                }
-                auto declared = type(*named->type, environment, owner, source);
-                return declared ? std::optional<TypeReference> {
-                    std::move(declared->type) } : std::nullopt;
-            };
-            context.effective = [&](const TypeReference& written, ScopeId) {
-                auto bound = type(written, environment, owner, source);
-                return bound ? std::move(bound->type) : written;
-            };
+            const auto context
+                = expression_type_context(environment, owner, source);
             auto typed = systemverilog_expression_type(context, *input.type_of);
             active_type_operators_.erase(input.type_of->value());
             if (typed) {
@@ -4358,18 +4351,17 @@ private:
         return found->second;
     }
 
-    // The foreach plan (12.7.3) of each kept foreach statement of a body,
-    // its collection typed in this environment by the one typer.
-    std::vector<SpecializedForeachPlan> foreach_plans(
-        const std::span<const StatementId> body,
+    // How the one exact typer (systemverilog_expression_type) reads an
+    // expression here: each declared type specialized in `environment`.
+    SystemVerilogExpressionTypeContext expression_type_context(
         const Environment& environment, const std::string_view owner,
         const SourceSpanId source)
     {
         SystemVerilogExpressionTypeContext context;
-        context.expression = [&](const ExpressionId id) {
+        context.expression = [this](const ExpressionId id) {
             return record_for(expressions_, id);
         };
-        context.declared_type = [&](const DeclarationId id)
+        context.declared_type = [&, owner, source](const DeclarationId id)
             -> std::optional<TypeReference> {
             const auto* named = record_for(declarations_, id);
             if (named == nullptr || !named->type) {
@@ -4379,10 +4371,22 @@ private:
             return declared ? std::optional<TypeReference> {
                 std::move(declared->type) } : std::nullopt;
         };
-        context.effective = [&](const TypeReference& written, ScopeId) {
+        context.effective = [&, owner, source](const TypeReference& written, ScopeId) {
             auto bound = type(written, environment, owner, source);
             return bound ? std::move(bound->type) : written;
         };
+        return context;
+    }
+
+    // The foreach plan (12.7.3) of each kept foreach statement of a body,
+    // its collection typed in this environment by the one typer.
+    std::vector<SpecializedForeachPlan> foreach_plans(
+        const std::span<const StatementId> body,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        const auto context
+            = expression_type_context(environment, owner, source);
         const auto synthesized = [&](const DeclarationId id) {
             const auto* named = record_for(declarations_, id);
             return named != nullptr && named->synthesized;

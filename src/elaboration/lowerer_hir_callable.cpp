@@ -2805,6 +2805,22 @@ std::optional<std::string> hir_method_owner_identity(
     return result;
 }
 
+// Whether the handle `through` a static member is selected through leaves
+// open which class specialization's member it is (IEEE 1800-2023 8.25): no
+// specialization was found, and the class declaring `member` has several.
+bool static_member_undecided(semantic::sv::ClassSpecializationIndex& index,
+    const semantic::CompiledDesign& design, const semantic::DeclarationId member,
+    const std::optional<semantic::ExpressionId> through,
+    const std::optional<std::uint32_t> specialization)
+{
+    if (!through || specialization) {
+        return false;
+    }
+    const auto owner = hir_method_owner_identity(design, member);
+    const auto plain = owner ? index.default_for(*owner) : std::nullopt;
+    return !plain || !index.at(*plain).parameters.empty();
+}
+
 } // namespace
 
 std::optional<Lowerer::HirClassPropertyProfile>
@@ -2851,6 +2867,30 @@ Lowerer::hir_class_property_profile(
                     });
             });
     };
+    // `result` with the value type of a property found by name.
+    const auto typed_as = [&](HirClassPropertyProfile result,
+                              const semantic::sv::TypeReference& type)
+        -> std::optional<HirClassPropertyProfile> {
+        if (string_property) {
+            return result;
+        }
+        const auto handle = type.value_form
+                == semantic::sv::TypeForm::class_handle
+            || !type.class_identity.empty();
+        const auto width = handle
+            ? std::optional<std::size_t> { 64U }
+            : hir_systemverilog_type_width(type);
+        if (!width || *width == 0U
+            || *width > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+        result.width = *width;
+        result.domain = type.four_state && !handle
+            ? frontend::ValueDomain::Logic4
+            : frontend::ValueDomain::Bit2;
+        result.signed_value = !handle && type.signed_value;
+        return result;
+    };
     // `T::p`: a static property of the class a type parameter or typedef
     // denotes (IEEE 1800-2017 8.25.1).
     if (const auto access_path = semantic::sv::name_path_of(access);
@@ -2895,25 +2935,7 @@ Lowerer::hir_class_property_profile(
                 result.constant = found->initializer;
                 result.constant_specialization = owner;
             }
-            if (string) {
-                return result;
-            }
-            const auto handle = type.value_form
-                    == semantic::sv::TypeForm::class_handle
-                || !type.class_identity.empty();
-            const auto width = handle
-                ? std::optional<std::size_t> { 64U }
-                : hir_systemverilog_type_width(type);
-            if (!width || *width == 0U
-                || *width > std::numeric_limits<std::uint32_t>::max()) {
-                return std::nullopt;
-            }
-            result.width = *width;
-            result.domain = type.four_state && !handle
-                ? frontend::ValueDomain::Logic4
-                : frontend::ValueDomain::Bit2;
-            result.signed_value = !handle && type.signed_value;
-            return result;
+            return typed_as(std::move(result), type);
         }
         return std::nullopt;
     }
@@ -2951,25 +2973,7 @@ Lowerer::hir_class_property_profile(
             result.receiver = access.operands.front();
             result.writable = !found->constant && !found->parameter;
             result.type = type;
-            if (string) {
-                return result;
-            }
-            const auto handle = type.value_form
-                    == semantic::sv::TypeForm::class_handle
-                || !type.class_identity.empty();
-            const auto width = handle
-                ? std::optional<std::size_t> { 64U }
-                : hir_systemverilog_type_width(type);
-            if (!width || *width == 0U
-                || *width > std::numeric_limits<std::uint32_t>::max()) {
-                return std::nullopt;
-            }
-            result.width = *width;
-            result.domain = type.four_state && !handle
-                ? frontend::ValueDomain::Logic4
-                : frontend::ValueDomain::Bit2;
-            result.signed_value = !handle && type.signed_value;
-            return result;
+            return typed_as(std::move(result), type);
         }
         return std::nullopt;
     }
@@ -3011,7 +3015,7 @@ Lowerer::hir_class_property_profile(
             ? std::nullopt
             : hir_systemverilog_type_width(type);
         const auto specialization = hir_class_member_specialization(
-            expression_id, constant.formal->declaration, std::nullopt);
+            expression_id, constant.formal->declaration, access.class_receiver);
         if (!width || *width == 0U
             || *width > std::numeric_limits<std::uint32_t>::max()
             || !specialization) {
@@ -3054,7 +3058,7 @@ Lowerer::hir_class_property_profile(
         if (const auto specialization = hir_class_member_specialization(
                 expression_id, selected->declaration,
                 instance ? std::optional { access.operands.front() }
-                         : std::nullopt,
+                         : access.class_receiver,
                 &accessed)) {
             const auto& owner = class_specializations().at(*specialization);
             if (selected->parameter && selected->initializer) {
@@ -3095,6 +3099,10 @@ Lowerer::hir_class_property_profile(
                 specialized_type = found->type;
                 specialized_identity = found->canonical_identity;
             }
+        } else if (static_member_undecided(class_specializations(),
+                       specialized_hir_unit_->design(), selected->declaration,
+                       access.class_receiver, std::nullopt)) {
+            return std::nullopt;
         }
         const auto owner_identity = hir_method_owner_identity(
             specialized_hir_unit_->design(), selected->declaration);
@@ -5839,15 +5847,6 @@ std::optional<std::uint32_t> Lowerer::hir_declaration_class_specialization(
     return index.specialize(*type, context, record->systemverilog->source);
 }
 
-std::optional<std::uint32_t> Lowerer::hir_class_call_specialization(
-    const semantic::ExpressionId call,
-    const semantic::sv::ClassMethod& method,
-    const std::optional<semantic::ExpressionId> receiver) const
-{
-    return hir_class_member_specialization(
-        call, method.declaration, receiver);
-}
-
 std::optional<semantic::DeclarationId>
 Lowerer::hir_hierarchical_handle_declaration(
     const semantic::ExpressionId receiver, bool* const element_of) const
@@ -6224,6 +6223,19 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
                               .class_specialization
                         : std::nullopt,
                     record->systemverilog->source);
+            }
+        }
+        // Any other handle (an element, a structure's member, a call's
+        // result) by the type it denotes in the running class (6.23).
+        if (!accessed && !self && record && record->systemverilog != nullptr) {
+            const auto* const unit = running
+                ? hir_class_specialization_unit(*running)
+                : nullptr;
+            const auto type = semantic::systemverilog_expression_type_reference(
+                unit != nullptr ? *unit : *specialized_hir_unit_, *receiver);
+            if (type && !type->class_identity.empty()) {
+                accessed = hir_instance_class_specialization(
+                    *type, record->systemverilog->source, true);
             }
         }
     }
@@ -6888,10 +6900,16 @@ Lowerer::hir_class_method_profile(
         ? scoped->specialization
         : parameter_typed
         ? parameter_typed->specialization
-        : hir_class_call_specialization(expression_id, *selected,
+        : hir_class_member_specialization(expression_id,
+              selected->declaration,
               instance_call && !call.operands.empty()
                   ? std::optional { call.operands.front() }
-                  : std::nullopt);
+                  : call.class_receiver);
+    if (static_member_undecided(class_specializations(),
+            specialized_hir_unit_->design(), selected->declaration,
+            call.class_receiver, specialization)) {
+        return std::nullopt;
+    }
     // The callee's result and formal types are read in its class unit; the
     // actuals are the caller's (IEEE 1800-2023 13.5).
     const auto* callee_unit = specialization
@@ -7533,7 +7551,13 @@ Lowerer::hir_class_task_profile(
         result.specialization = hir_class_member_specialization(
             static_call && call.value ? *call.value
                                       : semantic::ExpressionId { },
-            selected->declaration, result.receiver);
+            selected->declaration,
+            static_call ? call.class_receiver : result.receiver);
+        if (static_member_undecided(class_specializations(),
+                specialized_hir_unit_->design(), selected->declaration,
+                call.class_receiver, result.specialization)) {
+            return std::nullopt;
+        }
     }
     if (scoped) {
         result.specialization = scoped->specialization;
@@ -10512,7 +10536,12 @@ Lowerer::hir_class_static_container_binding(
     auto identity = property->canonical_identity;
     auto type = property->type;
     const auto specialization = hir_class_member_specialization(
-        access_id, property->declaration, std::nullopt);
+        access_id, property->declaration, access.class_receiver);
+    if (static_member_undecided(class_specializations(),
+            specialized_hir_unit_->design(), property->declaration,
+            access.class_receiver, specialization)) {
+        return std::nullopt;
+    }
     if (specialization) {
         const auto& owner = class_specializations().at(*specialization);
         if (semantic::sv::has_own_static_storage(owner)) {

@@ -11,6 +11,21 @@
 
 namespace fsim::frontend {
 
+void keep_systemverilog_static_receiver(Expression& selection)
+{
+    const auto& receiver = selection.operands.front();
+    if (receiver.kind != ExpressionKind::Identifier
+        || !systemverilog_running_object(receiver.text)) {
+        selection.systemverilog_static_receiver = true;
+        return;
+    }
+    selection.operands.erase(selection.operands.begin());
+    if (!selection.call_argument_names.empty()) {
+        selection.call_argument_names.erase(
+            selection.call_argument_names.begin());
+    }
+}
+
 std::shared_ptr<const Type> systemverilog_class_scope_owner(
     const Type& selection, const support::ScopedName& declaration_identity) {
   auto owner = selection;

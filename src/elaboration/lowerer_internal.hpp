@@ -8815,10 +8815,6 @@ private:
         semantic::DeclarationId member,
         std::optional<semantic::ExpressionId> receiver,
         std::optional<std::uint32_t>* selected = nullptr) const;
-    [[nodiscard]] std::optional<std::uint32_t>
-    hir_class_call_specialization(semantic::ExpressionId call,
-        const semantic::sv::ClassMethod& method,
-        std::optional<semantic::ExpressionId> receiver) const;
     // `T::f(...)` and `T::Alias::f(...)`: a static method selected through
     // a class type parameter or typedef (IEEE 1800-2017 8.25.1, 8.23).
     struct HirScopedClassMethod {
