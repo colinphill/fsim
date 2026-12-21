@@ -3148,28 +3148,6 @@ private:
         return qualifier;
     }
 
-    // The typedef the qualifier of a scoped type name denotes (`c_t::t`,
-    // `p::c_t::t`; IEEE 1800-2023 6.18, 8.25.1), stored as the type it
-    // declares: the readers after analysis take the class and its actuals
-    // from that declaration, whose type was analysed where the typedef is
-    // written (gate BD2 K3). None when the qualifier names anything else.
-    void record_class_typedef(sv::ScopeQualifier& qualifier,
-        const support::ScopedName& prefix, const semantic::ScopeId scope,
-        const std::uint64_t source_order,
-        const semantic::CompiledDesignResolver& resolver) const
-    {
-        const auto id = resolver
-            .resolve_systemverilog_named_type(prefix, scope, source_order)
-            .unique();
-        const auto declaration = id ? design_.find_declaration(*id) : std::nullopt;
-        if (declaration && declaration->systemverilog != nullptr
-            && declaration->systemverilog->form
-                == sv::DeclarationForm::typedef_declaration
-            && declaration->systemverilog->type
-            && declaration->systemverilog->declared_type)
-            qualifier.class_typedef = *declaration->systemverilog->declared_type;
-    }
-
     // The qualifier of a scoped type name (`X::t`, `X::Y::t`; IEEE
     // 1800-2023 8.23, 8.25.1), stored on the reference for the readers
     // after analysis (gate BD2 K3): the type parameter the first
@@ -3196,8 +3174,6 @@ private:
         // (8.25.1): a class of the same name is hidden.
         if (type.qualifier.type_parameter)
             return;
-        record_class_typedef(type.qualifier, path.qualifier(), scope,
-            type.source_order, resolver);
         const auto prefix = path.qualifier();
         if (const auto* selected = resolver
                 .resolve_systemverilog_class(
@@ -3210,17 +3186,22 @@ private:
                            prefix, scope, type.source_order)
                        .unique()) {
             // A typedef of a class type as the qualifier (`typedef C #(8)
-            // c8_t; c8_t::t`, IEEE 1800-2023 6.18, 8.25.1): its class. The
-            // selection carries the typedef's actuals, as written ones.
+            // c8_t; c8_t::t`, IEEE 1800-2023 6.18, 8.25.1): its class, and
+            // the type it declares, so the readers take the class and its
+            // actuals from that declaration, analysed where it is written.
             const auto declaration = design_.find_declaration(*id);
             if (declaration && declaration->systemverilog != nullptr
                 && declaration->systemverilog->form
                     == sv::DeclarationForm::typedef_declaration
                 && declaration->systemverilog->type
                 && declaration->systemverilog->type->value_form
-                    == sv::TypeForm::class_handle)
+                    == sv::TypeForm::class_handle
+                && declaration->systemverilog->declared_type) {
                 type.qualifier.class_identity
                     = declaration->systemverilog->type->class_identity;
+                type.qualifier.class_typedef
+                    = *declaration->systemverilog->declared_type;
+            }
         }
     }
 

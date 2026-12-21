@@ -10,6 +10,7 @@
 // typedef of a package keeps its actuals' meaning where it is used (6.18, 26.3): `anchor_width` in
 // `typedef AC #(anchor_width) ac_t;` is the package's parameter, also in a module with its own `anchor_width`.
 // A typedef's actual the package imported (`imported_width`) is read in that package, not where the type is used.
+// A module's own class hides an imported typedef of the same name (26.3): `lc #(5)::t` is the module's class.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -77,6 +78,13 @@ package sv_imported_union_forms_k;
     typedef KC #(imported_width) kc_t;
 endpackage
 
+package sv_imported_union_forms_l;
+    class LX #(int W = 2);
+        typedef logic [W-1:0] t;
+    endclass
+    typedef LX #(7) lc;
+endpackage
+
 import sv_imported_union_forms_e::*;
 int unit_value = 7;
 int later_value = 9;
@@ -89,9 +97,14 @@ module sv_imported_union_write_forms;
     import sv_imported_union_forms_h::*;
     import sv_imported_union_forms_i::*;
     import sv_imported_union_forms_k::*;
+    import sv_imported_union_forms_l::*;
     localparam int anchor_width = 9;
     ac_t::t anchored;
     kc_t::t through_import;
+    class lc #(int W = 3);
+        typedef logic [W-1:0] t;
+    endclass
+    lc #(5)::t hidden_by_class;
     initial begin
         cells[1].whole <= #1 8'h11;
         inner[1].halves <= #1 8'h22;
@@ -124,6 +137,9 @@ module sv_imported_union_write_forms;
         if ($bits(through_import) != 6)
             $fatal(1, "a class typedef's actual the package imported was read where the typedef is used: %0d",
                 $bits(through_import));
+        if ($bits(hidden_by_class) != 5)
+            $fatal(1, "a module's class did not hide an imported class typedef of its name: %0d",
+                $bits(hidden_by_class));
         $display("PASS");
         $finish;
     end

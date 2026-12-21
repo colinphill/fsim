@@ -3921,13 +3921,9 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
     if (!input.qualifier.analyzed) {
         if (support::trace_enabled(support::TraceChannel::sv_lookup)) {
             support::trace(support::TraceChannel::sv_lookup,
-                "no stored qualifier at "
-                "systemverilog_class_scoped_typedef '"
-                    + spelling + "' (class_scope '" + input.class_scope
-                    + "'; target "
-                    + (input.target.target.valid() ? "stored"
-                                                    : "missing")
-                    + ")");
+                "no stored qualifier at systemverilog_class_scoped_typedef '" + spelling
+                    + "' (class_scope '" + input.class_scope + "'; target "
+                    + (input.target.target.valid() ? "stored" : "missing") + ")");
         }
         return std::nullopt;
     }
@@ -3964,6 +3960,10 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
             ? std::optional { *aliased->systemverilog->type }
             : input.qualifier.class_typedef ? std::nullopt
             : systemverilog_class_handle_type(declaring->canonical_identity, input.target.source);
+        if (!owner && input.qualifier.class_typedef) { // lost after analysis: FSIM-CLI-0003
+            throw std::logic_error("SystemVerilog typedef qualifying '" + spelling
+                + "' was recorded at analysis but is not in the linked design");
+        }
         if (!owner) {
             return std::nullopt;
         }

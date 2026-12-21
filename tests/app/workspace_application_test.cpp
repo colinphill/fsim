@@ -567,6 +567,36 @@ endmodule
     assert_output(simulate(), "SV49 HIGH 3 LLOW=6 LHIGH=5 ");
 }
 
+// `c_t::t` where c_t is a typedef of a class specialization whose actual
+// the typedef's package imports from a third package (IEEE 1800-2023
+// 6.18, 8.25.1, 26.3), each package compiled separately: the actual is
+// read in the typedef's package (6), never where the type is used. The
+// typedef reaches the user's object only through the link.
+void test_sv_library_class_typedef_actual_through_import()
+{
+    Directory directory;
+    write_file("tq.sv", "package tq; parameter int QW = 6; endpackage\n");
+    write_file("tp.sv", R"(package tp;
+  import tq::*;
+  class C #(int W = 2);
+    typedef logic [W-1:0] t;
+  endclass
+  typedef C #(QW) c_t;
+endpackage
+)");
+    write_file("tm.sv", R"(module tm;
+  import tp::*;
+  c_t::t v;
+  initial $display("TD %0d", $bits(v));
+endmodule
+)");
+    invoke({ "compile", "--quiet", "tq.sv" });
+    invoke({ "compile", "--quiet", "tp.sv" });
+    invoke({ "compile", "--quiet", "tm.sv" });
+    elaborate({ "tm" });
+    assert_output(simulate(), "TD 6");
+}
+
 void test_compiled_packages_and_stale_consumers()
 {
     Directory directory;
@@ -2739,6 +2769,8 @@ int main(const int argc, const char* const* argv)
             test_sv_library_assoc_foreach_index_types_from_another_file },
         Case { "sv-library-class-scoped-typedef-from-another-file",
             test_sv_library_class_scoped_typedef_from_another_file },
+        Case { "sv-library-class-typedef-actual-through-import",
+            test_sv_library_class_typedef_actual_through_import },
         Case { "vhdl-procedural-coverage", test_vhdl_procedural_coverage },
         Case { "case-item-coverage", test_case_item_coverage },
         Case { "condition-coverage", test_condition_coverage },
