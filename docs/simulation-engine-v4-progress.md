@@ -6802,7 +6802,7 @@ Written by worker af6; built and gated on `agc2` (2026-11-09; the six-suite tabl
 - **B. Kernel reads.**
   - Sampled values of wide signals: `$sampled` (Preponed words) and `$past`/clocked `$sampled` (history ring entry) into a chunked register are `KOp::wide_load` sub 4 and 5; `$rose`, `$fell`, `$stable`, `$changed` of a wide or Logic9 signal are `KOp::sva_sampled_load` with aux bit 1 (imm_a chunks and, from bit 32, 1 for a Logic9 ring; imm_b the default's constants in `CompiledBody::wide_constants`, laid out as a ring entry). A Logic9 ring read into a Logic4 register is coerced (21.2.1.3); into a wide register with masks it keeps all nine codes. A SystemVerilog reader sees a std_logic value through the Logic4 mapping (21.2.1.3: H is 1, L is 0, U/W/- are x) in the interpreter, the host `$sampled` read and the kernel alike (owner, Q3); the history keeps the nine codes for `$stable`/`$changed`. The host section version is 3 (attempt block layout 4).
   - `$future_gclk` is the signal's current value: a plain read. `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk` still read the host (they compare the current value with the sampled one and need a slot read in `KOp::sva_sampled_load`).
-- **Tests**: `fsim.application.inline-ops-assertion-automaton`, `-sampled-wide`, `-sampled-logic9`, `-sampled-gclk`, and `fsim.compliance.sv_property_kinds_checked.{interpreter,v4}` (the host-tick kinds).
+- **Tests**: `fsim.application.inline-ops-assertion-automaton`, `-sampled-wide`, `-sampled-logic9`, `-sampled-gclk`, and `fsim.compliance.sv2017_packed.{interpreter,v4}` (top sv_property_kinds_checked: the host-tick kinds).
 
 
 ## Gate BD2 K6: one verify layer (wave 3 closes K6)
