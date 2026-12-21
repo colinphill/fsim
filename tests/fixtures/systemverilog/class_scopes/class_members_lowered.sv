@@ -4,7 +4,8 @@
 // class (IEEE 1800-2023 8.21), an instance constant is assigned in its
 // class's constructor (8.19), a class-property mailbox's try_get is an
 // expression (15.4.8), and an event property assigned another denotes the
-// event that one holds (15.5.5).
+// event that one holds (15.5.5). A class localparam built from another one
+// reads its value, not uninitialized storage (8.25: `K::M` with `M = L * 3`).
 virtual class Shape;
   pure virtual function string name();
 endclass
@@ -46,6 +47,11 @@ class Events;
   endtask
 endclass
 
+class Kc;
+  localparam int L = 4;
+  localparam int M = L * 3;
+endclass
+
 module top;
   Shape s[2];
   Limit l;
@@ -53,6 +59,13 @@ module top;
   Events e;
   int v;
   bit got;
+  initial begin : class_localparam
+    int m, m1;
+    m = Kc::M;
+    m1 = Kc::M + 1;
+    if (m != 12 || m1 != 13)
+      $fatal(1, "a class localparam built from another one read %0d %0d", m, m1);
+  end
   initial begin
     Square sq;
     Circle ci;

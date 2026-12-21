@@ -2885,8 +2885,10 @@ Lowerer::hir_class_property_profile(
             result.static_storage = true;
             result.writable = !found->constant && !found->parameter;
             result.type = type;
-            if (found->parameter && found->initializer
-                && !index.at(*owner).parameters.empty()) {
+            // A class localparam folds its initializer in the class unit of
+            // the selected specialization, also the one specialization of a
+            // class without parameters (`localparam M = L * 3`, 8.25).
+            if (found->parameter && found->initializer) {
                 result.constant = found->initializer;
                 result.constant_specialization = owner;
             }
@@ -3009,8 +3011,7 @@ Lowerer::hir_class_property_profile(
                          : std::nullopt,
                 &accessed)) {
             const auto& owner = class_specializations().at(*specialization);
-            if (selected->parameter && selected->initializer
-                && !owner.parameters.empty()) {
+            if (selected->parameter && selected->initializer) {
                 constant_specialization = specialization;
             }
             const auto found = std::ranges::find(owner.properties,
@@ -3050,13 +3051,19 @@ Lowerer::hir_class_property_profile(
             }
         }
         // A class without parameters has one specialization, whose types
-        // already hold the values of the class's localparams (8.25).
+        // already hold the values of the class's localparams, and in which
+        // a localparam folds (8.25, `K::M` with `localparam M = L * 3`).
+        const auto owner_identity = hir_method_owner_identity(
+            specialized_hir_unit_->design(), selected->declaration);
+        const auto plain = owner_identity
+            ? class_specializations().default_for(*owner_identity)
+            : std::nullopt;
+        if (!constant_specialization && plain
+            && !class_specializations().parameterized(*plain)
+            && selected->parameter && selected->initializer) {
+            constant_specialization = plain;
+        }
         if (!specialized_type) {
-            const auto owner_identity = hir_method_owner_identity(
-                specialized_hir_unit_->design(), selected->declaration);
-            const auto plain = owner_identity
-                ? class_specializations().default_for(*owner_identity)
-                : std::nullopt;
             if (plain && class_specializations().at(*plain).parameters.empty()) {
                 const auto& properties
                     = class_specializations().at(*plain).properties;
