@@ -14,7 +14,7 @@
 // A static call through a class typedef takes the typedef's specialization in a class method (also of a class
 // extending another specialization), inside a parameterized class or module, and before a later import; an
 // imported typedef of the default specialization is not a module typedef spelled like its class, and a module's
-// typedef hides an imported one of its name.
+// typedef hides an imported one of its name; a package class's member typedef keeps the package's actuals.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -76,6 +76,9 @@ package sv_imported_union_forms_i;
     typedef AC #(anchor_width) ac_t;
     typedef AC #(6) ac6_t;
     typedef AC dflt_ac_t;
+    class ID;
+        typedef AC #(anchor_width) member_t;
+    endclass
 endpackage
 
 package sv_imported_union_forms_j;
@@ -199,6 +202,9 @@ module sv_imported_union_write_forms;
         if (dflt_ac_t::width() != 2)
             $fatal(1, "a typedef of the default specialization took a module typedef of the class's name: %0d",
                 dflt_ac_t::width());
+        if (sv_imported_union_forms_i::ID::member_t::width() != 5)
+            $fatal(1, "a package class's member typedef's actual took the module's name: %0d",
+                sv_imported_union_forms_i::ID::member_t::width());
         if (ac6_t::width() != 2)
             $fatal(1, "an imported class typedef beat the module's typedef of its name: %0d", ac6_t::width());
         if (iuf_cu_t::w() != 6)

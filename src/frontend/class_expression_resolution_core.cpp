@@ -2521,7 +2521,8 @@ Resolver::resolve_own_class_selection(
   };
   selection.written_specialization = specialized_within(written.size());
   std::optional<Type> alias_type;
-  // Set when `written` names a typedef of another design unit.
+  // Set when `written` names a typedef of another design unit, or a member
+  // typedef of a class with no parameters.
   bool unit_typedef{};
   if (!selection.written_specialization && !written.scoped()) {
     Type named;
@@ -2611,6 +2612,9 @@ Resolver::resolve_own_class_selection(
               owners.front()->identity_path.child(name));
           alias != class_aliases_.end()) {
         alias_type = *alias->second;
+        // A member typedef of a class with no parameters (`p::D::c_t`):
+        // its actuals are constants of that class's scope (8.23).
+        unit_typedef = owners.front()->parameters.empty();
       }
     } else if (!owner.scoped()) {
       for (const auto& unit : design_.units) {
