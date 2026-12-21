@@ -3,6 +3,7 @@
 #include "fsim/app/built_project.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
+#include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/runtime/simir.hpp"
 #include "fsim/semantic/design_ir.hpp"
 #include "fsim/semantic/compiled_design.hpp"
@@ -47,6 +48,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSystemVerilogCoverageStateSchema == 11);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
     static_assert(app::kVhdlHirStateSchema == 43);
+    static_assert(app::kSystemVerilogClassSpecializationStateSchema == 12);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -1500,6 +1502,46 @@ end architecture;
     diagnostic::Engine truncated_uvm_diagnostics;
     assert(!app::deserialize_systemverilog_uvm_state(
         truncated_uvm, "truncated-sv-uvm.bin", truncated_uvm_diagnostics));
+    {
+        // FSIMSVCS keeps an HIR type reference's typedef marker, and a payload
+        // of another schema is refused with the regenerate error.
+        semantic::sv::ClassSpecialization specialization;
+        specialization.declaration_identity = "work::p::C";
+        specialization.name = "C";
+        specialization.specialization_identity = "work::p::C#(W=6)";
+        auto& property = specialization.properties.emplace_back();
+        property.name = "v";
+        property.type.class_identity = "work::p::C";
+        property.type.through_typedef = true;
+        diagnostic::Engine classes_diagnostics;
+        const std::vector<semantic::sv::ClassSpecialization> classes { specialization };
+        const auto classes_bytes = app::serialize_systemverilog_class_specializations(
+            classes, classes_diagnostics);
+        assert(classes_bytes && !classes_diagnostics.has_error());
+        const auto restored_classes = app::deserialize_systemverilog_class_specializations(
+            *classes_bytes, "sv-classes.bin", classes_diagnostics);
+        assert(restored_classes && restored_classes->size() == 1U
+            && restored_classes->front().properties.size() == 1U
+            && restored_classes->front().properties.front().type.through_typedef
+            && restored_classes->front().properties.front().type == property.type);
+        for (const auto schema : { app::kSystemVerilogClassSpecializationStateSchema - 1U,
+                 app::kSystemVerilogClassSpecializationStateSchema + 1U }) {
+            auto other_classes = *classes_bytes;
+            other_classes[8] = static_cast<char>(schema);
+            diagnostic::Engine other_classes_diagnostics;
+            assert(!app::deserialize_systemverilog_class_specializations(
+                other_classes, "other-sv-classes.bin", other_classes_diagnostics));
+            assert(std::ranges::any_of(
+                other_classes_diagnostics.diagnostics(), [schema](const auto& diagnostic) {
+                    return diagnostic.code == "FSIM-ART-0013"
+                        && diagnostic.message
+                        == "unsupported design state FSIMSVCS identity: found schema "
+                            + std::to_string(schema) + "; required schema "
+                            + std::to_string(app::kSystemVerilogClassSpecializationStateSchema)
+                            + "; regenerate .fsimdesign with this fsim build";
+                }));
+        }
+    }
     auto nonportable_uvm = uvm_checkpoint;
     nonportable_uvm.records.front().kind = FSIM_UVM_FOREIGN_PHASE_PROCESS;
     diagnostic::Engine nonportable_uvm_diagnostics;

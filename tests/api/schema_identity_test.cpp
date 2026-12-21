@@ -28,6 +28,7 @@ static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 62);
 static_assert(fsim::app::kSystemVerilogCoverageStateSchema == 11);
 static_assert(fsim::app::kSystemVerilogUvmStateSchema == 4);
 static_assert(fsim::app::kVhdlHirStateSchema == 43);
+static_assert(fsim::app::kSystemVerilogClassSpecializationStateSchema == 12);
 
 int main()
 {
