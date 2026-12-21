@@ -63,7 +63,6 @@ CEILINGS: dict[str, int] = {
     "src/elaboration/lowerer_hir_process.cpp": 10832,
     "src/elaboration/lowerer_hir_statement.cpp": 35189,
     "src/elaboration/lowerer_hir_vhdl_access.cpp": 5876,
-    "src/elaboration/lowerer_hir_vhdl_fixed.cpp": 5073,
     "src/elaboration/lowerer_hir_vhdl_float.cpp": 5905,
     "src/elaboration/lowerer_hir_vhdl_shaped.cpp": 10418,
     "src/elaboration/lowerer_hir_vhdl_special.cpp": 6117,

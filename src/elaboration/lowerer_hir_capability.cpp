@@ -2443,9 +2443,6 @@ void Lowerer::HirUnitCaches::clear() noexcept
     expression_resolution.clear();
     expression_resolution_entries = 0U;
     expression_resolution_bytes = 0U;
-    vhdl_subtype_name.clear();
-    vhdl_subtype_name_entries = 0U;
-    vhdl_subtype_name_bytes = 0U;
     pure_integral_attempt.clear();
     vhdl_expression_subtype.clear();
     vhdl_expression_subtype_entries = 0U;
@@ -2474,10 +2471,6 @@ void Lowerer::exchange_hir_unit_caches(HirUnitCaches& stored) const noexcept
         stored.expression_resolution_entries);
     swap(hir_expression_resolution_cache_bytes_,
         stored.expression_resolution_bytes);
-    swap(hir_vhdl_subtype_name_cache_, stored.vhdl_subtype_name);
-    swap(hir_vhdl_subtype_name_cache_entries_,
-        stored.vhdl_subtype_name_entries);
-    swap(hir_vhdl_subtype_name_cache_bytes_, stored.vhdl_subtype_name_bytes);
     swap(hir_pure_integral_attempt_cache_, stored.pure_integral_attempt);
     swap(hir_vhdl_expression_subtype_cache_, stored.vhdl_expression_subtype);
     swap(hir_vhdl_expression_subtype_cache_entries_,
@@ -2501,7 +2494,6 @@ void Lowerer::clear_hir_unit_caches() const noexcept
     hir_vhdl_evaluated_before_run_.reset();
     clear_hir_effective_vhdl_subtype_cache();
     clear_hir_expression_resolution_cache();
-    clear_hir_vhdl_subtype_name_cache();
     clear_hir_pure_integral_attempt_cache();
     clear_hir_vhdl_callable_cache();
     clear_hir_vital_native_cache();

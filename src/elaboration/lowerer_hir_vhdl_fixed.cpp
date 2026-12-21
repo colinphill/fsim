@@ -1208,69 +1208,6 @@ RegisterId Lowerer::lower_hir_vhdl_fixed_resize(
     return as_logic(resize_register(work, result_width, signed_value));
 }
 
-std::optional<RegisterId> Lowerer::lower_hir_vhdl_real_to_fixed(
-    const RegisterId real,
-    const HirVhdlFixedRange& range)
-{
-    using ScalarKind = frontend::SystemVerilogScalarKind;
-    const auto result_width = static_cast<std::size_t>(
-        range.left - range.right + 1);
-    if (range.right > 0 || -range.right >= 62) {
-        return std::nullopt;
-    }
-    const auto scale = load_constant(
-        unsigned_value(std::bit_cast<std::uint64_t>(
-                           std::ldexp(1.0, static_cast<int>(-range.right))),
-            64U),
-        frontend::ValueDomain::Bit2);
-    const auto scaled = allocate_register(64U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(SystemVerilogScalarBinary {
-        runtime::SystemVerilogScalarBinaryOperator::Multiply, scaled, real,
-        scale, ScalarKind::Real, ScalarKind::Real, ScalarKind::Real });
-    const auto value_bits = range.signed_value ? result_width - 1U
-                                               : result_width;
-    const auto limit = value_bits >= 62U
-        ? (std::int64_t { 1 } << 62)
-        : (std::int64_t { 1 } << value_bits);
-    const auto bound = [&](const std::int64_t value) {
-        return load_constant(
-            unsigned_value(
-                std::bit_cast<std::uint64_t>(static_cast<double>(value)), 64U),
-            frontend::ValueDomain::Bit2);
-    };
-    const auto clamp = [&](const RegisterId value,
-                           const runtime::SystemVerilogScalarBinaryOperator
-                               relation,
-                           const RegisterId limit_value) {
-        const auto outside = allocate_register(
-            1U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(SystemVerilogScalarBinary {
-            relation, outside, value, limit_value, ScalarKind::Real,
-            ScalarKind::Real, ScalarKind::None });
-        const auto selected = allocate_register(
-            64U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(ConditionalSelect {
-            selected, outside, limit_value, value });
-        return selected;
-    };
-    auto clamped = clamp(scaled,
-        runtime::SystemVerilogScalarBinaryOperator::Greater,
-        bound(limit - 1));
-    clamped = clamp(clamped,
-        runtime::SystemVerilogScalarBinaryOperator::Less,
-        bound(range.signed_value ? -limit : 0));
-    const auto rounded = lower_hir_vhdl_real_to_integer(
-        clamped, 64U, std::nullopt);
-    auto value = resize_register(rounded, result_width, true);
-    if (register_domain(value) != frontend::ValueDomain::Logic9) {
-        const auto promoted = allocate_register(
-            result_width, frontend::ValueDomain::Logic9);
-        process_.operations.emplace_back(CopyRegister { promoted, value });
-        value = promoted;
-    }
-    return value;
-}
-
 bool Lowerer::is_hir_vhdl_fixed_operator(
     const semantic::ExpressionId expression_id) const
 {

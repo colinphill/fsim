@@ -16278,19 +16278,6 @@ void Lowerer::end_hir_effective_vhdl_subtype_cache_scope() const noexcept
                       << hir_expression_resolution_cache_bytes_ << '\n';
         }
         if (profile_expression_resolution_cache()
-            && (hir_vhdl_subtype_name_cache_hits_ != 0U
-                || hir_vhdl_subtype_name_cache_misses_ != 0U)) {
-            std::cerr << "fsim-profile: hir-vhdl-subtype-name-cache"
-                      << " hits=" << hir_vhdl_subtype_name_cache_hits_
-                      << " misses=" << hir_vhdl_subtype_name_cache_misses_
-                      << " cap_drops="
-                      << hir_vhdl_subtype_name_cache_cap_drops_
-                      << " entries="
-                      << hir_vhdl_subtype_name_cache_entries_
-                      << " bytes=" << hir_vhdl_subtype_name_cache_bytes_
-                      << '\n';
-        }
-        if (profile_expression_resolution_cache()
             && (hir_vhdl_width_cache_hits_ != 0U
                 || !hir_vhdl_width_null_keys_.empty())) {
             std::size_t null_queries { };
@@ -16369,12 +16356,6 @@ void Lowerer::end_hir_effective_vhdl_subtype_cache_scope() const noexcept
         }
         clear_hir_effective_vhdl_subtype_cache();
         clear_hir_expression_resolution_cache();
-        // The name cache holds only what the specialized unit and the scope
-        // determine, so it is kept across processes (the unit swaps clear
-        // it); the profile counts are per process.
-        hir_vhdl_subtype_name_cache_hits_ = 0U;
-        hir_vhdl_subtype_name_cache_misses_ = 0U;
-        hir_vhdl_subtype_name_cache_cap_drops_ = 0U;
         clear_hir_pure_integral_attempt_cache();
     }
 }
@@ -16460,16 +16441,6 @@ void Lowerer::clear_hir_expression_resolution_cache() const noexcept
     hir_expression_resolution_cache_hits_ = 0U;
     hir_expression_resolution_cache_misses_ = 0U;
     hir_expression_resolution_cache_cap_drops_ = 0U;
-}
-
-void Lowerer::clear_hir_vhdl_subtype_name_cache() const noexcept
-{
-    hir_vhdl_subtype_name_cache_.clear();
-    hir_vhdl_subtype_name_cache_bytes_ = 0U;
-    hir_vhdl_subtype_name_cache_entries_ = 0U;
-    hir_vhdl_subtype_name_cache_hits_ = 0U;
-    hir_vhdl_subtype_name_cache_misses_ = 0U;
-    hir_vhdl_subtype_name_cache_cap_drops_ = 0U;
 }
 
 std::vector<semantic::DeclarationId>

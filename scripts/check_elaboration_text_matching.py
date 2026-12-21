@@ -127,7 +127,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"prefix": 1, "literal_eq": 5},
     "src/elaboration/lowerer_hir_vhdl_special.cpp": {"split": 6, "string_keyed": 1},
     "src/elaboration/lowerer_hir_vhdl_vital_memory.cpp": {"literal_eq": 10},
-    "src/elaboration/lowerer_internal.hpp": {"split": 2, "by_text": 12, "string_keyed": 28},
+    "src/elaboration/lowerer_internal.hpp": {"split": 2, "by_text": 12, "string_keyed": 26},
     "src/elaboration/lowerer_vhdl_vital_names.hpp": {"split": 1},
     "src/elaboration/persisted_callable_key.cpp": {"string_keyed": 1},
     "src/elaboration/sdf_net_delay_split.cpp": {"split": 6, "string_keyed": 6, "prefix": 2},

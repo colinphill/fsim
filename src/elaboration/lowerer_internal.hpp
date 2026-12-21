@@ -1288,7 +1288,6 @@ private:
         const semantic::CompiledDeclarationResolution& resolution) const noexcept;
     void clear_hir_expression_resolution_cache() const noexcept;
     void clear_hir_vhdl_callable_cache() const noexcept;
-    void clear_hir_vhdl_subtype_name_cache() const noexcept;
     [[nodiscard]] std::optional<std::int64_t>
     hir_pure_integral_attempt(semantic::ExpressionId expression) const;
     void clear_hir_pure_integral_attempt_cache() const noexcept;
@@ -1331,14 +1330,6 @@ private:
         hir_vhdl_callable_cache_;
     mutable std::size_t hir_vhdl_callable_cache_entries_ { };
     mutable std::size_t hir_vhdl_callable_cache_bytes_ { };
-    mutable std::size_t hir_vhdl_subtype_name_cache_bytes_ { };
-    mutable std::size_t hir_vhdl_subtype_name_cache_entries_ { };
-    mutable std::size_t hir_vhdl_subtype_name_cache_hits_ { };
-    mutable std::size_t hir_vhdl_subtype_name_cache_misses_ { };
-    mutable std::size_t hir_vhdl_subtype_name_cache_cap_drops_ { };
-    mutable std::map<std::uint32_t,
-        std::map<std::string, std::optional<semantic::TypeId>, std::less<>>>
-        hir_vhdl_subtype_name_cache_;
     mutable std::map<semantic::ExpressionId, std::optional<std::int64_t>>
         hir_pure_integral_attempt_cache_;
     // hir_vhdl_expression_subtype results, by expression; entries are told
@@ -4627,9 +4618,6 @@ private:
     [[nodiscard]] RegisterId lower_hir_vhdl_fixed_resize(RegisterId value,
         const HirVhdlFixedRange& from, std::int64_t left, std::int64_t right,
         HirVhdlFixedStyle style);
-    // A run-time REAL rounded to the nearest value of `range`, saturated.
-    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_real_to_fixed(
-        RegisterId real, const HirVhdlFixedRange& range);
     // A fixed_generic_pkg arithmetic or relational operator on two fixed
     // operands, which aligns their binary points.
     [[nodiscard]] bool is_hir_vhdl_fixed_operator(
@@ -9790,12 +9778,6 @@ private:
             expression_resolution;
         std::size_t expression_resolution_entries { };
         std::size_t expression_resolution_bytes { };
-        std::map<std::uint32_t,
-            std::map<std::string, std::optional<semantic::TypeId>,
-                std::less<>>>
-            vhdl_subtype_name;
-        std::size_t vhdl_subtype_name_entries { };
-        std::size_t vhdl_subtype_name_bytes { };
         std::map<semantic::ExpressionId, std::optional<std::int64_t>>
             pure_integral_attempt;
         std::unordered_map<std::uint32_t,
