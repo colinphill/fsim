@@ -7283,7 +7283,8 @@ if(TARGET fsim)
   # The runners' file checks, on inputs each guard derives in the build tree
   # (run_runner_guard.cmake): a case header after a blank line fails the file
   # instead of going unchecked; a section without its top, a top named twice
-  # and a top declared in two sections fail the file;
+  # and a top declared in two sections fail the file; two architectures of
+  # one entity run as two tops of one section;
   # only an error report meets a case's code (audit of the consolidation).
   add_test(
     NAME fsim.runtime-error-runner-late-header-guard
@@ -7354,6 +7355,45 @@ if(TARGET fsim)
   set_tests_properties(fsim.compliance-runner-top-named-twice-guard PROPERTIES
     LABELS "application;compliance;negative"
     PASS_REGULAR_EXPRESSION "top 'gc' is named twice"
+    TIMEOUT 300)
+  # Two architectures of one entity are two tops of its one section (owner
+  # decision 2026-12-21): ga(t) never prints PASS while ga(t2) does, so each
+  # architecture is elaborated and run on its own; the same architecture named
+  # twice still fails the file.
+  add_test(
+    NAME fsim.compliance-runner-two-architectures-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=ga "
+      "-DGUARD_TO=top=ga(t) top=ga(t2) "
+      "-DGUARD_FROM_2=architecture t of ga is begin"
+      "-DGUARD_TO_2=architecture t2 of ga is begin process begin report \"PASS\"; wait; end process; end architecture; architecture t of ga is begin"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-two-architectures-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "== top 1 ga\\(t\\): did not print PASS.*== top 3 gb: reported an error.*== top 5 gd: did not print the expected report"
+    FAIL_REGULAR_EXPRESSION "== top 2 |== top 4 |named twice|sections for|declared in|declares"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-architecture-named-twice-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=ga "
+      "-DGUARD_TO=top=ga(t) top=work.GA(T) "
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-architecture-named-twice-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "top 'ga\\(t\\)' is named twice"
     TIMEOUT 300)
   add_test(
     NAME fsim.compliance-runner-top-in-two-sections-guard
@@ -11490,7 +11530,7 @@ fsim_add_sdf_vital_case(path-30-max "cells.vhd;tb_path.vhd" "path_30.sdf"
   tb_path tb_path path_max.expected DELAY_MODE max)
 fsim_add_sdf_vital_case(path-21 "cells.vhd;tb_path.vhd" "path_21.sdf"
   tb_path tb_path path.expected)
-fsim_add_sdf_vital_case(increment "cells.vhd;tb_increment.vhd"
+fsim_add_sdf_vital_case(increment "cells.vhd;tb_cells_cases.vhd"
   "increment_30.sdf" tb_increment tb_increment increment.expected)
 fsim_add_sdf_vital_case(generate "cells.vhd;tb_generate.vhd" "generate_30.sdf"
   tb_generate tb_generate generate.expected)
@@ -11500,24 +11540,24 @@ fsim_add_sdf_vital_case(check-21 "cells.vhd;tb_check.vhd" "check_21.sdf"
   tb_check tb_check check.expected)
 # One VITAL check per bit of a bus, each reading its element of a vector
 # timing generic; the SDF entry for d[1] annotates that element only.
-fsim_add_sdf_vital_case(vbit-default "cells_vbit.vhd;tb_vbit.vhd" ""
+fsim_add_sdf_vital_case(vbit-default "vbit.vhd" ""
   tb_vbit tb_vbit vbit_default.expected)
-fsim_add_sdf_vital_case(vbit-30 "cells_vbit.vhd;tb_vbit.vhd" "vbit_30.sdf"
+fsim_add_sdf_vital_case(vbit-30 "vbit.vhd" "vbit_30.sdf"
   tb_vbit tb_vbit vbit.expected)
-fsim_add_sdf_vital_case(device "cells.vhd;tb_device.vhd" "device_30.sdf"
+fsim_add_sdf_vital_case(device "cells.vhd;tb_cells_cases.vhd" "device_30.sdf"
   tb_device tb_device device.expected)
-fsim_add_sdf_vital_case(interconnect "cells.vhd;tb_interconnect.vhd"
+fsim_add_sdf_vital_case(interconnect "cells.vhd;tb_cells_cases.vhd"
   "interconnect_30.sdf" tb_interconnect tb_interconnect interconnect.expected)
-fsim_add_sdf_vital_case(names "cells_names.vhd;tb_names.vhd" "names_30.sdf"
+fsim_add_sdf_vital_case(names "names.vhd" "names_30.sdf"
   tb_names tb_names names.expected)
 # No SDF file: the tipd_a delay of the concurrent VitalWireDelay must act on
 # the later edges (a rises at 10 ns, falls at 30 ns), not only at time 0.
 fsim_add_sdf_vital_case(wire-refire "cells.vhd;tb_path.vhd" ""
   tb_path tb_path unannotated.expected)
-fsim_add_sdf_vital_case(vector-retain "cells_vector.vhd;tb_vector.vhd"
+fsim_add_sdf_vital_case(vector-retain "vector.vhd"
   "vector_30.sdf" tb_vector tb_vector vector.expected)
 fsim_add_sdf_vital_case(error-retain-restriction
-  "cells_vector.vhd;tb_vector.vhd" "retain_bad_30.sdf" tb_vector tb_vector ""
+  "vector.vhd" "retain_bad_30.sdf" tb_vector tb_vector ""
   ELABORATE_MESSAGE "FSIM-SDF-VITAL-011")
 fsim_add_sdf_vital_case(unsupported "cells.vhd;tb_path.vhd"
   "unsupported_40.sdf" tb_path tb_path unannotated.expected)
@@ -11556,12 +11596,12 @@ fsim_add_sdf_vital_case(multisource "cells.vhd;tb_multisource.vhd"
 # VitalDelayArrayType01) whose bus port is delayed by a wire delay generate:
 # the mode is entered for each element that a second source reaches.
 fsim_add_sdf_vital_case(multisource-vector
-  "cells_vbus.vhd;tb_multisource_vector.vhd" "multisource_vector_30.sdf"
+  "multisource_vector.vhd" "multisource_vector_30.sdf"
   tb_multisource_vector tb_multisource_vector multisource_vector.expected)
 # A globally static aggregate generic actual with a generate parameter
 # (IEEE 1076-2019 14.4.2.1): the actual takes its value in the region that
 # instantiates the cell.
-fsim_add_sdf_vital_case(aggregate-generic "cells.vhd;tb_aggregate.vhd" ""
+fsim_add_sdf_vital_case(aggregate-generic "cells.vhd;tb_cells_cases.vhd" ""
   tb_aggregate tb_aggregate aggregate.expected)
 fsim_add_sdf_vital_case(error-generate-path "cells.vhd;tb_generate.vhd"
   "generate_bad_30.sdf" tb_generate tb_generate ""

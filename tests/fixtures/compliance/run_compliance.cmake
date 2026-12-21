@@ -126,26 +126,34 @@ endif()
 list(GET tops 0 top)
 get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
-# A file of several tops holds one section (`-- ==== <stem> ====`) per top,
-# and each section declares exactly one of the header's tops (as an entity,
-# configuration, module, program, interface or config; comments and the
+# A file of several top units holds one section (`-- ==== <stem> ====`) per
+# unit, and each section declares exactly one of the header's top units (as an
+# entity, configuration, module, program, interface or config; comments and the
 # interface type of a virtual interface do not count): a section without its top
-# would be compiled and never run. A top is named once. A file of one top
-# has no section lines.
+# would be compiled and never run. A top is the unit and its architecture
+# (`e(a1)`), named once; architectures of one entity are tops of the one
+# section that declares the entity (owner decision 2026-12-21). A file of one
+# top unit has no section lines.
 set(section_tops "")
+set(top_identities "")
 foreach(section_top IN LISTS tops)
-  # The design unit's name: without a library (`work.`) and architecture.
-  string(REGEX REPLACE "\\([^()]*\\)$" "" section_top "${section_top}")
+  # The top without a library (`work.`); VHDL names in lower case.
   string(REGEX REPLACE "^[A-Za-z_][A-Za-z0-9_]*\\.(.+)$" "\\1" section_top "${section_top}")
   string(REPLACE "\\" "/" section_top "${section_top}")
   if(NOT FSIM_FIXTURE MATCHES "\\.sv$|\\.v$")
     string(TOLOWER "${section_top}" section_top)
   endif()
-  if(section_top IN_LIST section_tops)
+  if(section_top IN_LIST top_identities)
     message(FATAL_ERROR "${FSIM_FIXTURE}: top '${section_top}' is named twice")
   endif()
-  list(APPEND section_tops "${section_top}")
+  list(APPEND top_identities "${section_top}")
+  # The design unit's name: without the architecture.
+  string(REGEX REPLACE "\\([^()]*\\)$" "" section_top "${section_top}")
+  if(NOT section_top IN_LIST section_tops)
+    list(APPEND section_tops "${section_top}")
+  endif()
 endforeach()
+list(LENGTH section_tops top_unit_count)
 file(READ "${FSIM_FIXTURE}" section_text)
 # List-safe lines: `;`, `[`, `]` and `\` would join or split list elements
 # (an extended identifier's backslashes become `/`, in the tops too).
@@ -179,14 +187,14 @@ foreach(section_line IN LISTS section_lines)
     list(APPEND section_units_${section_count} "${section_declaration}")
   endforeach()
 endforeach()
-if(top_count EQUAL 1 AND section_count GREATER 0)
+if(top_unit_count EQUAL 1 AND section_count GREATER 0)
   message(FATAL_ERROR
     "${FSIM_FIXTURE}: ${section_count} sections for one top; a file of one top has no sections")
 endif()
-if(top_count GREATER 1)
-  if(NOT section_count EQUAL top_count)
+if(top_unit_count GREATER 1)
+  if(NOT section_count EQUAL top_unit_count)
     message(FATAL_ERROR
-      "${FSIM_FIXTURE}: ${section_count} sections for ${top_count} tops")
+      "${FSIM_FIXTURE}: ${section_count} sections for ${top_unit_count} tops")
   endif()
   foreach(section_top IN LISTS section_tops)
     set(section_homes 0)

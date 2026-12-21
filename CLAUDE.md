@@ -38,7 +38,7 @@ These rules come from the project owner. They apply to every change, by people a
   structure (scheduling, grouping, kernel fast paths, save/restart, foreign interfaces).
   `scripts/check_test_corpus_size.py` holds the count to a ceiling that only goes down.
 - Error tests share files too: several expected diagnostics per analysis or elaboration file; run-time error cases
-  selected by a generic or define in one file per topic.
+  selected by top-level unit (or by a generic or define) in one file per topic.
 - Merging existing tests into topic files is approved, as long as no coverage is lost: every merged check must fail
   when its assertion is broken, observe the same values as the original test, and still fail on each build the
   original failed on. Changing what a test expects still needs the owner's approval.

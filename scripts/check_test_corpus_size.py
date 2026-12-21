@@ -11,7 +11,9 @@ LOWER_BY or more under it fails too, so the freed room cannot be spent again
 (run --update to lower the ceiling). Raising the ceiling is a hand edit,
 reviewed with its reason in the commit.
 
-The files counted are those under tests/ with an HDL suffix, outside
+The files counted are those under tests/ with an HDL suffix, or an HDL suffix
+followed by ".in" (sources a test configures before use; owner decision
+2026-12-21: renaming a source to .in must not lower the count), outside
 third-party source trees the tests import whole (EXCLUDED_DIRS).
 
 Usage: check_test_corpus_size.py [--root DIR] [--update] [--report]
@@ -29,6 +31,7 @@ from pathlib import Path
 TARGET = 1000
 LOWER_BY = 10
 SUFFIXES = (".vhd", ".vhdl", ".sv", ".svh", ".v", ".vh")
+COUNTED_SUFFIXES = SUFFIXES + tuple(suffix + ".in" for suffix in SUFFIXES)
 EXCLUDED_DIRS: tuple[str, ...] = ()
 
 CEILING = 1000
@@ -37,7 +40,7 @@ CEILING = 1000
 def corpus(root: Path) -> list[str]:
     names = []
     for path in (root / "tests").rglob("*"):
-        if not path.is_file() or not path.name.endswith(SUFFIXES):
+        if not path.is_file() or not path.name.endswith(COUNTED_SUFFIXES):
             continue
         relative = path.relative_to(root).as_posix()
         if any(relative.startswith(d + "/") for d in EXCLUDED_DIRS):
