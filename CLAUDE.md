@@ -28,7 +28,9 @@ These rules come from the project owner. They apply to every change, by people a
   a responsibility into its own component, never by joining lines, shortening or removing comments, or other
   reformatting.
 - **New logic goes into a component with its own interface,** not into another member function of the elaboration
-  `Lowerer` class (`src/elaboration/lowerer_internal.hpp`). The number of its members may only go down.
+  `Lowerer` class (`src/elaboration/lowerer_internal.hpp`). The number of its members may only go down; types and
+  data members declared inside it (in nested records too) count as members, and no field is made `mutable` so that
+  `const` functions can write it.
 - **Code moves only to give it a real boundary.** Splitting a file without separating its responsibility adds
   churn and removes no duplicate path; each move proves that no behavior changed.
 
@@ -78,6 +80,7 @@ These rules come from the project owner. They apply to every change, by people a
 
 ## Process
 
+- Verify every change on the debug build before building the release version.
 - Batch several changes per build; full suites before a gate; an independent audit of every unpushed commit
   before the gate; push only after a passing gate, and start a new gate only after the previous CI has finished.
 - Freeze before a push: only regression fixes and what the pre-push checks find.
