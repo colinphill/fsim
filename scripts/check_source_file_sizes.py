@@ -1256,7 +1256,11 @@ def self_test_update() -> int:
         (root / "include/fsim").mkdir(parents=True)
         (root / LOWERER_HEADER).write_text(SAMPLE, encoding="utf-8")
         (root / "src/big.cpp").write_text("x\n" * 5900, encoding="utf-8")
-        suffixes = SCAN_SUFFIXES + (".CPP",)
+        # The C and C++ source suffixes compilers take, written here and
+        # not taken from SCAN_SUFFIXES, so dropping one there fails the test.
+        suffixes = (".cpp", ".hpp", ".h", ".c", ".inc", ".cc", ".ipp", ".tpp",
+                    ".inl", ".cxx", ".hh", ".hxx", ".tcc", ".ixx", ".cppm",
+                    ".CPP")
         for suffix in suffixes:
             (root / f"include/fsim/f{suffix}").write_text("y\n" * 3,
                                                           encoding="utf-8")
