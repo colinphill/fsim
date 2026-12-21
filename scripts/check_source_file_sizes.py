@@ -1216,10 +1216,14 @@ def self_test() -> int:
             fail(f"a change that adds no member ({new.strip()}) counted {same}")
     if problems({}, {}, counted, body_ceilings):
         fail("the unchanged sample was reported")
-    if not any(k == UNDER for k, _ in problems(
-            {}, {}, dict(SAMPLE_COUNTS, data=SAMPLE_COUNTS["data"]
-                         - LOWER_BY_MEMBERS), body_ceilings)):
-        fail("a count far under its ceiling was not reported for --update")
+    # The member tolerance is 10, written here (not LOWER_BY_MEMBERS): ten
+    # under the ceiling is reported for --update, nine is not.
+    for under, reported in ((10, True), (9, False)):
+        if reported != any(k == UNDER for k, _ in problems(
+                {}, {}, dict(SAMPLE_COUNTS, data=SAMPLE_COUNTS["data"] - under),
+                body_ceilings)):
+            fail(f"a count {under} under its ceiling: reported is not "
+                 f"{reported}")
     if not any(k == OVER for k, _ in problems(
             {}, {}, counted, {k: v for k, v in body_ceilings.items()
                               if k != "types"})):
@@ -1256,8 +1260,8 @@ def self_test_update() -> int:
         (root / "include/fsim").mkdir(parents=True)
         (root / LOWERER_HEADER).write_text(SAMPLE, encoding="utf-8")
         (root / "src/big.cpp").write_text("x\n" * 5900, encoding="utf-8")
-        # The C and C++ source suffixes compilers take, written here and
-        # not taken from SCAN_SUFFIXES, so dropping one there fails the test.
+        # The suffixes the check scans, written here and not taken from
+        # SCAN_SUFFIXES, so dropping one there fails the test.
         suffixes = (".cpp", ".hpp", ".h", ".c", ".inc", ".cc", ".ipp", ".tpp",
                     ".inl", ".cxx", ".hh", ".hxx", ".tcc", ".ixx", ".cppm",
                     ".CPP")
@@ -1268,7 +1272,14 @@ def self_test_update() -> int:
         script.write_text(tables, encoding="utf-8")
         ceilings, body_ceilings = read_tables(script)
         (root / "src/cr.cpp").write_bytes(b"z\r" * 7 + b"w\r\n" * 2)
+        # Not source: not scanned.
+        for other in ("src/notes.txt", "src/tool.py", "include/fsim/data"):
+            (root / other).write_text("n\n" * 9000, encoding="utf-8")
         sizes, body = measure(root)
+        if any(other in sizes for other in (
+                "src/notes.txt", "src/tool.py", "include/fsim/data")):
+            failed += 1
+            print(f"self-test failed: a non-source file was scanned: {sizes}")
         if body != SAMPLE_COUNTS or sizes.get("src/big.cpp") != 5900 \
                 or sizes.get("src/cr.cpp") != 9 or any(
                 sizes.get(f"include/fsim/f{suffix}") != 3
