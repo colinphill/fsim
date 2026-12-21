@@ -381,8 +381,7 @@ public:
 
     [[nodiscard]] CompiledDeclarationResolution
     resolve_expression_name(ExpressionId,
-        const CompiledDeclarationPredicate& predicate = { },
-        bool systemverilog_same_library_fallback = true) const;
+        const CompiledDeclarationPredicate& predicate = { }) const;
 
     /// The declarations one retained SystemVerilog name denotes, as
     /// analysis stored them (Name::selected, Name::overloads; gate BD2 K3):
@@ -401,8 +400,7 @@ public:
     /// imports and compilation-unit declarations that hide it.
     [[nodiscard]] CompiledDeclarationResolution
     analyze_systemverilog_name(const sv::Name&, ScopeId use_scope,
-        const CompiledDeclarationPredicate& predicate = { },
-        bool same_library_fallback = true) const;
+        const CompiledDeclarationPredicate& predicate = { }) const;
 
     /// Analysis only: whether a genvar of a generate block around
     /// `use_scope` hides the declaration the name selected at parse time
@@ -415,28 +413,24 @@ public:
     /// after the complete member path has been validated.
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_expression(ExpressionId,
-        const CompiledDeclarationPredicate& predicate = { },
-        bool same_library_fallback = true) const;
+        const CompiledDeclarationPredicate& predicate = { }) const;
 
     /// Resolve the root declaration of a SystemVerilog assignment target,
     /// peeling packed index and slice expressions before name resolution.
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_target(ExpressionId,
-        const CompiledDeclarationPredicate& predicate = { },
-        bool same_library_fallback = true) const;
+        const CompiledDeclarationPredicate& predicate = { }) const;
 
     /// `name` by its identifiers (`m`, `p::m`, `lib::p::m`, `C::m`; gate
     /// BE R5). The string_view form names one identifier, never split.
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog(const support::ScopedName& name, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { },
-        bool same_library_fallback = true,
         std::optional<ScopeId> stop_scope = std::nullopt,
         std::uint64_t source_order = 0U) const;
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog(std::string_view identifier, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { },
-        bool same_library_fallback = true,
         std::optional<ScopeId> stop_scope = std::nullopt,
         std::uint64_t source_order = 0U) const;
 
@@ -471,23 +465,19 @@ public:
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_constant(
         const support::ScopedName& name, ScopeId use_scope,
-        bool same_library_fallback = false,
         std::uint64_t source_order = 0U) const;
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_constant(
         std::string_view identifier, ScopeId use_scope,
-        bool same_library_fallback = false,
         std::uint64_t source_order = 0U) const;
 
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_named_type(
         const support::ScopedName& name, ScopeId use_scope,
-        bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_named_type(
         std::string_view identifier, ScopeId use_scope,
-        bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
 
     /// What a type mark written in an analyzed unit denotes, as compile-time
@@ -701,11 +691,9 @@ public:
     /// precedence as ordinary SystemVerilog declarations.
     [[nodiscard]] CompiledSystemVerilogClassResolution
     resolve_systemverilog_class(const support::ScopedName& name, ScopeId use_scope,
-        bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
     [[nodiscard]] CompiledSystemVerilogClassResolution
     resolve_systemverilog_class(std::string_view identifier, ScopeId use_scope,
-        bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
 
     [[nodiscard]] CompiledSystemVerilogClassResolution

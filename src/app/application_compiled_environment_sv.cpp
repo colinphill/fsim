@@ -3091,7 +3091,7 @@ private:
             return NameOutcome::genvar_hidden;
         }
         const auto resolved = resolver.analyze_systemverilog_name(
-            name, scope, { }, false);
+            name, scope, { });
         if (resolved.status == semantic::CompiledResolutionStatus::ambiguous) {
             // One report per written name: the HIR can hold several
             // expressions of one source name (a $display argument).
@@ -3110,7 +3110,7 @@ private:
             // A class name (`P #(C)`, IEEE 1800-2023 8.25) has no
             // declaration record: analysis stores the class's identity.
             if (const auto* selected = resolver
-                    .resolve_systemverilog_class(sv::name_path(name), scope, false,
+                    .resolve_systemverilog_class(sv::name_path(name), scope,
                         name.source_order)
                     .unique()) {
                 name.selected_class = sv::class_declaration_identity(*selected);
@@ -3136,7 +3136,7 @@ private:
             return std::nullopt;
         const auto qualifier = resolver
             .resolve_systemverilog_named_type(
-                std::string_view { path.first() }, scope, false, source_order)
+                std::string_view { path.first() }, scope, source_order)
             .unique();
         if (!qualifier)
             return std::nullopt;
@@ -3177,13 +3177,13 @@ private:
         const auto prefix = path.qualifier();
         if (const auto* selected = resolver
                 .resolve_systemverilog_class(
-                    prefix, scope, false, type.source_order)
+                    prefix, scope, type.source_order)
                 .unique()) {
             type.qualifier.class_identity
                 = sv::class_declaration_identity(*selected);
         } else if (const auto id = resolver
                        .resolve_systemverilog_named_type(
-                           prefix, scope, false, type.source_order)
+                           prefix, scope, type.source_order)
                        .unique()) {
             // A typedef of a class type as the qualifier (`typedef C #(8)
             // c8_t; c8_t::t`, IEEE 1800-2023 6.18, 8.25.1): its class. The
@@ -3217,7 +3217,7 @@ private:
         const auto path = sv::type_target_path(type);
         const auto selected = resolver
             .resolve_systemverilog_named_type(
-                path, scope, false, type.source_order)
+                path, scope, type.source_order)
             .unique();
         const auto declaration = selected
             ? design_.find_declaration(*selected)
@@ -3300,7 +3300,7 @@ private:
             && !type.qualifier.type_parameter && type.class_identity.empty()) {
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
-                        sv::type_target_path(type), scope, false, type.source_order)
+                        sv::type_target_path(type), scope, type.source_order)
                     .unique()) {
                 const auto declaration = design_.find_declaration(*id);
                 if (declaration && declaration->systemverilog != nullptr
@@ -3350,7 +3350,7 @@ private:
             return;
         if (const auto id = resolver
                 .resolve_systemverilog_named_type(
-                    path, expression.scope, false, 0U)
+                    path, expression.scope, 0U)
                 .unique()) {
             const auto declaration = design_.find_declaration(*id);
             if (declaration && declaration->systemverilog != nullptr
@@ -3420,8 +3420,7 @@ private:
         semantic::CompiledDesignResolver resolver { design_, unit->id };
         const auto id = resolver
                             .resolve_systemverilog_named_type(
-                                expression.class_identity, expression.scope,
-                                false, 0U)
+                                expression.class_identity, expression.scope, 0U)
                             .unique();
         const auto declaration = id ? design_.find_declaration(*id)
                                     : std::nullopt;
@@ -3453,8 +3452,7 @@ private:
         }
         const semantic::CompiledDesignResolver resolver { design_, unit->id };
         const auto named = resolver.resolve_systemverilog_named_type(
-            sv::type_target_path(definition.base), own->systemverilog->scope,
-            false, definition.base.source_order).unique();
+            sv::type_target_path(definition.base), own->systemverilog->scope, definition.base.source_order).unique();
         const auto declaration = named ? design_.find_declaration(*named)
                                        : std::nullopt;
         return declaration && declaration->systemverilog != nullptr
@@ -3536,9 +3534,9 @@ private:
             && !type.qualifier.type_parameter) {
             const auto written = sv::type_target_path(type);
             const auto resolved = resolver.resolve_systemverilog_named_type(
-                written, scope, false, type.source_order);
+                written, scope, type.source_order);
             auto classes = resolver.resolve_systemverilog_class(
-                written, scope, false, type.source_order);
+                written, scope, type.source_order);
             // `typedef class t; ... typedef C#(T) t;`: the typedef completes
             // the forward declaration of its name (6.18).
             if (const auto completing = resolved.unique();
@@ -3563,7 +3561,7 @@ private:
             && !sv::names_builtin_type(type)
             && !type.qualifier.type_parameter) {
             const auto resolved = resolver.resolve_systemverilog_named_type(
-                sv::type_target_path(type), scope, false, type.source_order);
+                sv::type_target_path(type), scope, type.source_order);
             if (resolved.status == semantic::CompiledResolutionStatus::ambiguous) {
                 // Reported above.
             } else if (const auto id = resolved.unique()) {
@@ -3585,7 +3583,7 @@ private:
             }
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
-                        sv::composed_over_path(type), scope, false,
+                        sv::composed_over_path(type), scope,
                         type.source_order)
                     .unique()) {
                 const auto declaration = design_.find_declaration(*id);
@@ -3598,7 +3596,7 @@ private:
         }
         if (type.class_identity.empty()) {
             const auto resolved = resolver.resolve_systemverilog_class(
-                sv::type_target_path(type), scope, false, type.source_order);
+                sv::type_target_path(type), scope, type.source_order);
             if (const auto* declaration = resolved.unique();
                 declaration != nullptr
                 && !(declaration->forward_declaration
@@ -3918,8 +3916,7 @@ private:
                                         return candidate.systemverilog != nullptr
                                             && candidate.systemverilog->type
                                                    .has_value();
-                                    },
-                                    false)
+                                    })
                                 .unique();
             const auto declaration = id ? design_.find_declaration(*id) : std::nullopt;
             if (declaration && declaration->systemverilog != nullptr) {

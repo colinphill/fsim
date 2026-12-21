@@ -317,8 +317,6 @@ bool CompiledDesign::build_extended_lookup_section(
         for (std::uint32_t position { }; position < sv.units().size(); ++position) {
             const auto& unit = sv.units()[position];
             rebuilt.systemverilog_units_by_name[unit.name].push_back(position);
-            rebuilt.systemverilog_units_by_library[library_key(unit.library)]
-                .push_back(position);
             rebuilt.systemverilog_units_by_compilation_unit[
                 library_name_key(unit.library, unit.compilation_unit_identity)]
                 .push_back(position);
@@ -1048,13 +1046,6 @@ std::span<const std::uint32_t> CompiledDesign::systemverilog_units_named(
     const std::string_view name) const noexcept
 {
     return positions_at(lookup_section(LookupSection::systemverilog_units).systemverilog_units_by_name, name);
-}
-
-std::span<const std::uint32_t> CompiledDesign::systemverilog_units_in_library(
-    const std::string_view library) const noexcept
-{
-    return positions_at(lookup_section(LookupSection::systemverilog_units).systemverilog_units_by_library,
-        library_key(library));
 }
 
 std::span<const std::uint32_t> CompiledDesign::systemverilog_units_of_compilation_unit(

@@ -4585,7 +4585,7 @@ Lowerer::hir_named_clocking_event_by_text(
                 return candidate.systemverilog != nullptr
                     && (candidate.systemverilog->type.has_value()
                         || !candidate.systemverilog->interface_type.empty());
-            }, false).unique();
+            }).unique();
         const auto handle_declaration = handle
             ? specialized_hir_unit_->find_declaration(*handle)
             : std::nullopt;
@@ -6170,7 +6170,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     .resolve_systemverilog(
                         written != nullptr ? semantic::sv::name_path(*written)
                                            : support::scoped_name(std::string { name }),
-                        hir_process_scope_, { }, true)
+                        hir_process_scope_, { })
                     .unique();
                 old != declaration) {
                 std::fprintf(stderr,
@@ -32759,7 +32759,7 @@ std::optional<RegisterId> Lowerer::hir_systemverilog_event_handle(
             [](const semantic::CompiledDeclarationView& candidate) {
                 return candidate.systemverilog != nullptr
                     && candidate.systemverilog->type.has_value();
-            }, false).unique();
+            }).unique();
         if (old != declaration) {
             std::fprintf(stderr,
                 "hir_systemverilog_event_handle: '%.*s' keyed %d, text %d\n",
@@ -33250,7 +33250,7 @@ std::optional<semantic::DeclarationId> Lowerer::hir_sensitivity_variable(
     const auto by_text = [&] {
         return hir_resolver().resolve_systemverilog(
             hir_sensitivity_path(sensitivity), scope,
-            variable, false, std::nullopt, sensitivity.source_order).unique();
+            variable, std::nullopt, sensitivity.source_order).unique();
     };
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
@@ -33414,7 +33414,7 @@ Lowerer::hir_named_class_property_by_text(const std::string_view name,
         const auto declaration = hir_resolver().resolve_systemverilog(
             written != nullptr ? semantic::sv::name_path(*written)
                                : support::scoped_name(std::string { name }),
-            scope, { }, false, std::nullopt, source_order).unique();
+            scope, { }, std::nullopt, source_order).unique();
         // A static property named through its class scope (`C::e`,
         // IEEE 1800-2017 8.23).
         // The written name's identifiers (gate BE R5).
@@ -33477,8 +33477,7 @@ Lowerer::hir_named_class_property_by_text(const std::string_view name,
             return candidate.systemverilog != nullptr
                 && candidate.systemverilog->type
                 && !candidate.systemverilog->type->class_identity.empty();
-        },
-        false)
+        })
                             .unique();
     const auto object_declaration = object
         ? specialized_hir_unit_->find_declaration(*object)

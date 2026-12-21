@@ -1775,7 +1775,8 @@ end architecture;
         }));
 
     // Ports typed through an interface package (6.5.5, 4.9) need analyzed
-    // units (4.9 copies): tests/fixtures/compliance/e3_interface_array_types.vhd
+    // units (4.9 copies): top e3_interface_array_types of
+    // tests/fixtures/compliance/vhdl2008_interface.vhd
     // and elaboration_errors/e3_interface_array_{named,positional}.vhd.
 
     const auto composite_array_layout = fsim::frontend::parse_text(

@@ -836,7 +836,7 @@ std::optional<DeclarationId> find_systemverilog_actual(
                       || declaration.systemverilog->array_parameter);
           };
     return CompiledDesignResolver { design, unit.id }
-        .resolve_systemverilog(name, unit.scope, actual, false)
+        .resolve_systemverilog(name, unit.scope, actual)
         .unique();
 }
 
@@ -9774,7 +9774,7 @@ private:
             };
             return resolver.resolve_systemverilog(
                 path != nullptr ? *path : support::scoped_name(std::string { name }),
-                use_scope, actual, false, std::nullopt, source_order)
+                use_scope, actual, std::nullopt, source_order)
                 .unique();
         }
         note_unstored_spelling(
@@ -9796,7 +9796,7 @@ private:
     {
         return CompiledDesignResolver { unit_ }
             .resolve_systemverilog_constant(
-                name, lookup_scope, false, source_order)
+                name, lookup_scope, source_order)
             .unique();
     }
 
@@ -10467,8 +10467,7 @@ private:
             && !sv::names_builtin_type(*type)) {
             const auto named = resolver.resolve_systemverilog_named_type(
                                            type->target.spelling,
-                                           declaration->systemverilog->scope,
-                                           false)
+                                           declaration->systemverilog->scope)
                                    .unique();
             const auto formal = named
                 ? unit_.find_declaration(*named)
@@ -11921,8 +11920,7 @@ private:
               };
         return CompiledDesignResolver { unit_ }
             .resolve_systemverilog(
-                sv::expression_path(expression), expression.scope, function,
-                false)
+                sv::expression_path(expression), expression.scope, function)
             .unique();
     }
 
@@ -12228,7 +12226,7 @@ private:
                   };
             declaration = CompiledDesignResolver { unit_ }
                               .resolve_systemverilog(
-                                  root_name, name.scope, object, false)
+                                  root_name, name.scope, object)
                               .unique();
         }
         const auto view = declaration
@@ -20681,7 +20679,7 @@ std::optional<DeclarationId> systemverilog_wildcard_actual(
           };
     return CompiledDesignResolver { design, parent.unit(), &parent }
         .resolve_systemverilog(
-            name, scope, object, false, parent.scope())
+            name, scope, object, parent.scope())
         .unique();
 }
 

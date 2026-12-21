@@ -3893,7 +3893,7 @@ bool Lowerer::hir_genvar_hides_signal(
                 return identity.name == name;
             })
         && hir_resolver()
-               .resolve_systemverilog(name, scope, { }, true)
+               .resolve_systemverilog(name, scope, { })
                .status
             == semantic::CompiledResolutionStatus::not_found;
 }
@@ -4035,7 +4035,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     }
     if (specialized_hir_unit_ != nullptr && source_order != 0U) {
         const auto resolution = hir_resolver().resolve_systemverilog(
-            path, scope, { }, true, std::nullopt, source_order);
+            path, scope, { }, std::nullopt, source_order);
         if (resolution.status == semantic::CompiledResolutionStatus::unique) {
             const auto binding = hir_runtime_binding(
                 resolution.candidates.front(), scope, false);
@@ -4053,7 +4053,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
         && language_ != frontend::Language::Vhdl2008
         && name.find('.') == std::string::npos) {
         if (const auto local = hir_resolver()
-                .resolve_systemverilog(path, scope, { }, true)
+                .resolve_systemverilog(path, scope, { })
                 .unique()) {
             const auto binding = hir_runtime_binding(*local, scope, false);
             if (binding && !binding->signal) {
@@ -4084,7 +4084,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
                     .resolve_systemverilog(
                         semantic::sv::root_path(
                             written, std::string_view { name }.substr(0U, dot)),
-                        scope, { }, true)
+                        scope, { })
                     .unique()) {
                 const auto binding = hir_runtime_binding(*root, scope, false);
                 if (binding && binding->local && !binding->signal) {
@@ -4107,7 +4107,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     }
     const auto declaration
         = hir_resolver()
-              .resolve_systemverilog(path, scope, { }, true)
+              .resolve_systemverilog(path, scope, { })
               .unique();
     const auto binding = declaration
         ? hir_runtime_binding(*declaration, scope, false)
@@ -6271,8 +6271,7 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
                     && candidate.systemverilog->form
                         == semantic::sv::DeclarationForm::typedef_declaration
                     && candidate.systemverilog->type.has_value();
-            },
-            false).unique()) {
+            }).unique()) {
         const auto record = specialized_hir_unit_->find_declaration(*alias);
         if (record && record->systemverilog != nullptr
             && record->systemverilog->type
@@ -6310,7 +6309,7 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
             segments.begin(),
             segments.begin() + static_cast<std::ptrdiff_t>(length)) };
         if (const auto* const declaration = resolver.resolve_systemverilog_class(
-                written, scope, false,
+                written, scope,
                 access.referenced_name ? access.referenced_name->source_order
                                        : 0U).unique()) {
             current = index.default_for(
@@ -12493,8 +12492,7 @@ Lowerer::hir_virtual_interface_instances(
                     return candidate.systemverilog != nullptr
                         && hir_systemverilog_virtual_interface_type(
                             *candidate.systemverilog);
-                },
-                false)
+                })
             .unique();
     };
     // The text oracle (verify mode): the handle the receiver's spelling

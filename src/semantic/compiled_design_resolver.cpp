@@ -1623,7 +1623,7 @@ CompiledDesignResolver::actual_declaration(
                 if (!next && actual->actual_expression
                     && !actual->systemverilog_type && !call_value) {
                     const auto resolved = resolve_expression_name(
-                        *actual->actual_expression, { }, true);
+                        *actual->actual_expression, { });
                     next = resolved.unique();
                 }
             }
@@ -1809,18 +1809,15 @@ CompiledDesignResolver::resolve_systemverilog_package_class(
 CompiledSystemVerilogClassResolution
 CompiledDesignResolver::resolve_systemverilog_class(
     const std::string_view identifier, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     return resolve_systemverilog_class(
-        support::scoped_name(std::string { identifier }), use_scope,
-        same_library_fallback, source_order);
+        support::scoped_name(std::string { identifier }), use_scope, source_order);
 }
 
 CompiledSystemVerilogClassResolution
 CompiledDesignResolver::resolve_systemverilog_class(
     const support::ScopedName& name, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     const auto reference = design_ != nullptr
@@ -1988,26 +1985,9 @@ CompiledDesignResolver::resolve_systemverilog_class(
         wildcard_candidates.insert(wildcard_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
-    result = make_result(std::move(wildcard_candidates));
-    if (result.status != CompiledResolutionStatus::not_found
-        || !same_library_fallback || source_order != 0U) {
-        return result;
-    }
-    std::vector<const sv::ClassDeclaration*> fallback;
-    // BD2 E1 R1: the units of the owner's library (index, unit order).
-    for (const auto unit_position :
-        design_->systemverilog_units_in_library(
-            owner->systemverilog->library)) {
-        const auto& package = design_->systemverilog_hir.units()[unit_position];
-        if (package.kind != sv::UnitKind::package) {
-            continue;
-        }
-        auto tier = resolve_systemverilog_package_class(
-            package.library, package.name, member);
-        fallback.insert(fallback.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    return make_result(std::move(fallback));
+    // The unit's wildcard imports are the last tier: a package the unit
+    // does not import is visible only through `p::` (IEEE 1800-2023 26.3).
+    return make_result(std::move(wildcard_candidates));
 }
 
 CompiledSystemVerilogClassPropertyResolution
@@ -2254,8 +2234,7 @@ bool CompiledDesignResolver::systemverilog_selection_hidden_by_genvar(
 CompiledDeclarationResolution
 CompiledDesignResolver::analyze_systemverilog_name(
     const sv::Name& name, const ScopeId use_scope,
-    const CompiledDeclarationPredicate& predicate,
-    const bool same_library_fallback) const
+    const CompiledDeclarationPredicate& predicate) const
 {
     if (design_ == nullptr || name.spelling.empty()) {
         return { CompiledResolutionStatus::invalid, { } };
@@ -2428,7 +2407,6 @@ CompiledDesignResolver::analyze_systemverilog_name(
     }
     auto result = normalize_synthetic_duplicate(resolve_systemverilog(
         sv::name_path(name), use_scope, predicate,
-        same_library_fallback && name.source_order == 0U,
         std::nullopt, name.source_order));
     return resolve_generated_candidates(std::move(result));
 }
@@ -2532,20 +2510,18 @@ CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog(
     const std::string_view identifier, const ScopeId use_scope,
     const CompiledDeclarationPredicate& predicate,
-    const bool same_library_fallback,
     const std::optional<ScopeId> stop_scope,
     const std::uint64_t source_order) const
 {
     return resolve_systemverilog(
         support::scoped_name(std::string { identifier }), use_scope,
-        predicate, same_library_fallback, stop_scope, source_order);
+        predicate, stop_scope, source_order);
 }
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog(
     const support::ScopedName& name, const ScopeId use_scope,
     const CompiledDeclarationPredicate& predicate,
-    const bool same_library_fallback,
     const std::optional<ScopeId> stop_scope,
     const std::uint64_t source_order) const
 {
@@ -2554,7 +2530,7 @@ CompiledDesignResolver::resolve_systemverilog(
     // qualifier.
     if (name.scoped() && name.first() == "local") {
         return resolve_systemverilog(name.after(1U),
-            use_scope, predicate, same_library_fallback, stop_scope,
+            use_scope, predicate, stop_scope,
             source_order);
     }
     const auto reference = design_ != nullptr
@@ -2694,7 +2670,7 @@ CompiledDesignResolver::resolve_systemverilog(
         // (IEEE 1800-2023 8.23, 8.25).
         std::optional<std::string> bound_class;
         if (const auto parameter = resolve_systemverilog_named_type(
-                package_name, use_scope, false, source_order)
+                package_name, use_scope, source_order)
                     .unique()) {
             const auto view = find_declaration(*design_, effective_, *parameter);
             if (view && view->systemverilog != nullptr
@@ -2733,7 +2709,7 @@ CompiledDesignResolver::resolve_systemverilog(
         // (23.9).
         if (!bound_class) {
             if (const auto* selected = resolve_systemverilog_class(
-                    package_name, use_scope, false, source_order)
+                    package_name, use_scope, source_order)
                         .unique()) {
                 bound_class = sv::class_declaration_identity(*selected);
             }
@@ -2853,31 +2829,9 @@ CompiledDesignResolver::resolve_systemverilog(
         wildcard_candidates.insert(wildcard_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
-    result = declaration_result(std::move(wildcard_candidates));
-    if (result.status != CompiledResolutionStatus::not_found
-        || !same_library_fallback) {
-        return result;
-    }
-
-    std::vector<DeclarationId> fallback;
-    // BD2 E1 R1: the units of the owner's library (index, unit order).
-    for (const auto unit_position :
-        design_->systemverilog_units_in_library(
-            owner->systemverilog->library)) {
-        const auto& package = design_->systemverilog_hir.units()[unit_position];
-        if (package.kind != sv::UnitKind::package) {
-            continue;
-        }
-        for (const auto id : package.declarations) {
-            const auto view = find_declaration(*design_, effective_, id);
-            if (view && view->systemverilog != nullptr
-                && view->systemverilog->name == member
-                && (!predicate || predicate(*view))) {
-                fallback.push_back(id);
-            }
-        }
-    }
-    return declaration_result(std::move(fallback));
+    // The unit's wildcard imports are the last tier: a package the unit
+    // does not import is visible only through `p::` (IEEE 1800-2023 26.3).
+    return declaration_result(std::move(wildcard_candidates));
 }
 
 std::optional<sv::TypeReference>
@@ -2922,7 +2876,7 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
                 && declaration.type->target.spelling == "interface");
     };
     auto receiver_id = resolve_systemverilog(
-        receiver, use_scope, interface_object, false).unique();
+        receiver, use_scope, interface_object).unique();
     // `vif.sub.f`: steps through interface instances of the receiver's
     // interface (IEEE 1800-2017 25.3, 25.9).
     std::vector<std::string> steps;
@@ -2930,7 +2884,7 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         if (const auto dot = receiver.find('.');
             dot != std::string_view::npos && dot != 0U) {
             receiver_id = resolve_systemverilog(receiver.substr(0U, dot),
-                use_scope, interface_object, false).unique();
+                use_scope, interface_object).unique();
             for (auto rest = receiver.substr(dot + 1U); !rest.empty();) {
                 const auto next = rest.find('.');
                 steps.emplace_back(rest.substr(0U, next));
@@ -3151,18 +3105,15 @@ CompiledDesignResolver::resolve_systemverilog_let(
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_constant(
     const std::string_view identifier, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     return resolve_systemverilog_constant(
-        support::scoped_name(std::string { identifier }), use_scope,
-        same_library_fallback, source_order);
+        support::scoped_name(std::string { identifier }), use_scope, source_order);
 }
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_constant(
     const support::ScopedName& name, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     using Form = sv::DeclarationForm;
@@ -3174,7 +3125,6 @@ CompiledDesignResolver::resolve_systemverilog_constant(
     };
     auto result = resolve_systemverilog(
         name, use_scope, constant,
-        same_library_fallback && source_order == 0U,
         std::nullopt, source_order);
     if (result.candidates.empty()) {
         return result;
@@ -3189,18 +3139,15 @@ CompiledDesignResolver::resolve_systemverilog_constant(
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_named_type(
     const std::string_view identifier, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     return resolve_systemverilog_named_type(
-        support::scoped_name(std::string { identifier }), use_scope,
-        same_library_fallback, source_order);
+        support::scoped_name(std::string { identifier }), use_scope, source_order);
 }
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_named_type(
     const support::ScopedName& name, const ScopeId use_scope,
-    const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
     using Form = sv::DeclarationForm;
@@ -3214,8 +3161,7 @@ CompiledDesignResolver::resolve_systemverilog_named_type(
                     *design_, effective_, *view.systemverilog));
     };
     return resolve_systemverilog(
-        name, use_scope, named_type,
-        same_library_fallback && source_order == 0U, std::nullopt,
+        name, use_scope, named_type, std::nullopt,
         source_order);
 }
 
@@ -9270,10 +9216,7 @@ bool CompiledDesignResolver::vhdl_procedure_is_time_free(
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_expression_name(
     const ExpressionId expression,
-    const CompiledDeclarationPredicate& predicate,
-    // Gate BD2 K3: no SystemVerilog expression is resolved by its text, so
-    // no library fallback applies any more.
-    [[maybe_unused]] const bool systemverilog_same_library_fallback) const
+    const CompiledDeclarationPredicate& predicate) const
 {
     if (std::ranges::find(
             resolving_expression_names_, expression)
@@ -9426,11 +9369,10 @@ bool CompiledDesignResolver::vhdl_character_literal_fits_context(
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_expression(
     const ExpressionId expression,
-    const CompiledDeclarationPredicate& predicate,
-    const bool same_library_fallback) const
+    const CompiledDeclarationPredicate& predicate) const
 {
     const auto resolved = resolve_expression_name(
-        expression, predicate, same_library_fallback);
+        expression, predicate);
     if (resolved.status != CompiledResolutionStatus::not_found) {
         return resolved;
     }
@@ -9543,14 +9485,13 @@ CompiledDesignResolver::resolve_systemverilog_expression(
               return false;
           };
     return resolve_systemverilog(
-        root, source.scope, target, same_library_fallback);
+        root, source.scope, target);
 }
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_target(
     ExpressionId expression,
-    const CompiledDeclarationPredicate& predicate,
-    const bool same_library_fallback) const
+    const CompiledDeclarationPredicate& predicate) const
 {
     std::unordered_set<std::uint32_t> visiting;
     while (expression.valid()
@@ -9564,7 +9505,7 @@ CompiledDesignResolver::resolve_systemverilog_target(
                 && source.kind != sv::ExpressionKind::slice)
             || source.operands.empty()) {
             return resolve_systemverilog_expression(
-                expression, predicate, same_library_fallback);
+                expression, predicate);
         }
         expression = source.operands.front();
     }

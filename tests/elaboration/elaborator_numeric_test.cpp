@@ -754,7 +754,8 @@ end architecture;
     // A range constraint whose bounds are not of the BOOLEAN type has no
     // interpretation (IEEE 1076-2019 5.2.1, 12.5): analysis rejects it. An
     // index constraint on the scalar type BIT is FSIM-VHDL-TYPE-006
-    // (5.3.2.2, 6.3; analysis_errors/vhdl_index_constraint_scalar_type).
+    // (5.3.2.2, 6.3; case vhdl_index_constraint_scalar_type of
+    // analysis_errors/vhdl2008_analysis_errors_8.vhd).
     const auto mistyped_vhdl_subtypes =
         fsim::frontend::parse_text(
             "mistyped_vhdl_subtypes.vhd",

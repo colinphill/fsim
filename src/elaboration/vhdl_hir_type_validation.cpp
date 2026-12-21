@@ -1004,7 +1004,7 @@ private:
             // member of a package instance is its 4.9 copy).
             const auto declaration = resolver
                                          .resolve_expression_name(
-                                             id, constant, false)
+                                             id, constant)
                                          .unique();
             const auto record = declaration
                 ? specialization_.find_declaration(*declaration)
@@ -1111,7 +1111,7 @@ private:
                 const auto declaration
                     = resolver.resolve_expression_name(
                                   value.operands.front(),
-                                  type_declaration, true)
+                                  type_declaration)
                           .unique();
                 const auto view = declaration
                     ? specialization_.find_declaration(*declaration)
@@ -4372,7 +4372,7 @@ private:
             const auto selected
                 = semantic::CompiledDesignResolver { specialization_ }
                       .resolve_expression_name(
-                          id, typed_declaration, true)
+                          id, typed_declaration)
                       .unique();
             const auto declaration = selected
                 ? specialization_.find_declaration(*selected)

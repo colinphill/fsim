@@ -938,7 +938,8 @@ architecture rtl of ieee_integration is
   signal vital_out_skew_signal2 : std_logic;
   -- A skew check's Trigger toggles as `not (trigger)` (IEEE 1076.4-2000
   -- package body): one left at 'U' never has an event, so no skew is
-  -- reported through it (be_r5_vhdl_vital_skew_trigger_states).
+  -- reported through it (top be_r5_vhdl_vital_skew_trigger_states of
+  -- compliance/vhdl2008_vital.vhd).
   signal vital_in_skew_trigger : std_logic := '0';
   signal vital_out_skew_trigger : std_logic := '0';
   signal vital_in_skew_seen : std_logic;
@@ -1565,7 +1566,7 @@ end architecture;
         "FSIM-VHDL-TYPE-001");
     // 'Z' is no input symbol of a truth table: a run-time error of the body
     // (VitalError ErrInpSym, result 'X'; IEEE 1076.4-2000 13.4), not an
-    // elaboration one; compliance fixture e3_vital_truth_table_symbol.
+    // elaboration one; top e3_vital_truth_table_symbol of compliance/vhdl2008_psl.vhd.
     expect_vital_accepted(
         "signal invalid : std_logic;",
         "invalid <= VitalTruthTable((('Z', '1'), ('0', '0')), \"0\");");
@@ -1608,7 +1609,8 @@ end architecture;
         // A signal actual of the variable formal Violation (6.5.7.1): a
         // compile-time association error. FSIM-ELAB-VITAL-012 (a variable
         // actual the native check cannot write) is pinned by
-        // compliance/elaboration_errors/vital_shared_variable_violation.vhd.
+        // case vital_shared_variable_violation of
+        // compliance/elaboration_errors/vhdl1993_elaboration_errors.vhd.
         "FSIM-VHDL-ASSOC-001");
     expect_vital_failure(
         "signal test_signal : std_logic; signal ref_signal : std_logic;",
@@ -1630,7 +1632,7 @@ end architecture;
         "FSIM-ELAB-VITAL-015");
     // 'Z' is no input symbol of a state table: a run-time error of the body
     // (VitalError ErrInpSym from StateMatch; IEEE 1076.4-2000 13.4), not an
-    // elaboration one; compliance fixture e3_vital_state_table_symbol.
+    // elaboration one; top e3_vital_state_table_symbol of compliance/vhdl2008_psl.vhd.
     expect_vital_accepted(
         "signal data_in : std_logic_vector(0 downto 0);",
         "checker : process(data_in) "
@@ -1665,7 +1667,7 @@ end architecture;
         "FSIM-VHDL-TYPE-001");
     // PreviousDataIn shorter than DataIn: a run-time error of the body
     // (VitalError ErrVctLng, Result all 'X'; IEEE 1076.4-2000 13.4), not an
-    // elaboration one; compliance fixture e3_vital_state_table_length.
+    // elaboration one; top e3_vital_state_table_length of compliance/vhdl2008_psl.vhd.
     expect_vital_accepted(
         "signal data_in : std_logic_vector(1 downto 0);",
         "checker : process(data_in) "

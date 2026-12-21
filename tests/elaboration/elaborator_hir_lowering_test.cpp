@@ -2519,7 +2519,8 @@ end architecture;
     // analyzed unit without its stored selection is an internal error, never
     // resolved by spelling at elaboration (K3). The homograph case the
     // spelling path reported (FSIM-ELAB-HIR-001) is a compile-time error
-    // (FSIM-VHDL-SEM-002, fixture analysis_errors/k3_duplicate_port.vhd).
+    // (FSIM-VHDL-SEM-002, case k3_duplicate_port of
+    // analysis_errors/vhdl2008_analysis_errors_5.vhd).
     auto unselected_compiled = compiled;
     for (auto& expression :
         unselected_compiled.vhdl_hir.mutable_expressions()) {

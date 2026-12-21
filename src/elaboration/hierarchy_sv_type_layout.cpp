@@ -76,7 +76,7 @@ std::optional<semantic::DeclarationId> specialized_type_parameter_formal(
     }
     const auto named = resolver
         .resolve_systemverilog_named_type(
-            semantic::sv::type_target_path(reference), scope, false)
+            semantic::sv::type_target_path(reference), scope)
         .unique();
     const auto formal = named
         ? working_specialization.find_declaration(*named)

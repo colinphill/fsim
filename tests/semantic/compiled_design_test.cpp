@@ -3587,14 +3587,14 @@ void test_compiled_systemverilog_resolver_exports_and_lets()
     assert(design.valid());
     const CompiledDesignResolver resolver { design, consumer };
     assert(resolver.resolve_systemverilog_constant(
-                       "VALUE", consumer_scope, false)
+                       "VALUE", consumer_scope)
                .unique()
         == value);
     // A name written with `::` by its identifiers (gate BE R5); a string
     // is one identifier.
     assert(resolver.resolve_systemverilog_constant(
                        fsim::support::ScopedName { { "exported_values", "VALUE" } },
-                       consumer_scope, false)
+                       consumer_scope)
                .unique()
         == value);
     const auto resolved_let = resolver.resolve_systemverilog_let(
@@ -3945,7 +3945,7 @@ void test_compiled_systemverilog_resolver_synthetic_type_designator()
     assert(design.valid());
     const CompiledDesignResolver resolver { design, unit };
     assert(resolver.resolve_systemverilog_named_type(
-                       "control_t", scope, false)
+                       "control_t", scope)
                .unique()
         == declaration);
 

@@ -833,8 +833,7 @@ namespace {
                                     return candidate.systemverilog != nullptr
                                         && candidate.systemverilog->type
                                                .has_value();
-                                },
-                                false)
+                                })
                             .unique();
         const auto declaration = id ? unit.find_declaration(*id) : std::nullopt;
         if (!declaration || declaration->systemverilog == nullptr) {

@@ -3009,8 +3009,7 @@ Lowerer::hir_systemverilog_parameter_member_by_text(
                         == semantic::sv::DeclarationForm::parameter
                     || candidate.systemverilog->form
                         == semantic::sv::DeclarationForm::local_parameter);
-        },
-        false).unique();
+        }).unique();
     const auto declaration = declaration_id
         ? specialized_hir_unit_->find_declaration(*declaration_id)
         : std::nullopt;
@@ -10154,7 +10153,7 @@ Lowerer::hir_vhdl_type_declaration(
         }
     }
     if (const auto resolved = hir_resolver()
-            .resolve_expression_name(expression_id, type_declaration, true)
+            .resolve_expression_name(expression_id, type_declaration)
             .unique()) {
         return resolved;
     }
@@ -10664,8 +10663,7 @@ Lowerer::hir_virtual_interface_callee(
                     record.components.front().name.spelling, source.scope,
                     [](const semantic::CompiledDeclarationView& view) {
                         return view.systemverilog != nullptr;
-                    },
-                    false)
+                    })
                 .unique();
             if (imported && virtual_declaration(*imported)) {
                 callee.handle = *imported;
@@ -10992,8 +10990,7 @@ Lowerer::hir_virtual_interface_member(
              return candidate.systemverilog != nullptr
                  && hir_systemverilog_virtual_interface_type(
                      *candidate.systemverilog);
-         },
-         false)
+         })
                               .unique();
     auto declaration = declaration_id
         ? specialized_hir_unit_->find_declaration(*declaration_id)
@@ -11031,8 +11028,7 @@ Lowerer::hir_virtual_interface_member(
                           && candidate.systemverilog->type
                           && !candidate.systemverilog->type->class_identity
                                   .empty();
-                  },
-                  false)
+                  })
                   .unique();
         const auto object_declaration = object_id
             ? specialized_hir_unit_->find_declaration(*object_id)
@@ -12031,7 +12027,7 @@ bool Lowerer::hir_interface_path_has_lexical_root_binding_by_text(
         if (const auto root = hir_resolver()
                 .resolve_systemverilog(
                     semantic::sv::root_path(*record->systemverilog, root_name),
-                    record->systemverilog->scope, { }, true)
+                    record->systemverilog->scope, { })
                 .unique()) {
             const auto root_record = specialized_hir_unit_->find_declaration(
                 *root);
@@ -12104,8 +12100,7 @@ bool Lowerer::hir_virtual_interface_root(
                        return candidate.systemverilog != nullptr
                            && hir_systemverilog_virtual_interface_type(
                                *candidate.systemverilog);
-                   },
-                   false)
+                   })
                .unique()
                .has_value();
 }
@@ -14214,7 +14209,7 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal_by_text(
         }
     }
     const auto resolution = hir_resolver().resolve_systemverilog(
-        semantic::sv::root_path(source, event_name), source.scope, { }, true,
+        semantic::sv::root_path(source, event_name), source.scope, { },
         std::nullopt, source_order);
     if (resolution.status == semantic::CompiledResolutionStatus::unique) {
         const auto declaration = triggered
@@ -16156,7 +16151,7 @@ std::optional<Lowerer::HirDataObjectPath> Lowerer::hir_data_object_path(
             old = hir_resolver()
                       .resolve_systemverilog(
                           semantic::sv::root_path(source, names.front()),
-                          source.scope, text_object, false)
+                          source.scope, text_object)
                       .unique();
             if (!old) {
                 old = hir_function_result_variable(names.front(), source.scope);
@@ -16208,8 +16203,7 @@ std::optional<semantic::DeclarationId> Lowerer::hir_function_result_variable(
             return candidate.systemverilog != nullptr
                 && candidate.systemverilog->callable
                 && candidate.systemverilog->callable->function;
-        },
-        false).unique();
+        }).unique();
     return found && *found == frame.declaration ? found : std::nullopt;
 }
 

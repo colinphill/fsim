@@ -40547,8 +40547,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                                                   typedef_declaration
                                           && candidate.systemverilog->type
                                                  .has_value();
-                                  },
-                                  false)
+                                  })
                               .unique()
                         : std::nullopt;
                     const auto record = alias
@@ -41116,7 +41115,7 @@ std::optional<semantic::DeclarationId> Lowerer::hir_process_handle_receiver(
     if (semantic::lookup_verify_enabled()) {
         const auto found = hir_resolver()
             .resolve_systemverilog(
-                receiver_text, hir_process_scope_, { }, true)
+                receiver_text, hir_process_scope_, { })
             .unique();
         if (const auto old = found ? process_object(*found) : std::nullopt;
             old != keyed) {

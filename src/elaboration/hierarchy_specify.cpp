@@ -227,7 +227,7 @@ namespace {
             const auto resolver
                 = semantic::CompiledDesignResolver { specialization };
             const auto selected = resolver.resolve_expression_name(
-                                              candidate, { }, true)
+                                              candidate, { })
                                       .unique();
             const auto& actuals
                 = specialization.specialization().actual_identities;
@@ -1000,7 +1000,7 @@ void HierarchyBuilder::validate_verilog_specify(
                 }
                 const auto selected
                     = semantic::CompiledDesignResolver { current_working() }
-                          .resolve_expression_name(expression, { }, true)
+                          .resolve_expression_name(expression, { })
                           .unique();
                 const auto declaration = selected
                     ? current_working().find_declaration(*selected)

@@ -2092,7 +2092,8 @@ void test_vhdl_revision_expression_elaboration()
     // homographs make the operator ambiguous (IEEE 1076-1993 10.4, 10.5).
     // Compile-time typing reports it (FSIM-VHDL-TYPE-002) before
     // elaboration; this harness skips compile-time analysis, so the case is
-    // tests/fixtures/vhdl/type_analysis/t48_synopsys_signed_unsigned_1993.
+    // case t48_synopsys_signed_unsigned_1993 of
+    // tests/fixtures/compliance/analysis_errors/vhdl1993_analysis_errors_5.vhd.
 }
 
 } // namespace fsim::tests::elaboration

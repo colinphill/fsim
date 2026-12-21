@@ -2613,8 +2613,7 @@ Lowerer::hir_systemverilog_value_type(
                 [](const semantic::CompiledDeclarationView& candidate) {
                     return candidate.systemverilog != nullptr
                         && candidate.systemverilog->type.has_value();
-                },
-                false).unique();
+                }).unique();
         }
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
@@ -2894,7 +2893,7 @@ Lowerer::hir_systemverilog_enumeration_method(
                 declaration_id = hir_resolver().resolve_systemverilog(
                      semantic::sv::root_path(
                          source, prefix.substr(0U, prefix.find('.'))),
-                     source.scope, object, false)
+                     source.scope, object)
                                      .unique();
             }
             const auto declaration = declaration_id

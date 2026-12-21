@@ -521,16 +521,13 @@ public:
     [[nodiscard]] std::optional<CompiledSystemVerilogClassMember>
     systemverilog_class_member(DeclarationId declaration) const noexcept;
     /// H4: SystemVerilog units (positions in systemverilog_hir.units()) by
-    /// exact name in any library, by library (support::normalized_library:
-    /// empty = work; exact otherwise), and by
-    /// library + compilation-unit identity; UDPs (positions in udps()) by
+    /// exact name in any library, and by library (support::normalized_library:
+    /// empty = work; exact otherwise) + compilation-unit identity; UDPs (positions in udps()) by
     /// library + name; whether any unit of either language is in a library
     /// (SV units/UDPs: normalized library == `library` as written; VHDL
     /// units: normalized libraries equal ignoring ASCII case).
     [[nodiscard]] std::span<const std::uint32_t> systemverilog_units_named(
         std::string_view name) const noexcept;
-    [[nodiscard]] std::span<const std::uint32_t>
-    systemverilog_units_in_library(std::string_view library) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t>
     systemverilog_units_of_compilation_unit(std::string_view library,
         std::string_view compilation_unit_identity) const noexcept;
@@ -1121,8 +1118,6 @@ private:
     struct SystemverilogUnitsLookup {
         std::unordered_map<std::string_view, LookupPositions>
             systemverilog_units_by_name;
-        std::unordered_map<std::string, LookupPositions>
-            systemverilog_units_by_library;
         std::unordered_map<std::string, LookupPositions>
             systemverilog_units_by_compilation_unit;
         std::unordered_map<std::string, LookupPositions> systemverilog_udps_by_name;

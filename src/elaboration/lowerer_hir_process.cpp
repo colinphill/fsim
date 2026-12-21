@@ -5912,7 +5912,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                 && sensitivities.size() > 1U
                 && hir_resolver()
                        .resolve_systemverilog_constant(
-                           hir_sensitivity_path(sensitivity), input.scope, false,
+                           hir_sensitivity_path(sensitivity), input.scope,
                            sensitivity.source_order)
                        .unique()) {
                 continue;

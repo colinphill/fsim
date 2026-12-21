@@ -11868,7 +11868,7 @@ provided_type_of_stored_identity(
                 ? reference.scope
                 : unit.scope;
             const auto constants = name_resolver.resolve_systemverilog_constant(
-                reference.spelling, use_scope, false,
+                reference.spelling, use_scope,
                 reference.source_order);
             if (constants.status
                 == semantic::CompiledResolutionStatus::ambiguous) {
@@ -11879,10 +11879,10 @@ provided_type_of_stored_identity(
                 semantic::lookup_mismatch("package import ambiguity");
             }
             const auto types = name_resolver.resolve_systemverilog_named_type(
-                reference.spelling, use_scope, false,
+                reference.spelling, use_scope,
                 reference.source_order);
             auto classes = name_resolver.resolve_systemverilog_class(
-                reference.spelling, use_scope, false,
+                reference.spelling, use_scope,
                 reference.source_order);
             // A typedef completes the forward class declaration of its name
             // in the same scope (6.18); one of another scope stays ambiguous.
@@ -11918,9 +11918,9 @@ provided_type_of_stored_identity(
                                                const semantic::ScopeId scope,
                                                const std::uint64_t source_order) {
             return !name_resolver.resolve_systemverilog_named_type(
-                        name, scope, false, source_order).candidates.empty()
+                        name, scope, source_order).candidates.empty()
                 || !name_resolver.resolve_systemverilog_class(
-                        name, scope, false, source_order).candidates.empty();
+                        name, scope, source_order).candidates.empty();
         };
         const auto resolved_equivalent_type_reference = [&](
                                                             const semantic::sv::TypeReference&
@@ -14353,8 +14353,7 @@ provided_type_of_stored_identity(
                                    [](const semantic::CompiledDeclarationView& view) {
                                        return view.systemverilog != nullptr
                                            && view.systemverilog->type.has_value();
-                                   },
-                                   false)
+                                   })
                                .unique();
             } else if (const auto& members = written.item_member;
                 written.member_select && members
@@ -14389,7 +14388,7 @@ provided_type_of_stored_identity(
                                         .hierarchical->components.front().name)
                                   : semantic::sv::root_path(written,
                                         target_name.substr(0U, member_separator)),
-                              written.scope, typed_object, false)
+                              written.scope, typed_object)
                           .unique();
                 if (old != selected) {
                     std::fprintf(stderr,
@@ -14928,7 +14927,7 @@ provided_type_of_stored_identity(
                                                  expression,
                                                  expression.marker_argument),
                                              expression.scope,
-                                             cast_size_declaration, false);
+                                             cast_size_declaration);
                     if (old.candidates != cast_sizes.candidates) {
                         std::fprintf(stderr,
                             "cast size: '%s' keyed %zu, text %zu\n",
@@ -15872,8 +15871,7 @@ provided_type_of_stored_identity(
                                                       && validated(*candidate.systemverilog)
                                                       && member_item_form(
                                                           *candidate.systemverilog);
-                                              },
-                                              false)
+                                              })
                                       .unique();
             if (!selected) {
                 return nullptr;
@@ -18186,7 +18184,7 @@ HierarchyBuilder::build_systemverilog_alias_plan(
                 working_specialization
             }
                 .resolve_systemverilog(semantic::sv::expression_path(expression),
-                    expression.scope, retained, false)
+                    expression.scope, retained)
                 .unique();
             if (old && old != keyed) {
                 std::fprintf(stderr,
@@ -18962,7 +18960,7 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
                                 ? semantic::sv::expression_path(
                                       *record->systemverilog)
                                 : support::scoped_name(event.signal),
-                            unit.scope, { }, true)
+                            unit.scope, { })
                         .unique();
                 };
                 std::optional<semantic::DeclarationId> selected;

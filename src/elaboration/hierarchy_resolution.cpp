@@ -2501,7 +2501,7 @@ HierarchyBuilder::systemverilog_nettype_function(
         const auto by_text = [&] {
             return resolver.resolve_systemverilog(
                 function_path, declaration->scope,
-                executable_function, false);
+                executable_function);
         };
         semantic::CompiledDeclarationResolution resolution;
         if (function_path.scoped()) {
@@ -2534,7 +2534,7 @@ HierarchyBuilder::systemverilog_nettype_function(
         // extends (IEEE 1800-2023 6.6.7, 8.23).
         if (resolution.candidates.empty() && function_path.scoped()) {
             const auto* owner = resolver.resolve_systemverilog_class(
-                function_path.qualifier(), declaration->scope, false).unique();
+                function_path.qualifier(), declaration->scope).unique();
             const std::string_view member { function_path.last() };
             std::vector<std::string_view> visited_classes;
             while (owner != nullptr && !result.function

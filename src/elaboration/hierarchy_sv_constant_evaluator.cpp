@@ -221,7 +221,7 @@ resolve_constant_name_declaration(
                 = semantic::CompiledDesignResolver { specialization }
                       .resolve_systemverilog_constant(
                           semantic::sv::expression_path(expression),
-                          specialization.scope(), false,
+                          specialization.scope(),
                           expression.referenced_name
                               ? expression.referenced_name->source_order
                               : 0U)
@@ -264,8 +264,7 @@ resolve_constant_name_declaration(
         if (const auto rebound
             = semantic::CompiledDesignResolver { specialization }
                   .resolve_systemverilog_constant(
-                      semantic::sv::expression_path(expression), lookup_scope,
-                      false, source_order)
+                      semantic::sv::expression_path(expression), lookup_scope, source_order)
                   .unique()) {
             return rebound;
         }
@@ -280,7 +279,7 @@ resolve_constant_name_declaration(
                       .resolve_systemverilog_constant(
                           semantic::sv::root_path(expression,
                               std::string_view { expression.text }.substr(0U, dot)),
-                          lookup_scope, false, source_order)
+                          lookup_scope, source_order)
                       .unique()) {
                 return prefix;
             }
@@ -4873,7 +4872,7 @@ private:
                         = semantic::CompiledDesignResolver { specialization_ }
                               .resolve_systemverilog(
                                   semantic::sv::nominal_path(record, cast_name),
-                                  record.scope, size_constant, false)
+                                  record.scope, size_constant)
                               .unique();
                     const auto size = selected
                         ? value_for_declaration(*selected) : std::nullopt;
@@ -5310,9 +5309,9 @@ private:
                     specialization_ };
                 const auto written = semantic::sv::expression_path(record);
                 const auto resolved = resolver.resolve_systemverilog(
-                    written, record.scope, function, false);
+                    written, record.scope, function);
                 const auto visible_name = resolver.resolve_systemverilog(
-                    written, record.scope, { }, false);
+                    written, record.scope, { });
                 const bool old_function = resolved.unique().has_value();
                 const bool old_unresolved = !old_function
                     && !class_member_call
@@ -5926,7 +5925,7 @@ private:
                 selected = semantic::CompiledDesignResolver { specialization_ }
                                .resolve_systemverilog(
                                    semantic::sv::expression_path(record),
-                                   record.scope, function, false)
+                                   record.scope, function)
                                .unique();
             }
             const auto callable = selected
@@ -7399,7 +7398,7 @@ private:
         const auto root = semantic::CompiledDesignResolver { specialization_ }
                               .resolve_systemverilog(
                                   semantic::sv::root_path(record, root_name),
-                                  record.scope, { }, false)
+                                  record.scope, { })
                               .unique();
         if (!root) {
             return std::nullopt;
@@ -10362,7 +10361,7 @@ private:
             if (semantic::CompiledDesignResolver { specialization_ }
                     .resolve_systemverilog(
                         semantic::sv::expression_path(record), record.scope,
-                        function, false)
+                        function)
                     .unique()) {
                 std::fprintf(stderr,
                     "user_function_returns_real: '%s' unselected, text "
