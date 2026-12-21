@@ -867,6 +867,19 @@ module sv_kernel_real_math;
       check("real to an int element", id[0] == -3);
       id[1] = h;
       check("shortreal to an int element", id[1] == 2);
+      check("shortreal argument of realtobits", $realtobits(h) == 64'h3ff8000000000000);
+      check("real argument of shortrealtobits", $shortrealtobits(rd[1]) == 32'h41200000);
+      begin : typeless_and_time
+        mailbox anything;
+        struct { time t; int n; } stamp;
+        real out;
+        anything = new;
+        void'(anything.try_put(2.25));
+        void'(anything.try_get(out));
+        check("real through a typeless mailbox", out == 2.25);
+        stamp.t = 2.6;
+        check("real to a time member", stamp.t == 3);
+      end
     end
     #1;
     check("after a wait", a * b == -7e30);
