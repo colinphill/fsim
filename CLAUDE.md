@@ -24,7 +24,9 @@ These rules come from the project owner. They apply to every change, by people a
 
 - **Files stay reviewable.** A source file under `src/` or `include/fsim/` holds at most 5,000 lines. A file already
   larger may shrink but never grow: its size is its ceiling, and ceilings are only lowered
-  (`scripts/check_source_file_sizes.py`).
+  (`scripts/check_source_file_sizes.py`). A file shrinks by deleting code (a duplicate rule, dead code) or by moving
+  a responsibility into its own component, never by joining lines, shortening or removing comments, or other
+  reformatting.
 - **New logic goes into a component with its own interface,** not into another member function of the elaboration
   `Lowerer` class (`src/elaboration/lowerer_internal.hpp`). The number of its members may only go down.
 - **Code moves only to give it a real boundary.** Splitting a file without separating its responsibility adds
