@@ -64,8 +64,14 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
   unit.language = language_;
   unit.standard_revision = standard_revision_;
   unit.verilog_compatibility_profile = compatibility_profile_;
-  unit.systemverilog_imports =
-      compilation_unit_imports_;
+  // A package shall not refer to items defined in the compilation-unit
+  // scope (IEEE 1800-2023 26.2): it keeps the file-level imports, not the
+  // import of the compilation-unit package.
+  for (const auto& import : compilation_unit_imports_) {
+    if (!import.compilation_unit_package) {
+      unit.systemverilog_imports.push_back(import);
+    }
+  }
   active_package_imports_ =
       unit.systemverilog_imports;
   update_unit_time(unit);

@@ -197,24 +197,6 @@ auto unit_imports(const sv::Unit& unit)
 
 using support::normalized_library;
 
-const sv::Unit* source_package_for_compilation_unit(
-    const CompiledDesign& design, const sv::Unit& compilation_unit)
-{
-    const auto owner_has_compilation_unit_scope
-        = compilation_unit.kind == sv::UnitKind::compilation_unit
-        || compilation_unit.kind == sv::UnitKind::module
-        || compilation_unit.kind == sv::UnitKind::interface
-        || compilation_unit.kind == sv::UnitKind::program;
-    if (!owner_has_compilation_unit_scope
-        || compilation_unit.compilation_unit_identity.empty()) {
-        return nullptr;
-    }
-    const auto* result
-        = design.systemverilog_compilation_unit_package(compilation_unit)
-              .value_or(nullptr);
-    return result;
-}
-
 bool simple_systemverilog_identifier(const std::string_view value)
 {
     return !value.empty()
@@ -2360,28 +2342,11 @@ CompiledDesignResolver::analyze_systemverilog_name(
         if (generate_owner == nullptr) {
             return false;
         }
-        const auto* source_unit = source_package_for_compilation_unit(
-            *design_, *generate_owner);
-        if (source_unit == nullptr) {
-            return false;
-        }
-        const auto declares = [&](const DeclarationId id) {
-            const auto declaration = find_declaration(
-                *design_, effective_, id);
-            return declaration && declaration->systemverilog != nullptr
-                && declaration->systemverilog->scope == source_unit->scope
-                && declaration->systemverilog->name == name.spelling;
-        };
-        // A specialization that renames declarations is not in the index.
-        if (effective_ == nullptr
-            || !effective_->renames_systemverilog_declarations()) {
-            if (const auto named
-                = design_->systemverilog_declarations_named_in_scope(
-                    source_unit->scope, name.spelling)) {
-                return std::ranges::any_of(*named, declares);
-            }
-        }
-        return std::ranges::any_of(source_unit->declarations, declares);
+        return !compilation_unit_members(*generate_owner,
+            [&](const support::ScopedName& package) {
+                return resolve_systemverilog_package_member(
+                    generate_owner->library, package, name.spelling);
+            }).empty();
     };
     // A selection the front end made through an import: a package member
     // of another unit. The front end pools the unit's and the compilation

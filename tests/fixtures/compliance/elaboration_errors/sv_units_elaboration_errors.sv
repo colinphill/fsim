@@ -14,8 +14,10 @@
 // fsim-expect-text: method 'get' cannot be called: class
 // fsim-expect: FSIM-ELAB-SVSELECT-002 top=top_c15
 // fsim-expect-text: the result of 'fu' has no member 'nosuch'
+// fsim-expect: FSIM-ELAB-HIR-001 top=top_c16
+// fsim-expect-text: 'u262_x'
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 8 elaboration error designs, each its own case (run_elaboration_error.cmake).
+// Topic file: 9 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
 // ==== be_r5_sv_virtual_interface_always_event_control ====
 // IEEE 1800-2023 25.9: the components of the interface instance a virtual
@@ -188,5 +190,18 @@ endmodule
 module top_c15;
   function fuw_u_t fu(); fu.a = 1; endfunction
   fuw_child c ();
+endmodule
+`resetall
+
+// ==== sv_package_refers_to_compilation_unit_item ====
+// IEEE 1800-2023 26.2: a package shall not refer to items defined in the
+// compilation-unit scope (3.12.1). The package names u262_x, declared
+// outside every design element; nothing visible in the package declares it.
+int u262_x = 5;
+package u262_p;
+  localparam int y = u262_x;
+endpackage
+module top_c16;
+  initial $display("%0d", u262_p::y);
 endmodule
 `resetall

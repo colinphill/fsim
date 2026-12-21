@@ -16004,9 +16004,7 @@ private:
                     return std::nullopt;
                 }
                 const auto source_order
-                    = operand->systemverilog->referenced_name
-                    ? operand->systemverilog->referenced_name->source_order
-                    : 0U;
+                    = sv::reference_order(*operand->systemverilog);
                 const auto operand_path
                     = sv::expression_path(*operand->systemverilog);
                 const auto declaration = find_actual_declaration(
