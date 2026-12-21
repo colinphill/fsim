@@ -524,7 +524,8 @@ void Resolver::retain_task_profile(
         selection && selects_specialization(path, *selection)) {
       expression.systemverilog_class_owner =
           std::make_shared<const Type>(selection_owner_type(
-              *selection, expression.systemverilog_source_order));
+              *selection, expression.systemverilog_source_order,
+              expression.span));
     }
     mark_expression(expression, support::ExpressionMarker::sv_new);
     return resolve_expression(
@@ -1643,7 +1644,8 @@ void Resolver::retain_task_profile(
         if (specialized) {
           expression.systemverilog_class_owner =
               std::make_shared<const Type>(selection_owner_type(
-                  *owner, expression.systemverilog_source_order));
+                  *owner, expression.systemverilog_source_order,
+                  expression.span));
         }
         // A registry's create makes an object of the class its type
         // expression denotes (`C#(3)::type_id::create`, IEEE 1800-2023
@@ -2931,7 +2933,8 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
                 = statement.systemverilog_source_order;
             selection.systemverilog_class_owner =
                 std::make_shared<const Type>(selection_owner_type(
-                    *owner, statement.systemverilog_source_order));
+                    *owner, statement.systemverilog_source_order,
+                    statement.span));
             resolve_class_owner_constants(selection, scope, 0U);
             statement.value = std::move(selection);
           }
@@ -3040,11 +3043,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     declared_scope->imports.push_back(&import);
   }
   for (auto& alias : statement.type_aliases) {
-    if (auto scoped = resolve_class_scoped_type(alias.type, *declared_scope)) {
-      alias.type = std::move(*scoped);
-    }
-    resolve_typedef_actuals(alias, *declared_scope, nullptr);
-    declared_scope->aliases.insert_or_assign(alias.name, &alias.type);
+    declare_typedef(alias, *declared_scope);
   }
   for (auto& declaration : statement.declarations) {
     if (auto scoped = resolve_class_scoped_type(

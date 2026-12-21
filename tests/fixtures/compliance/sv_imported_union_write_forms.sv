@@ -113,20 +113,43 @@ import sv_imported_union_forms_e::*;
 int unit_value = 7;
 int later_value = 9;
 class IufC #(int W = 2);
+    typedef logic [W-1:0] t;
     static int n = W;
     static function int w();
         return W;
     endfunction
 endclass
+class IufE #(int V = 1);
+    static function int f();
+        return V;
+    endfunction
+endclass
+class IufF #(int W = 2);
+    typedef IufE #(W) t;
+endclass
 localparam int iuf_q = 6;
 typedef IufC #(iuf_q) iuf_q_t;
+typedef IufF #(iuf_q) iuf_f_t;
 class IufD #(int V = 1);
     typedef IufC #(V) c_t;
     static function int g();
         return c_t::w();
     endfunction
+    static function int tb();
+        c_t::t x;
+        return $bits(x);
+    endfunction
+endclass
+class IufK;
+    localparam int iuf_kq = 4;
+    typedef IufC #(iuf_kq) c_t;
 endclass
 typedef IufC #(6) iuf_cu_t;
+
+module iuf_type_sub #(type T = bit, int W = 1);
+    initial if ($bits(T) != W)
+        $fatal(1, "an instance's type actual through a typedef took the instance's scope: %0d", $bits(T));
+endmodule
 
 module iuf_typedef_sub #(int P = 4);
     typedef IufC #(P) c_t;
@@ -159,8 +182,12 @@ module sv_imported_union_write_forms;
     localparam int anchor_width = 9;
     localparam int id_local = 9;
     localparam int iuf_q = 9;
+    localparam int iuf_kq = 9;
+    iuf_q_t::t iuf_unit_t;
+    IufK::c_t::t iuf_member_t;
     localparam int iuf_bq = 6;
     typedef IufC #(iuf_bq) iuf_b_t;
+    typedef IufF #(iuf_bq) iuf_fb_t;
     class IufH extends sv_imported_union_forms_i::ID;
         static function int f();
             return member_t::width();
@@ -185,10 +212,14 @@ module sv_imported_union_write_forms;
         endfunction
     endclass
     iuf_typedef_sub #(8) typedef_sub();
+    iuf_type_sub #(.T(iuf_b_t::t), .W(6)) type_sub();
+    iuf_type_sub #(.T(iuf_q_t::t), .W(6)) unit_type_sub();
     initial begin : iuf_shadow
         localparam int iuf_bq = 9;
         if (iuf_b_t::w() != 6 || iuf_b_t::n != 6)
             $fatal(1, "a module typedef's actual took a block's name: %0d %0d", iuf_b_t::w(), iuf_b_t::n);
+        if (iuf_fb_t::t::f() != 6)
+            $fatal(1, "a class selected through a module typedef took a block's name: %0d", iuf_fb_t::t::f());
     end
     initial begin
         cells[1].whole <= #1 8'h11;
@@ -243,6 +274,18 @@ module sv_imported_union_write_forms;
         if (sv_imported_union_forms_i::ID::local_t::width() != 4)
             $fatal(1, "a package class's member typedef's actual took the module's name for the class's localparam: %0d",
                 sv_imported_union_forms_i::ID::local_t::width());
+        if ($bits(iuf_unit_t) != 6 || $bits(iuf_q_t::t) != 6)
+            $fatal(1, "a compilation-unit typedef's type member took the module's name: %0d %0d",
+                $bits(iuf_unit_t), $bits(iuf_q_t::t));
+        if ($bits(iuf_member_t) != 4 || $bits(IufK::c_t::t) != 4)
+            $fatal(1, "a class's member typedef's type member took the module's name: %0d %0d",
+                $bits(iuf_member_t), $bits(IufK::c_t::t));
+        if (IufD #(7)::tb() != 7 || IufD #()::tb() != 1)
+            $fatal(1, "a type member through a class parameter's typedef took the wrong specialization: %0d %0d",
+                IufD #(7)::tb(), IufD #()::tb());
+        if (iuf_f_t::t::f() != 6)
+            $fatal(1, "a class selected through a compilation-unit typedef took the module's name: %0d",
+                iuf_f_t::t::f());
         if (iuf_q_t::w() != 6)
             $fatal(1, "a compilation-unit typedef's actual took the module's name: %0d", iuf_q_t::w());
         if (IufH::f() != 5)

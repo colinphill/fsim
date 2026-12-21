@@ -9,6 +9,7 @@
 #include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_real_text.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -107,19 +108,6 @@ std::optional<std::int64_t> integer_literal(const std::string_view text)
         return std::nullopt;
     }
     return value;
-}
-
-// The decimal text of a double that reads back as the same value, with a
-// point or an exponent so it is a real literal.
-std::string real_text(const double value)
-{
-    char text[40];
-    std::snprintf(text, sizeof text, "%.17g", value);
-    std::string result { text };
-    if (result.find_first_of(".eEn") == std::string::npos) {
-        result += ".0";
-    }
-    return result;
 }
 
 // The identity of a real value: its IEEE 754 binary64 bit pattern, so equal
@@ -2119,7 +2107,7 @@ private:
 
     void fold_real_to_pool(ValueBinding& folded) const
     {
-        folded.display = real_text(*folded.real);
+        folded.display = support::systemverilog_real_text(*folded.real);
         folded.canonical = real_canonical(*folded.real);
         folded.expression = hir_.intern_constant(
             ExpressionKind::integer_literal, folded.display);
@@ -2227,7 +2215,7 @@ private:
             const auto& decimal = *expression->decimal_literal;
             resolved.real = std::strtod((decimal.digits + "e"
                 + std::to_string(decimal.decimal_exponent)).c_str(), nullptr);
-            resolved.display = real_text(*resolved.real);
+            resolved.display = support::systemverilog_real_text(*resolved.real);
             resolved.canonical = real_canonical(*resolved.real);
             release();
             return resolved;
@@ -3217,20 +3205,27 @@ private:
                 }
             }
         }
-        // `C#(A)::t`: a typedef selected through an explicit
-        // specialization of class C (IEEE 1800-2023 8.23, 8.25.1), as
-        // analysis stored it (the qualifier's class, with C's actuals on the
-        // reference), names the type it renames in that specialization.
+        // `C#(A)::t`, `c_t::t`: a typedef selected through a specialization
+        // of class C (IEEE 1800-2023 6.18, 8.23, 8.25.1) names the type it
+        // renames in that specialization: the one written there (C's actuals
+        // on the reference, as analysis stored them), or the one the class
+        // typedef c_t denotes (the qualifier's class_typedef), which is the
+        // type of a reference to c_t (the typedef branch below).
         if (input.target.target.valid() && input.class_identity.empty()
             && input.qualifier.analyzed && !input.qualifier.type_parameter
             && !input.qualifier.class_identity.empty()
-            && !input.interface_parameter_actuals.empty()
+            && (input.qualifier.class_typedef
+                || !input.interface_parameter_actuals.empty())
             && !input.container_form && input.unpacked_dimensions.empty()) {
             TypeReference scope;
-            scope.value_form = TypeForm::class_handle;
-            scope.class_identity = input.qualifier.class_identity;
-            scope.interface_parameter_actuals
-                = input.interface_parameter_actuals;
+            if (input.qualifier.class_typedef) {
+                scope.target.target = *input.qualifier.class_typedef;
+            } else {
+                scope.value_form = TypeForm::class_handle;
+                scope.class_identity = input.qualifier.class_identity;
+                scope.interface_parameter_actuals
+                    = input.interface_parameter_actuals;
+            }
             scope.target.source = input.target.source;
             const auto bound = type(std::move(scope), environment, owner,
                 source);
@@ -5832,7 +5827,7 @@ std::vector<ClassInstanceActual> class_instance_actuals(
                     ? real_value(*actual.expression)
                     : std::nullopt) {
                 values.push_back({ *actual.expression, false, false, true,
-                    real_text(*real) });
+                    support::systemverilog_real_text(*real) });
             } else if (const auto value
                 = unit.evaluate_integral_expression(*actual.expression)) {
                 values.push_back({ *actual.expression, false, false, false,

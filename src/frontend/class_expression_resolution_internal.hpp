@@ -181,12 +181,13 @@ struct ClassSelection {
 };
 
 // The class owner a static member selection written at source position
-// `order` keeps for `selection`.
-[[nodiscard]] inline Type selection_owner_type(
-    const ClassSelection& selection, const std::uint64_t order) {
+// `order` and `span` keeps for `selection`.
+[[nodiscard]] inline Type selection_owner_type(const ClassSelection& selection,
+    const std::uint64_t order, const SourceSpan& span) {
   if (selection.typedef_owner) {
     auto owner = *selection.typedef_owner;
     owner.systemverilog_source_order = order;
+    owner.named_type_span = span;
     owner.systemverilog_through_typedef = true;
     return owner;
   }
@@ -323,6 +324,7 @@ class Resolver final {
   // that mean the same wherever the typedef is used: the classes and types
   // its names denote in the package (6.18, 8.25, 26.3).
   void resolve_declared_typedef_actuals();
+  void declare_typedef(TypeAliasDeclaration& alias, Scope& scope);
   void resolve_typedef_actuals(
       TypeAliasDeclaration& alias, const Scope& scope, const DesignUnit* unit);
   [[nodiscard]] Scope compilation_unit_class_scope(
@@ -484,9 +486,10 @@ class Resolver final {
   void anchor_alias_actuals(
       std::vector<SystemVerilogClassTypeActual>& actuals,
       const support::ScopedName& declaring) const;
-  [[nodiscard]] std::vector<SystemVerilogClassTypeActual>
-  typedef_specialization_actuals(
-      const support::ScopedName& owner_name, const Scope& scope) const;
+  [[nodiscard]] bool parameterized_class_member_type(
+      const Type& type, const Scope& scope) const;
+  [[nodiscard]] std::optional<Type> visible_class_typedef(
+      const support::ScopedName& name, const Scope& scope) const;
   // Resolves class-scoped member types of a packed aggregate
   // (`struct packed { C#(1)::t f; }`) and re-lays it out.
   void resolve_class_scoped_members(Type& type, const Scope& scope) const;

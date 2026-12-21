@@ -4,6 +4,7 @@
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_real_text.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/support/active_set.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
@@ -656,13 +657,7 @@ PackedLogic4 character_string_value(const std::string_view text)
                 -> std::string {
                 if (const auto real = evaluate_hir_systemverilog_real(
                         specialization, value)) {
-                    char digits[40];
-                    std::snprintf(digits, sizeof digits, "%.17g", *real);
-                    std::string text = digits;
-                    if (text.find_first_of(".eEn") == std::string::npos) {
-                        text += ".0";
-                    }
-                    return text;
+                    return support::systemverilog_real_text(*real);
                 }
                 if (const auto integral
                     = specialization.evaluate_integral_expression(value)) {
