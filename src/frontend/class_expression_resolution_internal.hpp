@@ -166,20 +166,26 @@ struct ClassSelection {
   // semantic specializer decides the class it denotes (owner Q-m45-25);
   // a static member selection keeps it as its class owner.
   std::optional<Type> through_typedef{};
-  // A typedef of another design unit naming the class (`c_t` a package
-  // import makes visible, `p::c_t`; IEEE 1800-2023 6.18, 26.3): named as
-  // written, the class set, no actuals. A static member selection keeps it
-  // as its class owner, whose class and actuals the typedef's own type gives
-  // (sv::owner_class_type), analysed where the typedef is written.
-  std::optional<Type> unit_typedef{};
+  // The typedef the selection names, when it is the owner (`c_t` local,
+  // of an enclosing scope or the compilation unit, inherited, imported;
+  // `p::c_t`; a member typedef of a class without parameters; IEEE 1800-2023
+  // 6.18, 8.23, 26.3): named as written, the class set, no actuals. A static
+  // member selection keeps it as its class owner, whose class and actuals
+  // the typedef's own type gives (sv::owner_class_type), analysed where the
+  // typedef is declared.
+  std::optional<Type> typedef_owner{};
+  // The selection names the class through a typedef, not by the class's own
+  // name (8.25.1: `T::m` with `typedef C T;` names C's default
+  // specialization; `C::m` names none).
+  bool named_through_typedef{};
 };
 
 // The class owner a static member selection written at source position
 // `order` keeps for `selection`.
 [[nodiscard]] inline Type selection_owner_type(
     const ClassSelection& selection, const std::uint64_t order) {
-  if (selection.unit_typedef) {
-    auto owner = *selection.unit_typedef;
+  if (selection.typedef_owner) {
+    auto owner = *selection.typedef_owner;
     owner.systemverilog_source_order = order;
     owner.systemverilog_through_typedef = true;
     return owner;
@@ -316,7 +322,14 @@ class Resolver final {
   // Gives each class typedef of a package (`typedef C#(item) t;`) actuals
   // that mean the same wherever the typedef is used: the classes and types
   // its names denote in the package (6.18, 8.25, 26.3).
-  void anchor_package_class_aliases();
+  void resolve_declared_typedef_actuals();
+  void resolve_typedef_actuals(
+      TypeAliasDeclaration& alias, const Scope& scope, const DesignUnit* unit);
+  [[nodiscard]] Scope compilation_unit_class_scope(
+      const SystemVerilogClassDeclaration& declaration);
+  [[nodiscard]] Scope unit_scope(const DesignUnit& unit);
+  [[nodiscard]] Scope class_scope(
+      Scope enclosing, const SystemVerilogClassDeclaration& declaration) const;
 
   void resolve_generate_body(
       GenerateBody& body, const Scope& inherited, const std::string& label);
@@ -362,6 +375,9 @@ class Resolver final {
   // the task form of a known method (sv_task) is written.
   void mark_dependent_task(Statement& statement, std::string name,
       Expression receiver, const Scope& scope);
+  [[nodiscard]] const Type* class_member_alias(
+      const support::ScopedName& identity, const support::ScopedName& written,
+      bool own) const;
   [[nodiscard]] Type resolve_alias_type(
       Type type, support::ScopedName lexical) const;
   // The class typedef a package import makes visible by its simple name
@@ -613,7 +629,7 @@ class Resolver final {
   void resolve_function(FunctionDeclaration& function, Scope scope);
   void resolve_task(TaskDeclaration& task, Scope scope);
   void resolve_class(
-      SystemVerilogClassDeclaration& declaration, Scope scope);
+      SystemVerilogClassDeclaration& declaration, const Scope& enclosing);
 
   ParsedDesign& design_;
   std::vector<Diagnostic>& diagnostics_;

@@ -15,7 +15,8 @@
 // extending another specialization), inside a parameterized class or module, and before a later import; an
 // imported typedef of the default specialization is not a module typedef spelled like its class, and a module's
 // typedef hides an imported one of its name; a class's member typedef keeps the actuals of the scope that declares it
-// (the package's parameter, the class's localparam, the instance's parameter, not a block's name) (8.23, 6.18).
+// (the package's parameter, the class's localparam, the instance's parameter, not a block's name) (8.23, 6.18);
+// so do compilation-unit, inherited and module typedefs named in a scope that redeclares an actual's name.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -82,6 +83,8 @@ package sv_imported_union_forms_i;
         typedef AC #(anchor_width) member_t;
         typedef AC #(id_local) local_t;
     endclass
+    class ID2 extends ID;
+    endclass
 endpackage
 
 package sv_imported_union_forms_j;
@@ -110,10 +113,13 @@ import sv_imported_union_forms_e::*;
 int unit_value = 7;
 int later_value = 9;
 class IufC #(int W = 2);
+    static int n = W;
     static function int w();
         return W;
     endfunction
 endclass
+localparam int iuf_q = 6;
+typedef IufC #(iuf_q) iuf_q_t;
 class IufD #(int V = 1);
     typedef IufC #(V) c_t;
     static function int g();
@@ -152,6 +158,14 @@ module sv_imported_union_write_forms;
     import sv_imported_union_forms_l::*;
     localparam int anchor_width = 9;
     localparam int id_local = 9;
+    localparam int iuf_q = 9;
+    localparam int iuf_bq = 6;
+    typedef IufC #(iuf_bq) iuf_b_t;
+    class IufH extends sv_imported_union_forms_i::ID;
+        static function int f();
+            return member_t::width();
+        endfunction
+    endclass
     ac_t::t anchored;
     kc_t::t through_import;
     class lc #(int W = 3);
@@ -171,6 +185,11 @@ module sv_imported_union_write_forms;
         endfunction
     endclass
     iuf_typedef_sub #(8) typedef_sub();
+    initial begin : iuf_shadow
+        localparam int iuf_bq = 9;
+        if (iuf_b_t::w() != 6 || iuf_b_t::n != 6)
+            $fatal(1, "a module typedef's actual took a block's name: %0d %0d", iuf_b_t::w(), iuf_b_t::n);
+    end
     initial begin
         cells[1].whole <= #1 8'h11;
         inner[1].halves <= #1 8'h22;
@@ -224,6 +243,13 @@ module sv_imported_union_write_forms;
         if (sv_imported_union_forms_i::ID::local_t::width() != 4)
             $fatal(1, "a package class's member typedef's actual took the module's name for the class's localparam: %0d",
                 sv_imported_union_forms_i::ID::local_t::width());
+        if (iuf_q_t::w() != 6)
+            $fatal(1, "a compilation-unit typedef's actual took the module's name: %0d", iuf_q_t::w());
+        if (IufH::f() != 5)
+            $fatal(1, "an inherited member typedef's actual took the module's name: %0d", IufH::f());
+        if (sv_imported_union_forms_i::ID2::member_t::width() != 5)
+            $fatal(1, "a member typedef inherited through a qualified class took the default: %0d",
+                sv_imported_union_forms_i::ID2::member_t::width());
         if (ac6_t::width() != 2)
             $fatal(1, "an imported class typedef beat the module's typedef of its name: %0d", ac6_t::width());
         if (iuf_cu_t::w() != 6)

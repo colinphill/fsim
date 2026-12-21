@@ -1730,6 +1730,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SV-CLASS-032` | error | An explicit `extern constraint` prototype has no out-of-block definition (IEEE 1800-2017 18.5.1). |
 | `FSIM-SV-CLASS-033` | error | A class of the design has no specialization: the class specializer dropped it because a member of it or of a base cannot be resolved, so the class cannot be allocated or extended. The message gives the specializer's reason. Reported on every compile; classes of the UVM library, classes with parameters, forward declarations and classes of a conditional-generate alternative (checked only when elaboration selects it) are not checked. |
 | `FSIM-SV-CLASS-034` | error | The return type of an out-of-block class method definition names a type or parameter of the class without the class scope; outside the class it is written `C::T` (IEEE 1800-2023 8.24). |
+| `FSIM-SV-CLASS-035` | error | A static member selection the front end resolved through a class typedef (`c_t::f()`) names a typedef that analysis does not find from the selection's scope; the selection is refused instead of taking the class's default specialization (IEEE 1800-2023 6.18, 8.25.1). |
 
 The standardized `$dist_*` callables use source-located simulation warnings
 rather than compile diagnostics for runtime-domain failures. Nonpositive

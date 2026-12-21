@@ -1618,7 +1618,9 @@ void Resolver::retain_task_profile(
         // A typedef's actuals (`uvm_config_int` names
         // `uvm_config_db#(uvm_bitstream_t)`) select the type they denote.
         auto normalized_owner = *owner;
-        normalize_selection_actuals(normalized_owner, scope);
+        if (!owner->typedef_owner) {
+          normalize_selection_actuals(normalized_owner, scope);
+        }
         const auto intrinsic = selected_uvm_intrinsic(normalized_owner, name);
         // The unadorned name of a parameterized class selects the method
         // in the specialization the caller runs in (8.25.1).
@@ -2842,7 +2844,9 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
       // `uvm_config_db#(uvm_bitstream_t)`) select the type they denote.
       const auto normalized_owner = [&] {
         auto normalized = *owner;
-        normalize_selection_actuals(normalized, scope);
+        if (!owner->typedef_owner) {
+          normalize_selection_actuals(normalized, scope);
+        }
         return normalized;
       };
       auto kind = SystemVerilogClassMethodKind::Task;
@@ -3039,6 +3043,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     if (auto scoped = resolve_class_scoped_type(alias.type, *declared_scope)) {
       alias.type = std::move(*scoped);
     }
+    resolve_typedef_actuals(alias, *declared_scope, nullptr);
     declared_scope->aliases.insert_or_assign(alias.name, &alias.type);
   }
   for (auto& declaration : statement.declarations) {
@@ -3435,16 +3440,9 @@ void Resolver::resolve_task(TaskDeclaration& task, Scope scope) {
     resolve_statement(statement, scope, std::nullopt);
   }
 }
-void Resolver::resolve_class(SystemVerilogClassDeclaration& declaration, Scope scope) {
-  scope.class_owner = &declaration;
-  scope.lexical_path = declaration.identity_path;
-  // A property of the class or a base hides an object of the same name in
-  // an enclosing scope, such as the compilation unit (IEEE 1800-2017 8.5,
-  // 8.13, 23.9).
-  scope.objects.hide_if([&](const std::string& name) {
-    return find_property(declaration.canonical_identity, name).property
-        != nullptr;
-  });
+void Resolver::resolve_class(
+    SystemVerilogClassDeclaration& declaration, const Scope& enclosing) {
+  const auto scope = class_scope(enclosing, declaration);
   // A parameter default naming another specialization's constant
   // (`parameter int v = C#(7)::b`, IEEE 1800-2017 8.25.1).
   for (auto& parameter : declaration.parameters) {
@@ -3582,10 +3580,7 @@ void Resolver::resolve_class(SystemVerilogClassDeclaration& declaration, Scope s
     }
   }
   for (auto& nested : declaration.nested_classes) {
-    auto nested_scope = scope;
-    nested_scope.class_owner = &nested;
-    nested_scope.lexical_path = nested.identity_path;
-    resolve_class(nested, nested_scope);
+    resolve_class(nested, scope);
   }
 }
 } // namespace fsim::frontend::class_resolution_detail

@@ -3306,9 +3306,9 @@ private:
         // (sv::owner_class_type).
         const bool through_class = type.class_identity.empty()
             && !type.qualifier.class_identity.empty();
-        const bool unit_typedef = type.through_typedef;
+        const bool typedef_owner = type.through_typedef;
         if (!type.target.target.valid() && !type.qualifier.type_parameter
-            && (through_class || unit_typedef)) {
+            && (through_class || typedef_owner)) {
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
                         sv::type_target_path(type), scope, type.source_order)
@@ -3323,6 +3323,16 @@ private:
                             && declaration->systemverilog->type->class_identity
                                 == type.class_identity)))
                     type.target.target = *declaration->systemverilog->declared_type;
+            }
+            // A class the front end selected through a typedef takes the
+            // typedef's class and actuals; without the typedef it would take
+            // the class's default specialization, a wrong value.
+            if (typedef_owner && !type.target.target.valid()) {
+                diagnostics_.error("FSIM-SV-CLASS-035", "class scope '"
+                        + support::spelled(sv::type_target_path(type))
+                        + "' names a typedef that analysis does not find here "
+                          "(IEEE 1800-2023 6.18, 8.25.1)",
+                    source_span(type.target.source));
             }
         }
         for (auto& nested : type.container_element_types)
