@@ -743,7 +743,12 @@ endmodule
 // huge real to 64 bits, infinities and NaN from division and $sqrt/$ln,
 // unknown bits of an integer read as zero by $itor, shortreal rounding,
 // time comparisons with reals, in a combinational always block and
-// across a suspension.
+// across a suspension. A value written to an element of a dynamic,
+// queue, associative, fixed or nested array, to a structure member or a
+// mailbox, or passed to $realtobits converts to its type: shortreal, time
+// and integral values to real, real to integral (6.12.1, 6.12.2, 15.4);
+// a conditional with a shortreal and an integral alternative is shortreal
+// (11.4.11).
 module sv_kernel_real_math;
   int failures;
   real a, b, c;
@@ -824,6 +829,45 @@ module sv_kernel_real_math;
     li = a;
     check("wrap to 64 bits", li == 64'sd5076964154930102272);
     check("integer plus real", 7 + a == 1e30);
+    begin : element_conversions
+      shortreal h;
+      real rd[], rq[$], raa[int], rfix[2], rn[$][$], got;
+      int id[], k, big;
+      bit sel;
+      struct { real r; int n; } rs;
+      mailbox #(real) rmb;
+      h = 1.5;
+      k = 3;
+      big = 16777217;
+      sel = 1;
+      rd = new[2];
+      rd[0] = h;
+      check("shortreal to a dynamic array element", rd[0] == 1.5);
+      rd[1] = tm;
+      check("time to a dynamic array element", rd[1] == 10.0);
+      rq.push_back(0.0);
+      rq[0] = sel ? h : k;
+      check("shortreal conditional to a queue element", rq[0] == 1.5);
+      raa[3] = h;
+      check("shortreal to an associative element", raa[3] == 1.5);
+      rfix[1] = !sel ? h : big;
+      check("shortreal-or-integral conditional is shortreal", rfix[1] == 16777216.0);
+      rn = '{'{0.0}};
+      rn[0][0] = h;
+      check("shortreal to a nested queue element", rn[0][0] == 1.5);
+      rs.r = h;
+      check("shortreal to a structure member", rs.r == 1.5);
+      rmb = new;
+      void'(rmb.try_put(h));
+      void'(rmb.try_get(got));
+      check("shortreal through a real mailbox", got == 1.5);
+      check("shortreal conditional to realtobits", $realtobits(sel ? h : k) == 64'h3ff8000000000000);
+      id = new[2];
+      id[0] = -2.5;
+      check("real to an int element", id[0] == -3);
+      id[1] = h;
+      check("shortreal to an int element", id[1] == 2);
+    end
     #1;
     check("after a wait", a * b == -7e30);
     if (failures == 0) $display("PASS");

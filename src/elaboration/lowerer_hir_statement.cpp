@@ -10614,19 +10614,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     == ContainerElementKind::Scalar
                 ? aggregate_member->leaf.scalar_kind
                 : frontend::SystemVerilogScalarKind::None;
-            const auto value_kind = hir_systemverilog_scalar_kind(*value);
-            auto lowered = leaf_kind != frontend::SystemVerilogScalarKind::None
-                    && value_kind == frontend::SystemVerilogScalarKind::None
-                ? lower_hir_expression(*value,
-                      hir_expression_width(*value, hir_process_scope_)
-                          .value_or(32U))
-                : lower_hir_expression(*value,
-                      aggregate_member->leaf.element_width, leaf_kind);
-            if (lowered && leaf_kind != frontend::SystemVerilogScalarKind::None
-                && value_kind == frontend::SystemVerilogScalarKind::None) {
-                lowered = convert_hir_integral_to_real(*lowered,
-                    hir_expression_signed(*value), leaf_kind);
-            }
+            auto lowered = lower_hir_scalar_converted_value(*value,
+                aggregate_member->leaf.element_width, leaf_kind);
             if (!element_index || !lowered
                 || aggregate_member->leaf.element_width == 0U) {
                 return assignment_rejected(__LINE__);
@@ -11917,7 +11906,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // `int q[$][$]`): update the leaf container, then write each
                 // enclosing level back.
                 const auto scalar_kind = hir_systemverilog_scalar_kind(*target);
-                auto lowered = lower_hir_expression(
+                // Converted to the element's kind (6.12.2).
+                auto lowered = lower_hir_scalar_converted_value(
                     *value, element->width,
                     frontend::is_real_scalar_kind(scalar_kind)
                         ? scalar_kind
@@ -11978,16 +11968,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     && value_expression->systemverilog != nullptr
                 ? hir_systemverilog_scalar_kind(*target)
                 : frontend::SystemVerilogScalarKind::None;
-            const auto value_scalar_kind
-                = element_scalar_kind == frontend::SystemVerilogScalarKind::None
-                ? frontend::SystemVerilogScalarKind::None
-                : hir_systemverilog_scalar_kind(*value);
-            const auto real_kind
-                = [](const frontend::SystemVerilogScalarKind kind) {
-                      return frontend::is_real_scalar_kind(kind);
-                  };
-            const auto element_real = real_kind(element_scalar_kind);
-            const auto value_real = real_kind(value_scalar_kind);
+            const auto element_real
+                = frontend::is_real_scalar_kind(element_scalar_kind);
             // `mq[0] = new` constructs a mailbox or semaphore of the
             // array's element type (IEEE 1800-2023 7.4, 15.3, 15.4).
             std::optional<RegisterId> synchronization_value;
@@ -12021,25 +12003,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : packed_pattern
                 ? lower_hir_systemverilog_packed_pattern(
                       *value, *element_type, element->width)
-                : element_real && value_scalar_kind
-                        == frontend::SystemVerilogScalarKind::None
-                ? lower_hir_expression(*value,
-                      hir_expression_width(*value, hir_process_scope_)
-                          .value_or(element->width))
-                : lower_hir_expression(*value, element->width,
+                : value_expression && value_expression->systemverilog != nullptr
+                ? lower_hir_scalar_converted_value(*value, element->width,
                       element_real ? element_scalar_kind
-                                   : frontend::SystemVerilogScalarKind::None);
-            if (lowered && element_real
-                && value_scalar_kind
-                    == frontend::SystemVerilogScalarKind::None) {
-                lowered = convert_hir_integral_to_real(*lowered,
-                    hir_expression_signed(*value), element_scalar_kind);
-            } else if (lowered && value_real && !element_real
-                && element_scalar_kind
-                    == frontend::SystemVerilogScalarKind::None) {
-                lowered = convert_hir_real_to_integral(
-                    *lowered, value_scalar_kind, element->width);
-            }
+                                   : frontend::SystemVerilogScalarKind::None)
+                : lower_hir_expression(*value, element->width);
             if (!element_index || !lowered) {
                 // A pattern whose operand names a hierarchical reference
                 // not yet elaborated is lowered again later.

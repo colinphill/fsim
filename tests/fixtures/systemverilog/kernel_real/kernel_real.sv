@@ -99,18 +99,18 @@ module kernel_real;
     shortreal quarter;
     real chosen, from_time, mixed;
     time span;
-    int three;
+    int past_24_bits;
     quarter = acc + 0.75;
     span = 5;
-    three = 3;
+    past_24_bits = 16777217;
     chosen = acc == acc ? quarter : 0.0;
     if (chosen != acc + 0.75)
       $fatal(1, "a shortreal alternative of a real conditional read %f", chosen);
     from_time = acc != acc ? 1.5 : span;
     if (from_time != 5.0)
       $fatal(1, "a time alternative of a real conditional read %g", from_time);
-    mixed = acc != acc ? quarter : three;
-    if (mixed != 3.0)
+    mixed = acc != acc ? quarter : past_24_bits;
+    if (mixed != 16777216.0)
       $fatal(1, "a shortreal-or-integral conditional read %f", mixed);
   end
 endmodule

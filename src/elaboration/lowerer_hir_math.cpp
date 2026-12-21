@@ -530,7 +530,9 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_math_call(
                 hir_source_span(call.source));
             return std::nullopt;
         }
-        const auto lowered = lower_hir_expression(
+        // Converted to the argument's kind (a shortreal one to real for
+        // $realtobits, 6.12.1).
+        const auto lowered = lower_hir_scalar_converted_value(
             operand_id, *width, kind);
         if (!lowered) {
             return std::nullopt;
@@ -749,7 +751,9 @@ std::optional<RegisterId> Lowerer::lower_hir_scalar_converted_value(
             : std::nullopt;
     }
     if (!real_target && frontend::is_real_scalar_kind(source)) {
-        const auto lowered = lower_hir_expression(value, 64U, source);
+        const auto lowered = lower_hir_expression(value,
+            source == frontend::SystemVerilogScalarKind::ShortReal ? 32U : 64U,
+            source);
         if (!lowered) {
             return std::nullopt;
         }

@@ -1214,27 +1214,13 @@ Lowerer::HirSynchronizationAttempt Lowerer::lower_hir_synchronization_method(
                 ? Scalar::None
                 : element_class.short_real ? Scalar::ShortReal
                                            : Scalar::Real;
-            const auto value_scalar = hir_systemverilog_scalar_kind(arguments[0]);
-            const bool element_real = frontend::is_real_scalar_kind(element_scalar);
-            const bool value_real = !mailbox_element->dynamic
-                && frontend::is_real_scalar_kind(value_scalar);
-            auto value = element_real && !value_real
-                ? lower_hir_expression(arguments[0],
-                      hir_expression_width(arguments[0], hir_process_scope_)
-                          .value_or(element_width))
-                : value_real && !element_real
-                ? lower_hir_expression(arguments[0], 64U, value_scalar)
-                : lower_hir_expression(arguments[0], element_width,
-                      element_real ? element_scalar : Scalar::None);
+            // A typeless mailbox's message keeps the argument's own type.
+            auto value = mailbox_element->dynamic
+                ? lower_hir_expression(arguments[0], element_width, Scalar::None)
+                : lower_hir_scalar_converted_value(
+                      arguments[0], element_width, element_scalar);
             if (!value) {
                 return { true, false, std::nullopt };
-            }
-            if (element_real && !value_real) {
-                value = convert_hir_integral_to_real(*value,
-                    hir_expression_signed(arguments[0]), element_scalar);
-            } else if (value_real && !element_real) {
-                value = convert_hir_real_to_integral(
-                    *value, value_scalar, element_width);
             }
             if (register_width(*value) != element_width) {
                 value = resize_register(
