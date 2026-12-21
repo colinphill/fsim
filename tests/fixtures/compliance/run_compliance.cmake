@@ -128,7 +128,8 @@ get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
 # A file of several tops holds one section (`-- ==== <stem> ====`) per top,
 # and each section declares exactly one of the header's tops (as an entity,
-# configuration, module, program or interface): a section without its top
+# configuration, module, program, interface or config; comments and the
+# interface type of a virtual interface do not count): a section without its top
 # would be compiled and never run. A top is named once. A file of one top
 # has no section lines.
 set(section_tops "")
@@ -165,10 +166,18 @@ foreach(section_line IN LISTS section_lines)
   endif()
   if(NOT FSIM_FIXTURE MATCHES "\\.sv$|\\.v$")
     string(TOLOWER "${section_line}" section_line)
+    string(REGEX REPLACE "--.*$" "" section_line "${section_line}")
+  else()
+    string(REGEX REPLACE "//.*$" "" section_line "${section_line}")
+    string(REGEX REPLACE "virtual[ \t]+interface" "virtual" section_line "${section_line}")
   endif()
-  if(section_line MATCHES "(^|[ \t])(entity|configuration|module|macromodule|program|interface)[ \t]+(automatic[ \t]+|static[ \t]+)?(/[^ \t]+|[A-Za-z_][A-Za-z0-9_$]*)")
-    list(APPEND section_units_${section_count} "${CMAKE_MATCH_4}")
-  endif()
+  # Every unit a line declares (`;` reads as `,` here).
+  string(REGEX MATCHALL "(^|[ \t,])(entity|configuration|config|module|macromodule|program|interface)[ \t]+(automatic[ \t]+|static[ \t]+)?(/[^ \t,]+|[A-Za-z_][A-Za-z0-9_$]*)"
+    section_declarations "${section_line}")
+  foreach(section_declaration IN LISTS section_declarations)
+    string(REGEX REPLACE "^.*[ \t]" "" section_declaration "${section_declaration}")
+    list(APPEND section_units_${section_count} "${section_declaration}")
+  endforeach()
 endforeach()
 if(top_count EQUAL 1 AND section_count GREATER 0)
   message(FATAL_ERROR

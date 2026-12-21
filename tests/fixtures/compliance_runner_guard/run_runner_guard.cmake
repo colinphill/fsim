@@ -10,8 +10,9 @@
 #   GUARD_MODE=drop_top: FSIM_FIXTURE with its header's last top= removed; the
 #     section of that top must fail the file, not be compiled and never run.
 #   GUARD_MODE=replace: FSIM_FIXTURE with the text GUARD_FROM, found exactly
-#     once, replaced by GUARD_TO (a top named twice, a top declared in two
-#     sections).
+#     once, replaced by GUARD_TO, then GUARD_FROM_2 by GUARD_TO_2 when given
+#     (a top named twice, a top declared in two sections, a section declaring
+#     two tops, one top with sections).
 #   GUARD_MODE=fatal_report: a two-case analysis file whose stand-in compiler
 #     reports fatal[CODE] in case 1 and error[CODE] in case 2; case 1 must
 #     fail (only error reports meet a case's code), case 2 must pass.
@@ -33,14 +34,19 @@ if(GUARD_MODE STREQUAL "blank_line" OR GUARD_MODE STREQUAL "drop_top"
   if(GUARD_MODE STREQUAL "blank_line")
     list(INSERT guard_lines ${GUARD_LINE} "")
   elseif(GUARD_MODE STREQUAL "replace")
-    string(REPLACE ";" "<semicolon>" guard_from "${GUARD_FROM}")
-    string(REPLACE ";" "<semicolon>" guard_to "${GUARD_TO}")
-    string(FIND "${guard_text}" "${guard_from}" guard_first)
-    string(FIND "${guard_text}" "${guard_from}" guard_last REVERSE)
-    if(guard_first EQUAL -1 OR NOT guard_first EQUAL guard_last)
-      message(FATAL_ERROR "guard: '${GUARD_FROM}' is not in ${FSIM_FIXTURE} exactly once")
-    endif()
-    string(REPLACE "${guard_from}" "${guard_to}" guard_text "${guard_text}")
+    foreach(guard_pair IN ITEMS "" _2)
+      if(guard_pair STREQUAL "_2" AND NOT DEFINED GUARD_FROM_2)
+        break()
+      endif()
+      string(REPLACE ";" "<semicolon>" guard_from "${GUARD_FROM${guard_pair}}")
+      string(REPLACE ";" "<semicolon>" guard_to "${GUARD_TO${guard_pair}}")
+      string(FIND "${guard_text}" "${guard_from}" guard_first)
+      string(FIND "${guard_text}" "${guard_from}" guard_last REVERSE)
+      if(guard_first EQUAL -1 OR NOT guard_first EQUAL guard_last)
+        message(FATAL_ERROR "guard: '${GUARD_FROM${guard_pair}}' is not in ${FSIM_FIXTURE} exactly once")
+      endif()
+      string(REPLACE "${guard_from}" "${guard_to}" guard_text "${guard_text}")
+    endforeach()
     string(REPLACE "\n" ";" guard_lines "${guard_text}")
   else()
     list(GET guard_lines 0 guard_header)

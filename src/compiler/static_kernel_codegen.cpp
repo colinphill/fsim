@@ -21439,8 +21439,8 @@ private:
 
     /// The automata a stored object calls that this run has not defined
     /// (another design's, when the object holds templates compiled with
-    /// it), loaded from the cache; false when one is not there, and the
-    /// object is not linked.
+    /// it), loaded from the cache; false when one is not there or does not
+    /// link, and the object is not linked.
     [[nodiscard]] bool define_stored_automata(const std::vector<std::string>& called)
     {
         std::vector<std::string> added;
@@ -21449,7 +21449,10 @@ private:
             if (sva_known_.contains(symbol)) {
                 continue;
             }
-            if (!load_stored_automaton(symbol)) {
+            auto found = load_stored_automaton(symbol)
+                ? hot_jit_->lookup(symbol) : llvm::Expected<llvm::orc::ExecutorAddr> { llvm::orc::ExecutorAddr { } };
+            if (!found || !*found) {
+                if (!found) llvm::consumeError(found.takeError());
                 complete = false;
                 break;
             }
@@ -21467,19 +21470,15 @@ private:
         if (const auto found = object_automata_.find(object_key); found != object_automata_.end()) {
             return found->second;
         }
-        std::vector<std::string> called;
-        const auto prefix = jit_->getDataLayout().getGlobalPrefix();
-        if (bytes != nullptr) {
-            called = sva_automata_called(*bytes, prefix);
-        } else {
-            std::error_code error;
-            if (const auto object = cache_->load(object_key, error)) {
-                called = sva_automata_called(llvm::MemoryBufferRef {
-                    llvm::StringRef { reinterpret_cast<const char*>(object->data()), object->size() },
-                    object_key }, prefix);
-            }
+        std::error_code error;
+        const auto object = bytes == nullptr ? cache_->load(object_key, error) : std::nullopt;
+        if (bytes == nullptr && !object) {
+            static const std::vector<std::string> unread; // not kept: read again
+            return unread;
         }
-        return object_automata_.emplace(object_key, std::move(called)).first->second;
+        return object_automata_.emplace(object_key, sva_automata_called(bytes != nullptr ? *bytes
+            : llvm::MemoryBufferRef { llvm::StringRef { reinterpret_cast<const char*>(object->data()),
+                object->size() }, object_key }, jit_->getDataLayout().getGlobalPrefix())).first->second;
     }
 
     /// The runtime helpers generated code calls by name

@@ -7371,6 +7371,40 @@ if(TARGET fsim)
     LABELS "application;compliance;negative"
     PASS_REGULAR_EXPRESSION "top 'gc' is declared in 2 sections"
     TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-section-of-two-tops-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=entity gd is end entity;"
+      "-DGUARD_TO=entity gx is end entity;"
+      "-DGUARD_FROM_2=entity gc is end entity;"
+      "-DGUARD_TO_2=entity gc is end entity; entity gd is end entity;"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-section-of-two-tops-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "section 3 declares 2 of the header's tops"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-one-top-with-sections-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=ga top=gb top=gc top=gd "
+      "-DGUARD_TO=top=ga "
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-one-top-with-sections-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "4 sections for one top"
+    TIMEOUT 300)
   # The stand-in compiler of this guard is a POSIX shell script.
   if(NOT WIN32)
     add_test(
