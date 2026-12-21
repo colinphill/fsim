@@ -51,6 +51,12 @@ class N #(int V = 0);
   function int get(); return V; endfunction
 endclass
 
+// A real argument to an integral formal wider than 64 bits keeps its whole
+// rounded value (13.3, 6.12.2).
+function automatic logic signed [99:0] wide(logic signed [99:0] value);
+  return value;
+endfunction
+
 module top;
   C #(half(5.0)) c1;
   C #(2.5) c2;
@@ -83,6 +89,10 @@ module top;
         c7.get());
     $display("narrow %0.9f", c8.get());
     $display("rounded %0d unit %0d rtoi %0d", n1.get(), n3.get(), n4.get());
+    if (wide(1.0e25) != 100'sd10000000000000000905969664
+        || wide(-1.0e25) != -100'sd10000000000000000905969664)
+      $fatal(1, "a real argument to a 100-bit formal read %0d %0d",
+          wide(1.0e25), wide(-1.0e25));
     $display("same %0d %0d %0d", $typename(c1) == $typename(c2),
         $typename(c1) == $typename(c3), $typename(n1) == $typename(n2));
   end

@@ -1592,9 +1592,10 @@ ExpressionId Hir::intern_constant(
                 fraction = true;
             } else if (character == 'e' || character == 'E') {
                 in_exponent = true;
-            } else if (character != '-' && character != '+') {
+            } else if (character != '+') {
+                // A folded value keeps its sign: "-2.5" is -25e-1.
                 digits += character;
-                exponent -= fraction ? 1 : 0;
+                exponent -= fraction && character != '-' ? 1 : 0;
             }
         }
         if (!exponent_text.empty()) {

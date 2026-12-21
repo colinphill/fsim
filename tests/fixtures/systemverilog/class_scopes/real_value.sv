@@ -21,6 +21,11 @@ module sub #(parameter real Y = 2.5);
   end
 endmodule
 
+// A negative real value parameter keeps its sign, and an integral
+// parameter given a negative real rounds it (6.12.1, 6.20.2).
+class Rn #(int W = 1, real V = 3.0);
+endclass
+
 module top;
   R d;
   R #(2.5) e;
@@ -41,6 +46,10 @@ module top;
     g = e;
     $display("d %0.2f %0.2f e %0.2f %0.2f h %0.2f", d.get(), d.twice(), e.get(),
         e.twice(), h.get());
+    if (Rn#(-2.5)::W != -3 || Rn#(1, -2.5)::V != -2.5
+        || Rn#(1, -3)::V != -3.0)
+      $fatal(1, "a negative real class parameter value read %0d %f %f",
+          Rn#(-2.5)::W, Rn#(1, -2.5)::V, Rn#(1, -3)::V);
     $display("same %0d %0d dflt %0d", $typename(e) == $typename(f),
         $typename(f) == $typename(g), $typename(d) == $typename(e));
   end

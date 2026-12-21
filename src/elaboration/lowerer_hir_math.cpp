@@ -654,7 +654,8 @@ RegisterId Lowerer::convert_hir_real_to_integral(const RegisterId value,
         return integral;
     };
     if (width <= 64U) {
-        return convert64(value, source);
+        const auto integral = convert64(value, source);
+        return width == 64U ? integral : resize_register(integral, width, true);
     }
     // A target wider than 64 bits takes the whole rounded value (IEEE
     // 1800-2017 6.12.2). Below 2**63 in magnitude the 64-bit conversion is
@@ -720,12 +721,9 @@ RegisterId Lowerer::convert_hir_real_to_integral(const RegisterId value,
     const auto low = convert64(low_real, ScalarKind::Real);
     const auto high = convert_hir_real_to_integral(
         high_real, ScalarKind::Real, width - 64U);
-    const auto high_sized = register_width(high) == width - 64U
-        ? high
-        : resize_register(high, width - 64U, true);
     const auto joined = allocate_register(width, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(Concatenate {
-        joined, { high_sized, low }, static_cast<std::uint32_t>(width) });
+        joined, { high, low }, static_cast<std::uint32_t>(width) });
     process_.operations.emplace_back(CopyRegister { result, joined });
     process_.operations[branch] = Branch { wide, split,
         static_cast<InstructionIndex>(branch + 1U) };
@@ -753,10 +751,24 @@ std::optional<RegisterId> Lowerer::lower_hir_scalar_converted_value(
         if (!lowered) {
             return std::nullopt;
         }
-        const auto integral = convert_hir_real_to_integral(
-            *lowered, source, width);
-        return register_width(integral) == width ? integral
-                            : resize_register(integral, width, true);
+        return convert_hir_real_to_integral(*lowered, source, width);
+    }
+    // shortreal to real or real to shortreal (6.12.1); real and realtime
+    // share one representation (6.12).
+    using Kind = frontend::SystemVerilogScalarKind;
+    if (real_target && (source == Kind::ShortReal) != (target == Kind::ShortReal)
+        && frontend::is_real_scalar_kind(source)) {
+        const auto lowered = lower_hir_expression(
+            value, source == Kind::ShortReal ? 32U : 64U, source);
+        if (!lowered) {
+            return std::nullopt;
+        }
+        const auto converted = allocate_register(
+            target == Kind::ShortReal ? 32U : 64U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(SystemVerilogScalarBinary {
+            runtime::SystemVerilogScalarBinaryOperator::Convert, converted,
+            *lowered, *lowered, source, source, target });
+        return converted;
     }
     return lower_hir_expression(value, width, target);
 }

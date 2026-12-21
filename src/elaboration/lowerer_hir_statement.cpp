@@ -3736,7 +3736,7 @@ bool Lowerer::lower_hir_force_release(
                 value_kind);
             if (force_value) {
                 force_value = convert_hir_real_to_integral(
-                    *force_value, value_kind);
+                    *force_value, value_kind, *width);
             }
         } else if (real_kind(target_kind) && !real_kind(value_kind)) {
             force_value = lower_hir_expression(*value,
@@ -6674,7 +6674,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             return false;
         }
         if (real_limit) {
-            limit = convert_hir_real_to_integral(*limit, limit_kind);
+            limit = convert_hir_real_to_integral(*limit, limit_kind, 32U);
         }
         if (register_width(*limit) != 32U) {
             limit = resize_register(
@@ -12038,7 +12038,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && element_scalar_kind
                     == frontend::SystemVerilogScalarKind::None) {
                 lowered = convert_hir_real_to_integral(
-                    *lowered, value_scalar_kind);
+                    *lowered, value_scalar_kind, element->width);
             }
             if (!element_index || !lowered) {
                 // A pattern whose operand names a hierarchical reference
@@ -23727,7 +23727,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     if (real_limit) {
                         limit = convert_hir_real_to_integral(
-                            *limit, limit_kind);
+                            *limit, limit_kind, 32U);
                     }
                     if (register_width(*limit) != 32U) {
                         limit = resize_register(

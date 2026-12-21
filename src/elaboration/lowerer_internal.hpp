@@ -4971,10 +4971,11 @@ private:
     // bits convert as zero (IEEE 1800-2017 6.12.2).
     [[nodiscard]] RegisterId convert_hir_integral_to_real(RegisterId value,
         bool signed_value, frontend::SystemVerilogScalarKind target);
-    // A real or shortreal payload rounded to a 64-bit signed integral value
-    // (IEEE 1800-2017 6.12.2: to nearest, ties away from zero).
+    // A real or shortreal payload rounded to a signed integral value of
+    // `width` bits, the target's (IEEE 1800-2017 6.12.2: to nearest, ties
+    // away from zero; then assigned to the target).
     [[nodiscard]] RegisterId convert_hir_real_to_integral(RegisterId value,
-        frontend::SystemVerilogScalarKind source, std::size_t width = 64U);
+        frontend::SystemVerilogScalarKind source, std::size_t width);
     // A value lowered for an element or member of `target` kind (None for
     // integral), converted between real and integral (IEEE 1800-2017
     // 10.9: each pattern item is assigned as if by an assignment).

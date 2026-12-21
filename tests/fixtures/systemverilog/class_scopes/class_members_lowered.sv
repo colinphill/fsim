@@ -73,6 +73,10 @@ class Kc;
   localparam int KI = -2.5;
   localparam real KS = 4'sb1000;
   localparam shortreal KH = 1.25;
+  localparam logic [99:0] KW = 1.0e25;
+  localparam logic signed [99:0] KM = -1.0e25;
+  typedef struct packed { logic [3:0] a; logic [3:0] b; } pair_t;
+  localparam pair_t KP = '{a: 4'd3, b: 4'd5};
 endclass
 
 class CmV #(int W = 1);
@@ -181,6 +185,12 @@ module top;
       $fatal(1, "a real class constant with a real initializer read %f", kr);
     if (kt != 2.5 || ki != -3 || ks != -8.0 || kh != 1.25)
       $fatal(1, "a class constant initializer was not converted between real and integral: %f %0d %f %f", kt, ki, ks, kh);
+    if (Kc::KW != 100'd10000000000000000905969664
+        || Kc::KM != -100'sd10000000000000000905969664)
+      $fatal(1, "a real initializer of a 100-bit class constant read %0d %0d", Kc::KW, Kc::KM);
+    kh = 1 ? Kc::KH : 0.0;
+    if (kh != 1.25 || Kc::KP != 8'h35 || Kc::KP.b != 5)
+      $fatal(1, "a shortreal class constant in a conditional or a pattern-initialized one read %f %h", kh, Kc::KP);
     if (el != 8 || ex != 3 || ql != 16)
       $fatal(1, "a class constant naming a specialization through its own parameters read %0d %0d %0d", el, ex, ql);
   end

@@ -14975,16 +14975,11 @@ Lowerer::lower_hir_class_callable_invocation(
                     copied_value, formal_type_signed(index), actual_kind);
             } else if (frontend::is_real_scalar_kind(formal_kind)
                 && !frontend::is_real_scalar_kind(actual_kind)) {
+                const auto width = hir_expression_width(
+                    profile.actuals[index].expression, hir_process_scope_)
+                                       .value_or(0U);
                 copied_value = convert_hir_real_to_integral(
-                    copied_value, formal_kind);
-                if (const auto width = hir_expression_width(
-                        profile.actuals[index].expression,
-                        hir_process_scope_);
-                    width && *width != 0U
-                    && *width != register_width(copied_value)) {
-                    copied_value = resize_register(
-                        copied_value, *width, true);
-                }
+                    copied_value, formal_kind, width != 0U ? width : 64U);
             }
             // Output/inout copy-out is an assignment from the formal.
             // Widen using its signedness before writing the actual; the
@@ -24717,24 +24712,8 @@ std::optional<RegisterId> Lowerer::lower_hir_callable_actual(
         if (real_kind(formal_kind) && real_kind(actual_kind)
             && (formal_kind == Kind::ShortReal)
                 != (actual_kind == Kind::ShortReal)) {
-            const auto lowered = lower_hir_expression(actual,
-                actual_kind == Kind::ShortReal ? 32U : 64U, actual_kind);
-            if (!lowered) {
-                return std::nullopt;
-            }
-            const auto converted = allocate_register(
-                formal_kind == Kind::ShortReal ? 32U : 64U,
-                frontend::ValueDomain::Bit2);
-            process_.operations.emplace_back(SystemVerilogScalarBinary {
-                runtime::SystemVerilogScalarBinaryOperator::Convert,
-                converted,
-                *lowered,
-                *lowered,
-                actual_kind,
-                actual_kind,
-                formal_kind,
-            });
-            return converted;
+            return lower_hir_scalar_converted_value(actual,
+                formal_kind == Kind::ShortReal ? 32U : 64U, formal_kind);
         }
         if (integral_formal && real_kind(actual_kind)) {
             const auto lowered = lower_hir_expression(actual,
@@ -24742,13 +24721,8 @@ std::optional<RegisterId> Lowerer::lower_hir_callable_actual(
             if (!lowered) {
                 return std::nullopt;
             }
-            auto converted = convert_hir_real_to_integral(
-                *lowered, actual_kind);
-            if (register_width(converted) != expected_width) {
-                converted = resize_register(
-                    converted, expected_width, true);
-            }
-            return converted;
+            return convert_hir_real_to_integral(
+                *lowered, actual_kind, expected_width);
         }
     }
     // A concatenation actual takes the formal's array type, which an
@@ -33088,7 +33062,8 @@ bool Lowerer::lower_hir_callable_return(
         return false;
     }
     if (real_to_integral) {
-        lowered = convert_hir_real_to_integral(*lowered, value_kind);
+        lowered = convert_hir_real_to_integral(
+            *lowered, value_kind, type.width);
     } else if (real_to_real
         && (value_kind == ScalarKind::ShortReal
             || return_kind == ScalarKind::ShortReal)) {

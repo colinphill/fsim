@@ -9264,6 +9264,8 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
             signal.width, signal.source_domain);
         process_.operations.emplace_back(ReadSignal { value, SignalRef::direct(source) });
         record_implicit_signal_dependency(source);
+        const auto output_width = hir_expression_width(
+            *description.output_actual, hir_process_scope_);
         // A real output port converts to an integral actual, and an
         // integral one to a real actual (23.3.3.7, 6.12.2).
         if (const auto actual_kind
@@ -9278,17 +9280,15 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
             value = frontend::is_real_scalar_kind(actual_kind)
                 ? convert_hir_integral_to_real(
                       value, signal.is_signed, actual_kind)
-                : convert_hir_real_to_integral(
-                      value, signal.systemverilog_scalar);
+                : convert_hir_real_to_integral(value,
+                      signal.systemverilog_scalar, output_width.value_or(64U));
         }
         // A signed output port connected to a wider actual extends by its
         // own signedness, as a continuous assignment does (23.3.3.7).
-        if (const auto actual_width = hir_expression_width(
-                *description.output_actual, hir_process_scope_);
-            !description.actual_slice && signal.is_signed && actual_width
-            && *actual_width > register_width(value)
+        if (!description.actual_slice && signal.is_signed && output_width
+            && *output_width > register_width(value)
             && !frontend::is_real_scalar_kind(signal.systemverilog_scalar)) {
-            value = resize_register(value, *actual_width, true);
+            value = resize_register(value, *output_width, true);
         }
         const auto update_domain = process_.scheduling_domain
                 == ProcessSchedulingDomain::systemverilog

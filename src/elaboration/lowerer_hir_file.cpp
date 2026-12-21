@@ -1396,7 +1396,7 @@ Lowerer::lower_hir_formatted_string(
                 == frontend::OutputFormat::Decimal
             && frontend::is_real_scalar_kind(scalar);
         if (real_decimal) {
-            lowered = convert_hir_real_to_integral(*lowered, scalar);
+            lowered = convert_hir_real_to_integral(*lowered, scalar, 64U);
             scalar = frontend::SystemVerilogScalarKind::None;
             value_width = register_width(*lowered);
         }

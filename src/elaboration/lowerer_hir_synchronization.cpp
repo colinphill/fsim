@@ -1233,7 +1233,8 @@ Lowerer::HirSynchronizationAttempt Lowerer::lower_hir_synchronization_method(
                 value = convert_hir_integral_to_real(*value,
                     hir_expression_signed(arguments[0]), element_scalar);
             } else if (value_real && !element_real) {
-                value = convert_hir_real_to_integral(*value, value_scalar);
+                value = convert_hir_real_to_integral(
+                    *value, value_scalar, element_width);
             }
             if (register_width(*value) != element_width) {
                 value = resize_register(

@@ -90,4 +90,15 @@ module kernel_real;
         $shortrealtobits(narrowed_nan), $shortrealtobits(narrowed_large),
         $shortrealtobits(narrowed_negative));
   end
+
+  // A conditional with a shortreal and a real alternative is real, the
+  // shortreal one converted (11.4.11, 6.12.1).
+  initial #27 begin : conversions
+    shortreal quarter;
+    real chosen;
+    quarter = acc + 0.75;
+    chosen = acc == acc ? quarter : 0.0;
+    if (chosen != acc + 0.75)
+      $fatal(1, "a shortreal alternative of a real conditional read %f", chosen);
+  end
 endmodule

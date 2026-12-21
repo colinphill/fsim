@@ -216,6 +216,8 @@ enum class DecimalLiteralKind : std::uint8_t {
 /// compilation context without consulting parser storage.
 struct DecimalLiteral {
     DecimalLiteralKind kind { DecimalLiteralKind::real };
+    // The decimal digits; a value folded from a negative real has a
+    // leading '-' (a source literal never does).
     std::string digits;
     std::int64_t decimal_exponent { };
     std::string time_unit;

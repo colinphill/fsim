@@ -29385,12 +29385,9 @@ report(
                             : 64U,
                         initializer_kind);
                     if (real_initializer) {
-                        auto integral = convert_hir_real_to_integral(
-                            *real_initializer, initializer_kind);
-                        if (register_width(integral) != width && width != 0U) {
-                            integral = resize_register(integral, width, true);
-                        }
-                        result = integral;
+                        result = convert_hir_real_to_integral(
+                            *real_initializer, initializer_kind,
+                            width != 0U ? width : 64U);
                     }
                 } else if (initializer_expression
                     && initializer_expression->vhdl != nullptr
@@ -30481,22 +30478,12 @@ report(
                 || frontend::is_real_scalar_kind(false_kind)) {
                 const auto real_kind = true_kind == false_kind
                     ? true_kind : frontend::SystemVerilogScalarKind::Real;
-                const auto alternative = [&](const semantic::ExpressionId id,
-                                             const frontend::SystemVerilogScalarKind kind)
-                    -> std::optional<RegisterId> {
-                    if (frontend::is_real_scalar_kind(kind)) {
-                        return lower_hir_expression(id, 64U, kind);
-                    }
-                    const auto value = lower_hir_expression(id,
-                        hir_expression_width(id, hir_process_scope_)
-                            .value_or(32U));
-                    return value
-                        ? std::optional { convert_hir_integral_to_real(
-                              *value, hir_expression_signed(id), real_kind) }
-                        : std::nullopt;
-                };
-                auto when_true = alternative(source.operands[1], true_kind);
-                auto when_false = alternative(source.operands[2], false_kind);
+                // Each alternative converted to the conditional's kind: an
+                // integral or shortreal one to real (6.12.1).
+                auto when_true = lower_hir_scalar_converted_value(
+                    source.operands[1], 64U, real_kind);
+                auto when_false = lower_hir_scalar_converted_value(
+                    source.operands[2], 64U, real_kind);
                 if (!when_true || !when_false) {
                     return std::nullopt;
                 }
