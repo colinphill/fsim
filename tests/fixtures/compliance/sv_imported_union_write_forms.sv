@@ -11,6 +11,8 @@
 // `typedef AC #(anchor_width) ac_t;` is the package's parameter, also in a module with its own `anchor_width`.
 // A typedef's actual the package imported (`imported_width`) is read in that package, not where the type is used.
 // A module's own class hides an imported typedef of the same name (26.3): `lc #(5)::t` is the module's class.
+// A static call through a class typedef takes the typedef's specialization in a class method (also of a class
+// extending another specialization), inside a parameterized class or module, and before a later import.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -49,6 +51,12 @@ endpackage
 package sv_imported_union_forms_g;
     int later_value = 4;
     int order_value = 6;
+    class GC #(int W = 2);
+        static function int w();
+            return W;
+        endfunction
+    endclass
+    typedef GC #(9) iuf_cu_t;
 endpackage
 
 package sv_imported_union_forms_h;
@@ -64,6 +72,7 @@ package sv_imported_union_forms_i;
         endfunction
     endclass
     typedef AC #(anchor_width) ac_t;
+    typedef AC #(6) ac6_t;
 endpackage
 
 package sv_imported_union_forms_j;
@@ -88,6 +97,25 @@ endpackage
 import sv_imported_union_forms_e::*;
 int unit_value = 7;
 int later_value = 9;
+class IufC #(int W = 2);
+    static function int w();
+        return W;
+    endfunction
+endclass
+class IufD #(int V = 1);
+    typedef IufC #(V) c_t;
+    static function int g();
+        return c_t::w();
+    endfunction
+endclass
+typedef IufC #(6) iuf_cu_t;
+
+module iuf_typedef_sub #(int P = 4);
+    typedef IufC #(P) c_t;
+    initial
+        if (c_t::w() != 8)
+            $fatal(1, "a typedef of a module parameter's specialization took the default: %0d", c_t::w());
+endmodule
 
 module sv_imported_union_write_forms;
     import sv_imported_union_forms_a::cells;
@@ -105,6 +133,17 @@ module sv_imported_union_write_forms;
         typedef logic [W-1:0] t;
     endclass
     lc #(5)::t hidden_by_class;
+    class IufU;
+        function int g();
+            return sv_imported_union_forms_i::ac6_t::width();
+        endfunction
+    endclass
+    class IufE extends sv_imported_union_forms_i::AC #(3);
+        function int g();
+            return sv_imported_union_forms_i::ac6_t::width();
+        endfunction
+    endclass
+    iuf_typedef_sub #(8) typedef_sub();
     initial begin
         cells[1].whole <= #1 8'h11;
         inner[1].halves <= #1 8'h22;
@@ -137,6 +176,17 @@ module sv_imported_union_write_forms;
         if ($bits(through_import) != 6)
             $fatal(1, "a class typedef's actual the package imported was read where the typedef is used: %0d",
                 $bits(through_import));
+        begin
+            automatic IufU u = new;
+            automatic IufE e = new;
+            if (u.g() != 6 || e.g() != 6)
+                $fatal(1, "a static call through a package typedef in a class method took the class context: %0d %0d",
+                    u.g(), e.g());
+        end
+        if (IufD #(7)::g() != 7)
+            $fatal(1, "a typedef of a class parameter's specialization took the default: %0d", IufD #(7)::g());
+        if (iuf_cu_t::w() != 6)
+            $fatal(1, "a typedef imported after the static call hid the compilation unit's: %0d", iuf_cu_t::w());
         if ($bits(hidden_by_class) != 5)
             $fatal(1, "a module's class did not hide an imported class typedef of its name: %0d",
                 $bits(hidden_by_class));
