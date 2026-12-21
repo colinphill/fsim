@@ -24650,10 +24650,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto frames_mark = hir_callable_frames_.size();
             if (const auto folded = lower_hir_expression(
                     *property->constant, property->width)) {
-                // Converted to the constant's type (IEEE 1800-2023 6.20.2),
-                // then to the context's width.
+                // Converted to the constant's type (IEEE 1800-2023 6.20.2):
+                // a signed initializer is sign-extended (10.7); then to the
+                // context's width.
                 const auto typed = register_width(*folded) != property->width
-                    ? resize_register(*folded, property->width, false)
+                    ? resize_register(*folded, property->width,
+                          hir_expression_signed(*property->constant))
                     : *folded;
                 return expected_width != 0U && expected_width != property->width
                     ? resize_register(typed, expected_width,

@@ -6,7 +6,8 @@
 // expression (15.4.8), and an event property assigned another denotes the
 // event that one holds (15.5.5). A class localparam built from another one
 // reads its value, not uninitialized storage (8.25: `K::M` with `M = L * 3`),
-// converted to its type (6.20.2); a class constant read through a class
+// converted to its type (6.20.2), a signed initializer sign-extended
+// (10.7); a class constant read through a class
 // scope is the selected specialization's: a typedef's actuals are its
 // declaration's, not names at the read (6.18, 8.25.1), and a derived
 // class reads its base specialization's localparams (8.25). A typedef of a
@@ -15,7 +16,9 @@
 // class constant has its specialization's value. The class of each
 // module instance specializes its typedefs and bases with that instance's
 // parameters, and the static properties of those specializations are
-// initialized (6.22, 8.9, 8.25).
+// initialized (6.22, 8.9, 8.25). A class constant whose initializer names
+// another specialization through the class's own parameters folds with the
+// actuals of the specialization read (8.25).
 virtual class Shape;
   pure virtual function string name();
 endclass
@@ -62,6 +65,8 @@ class Kc;
   localparam int M = L * 3;
   localparam byte SB = L * 50;
   localparam bit [3:0] N4 = L * 5;
+  localparam int SN = 4'sb1000;
+  localparam shortint SS = 8'sd200;
 endclass
 
 class CmV #(int W = 1);
@@ -77,6 +82,12 @@ endclass
 
 class CmQ #(int Z = 1);
   typedef CmV #(Z + 1) c_t;
+  localparam int QL = c_t::L;
+endclass
+
+class CmE #(int V = 1);
+  localparam int L2 = CmV#(V + 1)::L;
+  localparam int X1 = CmV#(V)::W;
 endclass
 
 localparam int CmA = 3;
@@ -129,7 +140,7 @@ module top;
   end
   initial begin : class_constant_values
     localparam int CmA = 300;
-    int sb, n4, uw, ul, dl, db, dw, qw;
+    int sb, n4, uw, ul, dl, db, dw, qw, sn, ss, el, ex, ql;
     sb = Kc::SB;
     n4 = Kc::N4;
     uw = cm_u_t::W;
@@ -138,6 +149,11 @@ module top;
     db = CmD::B;
     dw = CmV#()::W;
     qw = cm_q_t::c_t::W;
+    sn = Kc::SN;
+    ss = Kc::SS;
+    el = CmE#(3)::L2;
+    ex = CmE#(3)::X1;
+    ql = cm_q_t::QL;
     if (sb != -56 || n4 != 4)
       $fatal(1, "a class localparam was not converted to its type: %0d %0d", sb, n4);
     if (uw != 3 || ul != 6)
@@ -146,6 +162,10 @@ module top;
       $fatal(1, "a derived class read its base's localparams wrongly: %0d %0d", dl, db);
     if (dw != 1 || qw != 8)
       $fatal(1, "a value parameter through a specialization read %0d %0d", dw, qw);
+    if (sn != -8 || ss != -56)
+      $fatal(1, "a signed class constant initializer was not sign-extended: %0d %0d", sn, ss);
+    if (el != 8 || ex != 3 || ql != 16)
+      $fatal(1, "a class constant naming a specialization through its own parameters read %0d %0d %0d", el, ex, ql);
   end
   initial begin : typedef_chains
     automatic k_t h = new;

@@ -5470,30 +5470,22 @@ std::optional<std::uint32_t> Lowerer::hir_context_class_specialization(
         return class_specializations().ancestor(
             hir_initializer_context_->specialization, owner_identity);
     }
-    // A parameterized class unit being lowered in (a class constant's fold,
-    // 8.25) names the members of its specialization and that one's bases.
-    if (const auto* const active = hir_active_class_unit()) {
-        if (const auto found = class_specializations().ancestor(
-                active->specialization, owner_identity)) {
-            return found;
-        }
-    }
-    if (!active_hir_callable_
-        || *active_hir_callable_ >= hir_callable_frames_.size()) {
-        return std::nullopt;
-    }
-    const auto& frame = hir_callable_frames_[*active_hir_callable_];
-    if (!frame.class_specialization) {
-        return std::nullopt;
-    }
-    return class_specializations().ancestor(
-        *frame.class_specialization, owner_identity);
+    const auto running = hir_running_class_specialization();
+    return running
+        ? class_specializations().ancestor(*running, owner_identity)
+        : std::nullopt;
 }
 
 
 std::optional<std::uint32_t> Lowerer::hir_running_class_specialization()
     const
 {
+    // Code lowered in a parameterized class unit (a method body, or a class
+    // constant's initializer folded where the constant is read) names the
+    // parameters that unit's specialization binds (8.25).
+    if (const auto* const active = hir_active_class_unit()) {
+        return active->specialization;
+    }
     return active_hir_callable_
             && *active_hir_callable_ < hir_callable_frames_.size()
         ? hir_callable_frames_[*active_hir_callable_].class_specialization
