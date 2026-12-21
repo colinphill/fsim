@@ -812,7 +812,7 @@ std::string SystemVerilogClassHirExecution::static_member_specialization(
         if (!class_type_specialization_)
             return { };
         auto named = class_type_specialization_(
-            selection.class_owner.front(), running);
+            semantic::sv::owner_class_type(hir_, selection.class_owner.front()), running);
         if (!named)
             return { };
         selected = std::move(*named);
@@ -6965,9 +6965,8 @@ SystemVerilogClassHirExecution::evaluate_packed(
         // own.
         auto constructed = std::exchange(
             allocation_specialization_, std::string { });
-        if (!value->class_owner.empty()) {
-            constructed = type_specialization(value->class_owner.front(),
-                running_specialization(handle));
+        if (const auto* owner = semantic::sv::class_owner_type(hir_, *value)) {
+            constructed = type_specialization(*owner, running_specialization(handle));
         }
         if (!constructed.empty()) {
             const auto* selected = specialization(constructed);

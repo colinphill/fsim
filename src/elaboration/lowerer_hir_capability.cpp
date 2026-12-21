@@ -18323,10 +18323,9 @@ Lowerer::hir_systemverilog_container_query(
             && receiver_expression->systemverilog != nullptr
             && receiver_expression->systemverilog->kind
                 == semantic::sv::ExpressionKind::name
-            && !receiver_expression->systemverilog->class_owner.empty()
-            && semantic::sv::expression_path(
-                *receiver_expression->systemverilog).scoped()
-        ? &receiver_expression->systemverilog->class_owner.front()
+            && semantic::sv::expression_path(*receiver_expression->systemverilog).scoped()
+        ? semantic::sv::class_owner_type(specialized_hir_unit_->design().systemverilog_hir,
+              *receiver_expression->systemverilog)
         : nullptr;
     const bool type_designator
         = named_type_declaration.has_value() || class_scope_owner != nullptr;

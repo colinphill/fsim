@@ -523,7 +523,8 @@ void Resolver::retain_task_profile(
             expression.systemverilog_class_selection.get());
         selection && selects_specialization(path, *selection)) {
       expression.systemverilog_class_owner =
-          std::make_shared<const Type>(selection_owner_type(*selection));
+          std::make_shared<const Type>(selection_owner_type(
+              *selection, expression.systemverilog_source_order));
     }
     mark_expression(expression, support::ExpressionMarker::sv_new);
     return resolve_expression(
@@ -1639,7 +1640,8 @@ void Resolver::retain_task_profile(
             intrinsic.empty() ? match->method->name : std::string { });
         if (specialized) {
           expression.systemverilog_class_owner =
-              std::make_shared<const Type>(selection_owner_type(*owner));
+              std::make_shared<const Type>(selection_owner_type(
+                  *owner, expression.systemverilog_source_order));
         }
         // A registry's create makes an object of the class its type
         // expression denotes (`C#(3)::type_id::create`, IEEE 1800-2023
@@ -2924,7 +2926,8 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
             selection.systemverilog_source_order
                 = statement.systemverilog_source_order;
             selection.systemverilog_class_owner =
-                std::make_shared<const Type>(selection_owner_type(*owner));
+                std::make_shared<const Type>(selection_owner_type(
+                    *owner, statement.systemverilog_source_order));
             resolve_class_owner_constants(selection, scope, 0U);
             statement.value = std::move(selection);
           }

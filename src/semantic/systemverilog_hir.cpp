@@ -2317,6 +2317,28 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
     }
 }
 
+const TypeReference& owner_class_type(const Hir& hir, const TypeReference& owner)
+{
+    if (owner.class_identity.empty() || !owner.interface_parameter_actuals.empty()
+        || !owner.class_specialization.empty() || !owner.target.target.valid()) {
+        return owner;
+    }
+    const auto* definition = hir.find_type(owner.target.target);
+    if (definition == nullptr || !definition->members.empty()
+        || definition->base.value_form != TypeForm::class_handle
+        || definition->base.class_identity != owner.class_identity) {
+        return owner;
+    }
+    // A typedef of a typedef of the class (6.18) follows to the last.
+    return owner_class_type(hir, definition->base);
+}
+
+const TypeReference* class_owner_type(const Hir& hir, const Expression& expression)
+{
+    return expression.class_owner.empty()
+        ? nullptr : &owner_class_type(hir, expression.class_owner.front());
+}
+
 void intern_names(Hir& hir)
 {
     intern_names_in(hir.mutable_units());

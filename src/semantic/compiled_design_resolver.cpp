@@ -4162,14 +4162,14 @@ CompiledDesignResolver::systemverilog_receiver_class(
 
 std::optional<sv::TypeReference>
 CompiledDesignResolver::systemverilog_receiver_member_type(
-    const sv::TypeReference& receiver, const std::string_view declaring,
+    const sv::TypeReference& written, const std::string_view declaring,
     const sv::TypeReference& declared, const ScopeId declared_scope) const
 {
-    if (design_ == nullptr || receiver.class_identity.empty()) {
+    if (design_ == nullptr || written.class_identity.empty()) {
         return std::nullopt;
     }
-    const auto positions
-        = classes_with_declaration_identity(*design_, receiver.class_identity);
+    const auto& receiver = sv::owner_class_type(design_->systemverilog_hir, written);
+    const auto positions = classes_with_declaration_identity(*design_, receiver.class_identity);
     if (positions.size() != 1U) {
         return std::nullopt;
     }

@@ -3298,18 +3298,31 @@ private:
             return;
         semantic::CompiledDesignResolver resolver { design_, unit->id };
         bind_qualifier(type, scope, resolver);
-        // A class named through a typedef of a class (`C#(A)::t::f()`,
-        // IEEE 1800-2023 6.18, 8.25.1): the typedef the name selects, so the
-        // specializer reads the class it denotes in C#(A).
-        if (!type.target.target.valid() && !type.qualifier.class_identity.empty()
-            && !type.qualifier.type_parameter && type.class_identity.empty()) {
+        // A class named through a typedef (IEEE 1800-2023 6.18, 8.25.1): the
+        // typedef the name selects. Through a typedef of a class
+        // (`C#(A)::t::f()`) the specializer reads the class it denotes in
+        // C#(A); a typedef of another unit (`c_t::f()`, `p::c_t::f()`) of
+        // the owner's class gives its class and actuals
+        // (sv::owner_class_type).
+        const bool through_class = type.class_identity.empty()
+            && !type.qualifier.class_identity.empty();
+        const bool unit_typedef = !type.class_identity.empty() && type.named
+            && type.interface_parameter_actuals.empty();
+        if (!type.target.target.valid() && !type.qualifier.type_parameter
+            && (through_class || unit_typedef)) {
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
                         sv::type_target_path(type), scope, type.source_order)
                     .unique()) {
                 const auto declaration = design_.find_declaration(*id);
                 if (declaration && declaration->systemverilog != nullptr
-                    && declaration->systemverilog->declared_type)
+                    && declaration->systemverilog->declared_type
+                    && (through_class
+                        || (declaration->systemverilog->form
+                                == sv::DeclarationForm::typedef_declaration
+                            && declaration->systemverilog->type
+                            && declaration->systemverilog->type->class_identity
+                                == type.class_identity)))
                     type.target.target = *declaration->systemverilog->declared_type;
             }
         }

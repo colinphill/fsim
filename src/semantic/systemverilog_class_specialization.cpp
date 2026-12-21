@@ -268,7 +268,7 @@ public:
         for (const auto& expression : hir_.expressions()) {
             expressions_.emplace(expression.id, &expression);
             if (!expression.class_owner.empty()
-                && !expression.class_owner.front()
+                && !owner_class_type(hir_, expression.class_owner.front())
                         .interface_parameter_actuals.empty()) {
                 // Listed under every enclosing scope, so a method finds
                 // the selections in its body without a scope walk each.
@@ -1682,7 +1682,7 @@ public:
                 note_bare(note_bare, type, expression.scope);
             }
             for (const auto& type : expression.class_owner) {
-                note_bare(note_bare, type, expression.scope);
+                note_bare(note_bare, owner_class_type(hir_, type), expression.scope);
             }
         }
         std::unordered_set<std::string> default_identities;
@@ -1777,7 +1777,7 @@ public:
             if (expression.class_owner.empty()) {
                 continue;
             }
-            const auto& owner = expression.class_owner.front();
+            const auto& owner = owner_class_type(hir_, expression.class_owner.front());
             auto identity = specialize_type(
                 owner, owner.class_identity, expression.source);
             // A class named without actuals denotes its default
@@ -2560,7 +2560,7 @@ private:
         const Expression& expression, const Environment& environment,
         const std::string_view owner, std::set<ExpressionId>& active)
     {
-        const auto& owner_type = expression.class_owner.front();
+        const auto& owner_type = owner_class_type(hir_, expression.class_owner.front());
         const auto* target = class_for(owner_type.class_identity);
         if (target == nullptr) {
             return std::nullopt;
@@ -4969,7 +4969,7 @@ private:
                 continue;
             }
             for (const auto* selection : selections->second) {
-                const auto& owner = selection->class_owner.front();
+                const auto& owner = owner_class_type(hir_, selection->class_owner.front());
                 const auto* target = class_for(owner.class_identity);
                 if (target == nullptr || !parameterized(*target)) {
                     continue;

@@ -1704,7 +1704,8 @@ void Resolver::resolve_class_scope_constants(
           expression.operands.clear();
           if (specialized) {
             expression.systemverilog_class_owner =
-                std::make_shared<const Type>(selection_owner_type(*selection));
+                std::make_shared<const Type>(selection_owner_type(
+                    *selection, expression.systemverilog_source_order));
             resolve_class_owner_constants(expression, scope, depth);
           }
           retain_result_type(expression, type);
@@ -2520,6 +2521,8 @@ Resolver::resolve_own_class_selection(
   };
   selection.written_specialization = specialized_within(written.size());
   std::optional<Type> alias_type;
+  // Set when `written` names a typedef of another design unit.
+  bool unit_typedef{};
   if (!selection.written_specialization && !written.scoped()) {
     Type named;
     set_named_type(named, written);
@@ -2537,6 +2540,7 @@ Resolver::resolve_own_class_selection(
         && !imported->systemverilog_class_parameter_actuals.empty()) {
       // A typedef made visible by a package import (26.3).
       alias_type = std::move(*imported);
+      unit_typedef = true;
     }
   } else if (written.scoped()) {
     const auto owner = written.qualifier();
@@ -2614,10 +2618,17 @@ Resolver::resolve_own_class_selection(
                 {effective_library(unit.library), unit.name, name}});
             alias != class_aliases_.end()) {
           alias_type = *alias->second;
+          unit_typedef = true;
           break;
         }
       }
     }
+  }
+  if (unit_typedef) {
+    auto named = class_type(*selection.declaration);
+    set_named_type(named, written);
+    set_systemverilog_type_name(named, named.named_type);
+    selection.unit_typedef = std::move(named);
   }
   if (alias_type) {
     const auto identity = class_identity(*alias_type);
@@ -4218,7 +4229,8 @@ Type Resolver::class_member_result_type(
             match.owner->canonical_identity, member);
         if (selection && selects_specialization(owner_name, *selection)) {
           expression.systemverilog_class_owner =
-              std::make_shared<const Type>(selection_owner_type(*selection));
+              std::make_shared<const Type>(selection_owner_type(
+                  *selection, expression.systemverilog_source_order));
         }
         retain_result_type(expression, type);
         if (const auto identity = class_identity(type)) {
@@ -4272,7 +4284,8 @@ Type Resolver::class_member_result_type(
             expression.systemverilog_class_selection.get());
         if (selection && selects_specialization(owner_name, *selection)) {
           expression.systemverilog_class_owner =
-              std::make_shared<const Type>(selection_owner_type(*selection));
+              std::make_shared<const Type>(selection_owner_type(
+                  *selection, expression.systemverilog_source_order));
         }
       }
     }

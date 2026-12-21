@@ -5253,8 +5253,8 @@ private:
                     && declaration->systemverilog != nullptr
                     && declaration->systemverilog->form
                         == semantic::sv::DeclarationForm::function) {
-                    const auto* selection = record.class_owner.empty()
-                        ? nullptr : &record.class_owner.front();
+                    const auto* selection = semantic::sv::class_owner_type(
+                        specialization_.design().systemverilog_hir, record);
                     if (!push_class_frame(candidate, selection)) {
                         return std::nullopt;
                     }
@@ -10784,8 +10784,8 @@ private:
                 formal = &*found;
             }
         }
-        const auto* selection = record.class_owner.empty()
-            ? nullptr : &record.class_owner.front();
+        const auto* selection = semantic::sv::class_owner_type(
+            specialization_.design().systemverilog_hir, record);
         if (!push_class_frame(*owner, selection)) {
             return std::nullopt;
         }

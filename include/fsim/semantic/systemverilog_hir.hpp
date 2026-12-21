@@ -3823,6 +3823,18 @@ struct TopLevelHirView {
     std::span<const Statement> statements,
     std::span<const ClassDeclaration> classes);
 
+/// The class type a static selection's class owner denotes (IEEE 1800-2023
+/// 6.18, 8.25.1): an owner named through a typedef of a class type, with no
+/// actuals of its own (`c_t::f()`, `p::c_t::f()`), denotes the typedef's
+/// type, whose actuals were analysed where the typedef is written; any other
+/// owner denotes itself. Every reader of a class owner asks this.
+[[nodiscard]] const TypeReference& owner_class_type(
+    const Hir& hir, const TypeReference& owner);
+/// The class type `expression`'s class owner denotes (owner_class_type);
+/// none when it has no class owner.
+[[nodiscard]] const TypeReference* class_owner_type(
+    const Hir& hir, const Expression& expression);
+
 /// Sets Name::symbol and Declaration::symbol wherever one is missing
 /// (owner 11-19: identifiers are interned once; lookup compares symbols).
 void intern_names(Hir& hir);

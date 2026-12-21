@@ -6082,21 +6082,21 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
     std::optional<std::uint32_t> specialization;
     const auto call_record = specialized_hir_unit_->find_expression(call);
     const auto running = hir_running_class_specialization();
-    if (call_record && call_record->systemverilog != nullptr
-        && !call_record->systemverilog->class_owner.empty() && running) {
+    // The class the static selection's owner denotes (6.18, 8.25.1).
+    const auto* const owner_type = call_record && call_record->systemverilog != nullptr
+        ? semantic::sv::class_owner_type(
+              specialized_hir_unit_->design().systemverilog_hir, *call_record->systemverilog)
+        : nullptr;
+    if (owner_type != nullptr && running) {
         // A selection in a class body is shared by every specialization
         // of that class; its actuals take the running specialization's
         // parameters, `c1.get_p()` with `Cls #(P - 1) c1` (IEEE 1800-2017
         // 8.25).
         accessed = index.specialize(
-            call_record->systemverilog->class_owner.front(), running,
-            call_record->systemverilog->source);
-    } else if (const auto instance = call_record
-                   && call_record->systemverilog != nullptr
-                   && !call_record->systemverilog->class_owner.empty()
+            *owner_type, running, call_record->systemverilog->source);
+    } else if (const auto instance = owner_type != nullptr
                ? hir_instance_class_specialization(
-                     call_record->systemverilog->class_owner.front(),
-                     call_record->systemverilog->source)
+                     *owner_type, call_record->systemverilog->source)
                : std::nullopt) {
         // A class type whose actuals read the parameters of the design
         // element instance being lowered (`e.made` with `EN #(N) e` or
@@ -6240,8 +6240,8 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
         : std::nullopt;
     if (!access.class_owner.empty()) {
         // `C#(8)::t::m`: the specialization written there (8.25.1).
-        current = index.specialize(
-            access.class_owner.front(), context, source);
+        current = index.specialize(semantic::sv::owner_class_type(
+            design.systemverilog_hir, access.class_owner.front()), context, source);
         const auto* written = current ? class_declaration(*current) : nullptr;
         if (written == nullptr) {
             return std::nullopt;

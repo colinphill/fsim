@@ -166,11 +166,23 @@ struct ClassSelection {
   // semantic specializer decides the class it denotes (owner Q-m45-25);
   // a static member selection keeps it as its class owner.
   std::optional<Type> through_typedef{};
+  // A typedef of another design unit naming the class (`c_t` a package
+  // import makes visible, `p::c_t`; IEEE 1800-2023 6.18, 26.3): named as
+  // written, the class set, no actuals. A static member selection keeps it
+  // as its class owner, whose class and actuals the typedef's own type gives
+  // (sv::owner_class_type), analysed where the typedef is written.
+  std::optional<Type> unit_typedef{};
 };
 
-// The class owner a static member selection keeps for `selection`.
-[[nodiscard]] inline const Type& selection_owner_type(
-    const ClassSelection& selection) {
+// The class owner a static member selection written at source position
+// `order` keeps for `selection`.
+[[nodiscard]] inline Type selection_owner_type(
+    const ClassSelection& selection, const std::uint64_t order) {
+  if (selection.unit_typedef) {
+    auto owner = *selection.unit_typedef;
+    owner.systemverilog_source_order = order;
+    return owner;
+  }
   return selection.through_typedef ? *selection.through_typedef
                                    : selection.type;
 }
