@@ -222,9 +222,7 @@ resolve_constant_name_declaration(
                       .resolve_systemverilog_constant(
                           semantic::sv::expression_path(expression),
                           specialization.scope(),
-                          expression.referenced_name
-                              ? expression.referenced_name->source_order
-                              : 0U)
+                          semantic::sv::reference_order(expression))
                       .unique();
                 rebound && *rebound != *selected) {
                 const auto target = specialization.find_declaration(
@@ -252,9 +250,7 @@ resolve_constant_name_declaration(
     // lexical and package constants retain their linked declaration. A class
     // or package body resolves from its own scope first, then (for names a
     // compilation-unit import provides) from the specialization's.
-    const auto source_order = expression.referenced_name
-        ? expression.referenced_name->source_order
-        : 0U;
+    const auto source_order = semantic::sv::reference_order(expression);
     std::vector<semantic::ScopeId> lookup_scopes;
     if (class_or_package_body(specialization, expression.scope)) {
         lookup_scopes.push_back(expression.scope);

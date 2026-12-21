@@ -14189,9 +14189,7 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal_by_text(
         ? semantic::sv::selected_receiver_text(source)
         : std::string_view { source.text };
 
-    const auto source_order = source.referenced_name
-        ? source.referenced_name->source_order
-        : 0U;
+    const auto source_order = semantic::sv::reference_order(source);
     const auto mapped_event = [&]() -> std::optional<SignalId> {
         const auto found = signals_.find(std::string { event_name });
         return found != signals_.end()

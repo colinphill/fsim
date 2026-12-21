@@ -357,6 +357,10 @@ class Resolver final {
   [[nodiscard]] const Type* imported_class_alias(
       std::string_view name, const Scope& scope,
       const DesignUnit** declaring = nullptr) const;
+  // That typedef's type, its actuals' names anchored to the package that
+  // declares it (6.18, 26.3: they mean what they name there, not here).
+  [[nodiscard]] std::optional<Type> imported_class_alias_anchored(
+      std::string_view name, const Scope& scope) const;
   // The member of a packed structure type selected by name, following a
   // typedef visible from the compilation unit.
   [[nodiscard]] std::optional<Type> packed_member_type(

@@ -741,6 +741,14 @@ struct Expression {
                                       : support::ScopedName { };
 }
 
+/// The source order of the name an expression references (Name::source_order);
+/// zero, the unknown order, without a referenced name.
+[[nodiscard]] inline std::uint64_t reference_order(const Expression& expression)
+{
+    return expression.referenced_name ? expression.referenced_name->source_order
+                                      : 0U;
+}
+
 /// The identity of the class declaring a member, from the member's identity
 /// (`owner::member`, spelled from the owner's identity and the member's
 /// identifier) and its own identifier `member` (an Expression's

@@ -3604,7 +3604,7 @@ void test_compiled_systemverilog_resolver_exports_and_lets()
     assert(resolved_let.unique()->expression == let_expression);
     const auto qualified_let = resolver.resolve_systemverilog_let(
         fsim::support::ScopedName { { "exported_values", "increment" } },
-        consumer_scope);
+        consumer_scope, 0U);
     assert(qualified_let.status == CompiledResolutionStatus::unique);
     assert(qualified_let.unique() == resolved_let.unique());
 }

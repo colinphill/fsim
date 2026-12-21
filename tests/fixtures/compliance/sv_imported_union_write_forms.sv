@@ -5,7 +5,10 @@
 // (FSIM_VERIFY_LOOKUP_INDEXES=1) compares each with the packages' declarations. The compilation-unit scope is
 // searched after the module's (26.3): the module's wildcard import of the exported object beats a file-level
 // wildcard import of a package declaring the same name, and a package variable the module imports by wildcard
-// beats a compilation-unit variable of the same name.
+// beats a compilation-unit variable of the same name. An import written after a reference does not count there:
+// the compilation-unit variable stays visible, and a second package declaring the name is no ambiguity. A class
+// typedef of a package keeps its actuals' meaning where it is used (6.18, 26.3): `anchor_width` in
+// `typedef AC #(anchor_width) ac_t;` is the package's parameter, also in a module with its own `anchor_width`.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -41,14 +44,39 @@ package sv_imported_union_forms_f;
     int unit_value = 5;
 endpackage
 
+package sv_imported_union_forms_g;
+    int later_value = 4;
+    int order_value = 6;
+endpackage
+
+package sv_imported_union_forms_h;
+    int order_value = 8;
+endpackage
+
+package sv_imported_union_forms_i;
+    parameter int anchor_width = 5;
+    class AC #(int W = 2);
+        typedef logic [W-1:0] t;
+        static function int width();
+            return W;
+        endfunction
+    endclass
+    typedef AC #(anchor_width) ac_t;
+endpackage
+
 import sv_imported_union_forms_e::*;
 int unit_value = 7;
+int later_value = 9;
 
 module sv_imported_union_write_forms;
     import sv_imported_union_forms_a::cells;
     import sv_imported_union_forms_b::*;
     import sv_imported_union_forms_d::*;
     import sv_imported_union_forms_f::*;
+    import sv_imported_union_forms_h::*;
+    import sv_imported_union_forms_i::*;
+    localparam int anchor_width = 9;
+    ac_t::t anchored;
     initial begin
         cells[1].whole <= #1 8'h11;
         inner[1].halves <= #1 8'h22;
@@ -70,7 +98,16 @@ module sv_imported_union_write_forms;
                 sv_imported_union_forms_e::exported[0]);
         if (unit_value !== 5)
             $fatal(1, "a compilation-unit variable beat the module's wildcard import: unit_value = %0d", unit_value);
+        if (later_value !== 9)
+            $fatal(1, "a wildcard import after the reference beat a compilation-unit variable: later_value = %0d",
+                later_value);
+        if (order_value !== 8)
+            $fatal(1, "a wildcard import after the reference took part: order_value = %0d", order_value);
+        if (ac_t::W != 5 || sv_imported_union_forms_i::ac_t::W != 5 || ac_t::width() != 5 || $bits(anchored) != 5)
+            $fatal(1, "an imported class typedef's actual took the module's name: %0d %0d %0d %0d", ac_t::W,
+                sv_imported_union_forms_i::ac_t::W, ac_t::width(), $bits(anchored));
         $display("PASS");
         $finish;
     end
+    import sv_imported_union_forms_g::*;
 endmodule

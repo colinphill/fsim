@@ -11826,9 +11826,7 @@ provided_type_of_stored_identity(
                 expression.referenced_name
                     && !expression.referenced_name->components.empty(),
                 expression.scope,
-                expression.referenced_name
-                    ? expression.referenced_name->source_order
-                    : 0U,
+                semantic::sv::reference_order(expression),
                 expression.referenced_name
                     ? expression.referenced_name->source
                     : expression.source);
@@ -15001,9 +14999,7 @@ provided_type_of_stored_identity(
                     || resolved_type_visible(
                         semantic::sv::nominal_path(expression, cast_type),
                         expression.scope,
-                        expression.referenced_name
-                            ? expression.referenced_name->source_order
-                            : 0U)
+                        semantic::sv::reference_order(expression))
                     || std::ranges::any_of(
                         types, [&](const semantic::sv::TypeDefinition* type) {
                             return type->name == cast_type;
@@ -20784,7 +20780,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
                     const auto* const let
                         = resolver.resolve_systemverilog_let(
                                       semantic::sv::expression_path(*use),
-                                      use->scope)
+                                      use->scope,
+                                      semantic::sv::reference_order(*use))
                               .unique();
                     if (let != nullptr
                         && (use->kind == semantic::sv::ExpressionKind::call

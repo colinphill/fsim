@@ -6310,8 +6310,7 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
             segments.begin() + static_cast<std::ptrdiff_t>(length)) };
         if (const auto* const declaration = resolver.resolve_systemverilog_class(
                 written, scope,
-                access.referenced_name ? access.referenced_name->source_order
-                                       : 0U).unique()) {
+                semantic::sv::reference_order(access)).unique()) {
             current = index.default_for(
                 semantic::sv::class_declaration_identity(*declaration));
             first = length;

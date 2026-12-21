@@ -674,8 +674,8 @@ public:
     /// Resolve SystemVerilog let declarations with the same lexical,
     /// package-qualified, import, and re-export ordering as declarations.
     [[nodiscard]] CompiledSystemVerilogLetResolution
-    resolve_systemverilog_let(
-        const support::ScopedName& name, ScopeId use_scope) const;
+    resolve_systemverilog_let(const support::ScopedName& name,
+        ScopeId use_scope, std::uint64_t source_order) const;
     [[nodiscard]] CompiledSystemVerilogLetResolution
     resolve_systemverilog_let(
         std::string_view identifier, ScopeId use_scope) const;

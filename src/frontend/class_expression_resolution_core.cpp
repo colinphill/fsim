@@ -1354,6 +1354,16 @@ const Type* Resolver::imported_class_alias(
   }
   return found;
 }
+std::optional<Type> Resolver::imported_class_alias_anchored(
+    const std::string_view name, const Scope& scope) const {
+  const DesignUnit* declaring = nullptr;
+  const auto* imported = imported_class_alias(name, scope, &declaring);
+  if (imported == nullptr) return std::nullopt;
+  auto type = *imported;
+  anchor_alias_actuals(type.systemverilog_class_parameter_actuals,
+      support::ScopedName{{effective_library(declaring->library), declaring->name}});
+  return type;
+}
 void Resolver::name_package_class_alias(
     Type& type, const Scope& scope) const {
   if (type.named_type.empty() || class_identity(type)
@@ -2521,12 +2531,12 @@ Resolver::resolve_own_class_selection(
     } else if (auto resolved = resolve_alias_type(named, scope.lexical_path);
         !resolved.systemverilog_class_parameter_actuals.empty()) {
       alias_type = std::move(resolved);
-    } else if (const auto* imported =
-                   imported_class_alias(written.last(), scope);
-        imported != nullptr
+    } else if (auto imported =
+                   imported_class_alias_anchored(written.last(), scope);
+        imported
         && !imported->systemverilog_class_parameter_actuals.empty()) {
       // A typedef made visible by a package import (26.3).
-      alias_type = *imported;
+      alias_type = std::move(*imported);
     }
   } else if (written.scoped()) {
     const auto owner = written.qualifier();
@@ -2897,8 +2907,8 @@ Resolver::typedef_specialization_actuals(
       && !resolved.systemverilog_class_parameter_actuals.empty()) {
     return resolved.systemverilog_class_parameter_actuals;
   }
-  if (const auto* imported = imported_class_alias(owner_name.last(), scope)) {
-    return imported->systemverilog_class_parameter_actuals;
+  if (auto imported = imported_class_alias_anchored(owner_name.last(), scope)) {
+    return std::move(imported->systemverilog_class_parameter_actuals);
   }
   return {};
 }
@@ -4142,7 +4152,7 @@ Type Resolver::class_member_result_type(
       if (const auto* const actuals = class_specialization_actuals(alias)) {
         specialization_actuals = *actuals;
         specialization = true;
-      } else if (const auto* imported = imported_class_alias(
+      } else if (const auto imported = imported_class_alias_anchored(
                      owner_name.last(), scope)) {
         // A typedef made visible by a package import (IEEE 1800-2023 26.3).
         if (const auto* const imported_actuals
@@ -4154,6 +4164,7 @@ Type Resolver::class_member_result_type(
     } else if (owners.size() == 1U && !parsed_selection) {
       // A package typedef of a specialization, `P::C8::v`.
       const Type* package_alias = nullptr;
+      support::ScopedName declaring;
       if (owner_name.size() == 2U) {
         const auto& package = owner_name.first();
         const auto& alias_name = owner_name.last();
@@ -4163,6 +4174,7 @@ Type Resolver::class_member_result_type(
               {effective_library(unit.library), unit.name, alias_name}});
           if (alias != class_aliases_.end()) {
             package_alias = alias->second;
+            declaring = alias->first.qualifier();
             break;
           }
         }
@@ -4170,7 +4182,9 @@ Type Resolver::class_member_result_type(
       if (package_alias != nullptr) {
         if (const auto* const actuals
             = class_specialization_actuals(*package_alias)) {
+          // Its actuals' names are the package's (6.18, 26.3).
           specialization_actuals = *actuals;
+          anchor_alias_actuals(specialization_actuals, declaring);
           specialization = true;
         }
       }

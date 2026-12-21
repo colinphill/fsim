@@ -9872,9 +9872,7 @@ private:
                     evaluate_systemverilog_unbounded_declaration(
                         *record.referenced_name->selected));
             }
-            const auto source_order = record.referenced_name
-                ? record.referenced_name->source_order
-                : 0U;
+            const auto source_order = semantic::sv::reference_order(record);
             const auto record_path = sv::expression_path(record);
             if (const auto declaration = find_actual_declaration(
                     record.text, record.scope, true, source_order,
@@ -15903,9 +15901,7 @@ private:
                 if (const auto dot = expression.text.find('.');
                     dot != std::string::npos) {
                     const auto prefix = expression.text.substr(0U, dot);
-                    const auto source_order = expression.referenced_name
-                        ? expression.referenced_name->source_order
-                        : 0U;
+                    const auto source_order = semantic::sv::reference_order(expression);
                     const auto prefix_path = sv::root_path(expression, prefix);
                     auto declaration = find_actual_declaration(
                         prefix, expression.scope, systemverilog,
@@ -15930,9 +15926,7 @@ private:
             }
             const auto source_order = [&] {
                 if constexpr (systemverilog) {
-                    return expression.referenced_name
-                        ? expression.referenced_name->source_order
-                        : std::uint64_t { 0U };
+                    return semantic::sv::reference_order(expression);
                 }
                 return std::uint64_t { 0U };
             }();
@@ -16736,9 +16730,7 @@ private:
             }
             const auto source_order = [&] {
                 if constexpr (systemverilog) {
-                    return expression.referenced_name
-                        ? expression.referenced_name->source_order
-                        : std::uint64_t { 0U };
+                    return semantic::sv::reference_order(expression);
                 }
                 return std::uint64_t { 0U };
             }();

@@ -55,7 +55,9 @@ const semantic::sv::LetDeclaration* Lowerer::hir_let_declaration(
 
     const auto resolver = hir_resolver();
     const auto declaration = resolver.resolve_systemverilog_let(
-        semantic::sv::expression_path(source), source.scope).unique();
+        semantic::sv::expression_path(source), source.scope,
+        semantic::sv::reference_order(source))
+        .unique();
     return declaration != nullptr
             && (call || declaration->ports.empty())
         ? declaration

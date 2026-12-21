@@ -171,6 +171,20 @@ std::vector<Candidate> import_tiers(const VisitImports& visit_imports,
     return { };
 }
 
+// The compilation unit's declarations a unit sees (3.12.1): the members of
+// the compilation-unit package it imports, from `package_tier`; none before
+// the first declaration of the compilation unit (no such import).
+template <typename PackageTier>
+auto compilation_unit_members(const sv::Unit& unit, const PackageTier& package_tier)
+{
+    for (const auto& import : unit.imports) {
+        if (import.compilation_unit_package) {
+            return package_tier(sv::name_path(import.package)).candidates;
+        }
+    }
+    return decltype(package_tier(support::ScopedName { }).candidates) { };
+}
+
 // The imports of a unit, for import_tiers.
 auto unit_imports(const sv::Unit& unit)
 {
@@ -2385,9 +2399,12 @@ CompiledDesignResolver::analyze_systemverilog_name(
             if (scope == nullptr || scope->unit == use_scope_record->unit) {
                 return false;
             }
+            // An import makes a package's own items visible (26.3), not the
+            // members of its classes.
             const auto unit = design_->find_unit(scope->unit);
             return unit && unit->systemverilog != nullptr
-                && unit->systemverilog->kind == sv::UnitKind::package;
+                && unit->systemverilog->kind == sv::UnitKind::package
+                && unit->systemverilog->scope == scope->id;
         };
         return (name.selected && imported(*name.selected))
             || std::ranges::any_of(name.overloads, imported);
@@ -2597,9 +2614,6 @@ CompiledDesignResolver::resolve_systemverilog(
         return { CompiledResolutionStatus::invalid, { } };
     }
     const auto [member, package_name, owner] = *reference;
-    const auto* compilation_unit_source = source_package_for_compilation_unit(
-        *design_, *owner->systemverilog);
-
     const auto declarations_in_scope = [&](const ScopeId scope) {
         std::vector<DeclarationId> candidates;
         visit_systemverilog_declarations_named_in_scope(
@@ -2610,26 +2624,6 @@ CompiledDesignResolver::resolve_systemverilog(
                 }
             });
         return declaration_result(std::move(candidates));
-    };
-    // The compilation unit's own declarations (its scope is searched after
-    // the unit's imports, IEEE 1800-2023 26.3).
-    const auto compilation_unit_declarations = [&] {
-        std::vector<DeclarationId> compilation_unit_candidates;
-        if (compilation_unit_source == nullptr) {
-            return compilation_unit_candidates;
-        }
-        for (const auto id : compilation_unit_source->declarations) {
-            const auto declaration = find_declaration(
-                *design_, effective_, id);
-            if (declaration && declaration->systemverilog != nullptr
-                && declaration->systemverilog->scope
-                    == compilation_unit_source->scope
-                && declaration->systemverilog->name == member
-                && (!predicate || predicate(*declaration))) {
-                compilation_unit_candidates.push_back(id);
-            }
-        }
-        return compilation_unit_candidates;
     };
     const auto package_tier = [&](const support::ScopedName& requested) {
         auto result = resolve_systemverilog_package_member(
@@ -2834,13 +2828,9 @@ CompiledDesignResolver::resolve_systemverilog(
 
     // A package the unit does not import is visible only through `p::`
     // (IEEE 1800-2023 26.3).
-    // The unit's tiers take no source order here: an actual a typedef's
-    // class specialization copies to its use is analyzed in the use's scope
-    // with the order of the typedef's text (tracker
-    // SV-TYPEDEF-ACTUALS-USE-SCOPE), so an order would hide the use's imports.
     return declaration_result(import_tiers<DeclarationId>(
-        unit_imports(*owner->systemverilog), member, 0U, package_tier,
-        compilation_unit_declarations));
+        unit_imports(*owner->systemverilog), member, source_order, package_tier,
+        [&] { return compilation_unit_members(*owner->systemverilog, package_tier); }));
 }
 
 std::optional<sv::TypeReference>
@@ -3016,12 +3006,13 @@ CompiledDesignResolver::resolve_systemverilog_let(
     const std::string_view identifier, const ScopeId use_scope) const
 {
     return resolve_systemverilog_let(
-        support::scoped_name(std::string { identifier }), use_scope);
+        support::scoped_name(std::string { identifier }), use_scope, 0U);
 }
 
 CompiledSystemVerilogLetResolution
 CompiledDesignResolver::resolve_systemverilog_let(
-    const support::ScopedName& name, const ScopeId use_scope) const
+    const support::ScopedName& name, const ScopeId use_scope,
+    const std::uint64_t source_order) const
 {
     const auto reference = design_ != nullptr
         ? systemverilog_scoped_reference(
@@ -3084,18 +3075,9 @@ CompiledDesignResolver::resolve_systemverilog_let(
 
     // The compilation unit's lets are the members of its package (IEEE
     // 1800-2023 3.12.1), searched after the unit's imports (26.3).
-    const auto compilation_unit_lets = [&] {
-        std::vector<const sv::LetDeclaration*> found;
-        for (const auto& import : owner->systemverilog->imports) {
-            if (import.compilation_unit_package) {
-                found = package_tier(sv::name_path(import.package)).candidates;
-            }
-        }
-        return found;
-    };
     auto candidates = import_tiers<const sv::LetDeclaration*>(
-        unit_imports(*owner->systemverilog), member, 0U, package_tier,
-        compilation_unit_lets);
+        unit_imports(*owner->systemverilog), member, source_order, package_tier,
+        [&] { return compilation_unit_members(*owner->systemverilog, package_tier); });
     sort_unique(candidates);
     return { status_for(candidates.size()), std::move(candidates) };
 }
