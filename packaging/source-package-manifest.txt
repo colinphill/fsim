@@ -1041,6 +1041,7 @@ src/elaboration/lowerer_hir_file_image.cpp
 src/elaboration/lowerer_hir_let.cpp
 src/elaboration/lowerer_hir_math.cpp
 src/elaboration/lowerer_hir_process.cpp
+src/elaboration/lowerer_hir_shared.hpp
 src/elaboration/lowerer_hir_shared_subprogram.cpp
 src/elaboration/lowerer_hir_statement.cpp
 src/elaboration/lowerer_hir_sv_resolution.cpp
