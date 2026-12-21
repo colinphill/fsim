@@ -8710,11 +8710,13 @@ private:
     // The specialization a class-handle type selects in the design element
     // instance being lowered, when its actuals read the instance's
     // parameters (`C #(N) c;` in a module with parameter `N`, IEEE 1800-2023
-    // 8.25, 23.2.2); none when they read none.
+    // 8.25, 23.2.2); none when they read none, or, with `or_running`, the
+    // one the running class specialization gives it (the owner of a static
+    // selection, `typedef C #(A + 1) kt; kt::f()` in a module's class).
     [[nodiscard]] std::optional<std::uint32_t>
     hir_instance_class_specialization(
         const semantic::sv::TypeReference& type,
-        semantic::SourceSpanId source) const;
+        semantic::SourceSpanId source, bool or_running = false) const;
     // The specialization of a class declared in a loop generate or in a
     // module, interface or program that the scope being lowered selects:
     // each iteration's and instance's class is a distinct type whose members

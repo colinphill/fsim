@@ -3920,8 +3920,9 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
             return std::nullopt;
         }
         const std::string_view name { path.last() };
-        const auto* declaring = design_->systemverilog_class_with_declaration_identity(
-            input.qualifier.class_identity);
+        const auto* declaring
+            = design_->systemverilog_class_with_declaration_identity(
+                input.qualifier.class_identity);
         if (declaring == nullptr) {
             return std::nullopt;
         }
@@ -4260,8 +4261,9 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
         return std::nullopt;
     }
     const auto& classes = design_->systemverilog_hir.classes();
-    const auto* selected_class = design_->systemverilog_class_with_declaration_identity(
-        owner->class_identity);
+    const auto* selected_class
+        = design_->systemverilog_class_with_declaration_identity(
+            owner->class_identity);
     if (selected_class == nullptr) {
         return std::nullopt;
     }

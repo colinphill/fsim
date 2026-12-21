@@ -19,7 +19,9 @@
 // so do compilation-unit, inherited and module typedefs named in a scope that redeclares an actual's name.
 // A member typedef selected through a class specialization (`IufD #(7)::c_t::t`, also through a typedef of it)
 // reads that specialization's parameter; an instance in a generate block takes a type actual through a
-// compilation-unit typedef with the typedef's actuals (23.10).
+// compilation-unit typedef with the typedef's actuals (23.10). A static call in a method of a module's class
+// through the class's typedef of a specialization over the module's parameter takes each instance's value
+// (8.25, 23.2.2).
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -155,6 +157,17 @@ module iuf_type_sub #(type T = bit, int W = 1);
         $fatal(1, "an instance's type actual through a typedef took the instance's scope: %0d", $bits(T));
 endmodule
 
+module iuf_class_sub #(int P = 1);
+    class IufCK;
+        typedef IufC #(P + 1) kt;
+        static function int g();
+            return kt::w();
+        endfunction
+    endclass
+    initial if (IufCK::g() != P + 1)
+        $fatal(1, "a module class's static call through its typedef took the default: %0d (%0d)", IufCK::g(), P + 1);
+endmodule
+
 module iuf_typedef_sub #(int P = 4);
     typedef IufC #(P) c_t;
     class IufM;
@@ -218,6 +231,8 @@ module sv_imported_union_write_forms;
         endfunction
     endclass
     iuf_typedef_sub #(8) typedef_sub();
+    iuf_class_sub #(5) class_sub5();
+    iuf_class_sub #(6) class_sub6();
     iuf_type_sub #(.T(iuf_b_t::t), .W(6)) type_sub();
     iuf_type_sub #(.T(iuf_q_t::t), .W(6)) unit_type_sub();
     iuf_type_sub #(.T(iuf_d7_t::c_t::t), .W(7)) nested_type_sub();
