@@ -1709,11 +1709,10 @@ public:
                                          const SourceSpanId source)
             -> std::optional<std::string> {
             // A class named through a typedef of a class specialization
-            // (`C#(A)::t`, IEEE 1800-2023 6.18, 8.25.1) is the class that
-            // typedef denotes in C#(A).
+            // (`c_t`, `p::c_t`, `C#(A)::t`; IEEE 1800-2023 6.18, 8.25.1) is
+            // the class that typedef denotes (in C#(A) for the last).
             std::optional<TypeBinding> denoted;
             if (written.class_identity.empty()
-                && !written.qualifier.class_identity.empty()
                 && written.target.target.valid()) {
                 const auto errors = result_.errors.size();
                 denoted = type(written, Environment { }, context, source);

@@ -2520,6 +2520,8 @@ Resolver::resolve_own_class_selection(
   };
   selection.written_specialization = specialized_within(written.size());
   std::optional<Type> alias_type;
+  // Set when `written` names a typedef of a module, package or scope.
+  bool typedef_of_scope{};
   if (!selection.written_specialization && !written.scoped()) {
     Type named;
     set_named_type(named, written);
@@ -2538,6 +2540,7 @@ Resolver::resolve_own_class_selection(
       // A typedef made visible by a package import (26.3).
       alias_type = std::move(*imported);
     }
+    typedef_of_scope = alias_type.has_value();
   } else if (written.scoped()) {
     const auto owner = written.qualifier();
     const auto& name = written.last();
@@ -2614,10 +2617,23 @@ Resolver::resolve_own_class_selection(
                 {effective_library(unit.library), unit.name, name}});
             alias != class_aliases_.end()) {
           alias_type = *alias->second;
+          typedef_of_scope = true;
           break;
         }
       }
     }
+  }
+  // A static member selected through that typedef (`c_t::f()`, `p::c_t::f()`;
+  // IEEE 1800-2023 6.18, 8.25.1) keeps it named as written as its class owner:
+  // analysis binds it to the typedef, whose actuals are analysed where it is
+  // written. The copy below serves the front end's own readers.
+  if (typedef_of_scope && !selection.declaration->parameters.empty()) {
+    Type named;
+    set_named_type(named, written);
+    set_systemverilog_type_name(named, named.named_type);
+    named.systemverilog_source_order =
+        parsed != nullptr ? parsed->systemverilog_source_order : 0U;
+    selection.through_typedef = std::move(named);
   }
   if (alias_type) {
     const auto identity = class_identity(*alias_type);
