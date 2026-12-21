@@ -9,6 +9,7 @@
 // the compilation-unit variable stays visible, and a second package declaring the name is no ambiguity. A class
 // typedef of a package keeps its actuals' meaning where it is used (6.18, 26.3): `anchor_width` in
 // `typedef AC #(anchor_width) ac_t;` is the package's parameter, also in a module with its own `anchor_width`.
+// A typedef's actual the package imported (`imported_width`) is read in that package, not where the type is used.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -64,6 +65,18 @@ package sv_imported_union_forms_i;
     typedef AC #(anchor_width) ac_t;
 endpackage
 
+package sv_imported_union_forms_j;
+    parameter int imported_width = 6;
+endpackage
+
+package sv_imported_union_forms_k;
+    import sv_imported_union_forms_j::*;
+    class KC #(int W = 2);
+        typedef logic [W-1:0] t;
+    endclass
+    typedef KC #(imported_width) kc_t;
+endpackage
+
 import sv_imported_union_forms_e::*;
 int unit_value = 7;
 int later_value = 9;
@@ -75,8 +88,10 @@ module sv_imported_union_write_forms;
     import sv_imported_union_forms_f::*;
     import sv_imported_union_forms_h::*;
     import sv_imported_union_forms_i::*;
+    import sv_imported_union_forms_k::*;
     localparam int anchor_width = 9;
     ac_t::t anchored;
+    kc_t::t through_import;
     initial begin
         cells[1].whole <= #1 8'h11;
         inner[1].halves <= #1 8'h22;
@@ -106,6 +121,9 @@ module sv_imported_union_write_forms;
         if (ac_t::W != 5 || sv_imported_union_forms_i::ac_t::W != 5 || ac_t::width() != 5 || $bits(anchored) != 5)
             $fatal(1, "an imported class typedef's actual took the module's name: %0d %0d %0d %0d", ac_t::W,
                 sv_imported_union_forms_i::ac_t::W, ac_t::width(), $bits(anchored));
+        if ($bits(through_import) != 6)
+            $fatal(1, "a class typedef's actual the package imported was read where the typedef is used: %0d",
+                $bits(through_import));
         $display("PASS");
         $finish;
     end

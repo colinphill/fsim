@@ -2968,14 +2968,6 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
 
 CompiledSystemVerilogLetResolution
 CompiledDesignResolver::resolve_systemverilog_let(
-    const std::string_view identifier, const ScopeId use_scope) const
-{
-    return resolve_systemverilog_let(
-        support::scoped_name(std::string { identifier }), use_scope, 0U);
-}
-
-CompiledSystemVerilogLetResolution
-CompiledDesignResolver::resolve_systemverilog_let(
     const support::ScopedName& name, const ScopeId use_scope,
     const std::uint64_t source_order) const
 {
@@ -3940,15 +3932,11 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
         return std::nullopt;
     }
     if (!input.qualifier.type_parameter) {
-        // `C #(...)::name`, `c_t::name` (analysis gives the actuals of the
-        // specialization the typedef c_t names) or `D::name` inherited from
-        // a specialized base (IEEE 1800-2023 8.25.1, 8.13): the class
-        // analysis stored as the qualifier (gate BD2 K3), then its base
-        // chain up to the class that declares `name`. The typedef resolves
-        // in the unit those classes' actuals derive: the selection's for
-        // the qualifier's class, each extends clause's for its base. With
-        // no actuals on the way (`C::name`), the class's defaults, which
-        // the selecting unit gives.
+        // `C #(...)::name`, `c_t::name` or `D::name` inherited from a
+        // specialized base (IEEE 1800-2023 8.25.1, 8.13): the class analysis
+        // stored as the qualifier (gate BD2 K3), then its base chain up to the
+        // class that declares `name`, resolved in the unit those classes'
+        // actuals derive; with none on the way (`C::name`), its defaults.
         if (input.qualifier.class_identity.empty()) {
             return std::nullopt;
         }
@@ -3965,12 +3953,23 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
         if (declaring == nullptr) {
             return std::nullopt;
         }
-        auto owner = systemverilog_class_handle_type(
-            declaring->canonical_identity, input.target.source);
+        // Through a typedef (`c_t::name`, 6.18): its declared type, whose
+        // actuals were analysed where the typedef is written.
+        const auto typedef_type = input.qualifier.class_typedef
+            ? find_type(*design_, effective_, *input.qualifier.class_typedef) : std::nullopt;
+        const auto aliased = typedef_type && typedef_type->systemverilog != nullptr
+            ? find_declaration(*design_, effective_, typedef_type->systemverilog->declaration)
+            : std::nullopt;
+        auto owner = aliased && aliased->systemverilog != nullptr && aliased->systemverilog->type
+            ? std::optional { *aliased->systemverilog->type }
+            : input.qualifier.class_typedef ? std::nullopt
+            : systemverilog_class_handle_type(declaring->canonical_identity, input.target.source);
         if (!owner) {
             return std::nullopt;
         }
-        owner->interface_parameter_actuals = input.interface_parameter_actuals;
+        if (!input.qualifier.class_typedef) {
+            owner->interface_parameter_actuals = input.interface_parameter_actuals;
+        }
         const sv::Declaration* alias { };
         auto chain = systemverilog_class_chain_scope(*declaring, *owner,
             [&](const sv::ClassDeclaration& candidate) {

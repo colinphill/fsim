@@ -676,9 +676,6 @@ public:
     [[nodiscard]] CompiledSystemVerilogLetResolution
     resolve_systemverilog_let(const support::ScopedName& name,
         ScopeId use_scope, std::uint64_t source_order) const;
-    [[nodiscard]] CompiledSystemVerilogLetResolution
-    resolve_systemverilog_let(
-        std::string_view identifier, ScopeId use_scope) const;
 
     [[nodiscard]] CompiledSystemVerilogLetResolution
     resolve_systemverilog_package_let(std::string_view library,
