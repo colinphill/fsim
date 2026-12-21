@@ -182,6 +182,18 @@ struct CompiledSystemVerilogClassMember {
     bool operator==(const CompiledSystemVerilogClassMember&) const = default;
 };
 
+/// The class constant a class-scoped name (`C::p`, `C#(7)::W`) denotes: the
+/// class that declares it and either its parameter property (a localparam or a
+/// parameter of the class body) or its value parameter (IEEE 1800-2017 8.25).
+/// Every reader of a class constant's value finds it here.
+struct CompiledSystemVerilogClassConstant {
+    const sv::ClassDeclaration* owner { };
+    const sv::ClassProperty* property { };
+    const sv::ClassParameter* formal { };
+
+    bool operator==(const CompiledSystemVerilogClassConstant&) const = default;
+};
+
 /// Canonical package visibility retained in the compiled-design lookup
 /// indexes. The strings are owned by the index so resolver reads remain
 /// allocation-free after linking and normalization.
@@ -591,6 +603,13 @@ public:
     [[nodiscard]] std::span<const CompiledSystemVerilogClassMember>
     systemverilog_class_properties_with_identity(
         std::string_view canonical_identity) const noexcept;
+    /// The class constant `identity` (a member's canonical identity) names,
+    /// `member` its identifier: the first declared (not forward) class
+    /// holding the property (with its value parameter when the class
+    /// retains one as the property), or, named by the identity's class, the
+    /// value parameter. Empty when there is none.
+    [[nodiscard]] CompiledSystemVerilogClassConstant systemverilog_class_constant(
+        std::string_view identity, std::string_view member) const;
     [[nodiscard]] std::span<const CompiledSystemVerilogClassMember>
     systemverilog_class_methods_with_identity(
         std::string_view canonical_identity) const noexcept;

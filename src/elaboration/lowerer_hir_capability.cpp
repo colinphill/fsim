@@ -2410,7 +2410,7 @@ const semantic::SpecializedHirUnit* Lowerer::hir_class_specialization_unit(
     auto found = hir_class_units_.find(key);
     if (found == hir_class_units_.end()) {
         const auto actuals = hir_class_actual_identities(specialization);
-        HirClassUnit unit { root, { } };
+        HirClassUnit unit { root, { }, specialization };
         for (const auto& actual : actuals) {
             unit.bound.insert(actual.declaration.value());
         }
@@ -3769,7 +3769,10 @@ std::optional<std::int64_t> Lowerer::hir_constant_integer(
             const HirUnitSwap class_unit { *this,
                 hir_class_specialization_unit(
                     *property->constant_specialization) };
-            return hir_constant_integer(*property->constant);
+            const auto value = hir_constant_integer(*property->constant);
+            return value ? std::optional { semantic::sv::fit_integral_to_type(
+                               *value, property->type) }
+                         : std::nullopt;
         }
     }
     if (const auto actual = hir_let_actual(expression_id)) {

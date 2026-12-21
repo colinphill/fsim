@@ -172,31 +172,6 @@ void sv_const_printf(const char* const format, ...)
     return false;
 }
 
-/// BD2 E1 R2: the positions (ascending, unique) of the classes that can match
-/// a class constant `identity` (`C::name`): a class with a property of that
-/// canonical identity, or the class whose canonical identity is `owner`
-/// (member_owner_identity; gate BE R5). The old walk visited every class in
-/// table order; callers apply the old per-class test to these in the same
-/// order.
-[[nodiscard]] std::vector<std::uint32_t> class_constant_candidates(
-    const semantic::CompiledDesign& design, const std::string_view identity,
-    const std::string_view owner)
-{
-    std::vector<std::uint32_t> positions;
-    for (const auto& holder :
-        design.systemverilog_class_properties_with_identity(identity)) {
-        positions.push_back(holder.class_position);
-    }
-    if (!owner.empty()) {
-        const auto owners = design.systemverilog_classes_with_identity(owner);
-        positions.insert(positions.end(), owners.begin(), owners.end());
-    }
-    std::ranges::sort(positions);
-    positions.erase(
-        std::unique(positions.begin(), positions.end()), positions.end());
-    return positions;
-}
-
 [[nodiscard]] std::optional<semantic::DeclarationId>
 resolve_constant_name_declaration(
     const semantic::SpecializedHirUnit& specialization,
@@ -10688,71 +10663,13 @@ private:
         const auto member = !record.marker_member.empty()
             ? std::string_view { record.marker_member }
             : identity;
-        const auto owner_identity
-            = semantic::sv::member_owner_identity(identity, member);
         // The first non-forward class holding the property or, named by the
-        // identity's scope, the non-type parameter.
-        struct ClassConstantOwner {
-            const semantic::sv::ClassDeclaration* owner { };
-            const semantic::sv::ClassProperty* property { };
-            const semantic::sv::ClassParameter* formal { };
-            bool operator==(const ClassConstantOwner&) const = default;
-        };
-        const auto holds_constant = [&](
-            const semantic::sv::ClassDeclaration& candidate,
-            ClassConstantOwner& found) {
-            if (const auto property_found = std::ranges::find(
-                    candidate.properties, identity,
-                    &semantic::sv::ClassProperty::canonical_identity);
-                property_found != candidate.properties.end()) {
-                found = { &candidate, &*property_found, nullptr };
-                return true;
-            }
-            if (!owner_identity.empty()
-                && owner_identity == candidate.canonical_identity) {
-                if (const auto parameter_found = std::ranges::find(
-                        candidate.parameters, member,
-                        &semantic::sv::ClassParameter::name);
-                    parameter_found != candidate.parameters.end()
-                    && !parameter_found->type_parameter) {
-                    found = { &candidate, nullptr, &*parameter_found };
-                    return true;
-                }
-            }
-            return false;
-        };
-        const auto constant_owner = semantic::checked_find(
-            "hierarchy_sv_constant_evaluator.cpp:class constant evaluation: "
-            "owner class of a class constant",
-            [&] {
-                ClassConstantOwner found;
-                for (const auto candidate_position :
-                    class_constant_candidates(
-                        specialization_.design(), identity, owner_identity)) {
-                    const auto& candidate
-                        = specialization_.design().systemverilog_hir.classes()[
-                            candidate_position];
-                    if (!candidate.forward_declaration
-                        && holds_constant(candidate, found)) {
-                        break;
-                    }
-                }
-                return found;
-            },
-            [&] {
-                ClassConstantOwner found;
-                for (const auto& candidate :
-                    specialization_.design().systemverilog_hir.classes()) {
-                    if (!candidate.forward_declaration
-                        && holds_constant(candidate, found)) {
-                        break;
-                    }
-                }
-                return found;
-            });
+        // identity's scope, the value parameter.
+        const auto constant_owner = specialization_.design()
+            .systemverilog_class_constant(identity, member);
         const auto* const owner = constant_owner.owner;
         const auto* const property = constant_owner.property;
-        const auto* formal = constant_owner.formal;
+        const auto* const formal = constant_owner.formal;
         if (sv_const_trace()) {
             sv_const_printf("class constant '%s' %s",
                 std::string { identity }.c_str(),
@@ -10776,14 +10693,8 @@ private:
             return evaluate(*property->initializer);
         }
         // A value parameter retained as a constant property takes the
-        // specialization's actual, not its default (IEEE 1800-2017 8.25).
-        if (formal == nullptr) {
-            if (const auto found = std::ranges::find(owner->parameters,
-                    member, &semantic::sv::ClassParameter::name);
-                found != owner->parameters.end() && !found->type_parameter) {
-                formal = &*found;
-            }
-        }
+        // specialization's actual, not its default (IEEE 1800-2017 8.25):
+        // the lookup gives its formal with the property.
         const auto* selection = semantic::sv::class_owner_type(
             specialization_.design().systemverilog_hir, record);
         if (!push_class_frame(*owner, selection)) {
@@ -11105,54 +11016,11 @@ bool hir_systemverilog_constant_expression(
                     : std::string_view { };
                 // The member's identifier and its class (gate BE R5).
                 const std::string_view member { source.marker_member };
-                const auto owner_identity
-                    = semantic::sv::member_owner_identity(identity, member);
-                const auto holds_static_property = [&](
-                    const semantic::sv::ClassDeclaration& owner) {
-                    return std::ranges::any_of(owner.properties,
-                               [&](const semantic::sv::ClassProperty&
-                                       property) {
-                                   return property.parameter
-                                       && property.canonical_identity
-                                           == identity;
-                               })
-                        || (!owner_identity.empty()
-                            && owner_identity == owner.canonical_identity
-                            && std::ranges::any_of(owner.parameters,
-                                [&](const semantic::sv::ClassParameter&
-                                        parameter) {
-                                    return !parameter.type_parameter
-                                        && parameter.name == member;
-                                }));
-                };
-                const bool owner_holds = semantic::checked_find(
-                    "hierarchy_sv_constant_evaluator.cpp:constant expression "
-                    "check: class static property owner",
-                    [&] {
-                        for (const auto owner_position :
-                            class_constant_candidates(
-                                specialization.design(), identity,
-                                owner_identity)) {
-                            const auto& owner
-                                = specialization.design()
-                                      .systemverilog_hir.classes()[owner_position];
-                            if (!owner.forward_declaration
-                                && holds_static_property(owner)) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    },
-                    [&] {
-                        for (const auto& owner :
-                            specialization.design().systemverilog_hir.classes()) {
-                            if (!owner.forward_declaration
-                                && holds_static_property(owner)) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    });
+                const auto constant = specialization.design()
+                    .systemverilog_class_constant(identity, member);
+                const bool owner_holds = constant.formal != nullptr
+                    || (constant.property != nullptr
+                        && constant.property->parameter);
                 result = result || owner_holds;
                 break;
             }

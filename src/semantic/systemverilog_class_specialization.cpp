@@ -5677,6 +5677,14 @@ std::vector<ClassInstanceActual> class_instance_actuals(
             return false;
         }
         const auto& expression = *record->systemverilog;
+        // An actual written outside the instance's unit (a typedef of the
+        // compilation unit or of a package, `typedef C #(A) u_t`) binds its
+        // names where it is written (IEEE 1800-2023 3.12.1, 26.3): it reads
+        // no parameter of the instance, wherever the typedef is used.
+        if (const auto* const scope = design.find_scope(expression.scope);
+            scope != nullptr && scope->unit != unit.unit()) {
+            return false;
+        }
         // A name linking left unbound (a constant of the compilation unit,
         // declared by another object) is looked up where it is used.
         std::optional<DeclarationId> selected = expression.referenced_name

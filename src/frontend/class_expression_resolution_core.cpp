@@ -1644,6 +1644,117 @@ std::optional<Type> Resolver::structure_value_member_type(
   set_named_type(retained, name);
   return retained;
 }
+// A class constant named through the class scope operator (`C#(5)::b`,
+// `u_t::W`, `P::C8::v`, `K::L`, with packed structure members `C::p.a.b`,
+// 7.2.1): a value parameter or parameter property of the class the
+// qualifier selects is that member of the selected specialization
+// (IEEE 1800-2017 8.25, 8.25.1); its value is the specialization's, never
+// the use site's. Procedural reads and module constants both mark it here.
+Resolver::ClassConstantMark Resolver::mark_class_constant(
+    Expression& expression, const Scope& scope, const std::size_t depth) {
+  const auto name = expression_scope_path(expression);
+  const auto& member = name.last();
+  std::vector<std::string> selected;
+  for (std::size_t position = name.size();
+       position < expression.name_components.size(); ++position) {
+    selected.push_back(expression.name_components[position].name);
+  }
+  const auto selection = resolve_class_selection(name.qualifier(), scope,
+      expression.systemverilog_class_selection.get());
+  if (selection && selection->declaration != nullptr) {
+    const auto& owner = *selection->declaration;
+    const auto match = find_property(owner.canonical_identity, member);
+    const auto formal = std::ranges::find_if(owner.parameters,
+        [&](const ParameterDeclaration& parameter) {
+          return parameter.kind == ParameterKind::Value
+              && parameter.name == member;
+        });
+    if ((match.property != nullptr && match.property->is_parameter)
+        || (match.property == nullptr
+            && formal != owner.parameters.end())) {
+      const auto* declaring =
+          match.property != nullptr ? match.owner : &owner;
+      auto type = match.property != nullptr
+          ? resolve_alias_type(match.property->declaration.type,
+                declaring->identity_path)
+          : formal->type;
+      if (type.packed_members.empty()) {
+        const Scope declared{
+            effective_library(declaring->library),
+            declaring->compilation_unit_identity,
+            declaring->identity_path,
+            declaring,
+            {}};
+        if (const auto* structure = scoped_structure_type(
+                named_type_name(type), declared, class_aliases_,
+          compilation_unit_aliases_)) {
+          type = *structure;
+        }
+      }
+      std::vector<Type> selected_types;
+      for (const auto& field : selected) {
+        const auto& container =
+            selected_types.empty() ? type : selected_types.back();
+        auto field_type = packed_member_type(container, field);
+        if (!field_type) break;
+        // A member of a named structure type (7.2, 6.18), seen from
+        // the declaring class.
+        if (field_type->packed_members.empty()) {
+          const Scope declared{
+              effective_library(declaring->library),
+              declaring->compilation_unit_identity,
+              declaring->identity_path,
+              declaring,
+              {}};
+          if (const auto* structure = scoped_structure_type(
+                  member_type_name(*structure_member(container, field)),
+                  declared, class_aliases_,
+          compilation_unit_aliases_)) {
+            field_type = *structure;
+          }
+        }
+        selected_types.push_back(std::move(*field_type));
+      }
+      if (selected_types.size() != selected.size()) {
+        return {ClassConstantMark::Kind::unselected, std::nullopt};
+      }
+      const bool specialized
+          = selects_specialization(name.qualifier(), *selection);
+      expression.kind = ExpressionKind::Call;
+      mark_expression(expression,
+          support::ExpressionMarker::sv_static_property,
+          support::spelled(declaring->identity_path.child(member)),
+          declaring->canonical_identity, member);
+      expression.operands.clear();
+      // The selected class owns the constant: a specialization written or
+      // named through a typedef, or a class without parameters of its own
+      // (`B::LW` with `class B extends C #(4)` is C#(4)'s, 8.25). A
+      // parameterized class's bare name in its body is the running one.
+      if (specialized || owner.parameters.empty()) {
+        expression.systemverilog_class_owner =
+            std::make_shared<const Type>(selection_owner_type(
+                *selection, expression.systemverilog_source_order,
+                expression.span));
+      }
+      if (specialized) {
+        resolve_class_owner_constants(expression, scope, depth);
+      }
+      retain_result_type(expression, type);
+      for (std::size_t index = 0; index < selected.size(); ++index) {
+        auto select = marked_expression(
+            support::ExpressionMarker::sv_select, selected[index], {},
+            expression.span);
+        select.operands.push_back(std::move(expression));
+        expression = std::move(select);
+        retain_result_type(expression, selected_types[index]);
+      }
+      return {ClassConstantMark::Kind::marked,
+          selected_types.empty() ? type : selected_types.back()};
+    }
+  }
+  return {ClassConstantMark::Kind::none, std::nullopt};
+}
+
 void Resolver::resolve_class_scope_constants(
     Expression& expression, const Scope& scope, const std::size_t depth) {
   // $bits of a class-scoped data type is its width (IEEE 1800-2017 20.6.2).
@@ -1682,103 +1793,16 @@ void Resolver::resolve_class_scope_constants(
   // the `::` part names the parameter, the members follow it.
   if (expression.kind == ExpressionKind::Identifier
       && expression_scoped(expression)) {
-    const auto name = expression_scope_path(expression);
-    {
-      const auto& member = name.last();
-      std::vector<std::string> selected;
-      for (std::size_t position = name.size();
-           position < expression.name_components.size(); ++position) {
-        selected.push_back(expression.name_components[position].name);
+    switch (mark_class_constant(expression, scope, depth).kind) {
+    case ClassConstantMark::Kind::marked:
+      return;
+    case ClassConstantMark::Kind::unselected:
+      for (auto& operand : expression.operands) {
+        resolve_class_scope_constants(operand, scope, depth + 1U);
       }
-      const auto selection = resolve_class_selection(name.qualifier(), scope,
-          expression.systemverilog_class_selection.get());
-      if (selection && selection->declaration != nullptr) {
-        const auto& owner = *selection->declaration;
-        const auto match = find_property(owner.canonical_identity, member);
-        const auto formal = std::ranges::find_if(owner.parameters,
-            [&](const ParameterDeclaration& parameter) {
-              return parameter.kind == ParameterKind::Value
-                  && parameter.name == member;
-            });
-        if ((match.property != nullptr && match.property->is_parameter)
-            || (match.property == nullptr
-                && formal != owner.parameters.end())) {
-          const auto* declaring =
-              match.property != nullptr ? match.owner : &owner;
-          auto type = match.property != nullptr
-              ? resolve_alias_type(match.property->declaration.type,
-                    declaring->identity_path)
-              : formal->type;
-          if (type.packed_members.empty()) {
-            const Scope declared{
-                effective_library(declaring->library),
-                declaring->compilation_unit_identity,
-                declaring->identity_path,
-                declaring,
-                {}};
-            if (const auto* structure = scoped_structure_type(
-                    named_type_name(type), declared, class_aliases_,
-              compilation_unit_aliases_)) {
-              type = *structure;
-            }
-          }
-          std::vector<Type> selected_types;
-          for (const auto& field : selected) {
-            const auto& container =
-                selected_types.empty() ? type : selected_types.back();
-            auto field_type = packed_member_type(container, field);
-            if (!field_type) break;
-            // A member of a named structure type (7.2, 6.18), seen from
-            // the declaring class.
-            if (field_type->packed_members.empty()) {
-              const Scope declared{
-                  effective_library(declaring->library),
-                  declaring->compilation_unit_identity,
-                  declaring->identity_path,
-                  declaring,
-                  {}};
-              if (const auto* structure = scoped_structure_type(
-                      member_type_name(*structure_member(container, field)),
-                      declared, class_aliases_,
-              compilation_unit_aliases_)) {
-                field_type = *structure;
-              }
-            }
-            selected_types.push_back(std::move(*field_type));
-          }
-          if (selected_types.size() != selected.size()) {
-            for (auto& operand : expression.operands) {
-              resolve_class_scope_constants(operand, scope, depth + 1U);
-            }
-            return;
-          }
-          const bool specialized
-              = selects_specialization(name.qualifier(), *selection);
-          expression.kind = ExpressionKind::Call;
-          mark_expression(expression,
-              support::ExpressionMarker::sv_static_property,
-              support::spelled(declaring->identity_path.child(member)),
-              declaring->canonical_identity, member);
-          expression.operands.clear();
-          if (specialized) {
-            expression.systemverilog_class_owner =
-                std::make_shared<const Type>(selection_owner_type(
-                    *selection, expression.systemverilog_source_order,
-                    expression.span));
-            resolve_class_owner_constants(expression, scope, depth);
-          }
-          retain_result_type(expression, type);
-          for (std::size_t index = 0; index < selected.size(); ++index) {
-            auto select = marked_expression(
-                support::ExpressionMarker::sv_select, selected[index], {},
-                expression.span);
-            select.operands.push_back(std::move(expression));
-            expression = std::move(select);
-            retain_result_type(expression, selected_types[index]);
-          }
-          return;
-        }
-      }
+      return;
+    case ClassConstantMark::Kind::none:
+      break;
     }
   }
   // A static method of a class specialization (`C#(7)::f()`) is a
@@ -4195,71 +4219,13 @@ Type Resolver::class_member_result_type(
           expression.span);
       return std::nullopt;
     }
-    // A value parameter or local parameter of a specialization,
-    // `C#(7)::v` (IEEE 1800-2017 8.25.1): its value expression with the
-    // specialization's parameter values substituted.
-    // A typedef of a specialization, `typedef C#(8) C8; C8::v`, names the
-    // same parameter values.
-    const auto& parsed_selection = expression.systemverilog_class_selection;
-    std::vector<SystemVerilogClassTypeActual> specialization_actuals;
-    bool specialization{};
-    if (parsed_selection
-        && !parsed_selection->systemverilog_class_parameter_actuals.empty()) {
-      specialization_actuals
-          = parsed_selection->systemverilog_class_parameter_actuals;
-      specialization = true;
-    } else if (owners.size() == 1U && !parsed_selection
-        && !owner_name.scoped()) {
-      Type named;
-      set_named_type(named, owner_name);
-      const auto alias = resolve_alias_type(named, scope.lexical_path);
-      if (const auto* const actuals = class_specialization_actuals(alias)) {
-        specialization_actuals = *actuals;
-        specialization = true;
-      } else if (const auto imported = imported_class_alias_anchored(
-                     owner_name.last(), scope)) {
-        // A typedef made visible by a package import (IEEE 1800-2023 26.3).
-        if (const auto* const imported_actuals
-            = class_specialization_actuals(*imported)) {
-          specialization_actuals = *imported_actuals;
-          specialization = true;
-        }
-      }
-    } else if (owners.size() == 1U && !parsed_selection) {
-      // A package typedef of a specialization, `P::C8::v`.
-      const Type* package_alias = nullptr;
-      support::ScopedName declaring;
-      if (owner_name.size() == 2U) {
-        const auto& package = owner_name.first();
-        const auto& alias_name = owner_name.last();
-        for (const auto& unit : design_.units) {
-          if (unit.name != package) continue;
-          const auto alias = class_aliases_.find(support::ScopedName{
-              {effective_library(unit.library), unit.name, alias_name}});
-          if (alias != class_aliases_.end()) {
-            package_alias = alias->second;
-            declaring = alias->first.qualifier();
-            break;
-          }
-        }
-      }
-      if (package_alias != nullptr) {
-        if (const auto* const actuals
-            = class_specialization_actuals(*package_alias)) {
-          // Its actuals' names are the package's (6.18, 26.3).
-          specialization_actuals = *actuals;
-          anchor_alias_actuals(specialization_actuals, declaring);
-          specialization = true;
-        }
-      }
-    }
-    if (owners.size() == 1U && specialization) {
-      if (auto value = class_specialization_parameter_value(
-              *owners.front(), specialization_actuals, member, &scope)) {
-        const auto span = expression.span;
-        expression = std::move(*value);
-        expression.span = span;
-        return resolve_expression(expression, scope);
+    // A value parameter or local parameter of a class, `C#(7)::v`,
+    // `u_t::v`, `K::L` (IEEE 1800-2017 8.25, 8.25.1), names that member of
+    // the selected specialization, as in a module constant.
+    if (owners.size() == 1U) {
+      if (auto marked = mark_class_constant(expression, scope, 0U);
+          marked.kind == ClassConstantMark::Kind::marked) {
+        return std::move(marked.type);
       }
     }
     if (owners.size() == 1U) {

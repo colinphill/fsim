@@ -92,7 +92,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_builder.cpp": {"split": 1, "prefix": 4},
     "src/elaboration/hierarchy_builder_internal.hpp": {"string_keyed": 31},
     "src/elaboration/hierarchy_compiled_occurrence.cpp": {"split": 2},
-    "src/elaboration/hierarchy_packages.cpp": {"split": 22, "string_keyed": 21, "prefix": 10, "literal_eq": 42},
+    "src/elaboration/hierarchy_packages.cpp": {"split": 22, "string_keyed": 20, "prefix": 10, "literal_eq": 42},
     "src/elaboration/hierarchy_resolution.cpp": {"split": 1, "string_keyed": 3},
     "src/elaboration/hierarchy_specify.cpp": {"string_keyed": 5, "prefix": 1, "literal_eq": 30},
     "src/elaboration/hierarchy_specify_expression.cpp": {"literal_eq": 73},

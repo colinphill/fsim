@@ -24650,13 +24650,19 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto frames_mark = hir_callable_frames_.size();
             if (const auto folded = lower_hir_expression(
                     *property->constant, property->width)) {
-                return expected_width != 0U
-                        && expected_width != register_width(*folded)
-                    ? std::optional { resize_register(*folded,
-                          expected_width, property->signed_value) }
-                    : folded;
+                // Converted to the constant's type (IEEE 1800-2023 6.20.2),
+                // then to the context's width.
+                const auto typed = register_width(*folded) != property->width
+                    ? resize_register(*folded, property->width, false)
+                    : *folded;
+                return expected_width != 0U && expected_width != property->width
+                    ? resize_register(typed, expected_width,
+                          property->signed_value)
+                    : typed;
             }
+            // A class constant has no storage of its own to read.
             rollback_hir_lowering(mark, frames_mark);
+            return std::nullopt;
         }
         // An event property names its event object, which exists from the
         // object's construction (IEEE 1800-2017 15.5).

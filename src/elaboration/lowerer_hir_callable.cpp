@@ -2787,17 +2787,20 @@ const semantic::sv::ClassDeclaration* hir_class_with_role(
         });
 }
 
-// The identity of the class that declares method or property
-// `declaration`.
+// The identity of the class that declares method, property or value
+// parameter `declaration`.
 std::optional<std::string> hir_method_owner_identity(
     const semantic::CompiledDesign& design,
     const semantic::DeclarationId declaration)
 {
-    const auto member = design.systemverilog_class_member(declaration);
     std::optional<std::string> result;
-    if (member) {
+    if (const auto member = design.systemverilog_class_member(declaration)) {
         result = semantic::sv::class_declaration_identity(
             design.systemverilog_hir.classes()[member->class_position]);
+    } else if (const auto parameter
+        = design.systemverilog_class_parameter(declaration)) {
+        result = semantic::sv::class_declaration_identity(
+            design.systemverilog_hir.classes()[parameter->first]);
     }
     return result;
 }
@@ -2991,6 +2994,49 @@ Lowerer::hir_class_property_profile(
     const auto resolver = hir_resolver();
     const auto* selected = resolver.resolve_systemverilog_class_property(
         std::string { member_identity }, static_access).unique();
+    // A value parameter of a class specialization (`C#(5)::W`, `u_t::W`) has
+    // the actual the specialization the selection names binds it to (IEEE
+    // 1800-2017 8.25, 8.25.1); one without a declared type, or of a string
+    // or aggregate type, is not read here.
+    if (selected == nullptr && static_access) {
+        const auto constant = specialized_hir_unit_->design()
+            .systemverilog_class_constant(member_identity, access.marker_member);
+        if (constant.formal == nullptr || !constant.formal->type
+            || string_property) {
+            return std::nullopt;
+        }
+        const auto& type = *constant.formal->type;
+        const auto width = type.value_form == semantic::sv::TypeForm::string
+                || type.container_form
+            ? std::nullopt
+            : hir_systemverilog_type_width(type);
+        const auto specialization = hir_class_member_specialization(
+            expression_id, constant.formal->declaration, std::nullopt);
+        if (!width || *width == 0U
+            || *width > std::numeric_limits<std::uint32_t>::max()
+            || !specialization) {
+            return std::nullopt;
+        }
+        const auto& parameters
+            = class_specializations().at(*specialization).parameters;
+        const auto bound = std::ranges::find(parameters,
+            constant.formal->declaration,
+            &semantic::sv::SpecializedClassParameter::declaration);
+        if (bound == parameters.end() || !bound->expression) {
+            return std::nullopt;
+        }
+        HirClassPropertyProfile result;
+        result.identity = std::string { member_identity };
+        result.declaration = constant.formal->declaration;
+        result.width = *width;
+        result.domain = type.four_state ? frontend::ValueDomain::Logic4
+                                        : frontend::ValueDomain::Bit2;
+        result.signed_value = type.signed_value;
+        result.type = type;
+        result.constant = *bound->expression;
+        result.constant_specialization = specialization;
+        return result;
+    }
     // An event property holds its event object's handle (IEEE 1800-2017
     // 15.5).
     const bool event_property = selected != nullptr
@@ -3050,20 +3096,22 @@ Lowerer::hir_class_property_profile(
                 specialized_identity = found->canonical_identity;
             }
         }
-        // A class without parameters has one specialization, whose types
-        // already hold the values of the class's localparams, and in which
-        // a localparam folds (8.25, `K::M` with `localparam M = L * 3`).
         const auto owner_identity = hir_method_owner_identity(
             specialized_hir_unit_->design(), selected->declaration);
-        const auto plain = owner_identity
-            ? class_specializations().default_for(*owner_identity)
-            : std::nullopt;
-        if (!constant_specialization && plain
-            && !class_specializations().parameterized(*plain)
+        // A class constant of a class without bindings of its own folds in
+        // the one specialization the access names (8.25, `K::M` with
+        // `localparam M = L * 3`).
+        if (!constant_specialization && accessed && owner_identity
             && selected->parameter && selected->initializer) {
-            constant_specialization = plain;
+            constant_specialization = class_specializations().ancestor(
+                *accessed, *owner_identity);
         }
+        // A class without parameters has one specialization, whose types
+        // already hold the values of the class's localparams (8.25).
         if (!specialized_type) {
+            const auto plain = owner_identity
+                ? class_specializations().default_for(*owner_identity)
+                : std::nullopt;
             if (plain && class_specializations().at(*plain).parameters.empty()) {
                 const auto& properties
                     = class_specializations().at(*plain).properties;
@@ -3097,6 +3145,10 @@ Lowerer::hir_class_property_profile(
         result.static_storage = selected->static_storage;
         result.writable = writable(*selected);
         result.type = type;
+        if (constant_specialization) {
+            result.constant = selected->initializer;
+            result.constant_specialization = constant_specialization;
+        }
         return result;
     }
     // A structure without a packed image is a value container, not a
@@ -4173,6 +4225,13 @@ std::optional<StringRegisterId> Lowerer::lower_hir_class_string_property_read(
     const auto property = hir_class_property_profile(expression_id, true);
     if (!property) {
         return std::nullopt;
+    }
+    // A string class constant folds in the specialization the access names,
+    // as an integral one does (8.25); it has no storage to read.
+    if (property->constant && property->constant_specialization) {
+        const HirUnitSwap class_unit { *this,
+            hir_class_specialization_unit(*property->constant_specialization) };
+        return lower_hir_string_expression(*property->constant);
     }
     const auto value = allocate_string_register();
     process_.operations.emplace_back(LoadStringConstant { value, { } });
@@ -5411,6 +5470,14 @@ std::optional<std::uint32_t> Lowerer::hir_context_class_specialization(
         return class_specializations().ancestor(
             hir_initializer_context_->specialization, owner_identity);
     }
+    // A parameterized class unit being lowered in (a class constant's fold,
+    // 8.25) names the members of its specialization and that one's bases.
+    if (const auto* const active = hir_active_class_unit()) {
+        if (const auto found = class_specializations().ancestor(
+                active->specialization, owner_identity)) {
+            return found;
+        }
+    }
     if (!active_hir_callable_
         || *active_hir_callable_ >= hir_callable_frames_.size()) {
         return std::nullopt;
@@ -5704,12 +5771,30 @@ bool Lowerer::report_unbound_dependent_task(
 }
 
 std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
-    const semantic::sv::TypeReference& type,
+    const semantic::sv::TypeReference& named,
     const semantic::SourceSpanId source, const bool or_running) const
 {
-    if (specialized_hir_unit_ == nullptr || type.class_identity.empty()) {
+    if (specialized_hir_unit_ == nullptr || named.class_identity.empty()) {
         return std::nullopt;
     }
+    // A typedef of a typedef (`typedef u_t mu_t`, 6.18) denotes the type the
+    // named typedef declares: the actuals written there, bound in that
+    // declaration's scope (3.12.1, 26.3), not a copy read where it is used.
+    const auto& design = specialized_hir_unit_->design();
+    const auto* written = &named;
+    for (std::size_t depth { };
+         written->named && depth < design.systemverilog_hir.types().size();
+         ++depth) {
+        const auto declared = design.find_type(written->target.target);
+        if (!declared || declared->systemverilog == nullptr
+            || declared->systemverilog->base.class_identity
+                != named.class_identity
+            || &declared->systemverilog->base == written) {
+            break;
+        }
+        written = &declared->systemverilog->base;
+    }
+    const auto& type = *written;
     const auto values = type.interface_parameter_actuals.empty()
         ? std::vector<semantic::sv::ClassInstanceActual> { }
         : semantic::sv::class_instance_actuals(*specialized_hir_unit_, type,
@@ -5718,8 +5803,10 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
                       *specialized_hir_unit_, id);
               });
     const auto context = hir_running_class_specialization();
+    // A typedef's own type is specialized as written (a qualified
+    // `p::k_t h` whose actuals read the package's names, 26.3).
     if (values.empty()) {
-        return or_running && context
+        return or_running || written != &named
             ? class_specializations().specialize(type, context, source)
             : std::nullopt;
     }
@@ -6152,6 +6239,26 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
         specialization = hir_context_class_specialization(*owner);
     }
     if (accessed) {
+        // The class of the generated scope or design element instance being
+        // lowered (6.22); its base specialization takes the instance's values
+        // for `extends` actuals that read the instance's parameters (`B::LW`
+        // with `class B extends C #(A + 1)` in a module, 8.25, 23.2.2).
+        if (const auto generated = hir_generate_class_specialization(*accessed)) {
+            accessed = generated;
+            const auto* const declared = hir_class_with_declaration_identity(
+                specialized_hir_unit_->design(),
+                index.at(*accessed).declaration_identity, false);
+            if (declared != nullptr && declared->base
+                && semantic::sv::class_declaration_identity(*declared) != *owner) {
+                semantic::sv::TypeReference base;
+                base.class_identity = declared->base->declaration_identity;
+                base.interface_parameter_actuals = declared->base->actuals;
+                if (const auto bound = hir_instance_class_specialization(
+                        base, declared->base->source)) {
+                    accessed = bound;
+                }
+            }
+        }
         specialization = index.ancestor(*accessed, *owner);
     }
     if (selected != nullptr) {
@@ -6181,11 +6288,16 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
         if (const auto generated
             = hir_generate_class_specialization(*specialization)) {
             specialization = generated;
-        } else if (declared_default) {
+        } else if (declared_default && index.bound(*specialization)) {
             specialization.reset();
         }
     }
     if (!specialization || !index.bound(*specialization)) {
+        // A class without bindings of its own has one specialization,
+        // which the access names (`K::M`, 8.25) though it runs unbound.
+        if (selected != nullptr && specialization && !*selected) {
+            *selected = specialization;
+        }
         return std::nullopt;
     }
     return specialization;
@@ -6242,9 +6354,6 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
         const auto& owner_type = semantic::sv::owner_class_type(
             design.systemverilog_hir, access.class_owner.front());
         current = hir_instance_class_specialization(owner_type, source, true);
-        if (!current) {
-            current = index.specialize(owner_type, context, source);
-        }
         const auto* written = current ? class_declaration(*current) : nullptr;
         if (written == nullptr) {
             return std::nullopt;

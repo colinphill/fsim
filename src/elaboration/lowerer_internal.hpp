@@ -7289,8 +7289,10 @@ private:
         bool event { };
         // The property's type in the accessed specialization.
         semantic::sv::TypeReference type;
-        // A class parameter of a parameterized specialization (a localparam
-        // or enum literal) folds from its initializer there (8.25).
+        // A class constant (a localparam, an enum literal, or a value
+        // parameter, `u_t::W`) folds in the specialization the access names:
+        // a localparam's initializer, a value parameter's bound actual
+        // (8.25, 8.25.1), converted to the constant's type (6.20.2).
         std::optional<semantic::ExpressionId> constant;
         std::optional<std::uint32_t> constant_specialization;
     };
@@ -8696,8 +8698,9 @@ private:
     // instance being lowered, when its actuals read the instance's
     // parameters (`C #(N) c;` in a module with parameter `N`, IEEE 1800-2023
     // 8.25, 23.2.2); none when they read none, or, with `or_running`, the
-    // one the running class specialization gives it (the owner of a static
-    // selection, `typedef C #(A + 1) kt; kt::f()` in a module's class).
+    // one it selects in the running class specialization, if any (the owner
+    // of a static selection, `typedef C #(A + 1) kt; kt::f()` in a module's
+    // class, `B::LW` with `class B extends C #(4)`).
     [[nodiscard]] std::optional<std::uint32_t>
     hir_instance_class_specialization(
         const semantic::sv::TypeReference& type,
@@ -8745,6 +8748,8 @@ private:
     struct HirClassUnit {
         const semantic::SpecializedHirUnit* root { };
         std::unordered_set<std::uint32_t> bound;
+        // The class specialization whose parameters the unit binds.
+        std::uint32_t specialization { };
     };
     mutable std::unordered_map<const semantic::SpecializedHirUnit*,
         HirClassUnit>

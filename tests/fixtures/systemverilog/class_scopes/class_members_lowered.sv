@@ -5,7 +5,17 @@
 // class's constructor (8.19), a class-property mailbox's try_get is an
 // expression (15.4.8), and an event property assigned another denotes the
 // event that one holds (15.5.5). A class localparam built from another one
-// reads its value, not uninitialized storage (8.25: `K::M` with `M = L * 3`).
+// reads its value, not uninitialized storage (8.25: `K::M` with `M = L * 3`),
+// converted to its type (6.20.2); a class constant read through a class
+// scope is the selected specialization's: a typedef's actuals are its
+// declaration's, not names at the read (6.18, 8.25.1), and a derived
+// class reads its base specialization's localparams (8.25). A typedef of a
+// typedef keeps the actuals bound where they were written (3.12.1, 6.18);
+// a package typedef reads the names its package imports (26.3); a string
+// class constant has its specialization's value. The class of each
+// module instance specializes its typedefs and bases with that instance's
+// parameters, and the static properties of those specializations are
+// initialized (6.22, 8.9, 8.25).
 virtual class Shape;
   pure virtual function string name();
 endclass
@@ -50,9 +60,60 @@ endclass
 class Kc;
   localparam int L = 4;
   localparam int M = L * 3;
+  localparam byte SB = L * 50;
+  localparam bit [3:0] N4 = L * 5;
 endclass
 
+class CmV #(int W = 1);
+  localparam int L = W * 2;
+  localparam string T = "abc";
+  static int s = W * 10;
+  static function int f(); return W; endfunction
+endclass
+
+class CmD extends CmV #(4);
+  localparam int B = L + 100;
+endclass
+
+class CmQ #(int Z = 1);
+  typedef CmV #(Z + 1) c_t;
+endclass
+
+localparam int CmA = 3;
+typedef CmV #(CmA) cm_u_t;
+typedef CmQ #(7) cm_q_t;
+
+package cm_j;
+  parameter int iw = 6;
+endpackage
+
+package cm_k;
+  import cm_j::*;
+  typedef CmV #(iw) k_t;
+endpackage
+
+module cm_sub #(int A = 1);
+  class K;
+    typedef CmV #(A + 1) kt;
+    static function int g(); return kt::s; endfunction
+  endclass
+  class B extends CmV #(A + 1);
+  endclass
+  initial begin
+    #1;
+    if (K::g() != (A + 1) * 10)
+      $fatal(1, "an instance class's typedef static was not initialized: %0d", K::g());
+    if (B::L != (A + 1) * 2)
+      $fatal(1, "an instance class's base took no instance values: %0d", B::L);
+  end
+endmodule
+
 module top;
+  import cm_k::*;
+  localparam int CmA = 30;
+  typedef cm_u_t cm_mu_t;
+  cm_sub #(5) u5();
+  cm_sub #(6) u6();
   Shape s[2];
   Limit l;
   Box q;
@@ -65,6 +126,37 @@ module top;
     m1 = Kc::M + 1;
     if (m != 12 || m1 != 13)
       $fatal(1, "a class localparam built from another one read %0d %0d", m, m1);
+  end
+  initial begin : class_constant_values
+    localparam int CmA = 300;
+    int sb, n4, uw, ul, dl, db, dw, qw;
+    sb = Kc::SB;
+    n4 = Kc::N4;
+    uw = cm_u_t::W;
+    ul = cm_u_t::L;
+    dl = CmD::L;
+    db = CmD::B;
+    dw = CmV#()::W;
+    qw = cm_q_t::c_t::W;
+    if (sb != -56 || n4 != 4)
+      $fatal(1, "a class localparam was not converted to its type: %0d %0d", sb, n4);
+    if (uw != 3 || ul != 6)
+      $fatal(1, "a typedef's class constants took names at the read: %0d %0d", uw, ul);
+    if (dl != 8 || db != 108)
+      $fatal(1, "a derived class read its base's localparams wrongly: %0d %0d", dl, db);
+    if (dw != 1 || qw != 8)
+      $fatal(1, "a value parameter through a specialization read %0d %0d", dw, qw);
+  end
+  initial begin : typedef_chains
+    automatic k_t h = new;
+    string t;
+    t = CmV#(5)::T;
+    if (cm_mu_t::f() != 3)
+      $fatal(1, "a typedef of a typedef took names at its use: %0d", cm_mu_t::f());
+    if (h.f() != 6)
+      $fatal(1, "a package typedef did not read its import: %0d", h.f());
+    if (t != "abc")
+      $fatal(1, "a string class constant read '%s'", t);
   end
   initial begin
     Square sq;

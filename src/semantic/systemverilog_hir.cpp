@@ -2369,4 +2369,21 @@ void intern_names(Hir& hir)
     intern_names_in(hir.mutable_covergroup_instances());
 }
 
+std::int64_t fit_integral_to_type(
+    const std::int64_t value, const TypeReference& type) noexcept
+{
+    if (!type.executable_width || *type.executable_width == 0U
+        || *type.executable_width >= 64U
+        || support::systemverilog_real_family(type.builtin)) {
+        return value;
+    }
+    const auto width = static_cast<unsigned>(*type.executable_width);
+    const auto mask = (std::uint64_t { 1 } << width) - 1U;
+    auto bits = static_cast<std::uint64_t>(value) & mask;
+    if (type.signed_value && ((bits >> (width - 1U)) & 1U) != 0U) {
+        bits |= ~mask;
+    }
+    return static_cast<std::int64_t>(bits);
+}
+
 } // namespace fsim::semantic::sv

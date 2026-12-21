@@ -419,6 +419,15 @@ class Resolver final {
   void substitute_class_parameter_references(
       Expression& expression, const Scope& scope,
       std::vector<std::string> active = { }) const;
+  // Whether a scoped name was marked as a class constant (its result type
+  // with it), is one whose member selects name no packed member, or is none.
+  struct ClassConstantMark {
+    enum class Kind { none, unselected, marked };
+    Kind kind{Kind::none};
+    std::optional<Type> type;
+  };
+  [[nodiscard]] ClassConstantMark mark_class_constant(
+      Expression& expression, const Scope& scope, std::size_t depth);
   // A class constant at a module constant site (`C#(5)::b`, `P::C::n`,
   // `CFG::w`) names that member of the selected specialization; the
   // elaboration-time evaluator binds the selection's actuals.

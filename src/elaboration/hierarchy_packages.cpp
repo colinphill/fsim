@@ -28235,8 +28235,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
     // Static class properties of classes outside every package start after
     // the packages' (IEEE 1800-2017 6.21, 8.9), in source order.
     std::vector<PackageStaticClassCandidate> nonpackage_class_candidates;
-    auto class_specializations
-        = semantic::sv::specialize_classes(*compiled_);
+    // Every class specialization the elaboration made: the declarations and
+    // calls' (the index starts from them) and those lowering demanded, such
+    // as `typedef C #(A + 1) kt` in each instance's class (8.25, 6.22). A
+    // copy, so the candidates keep their entries while lowering the
+    // initializers grows the index.
+    if (!design_.class_specializations_) {
+        design_.class_specializations_
+            = std::make_shared<semantic::sv::ClassSpecializationIndex>(
+                compiled_->semantics, compiled_->systemverilog_hir);
+    }
+    auto& live_classes = *design_.class_specializations_;
+    const std::deque<semantic::sv::ClassSpecialization> class_specializations {
+        live_classes.result().specializations.begin(),
+        live_classes.result().specializations.end() };
     const auto& source_spans = compiled_->semantics.source_spans();
     const auto source_order = [&](const semantic::SourceSpanId source)
         -> std::optional<std::pair<std::uint32_t, std::uint64_t>> {
@@ -28316,7 +28328,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
         const auto has_static_allocation = std::ranges::any_of(
             class_declaration.properties, static_class_startup_initializer);
         const auto specialization_count = std::ranges::count_if(
-            class_specializations.specializations,
+            class_specializations,
             [&](const auto& candidate) {
                 return candidate.declaration_identity == identity
                     && candidate.declaration_scope == class_declaration.scope;
@@ -28337,17 +28349,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
             return false;
         }
     }
-    if (!design_.class_specializations_) {
-        design_.class_specializations_
-            = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-                compiled_->semantics, compiled_->systemverilog_hir);
-    }
-    auto& live_classes = *design_.class_specializations_;
-    std::deque<semantic::sv::ClassSpecialization>
-        scoped_class_specializations;
-    std::set<std::string> scoped_classes_seen;
-    for (const auto& class_specialization :
-        class_specializations.specializations) {
+    for (const auto& class_specialization : class_specializations) {
         const auto* declaration_scope = compiled_semantic_scope(
             *compiled_, class_specialization.declaration_scope);
         if (declaration_scope == nullptr) {
@@ -28367,51 +28369,44 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
             // has static properties of its own, initialized with that
             // instance's parameters (IEEE 1800-2023 6.22, 8.9): one startup
             // per class the elaboration made, none for the declaration.
-            std::vector<const semantic::sv::ClassSpecialization*> owners;
-            const auto& identity = class_specialization.declaration_identity;
-            if (!live_classes.generate_iterators(identity).empty()) {
-                if (!scoped_classes_seen.insert(identity).second) {
+            const bool generated
+                = !class_specialization.generate_environment.empty();
+            if (generated
+                != !live_classes
+                        .generate_iterators(
+                            class_specialization.declaration_identity)
+                        .empty()) {
+                continue;
+            }
+            const auto* const owner = &class_specialization;
+            std::string hierarchy;
+            for (const auto& [name, value] : owner->generate_environment) {
+                if (name == semantic::sv::class_instance_environment) {
+                    hierarchy = value;
+                }
+            }
+            for (std::size_t property_index { };
+                property_index < owner->properties.size();
+                ++property_index) {
+                const auto& property = owner->properties[property_index];
+                if (property.owner_identity != owner->declaration_identity
+                    || !static_class_startup_initializer(property)) {
                     continue;
                 }
-                for (const auto id :
-                    live_classes.generated_specializations(identity)) {
-                    owners.push_back(
-                        &scoped_class_specializations.emplace_back(
-                            live_classes.at(id)));
+                const auto order = source_order(property.source);
+                if (!order) {
+                    report(
+                        "FSIM-ELAB-HIR-001",
+                        "class static initializer '" + property.name
+                            + "' has no exact declaration source order",
+                        compiled_source_span(*compiled_, property.source));
+                    return false;
                 }
-            } else {
-                owners.push_back(&class_specialization);
-            }
-            for (const auto* owner : owners) {
-                std::string hierarchy;
-                for (const auto& [name, value] : owner->generate_environment) {
-                    if (name == semantic::sv::class_instance_environment) {
-                        hierarchy = value;
-                    }
-                }
-                for (std::size_t property_index { };
-                    property_index < owner->properties.size();
-                    ++property_index) {
-                    const auto& property = owner->properties[property_index];
-                    if (property.owner_identity != owner->declaration_identity
-                        || !static_class_startup_initializer(property)) {
-                        continue;
-                    }
-                    const auto order = source_order(property.source);
-                    if (!order) {
-                        report(
-                            "FSIM-ELAB-HIR-001",
-                            "class static initializer '" + property.name
-                                + "' has no exact declaration source order",
-                            compiled_source_span(*compiled_, property.source));
-                        return false;
-                    }
-                    nonpackage_class_candidates.push_back({
-                        declaration_scope->unit, owner, nullptr, &property,
-                        order->first, order->second, property_index,
-                        hierarchy,
-                    });
-                }
+                nonpackage_class_candidates.push_back({
+                    declaration_scope->unit, owner, nullptr, &property,
+                    order->first, order->second, property_index,
+                    hierarchy,
+                });
             }
             continue;
         }
@@ -29378,6 +29373,28 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                     writable, 0U)) {
                 return false;
             }
+        }
+    }
+    // A specialization first made while the initializers above were lowered
+    // would run with its static properties never initialized: refused.
+    const auto& made = live_classes.result().specializations;
+    for (std::size_t id = class_specializations.size(); id < made.size(); ++id) {
+        const auto& specialization = made[id];
+        const auto property = std::ranges::find_if(specialization.properties,
+            [&](const semantic::sv::SpecializedClassProperty& candidate) {
+                return candidate.owner_identity
+                        == specialization.declaration_identity
+                    && static_class_startup_initializer(candidate);
+            });
+        if (property != specialization.properties.end()) {
+            report(
+                "FSIM-ELAB-HIR-001",
+                "class static initializer '" + property->name + "' of '"
+                    + specialization.specialization_identity
+                    + "' belongs to a specialization first made by another "
+                      "class static initializer",
+                compiled_source_span(*compiled_, property->source));
+            return false;
         }
     }
     return true;

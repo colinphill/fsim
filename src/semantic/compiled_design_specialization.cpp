@@ -12942,7 +12942,7 @@ private:
             auto value = evaluate(*actual);
             if (value && formal_view && formal_view->systemverilog != nullptr
                 && formal_view->systemverilog->type) {
-                value = fit_integral_to_type(
+                value = sv::fit_integral_to_type(
                     *value, *formal_view->systemverilog->type);
             }
             frame.values.emplace(formals[index], value);
@@ -13004,29 +13004,10 @@ private:
         }
         call_frames_.pop_back();
         if (result && declaration.callable->function) {
-            result = fit_integral_to_type(
+            result = sv::fit_integral_to_type(
                 *result, declaration.callable->return_type);
         }
         return result;
-    }
-
-    // An integral value truncated to a type's width and extended by its
-    // signedness; a type without a bounded width keeps the value.
-    [[nodiscard]] static std::int64_t fit_integral_to_type(
-        const std::int64_t value, const sv::TypeReference& type)
-    {
-        if (!type.executable_width || *type.executable_width == 0U
-            || *type.executable_width >= 64U
-            || support::systemverilog_real_family(type.builtin)) {
-            return value;
-        }
-        const auto width = static_cast<unsigned>(*type.executable_width);
-        const auto mask = (std::uint64_t { 1 } << width) - 1U;
-        auto bits = static_cast<std::uint64_t>(value) & mask;
-        if (type.signed_value && ((bits >> (width - 1U)) & 1U) != 0U) {
-            bits |= ~mask;
-        }
-        return static_cast<std::int64_t>(bits);
     }
 
     [[nodiscard]] std::optional<DeclarationId> callable_declaration(

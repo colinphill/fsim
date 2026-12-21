@@ -5,9 +5,11 @@
 // or views into HIR strings whose storage the section's currency check
 // covers (lookup_section_current).
 #include "fsim/semantic/compiled_design.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/design_library.hpp"
 #include "fsim/support/expression_marker.hpp"
+#include "fsim/support/sort_unique.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
@@ -997,6 +999,70 @@ CompiledDesign::systemverilog_class_with_declaration_identity(
     const auto positions = systemverilog_classes_with_declaration_identity(identity);
     return positions.size() == 1U ? &systemverilog_hir.classes()[positions.front()]
                                   : nullptr;
+}
+
+CompiledSystemVerilogClassConstant CompiledDesign::systemverilog_class_constant(
+    const std::string_view identity, const std::string_view member) const
+{
+    const auto owner_identity = sv::member_owner_identity(identity, member);
+    const auto member_symbol = support::systemverilog_symbol(member);
+    const auto holds_constant = [&](const sv::ClassDeclaration& candidate,
+                                    CompiledSystemVerilogClassConstant& found) {
+        // A value parameter of the class, also when the class retains it as
+        // a constant property.
+        const auto value_parameter = [&]() -> const sv::ClassParameter* {
+            const auto parameter = std::ranges::find(candidate.parameters,
+                member_symbol, &sv::ClassParameter::symbol);
+            return parameter != candidate.parameters.end() && !parameter->type_parameter
+                ? &*parameter
+                : nullptr;
+        };
+        if (const auto property = std::ranges::find(candidate.properties, identity,
+                &sv::ClassProperty::canonical_identity);
+            property != candidate.properties.end()) {
+            found = { &candidate, &*property, value_parameter() };
+            return true;
+        }
+        if (!owner_identity.empty() && owner_identity == candidate.canonical_identity) {
+            if (const auto* const parameter = value_parameter()) {
+                found = { &candidate, nullptr, parameter };
+                return true;
+            }
+        }
+        return false;
+    };
+    return checked_find(
+        "compiled_design_lookup_extended.cpp:systemverilog_class_constant",
+        [&] {
+            // The classes holding a property of this identity, and the class
+            // the identity names (H3 indexes), in table order.
+            std::vector<std::uint32_t> positions;
+            for (const auto& holder : systemverilog_class_properties_with_identity(identity)) {
+                positions.push_back(holder.class_position);
+            }
+            if (!owner_identity.empty()) {
+                const auto owners = systemverilog_classes_with_identity(owner_identity);
+                positions.insert(positions.end(), owners.begin(), owners.end());
+            }
+            support::sort_unique(positions);
+            CompiledSystemVerilogClassConstant found;
+            for (const auto position : positions) {
+                const auto& candidate = systemverilog_hir.classes()[position];
+                if (!candidate.forward_declaration && holds_constant(candidate, found)) {
+                    break;
+                }
+            }
+            return found;
+        },
+        [&] {
+            CompiledSystemVerilogClassConstant found;
+            for (const auto& candidate : systemverilog_hir.classes()) {
+                if (!candidate.forward_declaration && holds_constant(candidate, found)) {
+                    break;
+                }
+            }
+            return found;
+        });
 }
 
 std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_named(

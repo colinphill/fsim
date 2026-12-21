@@ -866,6 +866,12 @@ void verify_index_members(const Expression& expression, const char* site);
             == std::string::npos;
 }
 
+/// An integral value converted to `type` (IEEE 1800-2023 6.20.2, 10.7):
+/// truncated to the type's width and extended by its signedness; a type
+/// without a bounded width, or a real type, keeps the value.
+[[nodiscard]] std::int64_t fit_integral_to_type(
+    std::int64_t value, const TypeReference& type) noexcept;
+
 /// The expression-sized cast introduced by the frontend stores its constant
 /// size expression first and its value operand second. Keep that source shape
 /// in one place so HIR consumers do not accidentally treat the size as the
