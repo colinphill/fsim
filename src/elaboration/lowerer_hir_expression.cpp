@@ -159,14 +159,6 @@ namespace {
 using Attribute = semantic::vhdl::PredefinedAttribute;
 
 
-// 'LEFT, 'RIGHT, 'LOW or 'HIGH (16.2.2, 16.2.3).
-[[nodiscard]] bool hir_scalar_bound_attribute(
-    const semantic::vhdl::Expression& node) noexcept
-{
-    return hir_attribute_is(node, Attribute::left, Attribute::right,
-        Attribute::low, Attribute::high);
-}
-
 // A call node typing left without an interpretation (12.5) where a
 // lowering reader reads the predefined attribute typing stores for an
 // attribute name: an analysis gap, recorded on vhdl-typing. The node
@@ -1613,27 +1605,6 @@ PackedLogic4 character_string_value(const std::string_view text)
         default:
             return false;
         }
-    }
-
-    // STD_LOGIC_SIGNED (true) or STD_LOGIC_UNSIGNED (false) when `native` is
-    // a declaration of one of them: those packages interpret their
-    // STD_LOGIC_VECTOR operands as SIGNED or UNSIGNED; none for any other
-    // callee.
-    std::optional<bool> vhdl_synopsys_vector_signedness(
-        const semantic::VhdlNativeIntrinsic* native) noexcept
-    {
-        if (native == nullptr) {
-            return std::nullopt;
-        }
-        if (native->package_id
-            == semantic::VhdlNativePackage::ieee_std_logic_signed) {
-            return true;
-        }
-        if (native->package_id
-            == semantic::VhdlNativePackage::ieee_std_logic_unsigned) {
-            return false;
-        }
-        return std::nullopt;
     }
 
     // Whether `native` is declared by STD_LOGIC_ARITH, STD_LOGIC_SIGNED or

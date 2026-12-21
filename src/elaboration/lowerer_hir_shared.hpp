@@ -5,6 +5,7 @@
 // copied into lowerer_hir_capability.cpp and lowerer_hir_expression.cpp).
 
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/trace.hpp"
 
 #include <concepts>
@@ -39,6 +40,36 @@ template <std::same_as<semantic::vhdl::PredefinedAttribute>... Attributes>
 {
     return node.predefined_attribute
         && ((*node.predefined_attribute == attributes) || ...);
+}
+
+// 'LEFT, 'RIGHT, 'LOW or 'HIGH (16.2.2, 16.2.3).
+[[nodiscard]] inline bool hir_scalar_bound_attribute(
+    const semantic::vhdl::Expression& node) noexcept
+{
+    using Attribute = semantic::vhdl::PredefinedAttribute;
+    return hir_attribute_is(node, Attribute::left, Attribute::right,
+        Attribute::low, Attribute::high);
+}
+
+// STD_LOGIC_SIGNED (true) or STD_LOGIC_UNSIGNED (false) when `native` is a
+// declaration of one of them: those packages interpret their
+// STD_LOGIC_VECTOR operands as SIGNED or UNSIGNED; none for any other
+// callee.
+[[nodiscard]] inline std::optional<bool> vhdl_synopsys_vector_signedness(
+    const semantic::VhdlNativeIntrinsic* native) noexcept
+{
+    if (native == nullptr) {
+        return std::nullopt;
+    }
+    if (native->package_id
+        == semantic::VhdlNativePackage::ieee_std_logic_signed) {
+        return true;
+    }
+    if (native->package_id
+        == semantic::VhdlNativePackage::ieee_std_logic_unsigned) {
+        return false;
+    }
+    return std::nullopt;
 }
 
 } // namespace fsim::elaboration

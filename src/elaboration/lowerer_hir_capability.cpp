@@ -108,14 +108,6 @@ void note_hir_vhdl_untyped(const semantic::ExpressionId id,
             + hierarchy);
 }
 
-// 'LEFT, 'RIGHT, 'LOW or 'HIGH (16.2.2, 16.2.3).
-[[nodiscard]] bool hir_scalar_bound_attribute(
-    const semantic::vhdl::Expression& node) noexcept
-{
-    return hir_attribute_is(node, Attribute::left, Attribute::right,
-        Attribute::low, Attribute::high);
-}
-
 using VhdlOp = support::VhdlOperator;
 using VhdlPredefined = semantic::vhdl::PredefinedOperation;
 
@@ -1347,26 +1339,6 @@ first_class_with_declaration_identity(
         case VhdlPredefined::shift_sra: return IntegerFold::shift_right;
         default: return IntegerFold::none;
         }
-    }
-
-    // Whether the declaration `native` is of STD_LOGIC_SIGNED (true) or
-    // STD_LOGIC_UNSIGNED (false), which interpret their STD_LOGIC_VECTOR
-    // operands by the package; none for any other callee.
-    std::optional<bool> vhdl_synopsys_vector_signedness(
-        const semantic::VhdlNativeIntrinsic* native) noexcept
-    {
-        if (native == nullptr) {
-            return std::nullopt;
-        }
-        if (native->package_id
-            == semantic::VhdlNativePackage::ieee_std_logic_signed) {
-            return true;
-        }
-        if (native->package_id
-            == semantic::VhdlNativePackage::ieee_std_logic_unsigned) {
-            return false;
-        }
-        return std::nullopt;
     }
 
     // A VHDL binary operator the lowerer has an operation for, by the
