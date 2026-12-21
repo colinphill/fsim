@@ -4,7 +4,8 @@
 # arrays with run-time index ranges (an alias of an unconstrained formal, a
 # local sized from its arguments): the kernel runs them on its own arrays
 # (closure audit item 8) instead of handing them to the reference's
-# operations. The compliance fixture bf_vhdl_shaped_slice_assign checks the
+# operations. The compliance fixture bf_vhdl_shaped_slice_assign (a top of the
+# compliance topic file vhdl2008_shaped.vhd) checks the
 # values (nvc PASS); this test makes sure the kernel's own operations are
 # what runs: with every program compiled before it first runs, no VHDL
 # array operation runs through the generic bridge, and the values are the
@@ -27,7 +28,7 @@ endforeach()
 set(compliance "${CMAKE_CURRENT_LIST_DIR}/../../compliance")
 
 function(run_case NAME ENGINE)
-  set(source "${compliance}/${TOP}.vhd")
+  set(source "${compliance}/${TOP_FILE}")
   string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef workspace_id)
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/fsim-shaped-native-${TOP}-${NAME}-${workspace_id}")
   fsim_test_workspace("${dir}")
@@ -66,6 +67,7 @@ function(run_case NAME ENGINE)
   set(${NAME}_stderr "${stderr}" PARENT_SCOPE)
 endfunction()
 
+set(TOP_FILE vhdl2008_shaped.vhd)
 set(TOP bf_vhdl_shaped_slice_assign)
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0

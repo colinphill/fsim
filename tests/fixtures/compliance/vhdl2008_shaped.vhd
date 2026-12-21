@@ -672,6 +672,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_shaped_slice_assign ====
+-- Also run alone (top bf_vhdl_shaped_slice_assign) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 6.6.2 (object aliases), 8.5 (slice names), 10.6.2.1
 -- (array assignment): a subprogram that aliases its unconstrained formal
 -- with a range of its own, slices the alias with bounds computed at run

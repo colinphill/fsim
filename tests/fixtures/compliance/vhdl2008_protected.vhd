@@ -476,6 +476,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_protected_field_reads ====
+-- Also run alone (top bf_vhdl_protected_field_reads) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 5.6.2, 8.4 (selected names of indexed names): a method of a
 -- protected object that reads one field of one element of its private array
 -- of records gets that field's value only, whatever the other fields hold
@@ -1188,6 +1190,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_protected_narrow_nine_valued ====
+-- Also run alone (top bf_vhdl_protected_narrow_nine_valued) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 5.6.2, 16.7: a protected object's private arrays of
 -- records of 64 bits or less with std_logic fields keep all nine values of
 -- each element when its methods read and write one field (fsim reads and
@@ -1264,6 +1268,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_protected_nine_valued_elements ====
+-- Also run alone (top bf_vhdl_protected_nine_valued_elements) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 5.6.2, 16.7 (std_logic_1164): a protected object's private
 -- array of records with std_logic fields keeps all nine values of every
 -- element. Its methods read one field of one element, replace one element,

@@ -190,6 +190,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_composite_by_reference ====
+-- Also run alone (top bf_vhdl_composite_by_reference) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 4.2.2.1: array and record parameters of mode in and inout
 -- may be passed by copy or by reference; fsim's native code passes a wide
 -- in or inout formal by reference to the caller's variable (closure audit

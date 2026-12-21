@@ -2053,6 +2053,7 @@ tests/fixtures/compliance/bf_protected_array_kept.vhd
 tests/fixtures/compliance/bf_protected_record_array_in_place.vhd
 tests/fixtures/compliance/bf_sv_associative_middle_erase.sv
 tests/fixtures/compliance/bf_uvvm_record_element_port_generic.vhd
+tests/fixtures/compliance/bf_uvvm_type_alias_literals_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_type_alias_literals_same.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_aggregate_range_choice_direction.vhd

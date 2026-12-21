@@ -618,6 +618,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_mixed_shaped_program_copies ====
+-- Also run alone (top bf_vhdl_mixed_shaped_program_copies) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 4.2.2.2: each unconstrained formal has its actual's index
 -- range and value. One function with two unconstrained array formals is
 -- called from sites whose second actual differs in shape (a 300-bit

@@ -585,6 +585,8 @@ end architecture;
 
 
 -- ==== bf_vhdl_unconstrained_wide_element_reads ====
+-- Also run alone (top bf_vhdl_unconstrained_wide_element_reads) by a kernel fast-path test in tests/fixtures/vhdl/; its counters
+-- are this design's: keep it a top of its own here.
 -- IEEE 1076-2008 4.2.2.1, 5.3.2.2, 8.4: a subprogram with an unconstrained
 -- array formal reads elements of its actual by index, the formal taking
 -- the actual's index range: arrays of 32-bit integers and of records with

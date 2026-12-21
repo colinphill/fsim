@@ -4,7 +4,8 @@
 # (closure audit item 1(c)): the kernel reads it straight from the object's
 # storage, fusing the element part select with the field extract after it,
 # instead of copying the whole record first. The compliance fixture
-# bf_vhdl_protected_field_reads checks the values (nvc PASS); this test makes
+# bf_vhdl_protected_field_reads (a top of the
+# compliance topic file vhdl2008_protected.vhd) checks the values (nvc PASS); this test makes
 # sure the fused reads are what runs: with every program compiled before it
 # first runs, the kernel reports fused field reads and the values are the
 # reference evaluator's. It also runs with the kernel's deopt test hook,
@@ -25,7 +26,7 @@ endforeach()
 set(compliance "${CMAKE_CURRENT_LIST_DIR}/../../compliance")
 
 function(run_case NAME ENGINE)
-  set(source "${compliance}/${TOP}.vhd")
+  set(source "${compliance}/${TOP_FILE}")
   string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef workspace_id)
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/fsim-protected-field-read-${TOP}-${NAME}-${workspace_id}")
   fsim_test_workspace("${dir}")
@@ -64,6 +65,7 @@ function(run_case NAME ENGINE)
   set(${NAME}_stderr "${stderr}" PARENT_SCOPE)
 endfunction()
 
+set(TOP_FILE vhdl2008_protected.vhd)
 set(TOP bf_vhdl_protected_field_reads)
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0

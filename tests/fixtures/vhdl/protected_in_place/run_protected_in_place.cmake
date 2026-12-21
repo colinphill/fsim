@@ -3,7 +3,8 @@
 # A protected object's private array of records with std_logic fields
 # (closure audit item 1(c)): its methods read one field in place, place a
 # whole record in place, and pass records to and from native program calls.
-# The compliance fixture bf_vhdl_protected_nine_valued_elements checks the
+# The compliance fixture bf_vhdl_protected_nine_valued_elements (a top of the
+# compliance topic file vhdl2008_protected.vhd) checks the
 # values (nvc and xsim PASS); this test makes sure the kernel's native code
 # is what runs them: with every program compiled before it first runs
 # (FSIM_STATIC_KERNEL_SYNC_LAZY with FSIM_STATIC_KERNEL_LAZY_RUNS=0), the kernel reports
@@ -34,7 +35,7 @@ endforeach()
 set(compliance "${CMAKE_CURRENT_LIST_DIR}/../../compliance")
 
 function(run_case NAME ENGINE)
-  set(source "${compliance}/${TOP}.vhd")
+  set(source "${compliance}/${TOP_FILE}")
   string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef workspace_id)
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/fsim-protected-in-place-${TOP}-${NAME}-${workspace_id}")
   fsim_test_workspace("${dir}")
@@ -73,6 +74,7 @@ function(run_case NAME ENGINE)
   set(${NAME}_stderr "${stderr}" PARENT_SCOPE)
 endfunction()
 
+set(TOP_FILE vhdl2008_protected.vhd)
 foreach(TOP IN ITEMS bf_vhdl_protected_nine_valued_elements bf_vhdl_protected_narrow_nine_valued)
   run_case(interpreter interpreter)
   run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
@@ -92,6 +94,7 @@ foreach(TOP IN ITEMS bf_vhdl_protected_nine_valued_elements bf_vhdl_protected_na
   run_case(twice v4)
 endforeach()
 
+set(TOP_FILE vhdl2008_concatenation.vhd)
 set(TOP bf_vhdl_composite_by_reference)
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
@@ -116,6 +119,7 @@ run_case(twice v4)
 # Unconstrained array formals of more than 64 integers / records, which a
 # program copy for the actuals' shape holds as a packed register read by
 # element (closure audit item 1(b)).
+set(TOP_FILE vhdl2008_unconstrained.vhd)
 set(TOP bf_vhdl_unconstrained_wide_element_reads)
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
@@ -131,6 +135,7 @@ run_case(twice v4)
 # shape: program copies that hold one formal packed and the other packed or
 # as a container must each run their own operations, natively, after a
 # deoptimization and on the operation tier (audit r25 F1).
+set(TOP_FILE vhdl2008_nested.vhd)
 set(TOP bf_vhdl_mixed_shaped_program_copies)
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
