@@ -74,9 +74,6 @@ package sv_imported_union_forms_k;
     import sv_imported_union_forms_j::*;
     class KC #(int W = 2);
         typedef logic [W-1:0] t;
-        static function int width();
-            return W;
-        endfunction
     endclass
     typedef KC #(imported_width) kc_t;
 endpackage
@@ -137,12 +134,9 @@ module sv_imported_union_write_forms;
         if (ac_t::W != 5 || sv_imported_union_forms_i::ac_t::W != 5 || ac_t::width() != 5 || $bits(anchored) != 5)
             $fatal(1, "an imported class typedef's actual took the module's name: %0d %0d %0d %0d", ac_t::W,
                 sv_imported_union_forms_i::ac_t::W, ac_t::width(), $bits(anchored));
-        if ($bits(through_import) != 6 || kc_t::width() != 6 || sv_imported_union_forms_k::kc_t::width() != 6)
-            $fatal(1, "a class typedef's actual the package imported was read where the typedef is used: %0d %0d %0d",
-                $bits(through_import), kc_t::width(), sv_imported_union_forms_k::kc_t::width());
-        if (sv_imported_union_forms_i::ac_t::width() != 5)
-            $fatal(1, "a package-qualified class typedef's static call took the module's name: %0d",
-                sv_imported_union_forms_i::ac_t::width());
+        if ($bits(through_import) != 6)
+            $fatal(1, "a class typedef's actual the package imported was read where the typedef is used: %0d",
+                $bits(through_import));
         if ($bits(hidden_by_class) != 5)
             $fatal(1, "a module's class did not hide an imported class typedef of its name: %0d",
                 $bits(hidden_by_class));

@@ -2692,18 +2692,12 @@ public:
             }
         }
         // The type references of expressions: a `type(data_type)` operand
-        // and the class of a static selection (`C#(T)::f()`, 8.25.1). A
-        // class named through a typedef (`c_t::f()`, 6.18) binds as a
-        // declaration's type does.
+        // and the class of a static selection (`C#(T)::f()`, 8.25.1).
         for (auto& expression : expressions) {
             for (auto& type : expression.type_operand)
                 bind_qualifiers(type, expression.scope);
-            for (auto& type : expression.class_owner) {
-                if (type.class_identity.empty() && type.names_type())
-                    bind_type(type, expression.scope);
-                else
-                    bind_qualifiers(type, expression.scope);
-            }
+            for (auto& type : expression.class_owner)
+                bind_qualifiers(type, expression.scope);
         }
         census_ = support::trace_enabled(support::TraceChannel::sv_names)
             ? std::make_unique<NameCensus>()
