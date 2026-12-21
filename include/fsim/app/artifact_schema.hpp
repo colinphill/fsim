@@ -18,7 +18,7 @@ inline constexpr std::uint32_t kCompiledHirBundleSchema = 16;
 inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 62;
 inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 11;
 inline constexpr std::uint32_t kSystemVerilogUvmStateSchema = 4;
-inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 11;
+inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 12;
 inline constexpr std::uint32_t kVhdlHirStateSchema = 43;
 
 } // namespace fsim::app

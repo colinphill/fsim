@@ -13,7 +13,8 @@
 // A module's own class hides an imported typedef of the same name (26.3): `lc #(5)::t` is the module's class.
 // A static call through a class typedef takes the typedef's specialization in a class method (also of a class
 // extending another specialization), inside a parameterized class or module, and before a later import; an
-// imported typedef of the default specialization is not a module typedef spelled like its class.
+// imported typedef of the default specialization is not a module typedef spelled like its class, and a module's
+// typedef hides an imported one of its name.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -139,6 +140,7 @@ module sv_imported_union_write_forms;
     endclass
     lc #(5)::t hidden_by_class;
     typedef sv_imported_union_forms_i::AC #(7) AC;
+    typedef sv_imported_union_forms_i::AC ac6_t;
     class IufU;
         function int g();
             return sv_imported_union_forms_i::ac6_t::width();
@@ -197,6 +199,8 @@ module sv_imported_union_write_forms;
         if (dflt_ac_t::width() != 2)
             $fatal(1, "a typedef of the default specialization took a module typedef of the class's name: %0d",
                 dflt_ac_t::width());
+        if (ac6_t::width() != 2)
+            $fatal(1, "an imported class typedef beat the module's typedef of its name: %0d", ac6_t::width());
         if (iuf_cu_t::w() != 6)
             $fatal(1, "a typedef imported after the static call hid the compilation unit's: %0d", iuf_cu_t::w());
         if ($bits(hidden_by_class) != 5)
