@@ -59,6 +59,11 @@ public:
     /// Emit the header and position the dump at initial_time.
     void begin(SimulationTick initial_time = 0);
 
+    /// A change outside a checkpoint is held until the time increment ends
+    /// (set_time to a later time, a checkpoint, a comment, flush): each
+    /// variable whose value then differs from the last one dumped is
+    /// written once, in the order of its first change (IEEE 1800-2023
+    /// 21.7.1.4, 21.7.2).
     void change(VcdSignal signal, Logic4 value);
     void change(VcdSignal signal, Logic9 value);
     void change(VcdSignal signal, const PackedBit2& value);
@@ -78,7 +83,11 @@ public:
     /// Advance the output timestamp. Time may remain equal but never decrease.
     void set_time(SimulationTick time);
     void set_event(const TraceEvent& event, SimulationTick tick_multiplier = 1);
+    /// Ends the open time increment and writes everything to the stream.
     void flush();
+    /// Writes the buffered text of the ended time increments; the open one
+    /// stays held ($dumpflush, 21.7.1.6, may run before it ends).
+    void flush_ended_increments();
 
     [[nodiscard]] bool begun() const noexcept;
     [[nodiscard]] SimulationTick time() const noexcept;

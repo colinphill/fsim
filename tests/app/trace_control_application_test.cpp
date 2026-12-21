@@ -342,7 +342,10 @@ void test_selective_lifecycle_and_append_only_snapshots()
     vcd.flush();
     fst.close(2U);
     assert(vcd_text.str().find("#1") != std::string::npos);
-    assert(vcd_text.str().find("b1010") != std::string::npos);
+    // b is enabled with 1010 and re-enabled with 0011 at time 1; a time
+    // increment lists each changed variable once, with the value it ends
+    // with (IEEE 1800-2023 21.7.1.4, 21.7.2).
+    assert(vcd_text.str().find("b1010") == std::string::npos);
     assert(vcd_text.str().find("b0011") != std::string::npos);
     const auto read = read_fst(fst_bytes.str());
     assert(read.ok());

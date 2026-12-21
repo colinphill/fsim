@@ -1555,9 +1555,11 @@ puts "structured-debug-cli-ok"
         }
     }
     assert(!q_identifier.empty());
+    // q's initial x is replaced during time 0; the dump lists the value
+    // time 0 ends with (IEEE 1800-2023 21.7.1.4, 21.7.2).
     assert(
         debug_vcd.find("\nx" + q_identifier + "\n")
-        != std::string::npos);
+        == std::string::npos);
     assert(
         debug_vcd.find("\n0" + q_identifier + "\n")
         != std::string::npos);

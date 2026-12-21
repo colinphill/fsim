@@ -128,6 +128,33 @@ if(initial_begin LESS 0 OR initial_end LESS initial_begin
   message(FATAL_ERROR "the reference run's VCD file lacks the expected changes\n"
     "${reference_dump}\nworkspace: ${case_dir}")
 endif()
+# A time increment lists each variable that changed once, with the value it
+# ends with; one that ends where it began is not listed (IEEE 1800-2023
+# 21.7.1.4, 21.7.2): at #27 `chosen` is written three times, `settled`
+# twice, back to 0.
+string(REGEX MATCH "\\$var real 1 ([^ ]+) chosen \\$end" chosen_var "${reference_dump}")
+set(chosen_id "${CMAKE_MATCH_1}")
+string(REGEX MATCH "\\$var real 1 ([^ ]+) settled \\$end" settled_var "${reference_dump}")
+set(settled_id "${CMAKE_MATCH_1}")
+string(FIND "${reference_dump}" "\n#27\n" step_begin)
+string(FIND "${reference_dump}" "\n#28\n" step_end)
+if(chosen_id STREQUAL "" OR settled_id STREQUAL "" OR step_begin LESS 0
+    OR step_end LESS step_begin)
+  message(FATAL_ERROR "the reference run's VCD file lacks chosen, settled or #27\n"
+    "${reference_dump}\nworkspace: ${case_dir}")
+endif()
+math(EXPR step_length "${step_end} - ${step_begin} + 1")
+string(SUBSTRING "${reference_dump}" ${step_begin} ${step_length} step_27)
+string(FIND "${step_27}" "\nr16777216 ${chosen_id}\n" chosen_last)
+string(FIND "${step_27}" " ${chosen_id}\n" chosen_first)
+string(FIND "${step_27}" " ${chosen_id}\n" chosen_final REVERSE)
+string(FIND "${step_27}" " ${settled_id}\n" settled_listed)
+if(chosen_last LESS 0 OR NOT chosen_first EQUAL chosen_final
+    OR NOT settled_listed LESS 0)
+  message(FATAL_ERROR "the reference run's VCD file does not list each "
+    "variable changed at #27 once with its final value\n${step_27}\n"
+    "workspace: ${case_dir}")
+endif()
 set(ENV{FSIM_PROFILE_KERNEL} 1)
 real_run(aot v4)
 set(ENV{FSIM_STATIC_KERNEL_NATIVE} 0)

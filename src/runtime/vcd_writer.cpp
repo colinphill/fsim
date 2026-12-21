@@ -152,6 +152,9 @@ struct VcdWriter::Impl {
     // and whether each is a block (gate BE H5); the name is not split.
     bool structured{};
     std::vector<std::pair<std::string, bool>> scopes;
+    // The value the open time increment last gave it, not yet dumped.
+    std::string pending_value;
+    bool pending{};
   };
 
   struct TraceSelection {
@@ -182,6 +185,8 @@ struct VcdWriter::Impl {
   std::optional<TraceSelection> selected_trace;
   std::unordered_map<std::uint64_t, TraceSelection> trace_signals;
   std::unordered_set<std::string> block_scopes;
+  // Declarations changed in the open time increment, by first change.
+  std::vector<std::size_t> pending_order;
 
   void append(std::string_view value) {
     buffer.append(value);
@@ -254,13 +259,51 @@ struct VcdWriter::Impl {
     if (value.size() != declaration.width) {
       throw std::invalid_argument("VCD value width does not match declaration");
     }
-    if (!checkpoint_open
-        && declaration.has_value && declaration.last_value == value) {
+    if (!checkpoint_open) {
+      hold(declaration, value);
       return;
     }
     declaration.last_value.assign(value.data(), value.size());
     declaration.has_value = true;
+    emit(declaration);
+  }
 
+  // A change outside a checkpoint waits for the end of its time increment.
+  void hold(Declaration& declaration, const std::string_view value) {
+    if (!declaration.pending) {
+      declaration.pending = true;
+      pending_order.push_back(static_cast<std::size_t>(
+          &declaration - declarations.data()));
+    }
+    declaration.pending_value.assign(value.data(), value.size());
+  }
+
+  // The end of a time increment: each variable whose value differs from the
+  // last one dumped is written once (IEEE 1800-2023 21.7.1.4, 21.7.2).
+  void commit() {
+    for (const auto index : pending_order) {
+      auto& declaration = declarations[index];
+      declaration.pending = false;
+      if (declaration.has_value
+          && declaration.last_value == declaration.pending_value) {
+        continue;
+      }
+      declaration.last_value.swap(declaration.pending_value);
+      declaration.has_value = true;
+      emit(declaration);
+    }
+    pending_order.clear();
+  }
+
+  void emit(const Declaration& declaration) {
+    if (frontend::is_real_scalar_kind(declaration.scalar_kind)) {
+      append('r');
+      append(declaration.last_value);
+      append(' ');
+      append(declaration.identifier);
+      append('\n');
+      return;
+    }
     if (declaration.width == 1) {
       append(declaration.last_value.front());
       append(declaration.identifier);
@@ -278,15 +321,13 @@ struct VcdWriter::Impl {
     if (!started) {
       throw std::logic_error("VCD writer has not begun");
     }
-    if (!checkpoint_open
-        && declaration.has_value && declaration.last_value == value) return;
+    if (!checkpoint_open) {
+      hold(declaration, value);
+      return;
+    }
     declaration.last_value.assign(value.data(), value.size());
     declaration.has_value = true;
-    append('r');
-    append(declaration.last_value);
-    append(' ');
-    append(declaration.identifier);
-    append('\n');
+    emit(declaration);
   }
 
   void encode_value(const PackedBit2& value) {
@@ -358,6 +399,9 @@ VcdWriter::~VcdWriter() {
     return;
   }
   try {
+    if (impl_->started) {
+      impl_->commit();
+    }
     impl_->flush();
   } catch (...) {
     // Destructors cannot reliably report stream errors. Explicit flush() does.
@@ -394,7 +438,7 @@ VcdSignal VcdWriter::declare_signal(std::string_view hierarchical_name,
   impl_->declarations.push_back(
       {std::string(hierarchical_name), std::string(reference),
        make_identifier(index), width, SystemVerilogScalarKind::None, {}, false,
-       var_kind, false, {}});
+       var_kind, false, {}, {}, false});
   return VcdSignal{index};
 }
 
@@ -636,6 +680,7 @@ void VcdWriter::begin_checkpoint(const std::string_view command) {
       && command != "dumpon" && command != "dumpall") {
     throw std::invalid_argument("invalid VCD checkpoint command");
   }
+  impl_->commit();
   impl_->append("$");
   impl_->append(command);
   impl_->append("\n");
@@ -664,6 +709,7 @@ void VcdWriter::comment(const std::string_view text) {
   if (!impl_->started) {
     throw std::logic_error("VCD writer has not begun");
   }
+  impl_->commit();
   impl_->append("$comment ");
   impl_->append(text);
   impl_->append(" $end\n");
@@ -679,6 +725,7 @@ void VcdWriter::set_time(SimulationTick time) {
   if (time == impl_->current_time) {
     return;
   }
+  impl_->commit();
   impl_->append("#");
   impl_->append(std::to_string(time));
   impl_->append("\n");
@@ -715,7 +762,13 @@ void VcdWriter::set_event(
   set_time(event.time * tick_multiplier);
 }
 
-void VcdWriter::flush() { impl_->flush(); }
+void VcdWriter::flush() {
+  if (impl_->started) {
+    impl_->commit();
+  }
+  impl_->flush();
+}
+void VcdWriter::flush_ended_increments() { impl_->flush(); }
 bool VcdWriter::begun() const noexcept { return impl_->started; }
 SimulationTick VcdWriter::time() const noexcept { return impl_->current_time; }
 std::uint64_t VcdWriter::bytes_written() const noexcept {

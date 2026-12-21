@@ -163,9 +163,11 @@ void verify_capture(const Capture& capture) {
       == std::array<std::string, 3>{
           "ULH-10101", "ULUL00101", "0"}));
   assert(capture.local_value == "ULUL00101");
+  // The initial value is replaced during time 0; the dump lists the value
+  // time 0 ends with (IEEE 1800-2023 21.7.1.4, 21.7.2).
   assert(
       capture.vcd.find("bxxxx00000")
-      != std::string::npos);
+      == std::string::npos);
   assert(
       capture.vcd.find("bx01x10101")
       != std::string::npos);

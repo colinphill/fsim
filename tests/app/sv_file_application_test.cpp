@@ -1132,8 +1132,11 @@ endmodule
         != callback_values.end());
     assert(vcd_output.str().find(wide_seed.to_msb_string())
         != std::string::npos);
+    // The forced value is deposited over and released within time 0; the
+    // dump lists the value time 0 ends with (IEEE 1800-2023 21.7.1.4,
+    // 21.7.2).
     assert(vcd_output.str().find(wide_amount.to_msb_string())
-        != std::string::npos);
+        == std::string::npos);
     const auto packed_word = wide_simulation.find_signal(
         "wide_file_top.packed_word");
     const auto wide_memory = wide_simulation.design().find_container(

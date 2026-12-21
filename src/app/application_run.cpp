@@ -2770,7 +2770,8 @@ void attach_hdl_vcd_control(
             }
             if (event.kind == VcdControlKind::flush) {
                 if (state.writer) {
-                    state.writer->flush();
+                    // The running time increment is written when it ends.
+                    state.writer->flush_ended_increments();
                     state.stream.flush();
                 }
                 return;

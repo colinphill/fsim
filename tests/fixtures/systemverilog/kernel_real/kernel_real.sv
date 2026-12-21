@@ -94,10 +94,13 @@ module kernel_real;
   // A conditional with a shortreal and a real alternative is real, the
   // shortreal one converted; with a shortreal and an integral one it is
   // shortreal; an integral alternative, a time one included, converts
-  // (11.4.11, 6.12.1, 6.11.1).
+  // (11.4.11, 6.12.1, 6.11.1). `chosen` changes three times and `settled`
+  // twice, back to its value, in one time step: the VCD file holds
+  // chosen's last value alone and nothing for settled (21.7.1.4, 21.7.2;
+  // run_kernel_real.cmake checks it).
   initial #27 begin : conversions
     shortreal quarter;
-    real chosen, from_time, mixed;
+    real chosen, settled;
     time span;
     int past_24_bits;
     quarter = acc + 0.75;
@@ -106,11 +109,15 @@ module kernel_real;
     chosen = acc == acc ? quarter : 0.0;
     if (chosen != acc + 0.75)
       $fatal(1, "a shortreal alternative of a real conditional read %f", chosen);
-    from_time = acc != acc ? 1.5 : span;
-    if (from_time != 5.0)
-      $fatal(1, "a time alternative of a real conditional read %g", from_time);
-    mixed = acc != acc ? quarter : past_24_bits;
-    if (mixed != 16777216.0)
-      $fatal(1, "a shortreal-or-integral conditional read %f", mixed);
+    // A flush in the time step leaves the step's changes to its end.
+    $dumpflush;
+    chosen = acc != acc ? 1.5 : span;
+    if (chosen != 5.0)
+      $fatal(1, "a time alternative of a real conditional read %g", chosen);
+    chosen = acc != acc ? quarter : past_24_bits;
+    if (chosen != 16777216.0)
+      $fatal(1, "a shortreal-or-integral conditional read %f", chosen);
+    settled = 2.5;
+    settled = 0.0;
   end
 endmodule
