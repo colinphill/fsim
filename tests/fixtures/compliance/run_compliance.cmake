@@ -48,6 +48,7 @@
 # (IN_LIST below.)
 cmake_policy(SET CMP0057 NEW)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimComplianceTops.cmake")
 
 # FSIM_TEST_ENVIRONMENT: NAME=VALUE settings (a list) for this test's fsim
 # runs, given on the command line so that variants of one fixture (the
@@ -130,29 +131,10 @@ get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
 # unit, and each section declares exactly one of the header's top units (as an
 # entity, configuration, module, program, interface or config; comments and the
 # interface type of a virtual interface do not count): a section without its top
-# would be compiled and never run. A top is the unit and its architecture
-# (`e(a1)`), named once; architectures of one entity are tops of the one
-# section that declares the entity (owner decision 2026-12-21). A file of one
-# top unit has no section lines.
-set(section_tops "")
-set(top_identities "")
-foreach(section_top IN LISTS tops)
-  # The top without a library (`work.`); VHDL names in lower case.
-  string(REGEX REPLACE "^[A-Za-z_][A-Za-z0-9_]*\\.(.+)$" "\\1" section_top "${section_top}")
-  string(REPLACE "\\" "/" section_top "${section_top}")
-  if(NOT FSIM_FIXTURE MATCHES "\\.sv$|\\.v$")
-    string(TOLOWER "${section_top}" section_top)
-  endif()
-  if(section_top IN_LIST top_identities)
-    message(FATAL_ERROR "${FSIM_FIXTURE}: top '${section_top}' is named twice")
-  endif()
-  list(APPEND top_identities "${section_top}")
-  # The design unit's name: without the architecture.
-  string(REGEX REPLACE "\\([^()]*\\)$" "" section_top "${section_top}")
-  if(NOT section_top IN_LIST section_tops)
-    list(APPEND section_tops "${section_top}")
-  endif()
-endforeach()
+# would be compiled and never run. The tops' identities and checks are
+# FsimComplianceTops.cmake's; architectures of one entity are tops of the one
+# section that declares the entity. A file of one top unit has no section lines.
+fsim_compliance_check_tops("${FSIM_FIXTURE}" section_tops ${tops})
 list(LENGTH section_tops top_unit_count)
 file(READ "${FSIM_FIXTURE}" section_text)
 # List-safe lines: `;`, `[`, `]` and `\` would join or split list elements

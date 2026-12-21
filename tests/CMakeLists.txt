@@ -7369,15 +7369,15 @@ if(TARGET fsim)
       "-DGUARD_FROM=top=ga "
       "-DGUARD_TO=top=ga(t) top=ga(t2) "
       "-DGUARD_FROM_2=architecture t of ga is begin"
-      "-DGUARD_TO_2=architecture t2 of ga is begin process begin report \"PASS\"; wait; end process; end architecture; architecture t of ga is begin"
+      "-DGUARD_TO_2=architecture t2 of ga is begin process begin report \"PASS\"; report \"ga t2 runs\" severity error; wait; end process; end architecture; architecture t of ga is begin"
       "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
       -DFSIM_ENGINE=interpreter
       -DFSIM_ENGINES=interpreter
       -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
   set_tests_properties(fsim.compliance-runner-two-architectures-guard PROPERTIES
     LABELS "application;compliance;negative"
-    PASS_REGULAR_EXPRESSION "== top 1 ga\\(t\\): did not print PASS.*== top 3 gb: reported an error.*== top 5 gd: did not print the expected report"
-    FAIL_REGULAR_EXPRESSION "== top 2 |== top 4 |named twice|sections for|declared in|declares"
+    PASS_REGULAR_EXPRESSION "== top 1 ga\\(t\\): did not print PASS.*== top 2 ga\\(t2\\): reported an error.*== top 3 gb: reported an error.*== top 5 gd: did not print the expected report"
+    FAIL_REGULAR_EXPRESSION "== top 4 |named twice|sections for|declared in|declares"
     TIMEOUT 300)
   add_test(
     NAME fsim.compliance-runner-architecture-named-twice-guard
@@ -7394,6 +7394,54 @@ if(TARGET fsim)
   set_tests_properties(fsim.compliance-runner-architecture-named-twice-guard PROPERTIES
     LABELS "application;compliance;negative"
     PASS_REGULAR_EXPRESSION "top 'ga\\(t\\)' is named twice"
+    TIMEOUT 300)
+  # The error runners take their cases' tops by the same rule
+  # (FsimComplianceTops.cmake): a case top named twice fails the file.
+  add_test(
+    NAME fsim.runtime-error-runner-top-named-twice-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/run_runtime_error.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=rb std"
+      "-DGUARD_TO=top=RA std"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/runtime_cases_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.runtime-error-runner-top-named-twice-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "top 'ra' is named twice"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.elaboration-error-runner-top-named-twice-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/run_elaboration_error.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=eb std"
+      "-DGUARD_TO=top=work.ea std"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/elaboration_cases_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.elaboration-error-runner-top-named-twice-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "top 'ea' is named twice"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-architecture-unnamed-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=ga "
+      "-DGUARD_TO=top=ga(t) top=ga "
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-architecture-unnamed-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "unit 'ga' is a top 2 times; each of its tops names its architecture"
     TIMEOUT 300)
   add_test(
     NAME fsim.compliance-runner-top-in-two-sections-guard

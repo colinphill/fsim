@@ -25,6 +25,8 @@ endif()
 if(NOT DEFINED FSIM_FIXTURE OR NOT EXISTS "${FSIM_FIXTURE}")
   message(FATAL_ERROR "FSIM_FIXTURE must name an elaboration-error fixture")
 endif()
+include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/FsimComplianceTops.cmake")
+
 
 # The header, read line by line as text (a line may hold a semicolon).
 file(READ "${FSIM_FIXTURE}" fixture_text)
@@ -44,7 +46,7 @@ set(standard_args "")
 set(compile_stage FALSE)
 foreach(header_pass RANGE 1 1000)
   next_header_line(line)
-  if(line MATCHES "fsim-expect: ([A-Z0-9-]+) top=([A-Za-z_][A-Za-z0-9_]*)")
+  if(line MATCHES "fsim-expect: ([A-Z0-9-]+) top=([^ ]+)")
     math(EXPR case_count "${case_count} + 1")
     set(case_code_${case_count} "${CMAKE_MATCH_1}")
     set(case_top_${case_count} "${CMAKE_MATCH_2}")
@@ -71,6 +73,12 @@ endforeach()
 if(case_count EQUAL 0)
   message(FATAL_ERROR "${FSIM_FIXTURE} has no 'fsim-expect: <code> top=' header")
 endif()
+# Each case's top is a top of FsimComplianceTops.cmake's rule.
+set(case_tops "")
+foreach(case_index RANGE 1 ${case_count})
+  list(APPEND case_tops "${case_top_${case_index}}")
+endforeach()
+fsim_compliance_check_tops("${FSIM_FIXTURE}" case_units ${case_tops})
 
 # Every case's header lines come first: a header line after the header block
 # (one separated from it by another line) would be a case never checked.
