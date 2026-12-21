@@ -283,6 +283,12 @@ namespace {
                 return false;
             }
         }
+        for (const auto& owner : type.class_owner) {
+            if (!support::with_stack([&] { return add_effective_subtype_cache_sv_type(
+                    bytes, owner, limit, depth + 1U); })) {
+                return false;
+            }
+        }
         if (type.associative_index
             && !add_effective_subtype_cache_string(
                 bytes, type.associative_index->spelling, limit)) {
@@ -6263,15 +6269,10 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
                         == semantic::sv::DeclarationForm::typedef_declaration
                     && candidate.systemverilog->type.has_value();
             }).unique()) {
+        // A typedef of a class type is resolved below, where its actuals
+        // are bound in its own scope (6.18).
         const auto record = specialized_hir_unit_->find_declaration(*alias);
         if (record && record->systemverilog != nullptr
-            && record->systemverilog->type
-            && !record->systemverilog->type->class_identity.empty()
-            && !record->systemverilog->type->interface_parameter_actuals
-                    .empty()) {
-            current = index.specialize(
-                *record->systemverilog->type, context, source);
-        } else if (record && record->systemverilog != nullptr
             && record->systemverilog->type
             && record->systemverilog->type->class_identity.empty()) {
             // A typedef of a type selected through a type parameter

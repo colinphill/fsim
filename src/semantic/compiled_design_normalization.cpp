@@ -2312,6 +2312,11 @@ bool materialize_systemverilog_type(
             return false;
         }
     }
+    for (auto& owner : type.class_owner) {
+        if (!materialize_systemverilog_type(expressions, owner)) {
+            return false;
+        }
+    }
     return std::ranges::all_of(type.container_element_types,
         [&](auto& element) {
             return materialize_systemverilog_type(expressions, element);
@@ -2787,6 +2792,11 @@ bool add_type_dependencies(
             || (actual.type
                 && !add_type_dependencies(
                     expressions, *actual.type, dependencies))) {
+            return false;
+        }
+    }
+    for (const auto& owner : type.class_owner) {
+        if (!add_type_dependencies(expressions, owner, dependencies)) {
             return false;
         }
     }

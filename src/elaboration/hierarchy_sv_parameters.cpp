@@ -206,6 +206,10 @@ std::string compiled_systemverilog_type_identity(
             result += "default";
         }
     }
+    for (const auto& owner : type.class_owner) {
+        result += ";class-owner=";
+        result += compiled_systemverilog_type_identity(owner);
+    }
     if (type.packed_range) {
         result += ";packed=";
         result += type.packed_range->left
@@ -813,6 +817,18 @@ void HierarchyBuilder::append_systemverilog_type_actual_context(
             }
             if (value.type_of) {
                 expression(*value.type_of);
+            }
+            // `C#(A)::t`, `c_t::t`: the qualifier's type and its actuals.
+            for (const auto& owner : value.class_owner) {
+                type(owner);
+            }
+            for (const auto& actual : value.interface_parameter_actuals) {
+                if (actual.expression) {
+                    expression(*actual.expression);
+                }
+                if (actual.type) {
+                    type(*actual.type);
+                }
             }
         }
 

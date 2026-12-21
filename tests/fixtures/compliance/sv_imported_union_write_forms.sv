@@ -17,6 +17,9 @@
 // typedef hides an imported one of its name; a class's member typedef keeps the actuals of the scope that declares it
 // (the package's parameter, the class's localparam, the instance's parameter, not a block's name) (8.23, 6.18);
 // so do compilation-unit, inherited and module typedefs named in a scope that redeclares an actual's name.
+// A member typedef selected through a class specialization (`IufD #(7)::c_t::t`, also through a typedef of it)
+// reads that specialization's parameter; an instance in a generate block takes a type actual through a
+// compilation-unit typedef with the typedef's actuals (23.10).
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -145,6 +148,7 @@ class IufK;
     typedef IufC #(iuf_kq) c_t;
 endclass
 typedef IufC #(6) iuf_cu_t;
+typedef IufD #(7) iuf_d7_t;
 
 module iuf_type_sub #(type T = bit, int W = 1);
     initial if ($bits(T) != W)
@@ -199,6 +203,8 @@ module sv_imported_union_write_forms;
         typedef logic [W-1:0] t;
     endclass
     lc #(5)::t hidden_by_class;
+    IufD #(7)::c_t::t iuf_nested_written;
+    iuf_d7_t::c_t::t iuf_nested_typedef;
     typedef sv_imported_union_forms_i::AC #(7) AC;
     typedef sv_imported_union_forms_i::AC ac6_t;
     class IufU;
@@ -214,6 +220,10 @@ module sv_imported_union_write_forms;
     iuf_typedef_sub #(8) typedef_sub();
     iuf_type_sub #(.T(iuf_b_t::t), .W(6)) type_sub();
     iuf_type_sub #(.T(iuf_q_t::t), .W(6)) unit_type_sub();
+    iuf_type_sub #(.T(iuf_d7_t::c_t::t), .W(7)) nested_type_sub();
+    if (1) begin : iuf_gen
+        iuf_type_sub #(.T(iuf_q_t::t), .W(6)) gen_type_sub();
+    end
     initial begin : iuf_shadow
         localparam int iuf_bq = 9;
         if (iuf_b_t::w() != 6 || iuf_b_t::n != 6)
@@ -297,6 +307,9 @@ module sv_imported_union_write_forms;
             $fatal(1, "an imported class typedef beat the module's typedef of its name: %0d", ac6_t::width());
         if (iuf_cu_t::w() != 6)
             $fatal(1, "a typedef imported after the static call hid the compilation unit's: %0d", iuf_cu_t::w());
+        if ($bits(iuf_nested_written) != 7 || $bits(iuf_nested_typedef) != 7)
+            $fatal(1, "a member typedef selected through a class specialization took the default: %0d %0d",
+                $bits(iuf_nested_written), $bits(iuf_nested_typedef));
         if ($bits(hidden_by_class) != 5)
             $fatal(1, "a module's class did not hide an imported class typedef of its name: %0d",
                 $bits(hidden_by_class));

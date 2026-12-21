@@ -3175,12 +3175,36 @@ private:
         if (type.qualifier.type_parameter)
             return;
         const auto prefix = path.qualifier();
+        // The type the qualifier denotes, as it is written (8.23, 8.25.1):
+        // the actuals written on the name are the qualifier's (`C#(A)::t`,
+        // `Q#(A)::c_t::t`); its own qualifier and owner are bound with it.
+        // A class named through its enclosing class (`Outer::Inner #(3)`)
+        // has its own actuals and no owner.
+        sv::TypeReference unowned;
+        const auto owner = [&]() -> sv::TypeReference& {
+            if (!type.class_identity.empty())
+                return unowned;
+            auto& written = type.class_owner.emplace_back();
+            written.target.source = type.target.source;
+            written.target.spelling = support::spelled(prefix);
+            if (prefix.scoped())
+                written.target_components = prefix.components;
+            written.named = true;
+            written.source_order = type.source_order;
+            written.interface_parameter_actuals
+                = std::move(type.interface_parameter_actuals);
+            type.interface_parameter_actuals.clear();
+            return written;
+        };
         if (const auto* selected = resolver
                 .resolve_systemverilog_class(
                     prefix, scope, type.source_order)
                 .unique()) {
             type.qualifier.class_identity
                 = sv::class_declaration_identity(*selected);
+            auto& written = owner();
+            written.class_identity = type.qualifier.class_identity;
+            written.value_form = sv::TypeForm::class_handle;
         } else if (const auto id = resolver
                        .resolve_systemverilog_named_type(
                            prefix, scope, type.source_order)
@@ -3199,7 +3223,7 @@ private:
                 && declaration->systemverilog->declared_type) {
                 type.qualifier.class_identity
                     = declaration->systemverilog->type->class_identity;
-                type.qualifier.class_typedef
+                owner().target.target
                     = *declaration->systemverilog->declared_type;
             }
         }
@@ -3341,6 +3365,8 @@ private:
             if (actual.type)
                 bind_qualifiers(*actual.type, scope);
         }
+        for (auto& owner : type.class_owner)
+            bind_qualifiers(owner, scope);
     }
 
     // An assignment pattern with a type prefix (`T'{...}`) has the type its
@@ -3539,6 +3565,24 @@ private:
         return true;
     }
 
+    // The type a scoped name's qualifier denotes (TypeReference::
+    // class_owner): bind_qualifier decided what it names; its own qualifier
+    // and owner are bound, and the actuals written on the name typed.
+    void bind_owner(sv::TypeReference& owner, semantic::ScopeId scope)
+    {
+        const auto* unit = scope_unit(scope);
+        if (unit == nullptr)
+            return;
+        bind_qualifier(owner, scope,
+            semantic::CompiledDesignResolver { design_, unit->id });
+        for (auto& actual : owner.interface_parameter_actuals) {
+            if (actual.type)
+                bind_type(*actual.type, scope);
+        }
+        for (auto& nested : owner.class_owner)
+            bind_owner(nested, scope);
+    }
+
     void bind_type(sv::TypeReference& type, semantic::ScopeId scope)
     {
         if (type.type_of)
@@ -3651,6 +3695,8 @@ private:
             if (actual.type)
                 bind_type(*actual.type, scope);
         }
+        for (auto& owner : type.class_owner)
+            bind_owner(owner, scope);
         if (type.associative_index_metadata) {
             auto index = sv::type_reference_from_associative_index_metadata(
                 *type.associative_index_metadata);

@@ -166,6 +166,10 @@ void append_type_reference(const ReferenceLookup& lookup,
         append_type_reference(lookup,
             references, owner, element, fallback_source);
     }
+    for (const auto& class_owner : type.class_owner) {
+        append_type_reference(lookup,
+            references, owner, class_owner, fallback_source);
+    }
 }
 
 void append_declaration_references(const ReferenceLookup& lookup,

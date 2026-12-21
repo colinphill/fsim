@@ -3683,6 +3683,8 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             if (actual.type)
                 self(self, scope, *actual.type);
         }
+        for (const auto& owner : type.class_owner)
+            self(self, scope, owner);
     };
     // `task_method` is the method identity a marked task callee names: the
     // method's declaration stands in for the (empty) name then (gate BE

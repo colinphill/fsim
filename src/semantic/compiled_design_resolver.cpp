@@ -3823,6 +3823,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                     // What analysis stored for the use's scoped name (gate
                     // BD2 K3): it travels with the use's spelling.
                     const auto nominal_qualifier = candidate.qualifier;
+                    const auto nominal_owner = candidate.class_owner;
                     const auto declared = record.type
                         ? record.type
                         : static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type);
@@ -3858,6 +3859,9 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                         candidate.qualifier = nominal_target.spelling.empty()
                             ? sv::ScopeQualifier { }
                             : nominal_qualifier;
+                        candidate.class_owner = nominal_target.spelling.empty()
+                            ? std::vector<sv::TypeReference> { }
+                            : nominal_owner;
                         const auto fallback
                             = find_type(*design_, effective_, *nominal_type);
                         if (fallback
@@ -3921,29 +3925,56 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
         if (declaring == nullptr) {
             return std::nullopt;
         }
-        // Through a typedef (`c_t::name`, 6.18): its declared type, whose
-        // actuals were analysed where the typedef is written.
-        const auto typedef_type = input.qualifier.class_typedef
-            ? find_type(*design_, effective_, *input.qualifier.class_typedef) : std::nullopt;
-        const auto aliased = typedef_type && typedef_type->systemverilog != nullptr
-            ? find_declaration(*design_, effective_, typedef_type->systemverilog->declaration)
-            : std::nullopt;
-        auto owner = aliased && aliased->systemverilog != nullptr && aliased->systemverilog->type
-            ? std::optional { *aliased->systemverilog->type }
-            : input.qualifier.class_typedef ? std::nullopt
-            : systemverilog_class_handle_type(declaring->canonical_identity, input.target.source);
-        if (!owner && input.qualifier.class_typedef) { // lost after analysis: FSIM-CLI-0003
-            throw std::logic_error("SystemVerilog typedef qualifying '" + spelling
-                + "' was recorded at analysis but is not in the linked design");
+        // The class type the qualifier denotes, as analysis stored it
+        // (TypeReference::class_owner): a class or class specialization
+        // written there (`C::name`, `C#(A)::name`), or a typedef of a class
+        // type (`c_t::name`, 6.18), whose declared type gives the class and
+        // its actuals, analysed where the typedef is written. A typedef
+        // selected through a class specialization (`q_t::c_t::name`, a member
+        // typedef of a parameterized class) reads that specialization's
+        // parameters: its actuals are resolved in the unit those derive.
+        if (input.class_owner.empty()) {
+            return std::nullopt;
+        }
+        const auto& written = input.class_owner.front();
+        std::optional<sv::TypeReference> owner;
+        std::shared_ptr<const SpecializedHirUnit> enclosing;
+        if (!written.class_identity.empty()) {
+            owner = systemverilog_class_handle_type(
+                declaring->canonical_identity, input.target.source);
+            if (owner) {
+                owner->interface_parameter_actuals
+                    = written.interface_parameter_actuals;
+            }
+        } else if (written.target.target.valid()) {
+            const auto typedef_type
+                = find_type(*design_, effective_, written.target.target);
+            const auto aliased = typedef_type && typedef_type->systemverilog != nullptr
+                ? find_declaration(*design_, effective_, typedef_type->systemverilog->declaration)
+                : std::nullopt;
+            if (!aliased || aliased->systemverilog == nullptr
+                || !aliased->systemverilog->type) { // lost after analysis: FSIM-CLI-0003
+                throw std::logic_error("SystemVerilog typedef qualifying '" + spelling
+                    + "' was recorded at analysis but is not in the linked design");
+            }
+            owner = *aliased->systemverilog->type;
+            const auto outer = written.class_owner.empty()
+                ? std::nullopt
+                : systemverilog_class_scoped_typedef(written, use_scope);
+            if (outer && !outer->actuals.empty()) {
+                enclosing = derive_class_scope_unit(outer->actuals);
+                if (enclosing == nullptr) {
+                    return std::nullopt;
+                }
+            }
         }
         if (!owner) {
             return std::nullopt;
         }
-        if (!input.qualifier.class_typedef) {
-            owner->interface_parameter_actuals = input.interface_parameter_actuals;
-        }
         const sv::Declaration* alias { };
-        auto chain = systemverilog_class_chain_scope(*declaring, *owner,
+        const auto chain_resolver = enclosing != nullptr
+            ? CompiledDesignResolver { *enclosing } : *this;
+        auto chain = chain_resolver.systemverilog_class_chain_scope(*declaring, *owner,
             [&](const sv::ClassDeclaration& candidate) {
                 visit_systemverilog_declarations_named_in_scope(*design_,
                     effective_, candidate.scope, name,

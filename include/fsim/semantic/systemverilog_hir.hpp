@@ -395,13 +395,6 @@ struct ScopeQualifier {
     /// declaration record). Empty when that names no class: a package, a
     /// type parameter, a class only a specialization decides.
     std::string class_identity;
-    /// The type a typedef declares, when the qualifier of a scoped type name
-    /// names that typedef (`c_t::t`, `p::c_t::t`; IEEE 1800-2023 6.18,
-    /// 8.25.1): the class and its actuals are the typedef declaration's
-    /// type, analysed where the typedef is written. A type slot, so a
-    /// typedef of another unit is restored at link like any type target.
-    /// Unset for any other qualifier.
-    std::optional<TypeId> class_typedef;
 
     friend bool operator==(
         const ScopeQualifier&, const ScopeQualifier&) = default;
@@ -1417,6 +1410,15 @@ struct TypeReference {
     // every scoped type name it binds (gate BD2 K3): the type parameter of
     // `V::t`, the class of `C::t`.
     ScopeQualifier qualifier;
+    // For a scoped type name `X::t` whose qualifier X analysis found to be a
+    // class, a class specialization or a typedef of a class type (`C::t`,
+    // `C#(A)::t`, `c_t::t`, `q_t::c_t::t`; IEEE 1800-2023 6.18, 8.23,
+    // 8.25.1): the type X denotes, as X is written, with its own qualifier
+    // and owner and the actuals written on the name; the shape of a static
+    // selection's owner (Expression::class_owner). The class specialization
+    // t is selected from is the one this type denotes. Empty for any other
+    // type; at most one element.
+    std::vector<TypeReference> class_owner;
     // The class unit this type was resolved in (ClassScopeUnit above); empty
     // in compiled HIR and never stored.
     ClassScopeUnit class_scope_unit;

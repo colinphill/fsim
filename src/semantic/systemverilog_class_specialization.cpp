@@ -1637,6 +1637,9 @@ public:
             for (const auto& element : type.container_element_types) {
                 self(self, element, scope);
             }
+            for (const auto& class_owner : type.class_owner) {
+                self(self, class_owner, scope);
+            }
             if (type.class_identity.empty()
                 || !type.interface_parameter_actuals.empty()
                 || !type.class_specialization.empty()) {
@@ -2802,6 +2805,9 @@ private:
                 identity << ":default";
             }
         }
+        for (const auto& class_owner : type.class_owner) {
+            identity << ":class-owner=" << encoded(type_identity(class_owner));
+        }
         const auto append_range = [&](const PackedRange& range) {
             identity << ":range=";
             if (range.left && range.right) {
@@ -3205,30 +3211,17 @@ private:
                 }
             }
         }
-        // `C#(A)::t`, `c_t::t`: a typedef selected through a specialization
-        // of class C (IEEE 1800-2023 6.18, 8.23, 8.25.1) names the type it
-        // renames in that specialization: the one written there (C's actuals
-        // on the reference, as analysis stored them), or the one the class
-        // typedef c_t denotes (the qualifier's class_typedef), which is the
-        // type of a reference to c_t (the typedef branch below).
+        // `C#(A)::t`, `c_t::t`, `q_t::c_t::t`: a typedef selected through a
+        // specialization of class C (IEEE 1800-2023 6.18, 8.23, 8.25.1)
+        // names the type it renames in the specialization the qualifier
+        // denotes: the type of the qualifier as analysis stored it
+        // (TypeReference::class_owner), typed by this same rule.
         if (input.target.target.valid() && input.class_identity.empty()
             && input.qualifier.analyzed && !input.qualifier.type_parameter
-            && !input.qualifier.class_identity.empty()
-            && (input.qualifier.class_typedef
-                || !input.interface_parameter_actuals.empty())
+            && !input.class_owner.empty()
             && !input.container_form && input.unpacked_dimensions.empty()) {
-            TypeReference scope;
-            if (input.qualifier.class_typedef) {
-                scope.target.target = *input.qualifier.class_typedef;
-            } else {
-                scope.value_form = TypeForm::class_handle;
-                scope.class_identity = input.qualifier.class_identity;
-                scope.interface_parameter_actuals
-                    = input.interface_parameter_actuals;
-            }
-            scope.target.source = input.target.source;
-            const auto bound = type(std::move(scope), environment, owner,
-                source);
+            const auto bound = type(input.class_owner.front(), environment,
+                owner, source);
             const auto* definition = record_for(types_, input.target.target);
             if (bound && definition != nullptr
                 && class_scope_renames(bound->type, *definition, input)) {

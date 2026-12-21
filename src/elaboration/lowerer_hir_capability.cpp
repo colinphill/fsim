@@ -18396,8 +18396,7 @@ Lowerer::hir_systemverilog_container_query(
                 nominal.qualifier.class_identity
                     = semantic::sv::class_declaration_identity(
                         design.systemverilog_hir.classes()[positions.front()]);
-                nominal.interface_parameter_actuals
-                    = class_scope_owner->interface_parameter_actuals;
+                nominal.class_owner = { *class_scope_owner };
             }
             const auto resolved = hir_resolver().effective_systemverilog_type(
                 nominal, receiver_expression->systemverilog->scope);

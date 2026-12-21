@@ -486,6 +486,8 @@ class Resolver final {
   void anchor_alias_actuals(
       std::vector<SystemVerilogClassTypeActual>& actuals,
       const support::ScopedName& declaring) const;
+  void resolve_instance_overrides(
+      std::vector<Instance>& instances, const Scope& scope);
   [[nodiscard]] bool parameterized_class_member_type(
       const Type& type, const Scope& scope) const;
   [[nodiscard]] std::optional<Type> visible_class_typedef(

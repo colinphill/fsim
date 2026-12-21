@@ -492,40 +492,7 @@ void Resolver::run() {
         }
       }
     }
-    for (auto& instance : unit.instances) {
-      for (auto& override_value : instance.parameter_overrides) {
-        resolve_module_constant(override_value.value, scope);
-        // A class-scoped type actual (`m #(C#(8)::t) u ();`), including
-        // one through a class typedef (`m #(c8_t::t) u ();`) that parses
-        // as a scoped name.
-        if (!override_value.type_value
-            && override_value.value.kind == ExpressionKind::Identifier
-            && expression_scoped(override_value.value)) {
-          Type named;
-          set_named_type(named, expression_scope_path(override_value.value));
-          set_systemverilog_type_name(named, named.named_type);
-          if (auto scoped = resolve_class_scoped_type(named, scope)) {
-            override_value.type_value = std::move(*scoped);
-          } else if (parameterized_class_member_type(named, scope)) {
-            // Through a parameterized class or its typedef (`c8_t::t`):
-            // a type, as written, which analysis binds there.
-            override_value.type_value = std::move(named);
-          }
-        } else if (override_value.type_value) {
-          if (auto scoped = resolve_class_scoped_type(
-                  *override_value.type_value, scope)) {
-            override_value.type_value = std::move(*scoped);
-          } else if (auto value = class_scoped_parameter_value(
-                         *override_value.type_value, scope)) {
-            // `m #(C#(5)::p)` names a parameter of the specialization, a
-            // value actual (IEEE 1800-2017 8.25.1).
-            override_value.value = std::move(*value);
-            override_value.type_value.reset();
-            substitute_class_parameter_references(override_value.value, scope);
-          }
-        }
-      }
-    }
+    resolve_instance_overrides(unit.instances, scope);
     // A typedef of a class-scoped type (`typedef C#(8)::t t_t;`) names
     // the type of that class specialization (IEEE 1800-2017 8.25.1).
     resolve_scoped_types(unit.type_aliases, scope);
@@ -936,6 +903,47 @@ void Resolver::hydrate_task_bodies() {
     }
   }
 }
+// The parameter overrides of a module, interface or program instance
+// (IEEE 1800-2023 23.10): constants resolved in the instantiating scope, and
+// a class-scoped name written as an actual (`m #(C#(8)::t)`, `m #(c8_t::t)`,
+// `m #(C#(5)::p)`) a type or value actual of that class specialization.
+void Resolver::resolve_instance_overrides(
+    std::vector<Instance>& instances, const Scope& scope) {
+  for (auto& instance : instances) {
+    for (auto& override_value : instance.parameter_overrides) {
+      resolve_module_constant(override_value.value, scope);
+      // A class-scoped type actual (`m #(C#(8)::t) u ();`), including
+      // one through a class typedef (`m #(c8_t::t) u ();`) that parses
+      // as a scoped name.
+      if (!override_value.type_value
+          && override_value.value.kind == ExpressionKind::Identifier
+          && expression_scoped(override_value.value)) {
+        Type named;
+        set_named_type(named, expression_scope_path(override_value.value));
+        set_systemverilog_type_name(named, named.named_type);
+        if (auto scoped = resolve_class_scoped_type(named, scope)) {
+          override_value.type_value = std::move(*scoped);
+        } else if (parameterized_class_member_type(named, scope)) {
+          // Through a parameterized class or its typedef (`c8_t::t`):
+          // a type, as written, which analysis binds there.
+          override_value.type_value = std::move(named);
+        }
+      } else if (override_value.type_value) {
+        if (auto scoped = resolve_class_scoped_type(
+                *override_value.type_value, scope)) {
+          override_value.type_value = std::move(*scoped);
+        } else if (auto value = class_scoped_parameter_value(
+                       *override_value.type_value, scope)) {
+          // `m #(C#(5)::p)` names a parameter of the specialization, a
+          // value actual (IEEE 1800-2017 8.25.1).
+          override_value.value = std::move(*value);
+          override_value.type_value.reset();
+          substitute_class_parameter_references(override_value.value, scope);
+        }
+      }
+    }
+  }
+}
 void Resolver::resolve_generate_body(
     GenerateBody& body, const Scope& inherited, const std::string& label) {
   auto scope = inherited;
@@ -1002,6 +1010,7 @@ void Resolver::resolve_generate_body(
   for (auto& statement : body.concurrent_statements) {
     resolve_statement(statement, scope, std::nullopt);
   }
+  resolve_instance_overrides(body.instances, scope);
   for (auto& region : body.generate_regions) {
     resolve_generate_constants(region, scope);
     resolve_generate_body(region.then_body, scope, region.then_scope);

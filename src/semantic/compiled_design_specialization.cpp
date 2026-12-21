@@ -19400,6 +19400,10 @@ std::string systemverilog_type_identity(
             append_identity_component(result, "default");
         }
     }
+    for (const auto& owner : type.class_owner) {
+        append_identity_component(result,
+            systemverilog_type_identity(design, owner, parent));
+    }
     append_identity_component(result, type.systemverilog_net_type);
     append_identity_component(
         result, type.systemverilog_resolution_function);
