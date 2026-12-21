@@ -59,6 +59,14 @@ if(case_count EQUAL 0)
   message(FATAL_ERROR "${FSIM_FIXTURE} has no 'fsim-expect-run: top= std=' header")
 endif()
 
+# Every case's header lines come first: a header line after the header block
+# (one separated from it by another line) would be a case never checked.
+if("${first}\n${fixture_text}" MATCHES "fsim-expect(-run|-text)?:")
+  message(FATAL_ERROR
+    "${FSIM_FIXTURE}: a 'fsim-expect' line after the header block; "
+    "the header lines of every case come first, one after another")
+endif()
+
 get_filename_component(fixture_name "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_file "${FSIM_FIXTURE}" NAME)
 get_filename_component(fixture_extension "${FSIM_FIXTURE}" EXT)

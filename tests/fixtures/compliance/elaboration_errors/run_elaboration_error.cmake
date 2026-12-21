@@ -71,6 +71,14 @@ endforeach()
 if(case_count EQUAL 0)
   message(FATAL_ERROR "${FSIM_FIXTURE} has no 'fsim-expect: <code> top=' header")
 endif()
+
+# Every case's header lines come first: a header line after the header block
+# (one separated from it by another line) would be a case never checked.
+if("${line}\n${fixture_text}" MATCHES "fsim-expect(-run|-text)?:")
+  message(FATAL_ERROR
+    "${FSIM_FIXTURE}: a 'fsim-expect' line after the header block; "
+    "the header lines of every case come first, one after another")
+endif()
 if(compile_stage AND case_count GREATER 1)
   message(FATAL_ERROR "${FSIM_FIXTURE}: a stage=compile case is the file's only case")
 endif()

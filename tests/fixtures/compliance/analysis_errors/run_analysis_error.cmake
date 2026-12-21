@@ -17,8 +17,9 @@
 # has one header line per case, each with lines=: the case's own lines of the
 # file. Each error report is the case's whose lines hold its position, and
 # each case is checked on its own reports as a file of one case is; an error
-# report outside every case's lines fails the file; in such a file a fatal
-# report counts as an error report too. All cases name one
+# report outside every case's lines fails the file. As in a file of one
+# case, only error reports count for a case's code, once and only; a fatal
+# report outside every case's lines fails the file too. All cases name one
 # standard; after= is for a file of one case. A failing file names each
 # failing case.
 
@@ -69,6 +70,14 @@ foreach(header_pass RANGE 1 1000)
 endforeach()
 if(case_count EQUAL 0)
   message(FATAL_ERROR "${FSIM_FIXTURE} has no 'fsim-expect:' header")
+endif()
+
+# Every case's header lines come first: a header line after the header block
+# (one separated from it by another line) would be a case never checked.
+if("${line}\n${fixture_text}" MATCHES "fsim-expect(-run|-text)?:")
+  message(FATAL_ERROR
+    "${FSIM_FIXTURE}: a 'fsim-expect' line after the header block; "
+    "the header lines of every case come first, one after another")
 endif()
 set(header "${case_line_1}")
 if(case_count GREATER 1)
@@ -139,6 +148,7 @@ foreach(output_line IN LISTS output_lines)
   if(NOT output_line MATCHES "(error|fatal)\\[([A-Z0-9-]+)\\]")
     continue()
   endif()
+  set(severity "${CMAKE_MATCH_1}")
   set(code "${CMAKE_MATCH_2}")
   if(case_count EQUAL 1)
     continue()
@@ -162,7 +172,9 @@ foreach(output_line IN LISTS output_lines)
   if(owner EQUAL 0)
     string(APPEND outside "\n${output_line}")
   else()
-    list(APPEND case_errors_${owner} "${code}")
+    if(severity STREQUAL "error")
+      list(APPEND case_errors_${owner} "${code}")
+    endif()
     string(APPEND case_reports_${owner} "${output_line}\n")
   endif()
 endforeach()

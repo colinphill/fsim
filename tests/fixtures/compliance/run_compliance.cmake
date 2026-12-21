@@ -126,6 +126,17 @@ endif()
 list(GET tops 0 top)
 get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
+# A file of several tops holds one section (`-- ==== <stem> ====`) per top:
+# a section without its top would be compiled and never run.
+if(top_count GREATER 1)
+  file(STRINGS "${FSIM_FIXTURE}" section_lines REGEX "^(--|//) ==== [A-Za-z0-9_$]+ ====$")
+  list(LENGTH section_lines section_count)
+  if(NOT section_count EQUAL top_count)
+    message(FATAL_ERROR
+      "${FSIM_FIXTURE}: ${section_count} sections for ${top_count} tops; "
+      "every section's top is named in the header")
+  endif()
+endif()
 if(top_count GREATER 1 AND (NOT with STREQUAL ""
    OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""))
   message(FATAL_ERROR

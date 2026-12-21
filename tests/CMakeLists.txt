@@ -7280,6 +7280,79 @@ if(TARGET fsim)
     PASS_REGULAR_EXPRESSION "== case 2 FSIM-VHDL-TYPE-001: failed without.*== case 3 FSIM-VHDL-TYPE-001: reported 2 errors, expected only.*== case 4 FSIM-VHDL-TYPE-001: did not report FSIM-VHDL-TYPE-001 at line.*== case 5 FSIM-VHDL-TYPE-001: reported FSIM-VHDL-TYPE-001 without.*== error reports outside every case's lines"
     FAIL_REGULAR_EXPRESSION "== case 1 "
     TIMEOUT 300)
+  # The runners' file checks, on inputs each guard derives in the build tree
+  # (run_runner_guard.cmake): a case header after a blank line fails the file
+  # instead of going unchecked; a section without its top fails the file;
+  # only an error report meets a case's code (audit of the consolidation).
+  add_test(
+    NAME fsim.runtime-error-runner-late-header-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/run_runtime_error.cmake"
+      -DGUARD_MODE=blank_line
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/runtime_cases_fail.vhd"
+      -DGUARD_LINE=2
+      -DFSIM_ENGINE=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.runtime-error-runner-late-header-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "a 'fsim-expect' line after the header block"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.elaboration-error-runner-late-header-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/run_elaboration_error.cmake"
+      -DGUARD_MODE=blank_line
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/elaboration_cases_fail.vhd"
+      -DGUARD_LINE=2
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.elaboration-error-runner-late-header-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "a 'fsim-expect' line after the header block"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.analysis-error-runner-late-header-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/run_analysis_error.cmake"
+      -DGUARD_MODE=blank_line
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/analysis_cases_fail.vhd"
+      -DGUARD_LINE=2
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.analysis-error-runner-late-header-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "a 'fsim-expect' line after the header block"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-section-without-top-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=drop_top
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-section-without-top-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "4 sections for 3 tops"
+    TIMEOUT 300)
+  # The stand-in compiler of this guard is a POSIX shell script.
+  if(NOT WIN32)
+    add_test(
+      NAME fsim.analysis-error-runner-fatal-report-guard
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/run_analysis_error.cmake"
+        -DGUARD_MODE=fatal_report
+        -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+    set_tests_properties(fsim.analysis-error-runner-fatal-report-guard PROPERTIES
+      LABELS "application;compliance;negative"
+      PASS_REGULAR_EXPRESSION "== case 1 FSIM-VHDL-TYPE-001: failed without FSIM-VHDL-TYPE-001"
+      FAIL_REGULAR_EXPRESSION "== case 2 "
+      TIMEOUT 300)
+  endif()
   # The bytecode tier deoptimizes at the 12th write-back the kernel elided
   # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
   # fixture's second activation, after arr and cnt changed): the reference

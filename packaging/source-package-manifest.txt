@@ -2208,6 +2208,7 @@ tests/fixtures/compliance/vhdl_extended_identifier_hiding_20261128.vhd
 tests/fixtures/compliance/vhdl_string_generics.vhd
 tests/fixtures/compliance_runner_guard/analysis_cases_fail.vhd
 tests/fixtures/compliance_runner_guard/elaboration_cases_fail.vhd
+tests/fixtures/compliance_runner_guard/run_runner_guard.cmake
 tests/fixtures/compliance_runner_guard/runtime_cases_fail.vhd
 tests/fixtures/compliance_runner_guard/two_tops_fail.expected-errors
 tests/fixtures/compliance_runner_guard/two_tops_fail.vhd
