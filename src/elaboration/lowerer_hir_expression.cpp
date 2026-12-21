@@ -30476,14 +30476,21 @@ report(
                 source.operands[2]);
             if (frontend::is_real_scalar_kind(true_kind)
                 || frontend::is_real_scalar_kind(false_kind)) {
-                const auto real_kind = true_kind == false_kind
-                    ? true_kind : frontend::SystemVerilogScalarKind::Real;
-                // Each alternative converted to the conditional's kind: an
-                // integral or shortreal one to real (6.12.1).
+                // The conditional's kind, as its type is decided (11.4.11):
+                // real, or shortreal when no alternative is real.
+                const auto real_kind
+                    = hir_systemverilog_scalar_kind(expression_id);
+                if (!frontend::is_real_scalar_kind(real_kind)) {
+                    return std::nullopt;
+                }
+                // Each alternative converted to that kind (6.12.1).
+                const auto alternative_width = real_kind
+                        == frontend::SystemVerilogScalarKind::ShortReal
+                    ? 32U : 64U;
                 auto when_true = lower_hir_scalar_converted_value(
-                    source.operands[1], 64U, real_kind);
+                    source.operands[1], alternative_width, real_kind);
                 auto when_false = lower_hir_scalar_converted_value(
-                    source.operands[2], 64U, real_kind);
+                    source.operands[2], alternative_width, real_kind);
                 if (!when_true || !when_false) {
                     return std::nullopt;
                 }

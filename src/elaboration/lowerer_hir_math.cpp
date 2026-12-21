@@ -738,7 +738,9 @@ std::optional<RegisterId> Lowerer::lower_hir_scalar_converted_value(
 {
     const auto source = hir_systemverilog_scalar_kind(value);
     const bool real_target = frontend::is_real_scalar_kind(target);
-    if (real_target && source == frontend::SystemVerilogScalarKind::None) {
+    // An integral value, a time one included (6.11.1), converts to real.
+    if (real_target && (source == frontend::SystemVerilogScalarKind::None
+            || source == frontend::SystemVerilogScalarKind::Time)) {
         const auto lowered = lower_hir_expression(value,
             hir_expression_width(value, hir_process_scope_).value_or(32U));
         return lowered

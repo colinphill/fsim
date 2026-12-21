@@ -92,13 +92,25 @@ module kernel_real;
   end
 
   // A conditional with a shortreal and a real alternative is real, the
-  // shortreal one converted (11.4.11, 6.12.1).
+  // shortreal one converted; with a shortreal and an integral one it is
+  // shortreal; an integral alternative, a time one included, converts
+  // (11.4.11, 6.12.1, 6.11.1).
   initial #27 begin : conversions
     shortreal quarter;
-    real chosen;
+    real chosen, from_time, mixed;
+    time span;
+    int three;
     quarter = acc + 0.75;
+    span = 5;
+    three = 3;
     chosen = acc == acc ? quarter : 0.0;
     if (chosen != acc + 0.75)
       $fatal(1, "a shortreal alternative of a real conditional read %f", chosen);
+    from_time = acc != acc ? 1.5 : span;
+    if (from_time != 5.0)
+      $fatal(1, "a time alternative of a real conditional read %g", from_time);
+    mixed = acc != acc ? quarter : three;
+    if (mixed != 3.0)
+      $fatal(1, "a shortreal-or-integral conditional read %f", mixed);
   end
 endmodule

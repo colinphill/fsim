@@ -3,7 +3,8 @@
 // values (11.2.1): its real formals, locals and result convert as the
 // declared real type does (6.12.2, 6.24, 11.8.2), so a class value parameter
 // binds the function's real result and names the same specialization as
-// the literal of that value (8.25, 20.6.1).
+// the literal of that value (8.25, 20.6.1). A real argument converts to an
+// integral formal the same way, at the formal's whole width (13.3).
 function real half(real x);
   return x / 2.0;
 endfunction
