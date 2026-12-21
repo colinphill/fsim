@@ -473,32 +473,6 @@ provided_type_of_stored_identity(
             });
     }
 
-    /// Whether a VHDL declaration named `name` (compiled_vhdl_name_equal;
-    /// the hub's design-wide name index, whose identifier rules admit every
-    /// pair compiled_vhdl_name_equal admits) satisfies `predicate`.
-    template <typename Predicate>
-    bool any_vhdl_declaration_named(
-        const semantic::CompiledDesign& compiled, const std::string_view name,
-        Predicate&& predicate)
-    {
-        return semantic::checked_find(
-            "hierarchy_packages.cpp:any_vhdl_declaration_named",
-            [&] {
-                for (const auto id : compiled.vhdl_declarations_named(name)) {
-                    const auto declaration = compiled.find_declaration(id);
-                    if (declaration && declaration->vhdl != nullptr
-                        && predicate(*declaration->vhdl)) {
-                        return true;
-                    }
-                }
-                return false;
-            },
-            [&] {
-                return std::ranges::any_of(
-                    compiled.vhdl_hir.declarations(), predicate);
-            });
-    }
-
     /// BD2 E1 (W4): the positions (table order, without repeats) of the
     /// design's VHDL types whose effective type in `specialized` can have
     /// its declaration's scope in `first` or `second`: the types declared
