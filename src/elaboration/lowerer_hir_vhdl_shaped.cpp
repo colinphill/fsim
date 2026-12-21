@@ -1331,12 +1331,6 @@ const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_whole_alias(
     return found == hir_vhdl_shaped_locals_.end() ? nullptr : &found->second;
 }
 
-const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_element(
-    const semantic::ExpressionId expression_id) const
-{
-    return hir_vhdl_shaped_element_selectors(expression_id).first;
-}
-
 std::pair<const Lowerer::HirVhdlShapedLocal*,
     std::span<const semantic::ExpressionId>>
 Lowerer::hir_vhdl_shaped_element_selectors(

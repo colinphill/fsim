@@ -33694,25 +33694,6 @@ std::optional<RegisterId> Lowerer::lower_hir_class_event_handle(
     return handle;
 }
 
-bool Lowerer::lower_hir_named_class_property_write(
-    const HirNamedClassProperty& property, const RegisterId value)
-{
-    if (property.static_storage) {
-        process_.operations.emplace_back(ClassStaticPropertyWrite {
-            value, property.identity });
-        return true;
-    }
-    const auto receiver = property.object
-        ? lower_hir_virtual_interface_handle(*property.object)
-        : hir_class_receiver_register_;
-    if (!receiver) {
-        return false;
-    }
-    process_.operations.emplace_back(ClassPropertyWrite {
-        *receiver, value, property.identity });
-    return true;
-}
-
 std::optional<SignalId> Lowerer::hir_class_heap_notifier()
 {
     const std::string name { "$sv_class_heap_change" };

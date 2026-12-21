@@ -1288,14 +1288,6 @@ private:
         const semantic::CompiledDeclarationResolution& resolution) const noexcept;
     void clear_hir_expression_resolution_cache() const noexcept;
     void clear_hir_vhdl_callable_cache() const noexcept;
-    [[nodiscard]] const std::optional<semantic::TypeId>*
-    find_hir_vhdl_subtype_name_cache(
-        semantic::ScopeId scope,
-        std::string_view spelling) const noexcept;
-    void cache_hir_vhdl_subtype_name(
-        semantic::ScopeId scope,
-        std::string_view spelling,
-        std::optional<semantic::TypeId> result) const noexcept;
     void clear_hir_vhdl_subtype_name_cache() const noexcept;
     [[nodiscard]] std::optional<std::int64_t>
     hir_pure_integral_attempt(semantic::ExpressionId expression) const;
@@ -2477,8 +2469,6 @@ private:
     [[nodiscard]] std::optional<std::optional<RegisterId>>
     lower_hir_vhdl_string_range_ascending(const semantic::vhdl::RangeConstraint& range);
     [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_name(
-        semantic::ExpressionId expression) const;
-    [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_element(
         semantic::ExpressionId expression) const;
     [[nodiscard]] std::pair<const HirVhdlShapedLocal*,
         std::span<const semantic::ExpressionId>>
@@ -4633,15 +4623,6 @@ private:
     // operand's for a shift.
     [[nodiscard]] std::optional<HirVhdlFixedRange> hir_vhdl_fixed_call_range(
         semantic::ExpressionId expression, std::size_t depth) const;
-    // The range of a fixed operator's operand. A REAL operand takes the
-    // other operand's range and an INTEGER one its integer part, as the
-    // mixed fixed_generic_pkg operators convert them.
-    [[nodiscard]] std::optional<HirVhdlFixedRange>
-    hir_vhdl_fixed_operand_range(semantic::ExpressionId operand,
-        semantic::ExpressionId other, std::size_t depth = 0U) const;
-    // The operand at `range`, converting a REAL or INTEGER operand.
-    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_fixed_operand(
-        semantic::ExpressionId operand, const HirVhdlFixedRange& range);
     // RESIZE with the rounding and overflow styles of the instance.
     [[nodiscard]] RegisterId lower_hir_vhdl_fixed_resize(RegisterId value,
         const HirVhdlFixedRange& from, std::int64_t left, std::int64_t right,
@@ -4829,8 +4810,6 @@ private:
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_float_as_real(
         semantic::ExpressionId expression,
         std::optional<RegisterId>* unknown = nullptr);
-    // A REAL payload rounded to the nearest binary32 FLOAT.
-    [[nodiscard]] RegisterId hir_vhdl_real_to_float_bits(RegisterId real);
     struct HirPackedMemberSelection {
         struct TaggedMember {
             std::size_t offset { };
@@ -9379,8 +9358,6 @@ private:
         semantic::ScopeId scope) const;
     [[nodiscard]] std::optional<RegisterId> lower_hir_named_class_property(
         const HirNamedClassProperty& property);
-    [[nodiscard]] bool lower_hir_named_class_property_write(
-        const HirNamedClassProperty& property, RegisterId value);
     // The handle an event property holds, made on first use (IEEE
     // 1800-2017 15.5).
     [[nodiscard]] std::optional<RegisterId> lower_hir_class_event_handle(

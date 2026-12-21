@@ -779,18 +779,6 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_float_as_real(
     return std::nullopt;
 }
 
-RegisterId Lowerer::hir_vhdl_real_to_float_bits(const RegisterId real)
-{
-    using Kind = frontend::SystemVerilogScalarKind;
-    const auto payload = allocate_register(32U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(SystemVerilogScalarBinary {
-        runtime::SystemVerilogScalarBinaryOperator::Convert, payload, real,
-        real, Kind::Real, Kind::Real, Kind::ShortReal });
-    const auto bits = allocate_register(32U, frontend::ValueDomain::Logic9);
-    process_.operations.emplace_back(CopyRegister { bits, payload });
-    return bits;
-}
-
 bool Lowerer::is_hir_vhdl_float_function(
     const semantic::ExpressionId expression_id) const
 {

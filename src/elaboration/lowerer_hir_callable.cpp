@@ -108,13 +108,8 @@ namespace {
     constexpr std::size_t maximum_effective_subtype_cache_entries = 4096U;
     constexpr std::size_t maximum_expression_resolution_cache_entries
         = 16384U;
-    constexpr std::size_t maximum_vhdl_subtype_name_cache_entries = 512U;
     constexpr std::size_t maximum_pure_integral_attempt_cache_entries
         = 1024U;
-    constexpr std::size_t maximum_vhdl_subtype_name_cache_entry_bytes
-        = 4U * 1024U;
-    constexpr std::size_t maximum_vhdl_subtype_name_cache_bytes
-        = 64U * 1024U;
     constexpr std::size_t maximum_effective_subtype_cache_entry_bytes
         = 64U * 1024U;
     constexpr std::size_t maximum_vhdl_callable_cache_bytes
@@ -16454,85 +16449,6 @@ void Lowerer::clear_hir_expression_resolution_cache() const noexcept
     hir_expression_resolution_cache_hits_ = 0U;
     hir_expression_resolution_cache_misses_ = 0U;
     hir_expression_resolution_cache_cap_drops_ = 0U;
-}
-
-const std::optional<semantic::TypeId>*
-Lowerer::find_hir_vhdl_subtype_name_cache(
-    const semantic::ScopeId scope,
-    const std::string_view spelling) const noexcept
-{
-    if (hir_effective_vhdl_subtype_cache_depth_ == 0U) {
-        return nullptr;
-    }
-    const auto scope_entry
-        = hir_vhdl_subtype_name_cache_.find(scope.value());
-    if (scope_entry == hir_vhdl_subtype_name_cache_.end()) {
-        if (profile_expression_resolution_cache()) {
-            ++hir_vhdl_subtype_name_cache_misses_;
-        }
-        return nullptr;
-    }
-    const auto name_entry = scope_entry->second.find(spelling);
-    if (name_entry == scope_entry->second.end()) {
-        if (profile_expression_resolution_cache()) {
-            ++hir_vhdl_subtype_name_cache_misses_;
-        }
-        return nullptr;
-    }
-    if (profile_expression_resolution_cache()) {
-        ++hir_vhdl_subtype_name_cache_hits_;
-    }
-    return &name_entry->second;
-}
-
-void Lowerer::cache_hir_vhdl_subtype_name(
-    const semantic::ScopeId scope,
-    const std::string_view spelling,
-    const std::optional<semantic::TypeId> result) const noexcept
-{
-    if (hir_effective_vhdl_subtype_cache_depth_ == 0U) {
-        return;
-    }
-    const auto retained_bytes
-        = sizeof(std::uint32_t) + sizeof(std::string) + spelling.size()
-        + sizeof(std::optional<semantic::TypeId>) + 4U * sizeof(void*);
-    if (hir_vhdl_subtype_name_cache_entries_
-            >= maximum_vhdl_subtype_name_cache_entries
-        || spelling.size() > maximum_vhdl_subtype_name_cache_entry_bytes
-        || retained_bytes > maximum_vhdl_subtype_name_cache_entry_bytes
-        || !cache_bytes_fit(hir_vhdl_subtype_name_cache_bytes_,
-            retained_bytes, maximum_vhdl_subtype_name_cache_bytes)) {
-        if (profile_expression_resolution_cache()) {
-            ++hir_vhdl_subtype_name_cache_cap_drops_;
-        }
-        return;
-    }
-
-    auto scope_entry = hir_vhdl_subtype_name_cache_.end();
-    bool inserted_scope { };
-    try {
-        const auto scope_result
-            = hir_vhdl_subtype_name_cache_.try_emplace(scope.value());
-        scope_entry = scope_result.first;
-        inserted_scope = scope_result.second;
-        const auto name_result = scope_entry->second.try_emplace(
-            std::string { spelling }, result);
-        if (!name_result.second) {
-            return;
-        }
-    } catch (const std::bad_alloc&) {
-        if (inserted_scope
-            && scope_entry != hir_vhdl_subtype_name_cache_.end()
-            && scope_entry->second.empty()) {
-            hir_vhdl_subtype_name_cache_.erase(scope_entry);
-        }
-        if (profile_expression_resolution_cache()) {
-            ++hir_vhdl_subtype_name_cache_cap_drops_;
-        }
-        return;
-    }
-    ++hir_vhdl_subtype_name_cache_entries_;
-    hir_vhdl_subtype_name_cache_bytes_ += retained_bytes;
 }
 
 void Lowerer::clear_hir_vhdl_subtype_name_cache() const noexcept

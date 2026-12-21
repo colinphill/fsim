@@ -1003,15 +1003,6 @@ Lowerer::hir_vhdl_fixed_call_range(
 }
 
 std::optional<Lowerer::HirVhdlFixedRange>
-Lowerer::hir_vhdl_fixed_operand_range(
-    const semantic::ExpressionId operand,
-    const semantic::ExpressionId other,
-    const std::size_t depth) const
-{
-    return hir_vhdl_fixed_operand_range_for(operand, other, false, depth);
-}
-
-std::optional<Lowerer::HirVhdlFixedRange>
 Lowerer::hir_vhdl_fixed_operand_range_for(
     const semantic::ExpressionId operand,
     const semantic::ExpressionId other,
@@ -1092,18 +1083,6 @@ std::optional<Lowerer::HirVhdlFixedRange> Lowerer::hir_vhdl_fixed_null_range(
     // A null array (5.3.2.2): `ufixed(-1 downto 0)`.
     return HirVhdlFixedRange { *left, *right,
         signed_fixed_subtype(*subtype) };
-}
-
-std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operand(
-    const semantic::ExpressionId operand,
-    const HirVhdlFixedRange& range)
-{
-    const auto width = static_cast<std::size_t>(range.left - range.right + 1);
-    if (hir_vhdl_fixed_range(operand)) {
-        return lower_hir_expression(operand, width);
-    }
-    const auto real = lower_hir_vhdl_float_as_real(operand);
-    return real ? lower_hir_vhdl_real_to_fixed(*real, range) : std::nullopt;
 }
 
 RegisterId Lowerer::lower_hir_vhdl_fixed_resize(
