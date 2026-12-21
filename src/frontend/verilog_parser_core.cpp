@@ -578,8 +578,13 @@ ParseResult VerilogParser::run() {
                 StandardRevision::SystemVerilog2005,
                 previous(),
                 "FSIM-SV-PARSE-348");
+            const auto first_new = compilation_unit_imports_.size();
             parse_import_clause(
                 compilation_unit_imports_, previous());
+            for (auto position = first_new;
+                 position < compilation_unit_imports_.size(); ++position) {
+                compilation_unit_imports_[position].compilation_unit_scope = true;
+            }
         } else if (at(TokenKind::Backtick)) {
             parse_directive();
         } else if (keyword("parameter") || keyword("localparam")
@@ -895,7 +900,7 @@ DesignUnit& VerilogParser::compilation_unit_package(const Token& start) {
         unit.systemverilog_compilation_unit_package = true;
         unit.span = start.span;
         compilation_unit_imports_.push_back(
-            { unit.name, { }, start.span, 0U, true });
+            { unit.name, { }, start.span, 0U, true, true });
         active_package_imports_ = compilation_unit_imports_;
     }
     return *compilation_unit_package_;

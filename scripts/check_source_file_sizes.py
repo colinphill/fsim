@@ -79,7 +79,7 @@ CEILINGS: dict[str, int] = {
     "src/runtime/simir_static_kernel_native_units.cpp": 5536,
     "src/runtime/simir_static_kernel_state.hpp": 7526,
     "src/semantic/compiled_design_linker.cpp": 5733,
-    "src/semantic/compiled_design_resolver.cpp": 9515,
+    "src/semantic/compiled_design_resolver.cpp": 9513,
     "src/semantic/compiled_design_specialization.cpp": 24063,
     "src/semantic/compiled_design_vhdl_analysis.cpp": 8755,
     "src/semantic/compiled_design_vhdl_typing.cpp": 9435,

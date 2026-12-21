@@ -2311,10 +2311,7 @@ namespace {
                             input_import.name.empty(),
                             source(input_import.span),
                         };
-                        converted.source_order
-                            = input_import.systemverilog_source_order;
-                        converted.compilation_unit_package
-                            = input_import.compilation_unit_package;
+                        systemverilog_hir_detail::copy_import_fields(converted, input_import);
                         imports.push_back(converted);
                         output.imports.push_back(std::move(converted));
                     }

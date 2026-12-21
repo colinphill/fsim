@@ -129,6 +129,58 @@ bool import_follows_reference(
         && import_order >= reference_order;
 }
 
+// The names imports make visible in a scope (IEEE 1800-2023 26.3): its
+// explicit imports (locally visible), its wildcard imports (potentially
+// locally visible), then, for a unit, the compilation-unit scope, searched
+// last: its declarations (`unit_declarations`) with its explicit imports,
+// then its wildcard imports. An import counts only before the reference.
+// `visit_imports(f)` calls f on each import of the scope; `imported(package)`
+// resolves the name in one package (its exports followed, 26.6). The first
+// tier with candidates decides; none: empty. The compilation-unit package's
+// import is no tier: its members are the compilation unit's declarations.
+template <typename Candidate, typename VisitImports, typename Imported,
+    typename UnitDeclarations>
+std::vector<Candidate> import_tiers(const VisitImports& visit_imports,
+    const std::string_view member, const std::uint64_t source_order,
+    const Imported& imported, const UnitDeclarations& unit_declarations)
+{
+    for (const auto& [compilation_unit_scope, wildcard] :
+        { std::pair { false, false }, std::pair { false, true },
+            std::pair { true, false }, std::pair { true, true } }) {
+        auto candidates = compilation_unit_scope && !wildcard
+            ? unit_declarations() : std::vector<Candidate> { };
+        visit_imports([&](const sv::Import& import) {
+            if (import.compilation_unit_package
+                || import.compilation_unit_scope != compilation_unit_scope
+                || import_follows_reference(import.source_order, source_order)
+                || (wildcard ? !import.wildcard
+                             : !import.member || import.member->spelling != member)) {
+                return;
+            }
+            for (auto candidate :
+                imported(sv::name_path(import.package)).candidates) {
+                if (std::ranges::find(candidates, candidate) == candidates.end()) {
+                    candidates.push_back(candidate);
+                }
+            }
+        });
+        if (!candidates.empty()) {
+            return candidates;
+        }
+    }
+    return { };
+}
+
+// The imports of a unit, for import_tiers.
+auto unit_imports(const sv::Unit& unit)
+{
+    return [&unit](const auto& visit) {
+        for (const auto& import : unit.imports) {
+            visit(import);
+        }
+    };
+}
+
 using support::normalized_library;
 
 const sv::Unit* source_package_for_compilation_unit(
@@ -1863,8 +1915,12 @@ CompiledDesignResolver::resolve_systemverilog_class(
             }
             scope = *record->parent;
         }
-        // A class of the compilation unit is visible in its modules,
-        // interfaces and programs (IEEE 1800-2023 3.12.1).
+    }
+    // A class of the compilation unit is visible in its modules,
+    // interfaces and programs (IEEE 1800-2023 3.12.1), searched after the
+    // unit's imports (26.3).
+    const auto compilation_unit_classes = [&] {
+        std::vector<const sv::ClassDeclaration*> found;
         const auto& user = *owner->systemverilog;
         if (!user.compilation_unit_identity.empty()) {
             // BD2 E1 R1: the units of this compilation unit (index).
@@ -1948,12 +2004,10 @@ CompiledDesignResolver::resolve_systemverilog_class(
                     }
                     return old_candidates;
                 });
-            auto result = make_result(std::move(candidates));
-            if (result.status != CompiledResolutionStatus::not_found) {
-                return result;
-            }
+            found = std::move(candidates);
         }
-    }
+        return found;
+    };
     const auto package_tier = [&](const support::ScopedName& requested) {
         return resolve_systemverilog_package_class(
             owner->systemverilog->library, requested, member);
@@ -1961,33 +2015,11 @@ CompiledDesignResolver::resolve_systemverilog_class(
     if (!package_name.empty()) {
         return package_tier(package_name);
     }
-    std::vector<const sv::ClassDeclaration*> explicit_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (import_follows_reference(import.source_order, source_order)
-            || !import.member || import.member->spelling != member) {
-            continue;
-        }
-        auto tier = package_tier(sv::name_path(import.package));
-        explicit_candidates.insert(explicit_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    auto result = make_result(std::move(explicit_candidates));
-    if (result.status != CompiledResolutionStatus::not_found) {
-        return result;
-    }
-    std::vector<const sv::ClassDeclaration*> wildcard_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (import_follows_reference(import.source_order, source_order)
-            || !import.wildcard) {
-            continue;
-        }
-        auto tier = package_tier(sv::name_path(import.package));
-        wildcard_candidates.insert(wildcard_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    // The unit's wildcard imports are the last tier: a package the unit
-    // does not import is visible only through `p::` (IEEE 1800-2023 26.3).
-    return make_result(std::move(wildcard_candidates));
+    // A package the unit does not import is visible only through `p::`
+    // (IEEE 1800-2023 26.3).
+    return make_result(import_tiers<const sv::ClassDeclaration*>(
+        unit_imports(*owner->systemverilog), member, source_order,
+        package_tier, compilation_unit_classes));
 }
 
 CompiledSystemVerilogClassPropertyResolution
@@ -2249,9 +2281,9 @@ CompiledDesignResolver::analyze_systemverilog_name(
         : nullptr;
     const auto simple_name = name.spelling.find('.') == std::string::npos
         && name.components.empty();
-    // Whether an import in an enclosing scope or a compilation-unit
-    // declaration takes the name from the declaration selected at parse
-    // time; computed only when the name carries one.
+    // Whether an import in an enclosing scope, a compilation-unit
+    // declaration or the import tiers take the name from the declaration
+    // selected at parse time; computed only when the name carries one.
     std::optional<bool> shadowed;
     const auto lexical_import_has_member = [&] {
         if (!simple_name) {
@@ -2337,10 +2369,34 @@ CompiledDesignResolver::analyze_systemverilog_name(
         }
         return std::ranges::any_of(source_unit->declarations, declares);
     };
+    // A selection the front end made through an import: a package member
+    // of another unit. The front end pools the unit's and the compilation
+    // unit's imports and does not follow exports; the resolver searches the
+    // import tiers (IEEE 1800-2023 26.3, 26.6), so it decides.
+    const auto selected_through_import = [&] {
+        if (!simple_name || use_scope_record == nullptr) {
+            return false;
+        }
+        const auto imported = [&](const DeclarationId id) {
+            const auto declaration = find_declaration(*design_, effective_, id);
+            const auto* scope = declaration && declaration->systemverilog != nullptr
+                ? find_scope(*design_, declaration->systemverilog->scope)
+                : nullptr;
+            if (scope == nullptr || scope->unit == use_scope_record->unit) {
+                return false;
+            }
+            const auto unit = design_->find_unit(scope->unit);
+            return unit && unit->systemverilog != nullptr
+                && unit->systemverilog->kind == sv::UnitKind::package;
+        };
+        return (name.selected && imported(*name.selected))
+            || std::ranges::any_of(name.overloads, imported);
+    };
     const auto name_is_shadowed = [&] {
         if (!shadowed) {
             shadowed = lexical_import_has_member()
-                || compilation_unit_name_is_visible();
+                || compilation_unit_name_is_visible()
+                || selected_through_import();
         }
         return *shadowed;
     };
@@ -2553,13 +2609,15 @@ CompiledDesignResolver::resolve_systemverilog(
                     candidates.push_back(view.systemverilog->id);
                 }
             });
-        auto result = declaration_result(std::move(candidates));
-        if (result.status != CompiledResolutionStatus::not_found
-            || compilation_unit_source == nullptr
-            || scope != owner->systemverilog->scope) {
-            return result;
-        }
+        return declaration_result(std::move(candidates));
+    };
+    // The compilation unit's own declarations (its scope is searched after
+    // the unit's imports, IEEE 1800-2023 26.3).
+    const auto compilation_unit_declarations = [&] {
         std::vector<DeclarationId> compilation_unit_candidates;
+        if (compilation_unit_source == nullptr) {
+            return compilation_unit_candidates;
+        }
         for (const auto id : compilation_unit_source->declarations) {
             const auto declaration = find_declaration(
                 *design_, effective_, id);
@@ -2571,20 +2629,14 @@ CompiledDesignResolver::resolve_systemverilog(
                 compilation_unit_candidates.push_back(id);
             }
         }
-        auto cu_result = declaration_result(std::move(compilation_unit_candidates));
-        return cu_result;
+        return compilation_unit_candidates;
     };
     const auto package_tier = [&](const support::ScopedName& requested) {
         auto result = resolve_systemverilog_package_member(
             owner->systemverilog->library, requested, member, predicate);
         return result;
     };
-    const auto imports_in_scope = [&](const ScopeId scope)
-        -> const std::vector<sv::Import>* {
-        const auto statements = systemverilog_import_statements(scope);
-        return statements.size() == 1U ? &statements.front()->imports
-                                       : nullptr;
-    };
+    const auto no_declarations = [] { return std::vector<DeclarationId> { }; };
     if (package_name.empty()) {
         auto scope = use_scope;
         for (std::size_t depth { };
@@ -2594,45 +2646,19 @@ CompiledDesignResolver::resolve_systemverilog(
             if (tier.status != CompiledResolutionStatus::not_found) {
                 return tier;
             }
-            if (const auto* imports = imports_in_scope(scope)) {
-                std::vector<DeclarationId> explicit_candidates;
-                for (const auto& import : *imports) {
-                    if (import_follows_reference(
-                            import.source_order, source_order)) {
-                        continue;
+            // The imports of the scope's import statements (a block's).
+            auto imported = import_tiers<DeclarationId>(
+                [&](const auto& visit) {
+                    for (const auto* statement :
+                        systemverilog_import_statements(scope)) {
+                        for (const auto& import : statement->imports) {
+                            visit(import);
+                        }
                     }
-                    if (!import.member || import.member->spelling != member) {
-                        continue;
-                    }
-                    const auto imported = package_tier(
-                        sv::name_path(import.package));
-                    explicit_candidates.insert(
-                        explicit_candidates.end(), imported.candidates.begin(),
-                        imported.candidates.end());
-                }
-                auto import_result = declaration_result(
-                    std::move(explicit_candidates));
-                if (import_result.status != CompiledResolutionStatus::not_found) {
-                    return import_result;
-                }
-                std::vector<DeclarationId> wildcard_candidates;
-                for (const auto& import : *imports) {
-                    if (import_follows_reference(
-                            import.source_order, source_order)
-                        || !import.wildcard) {
-                        continue;
-                    }
-                    const auto imported = package_tier(
-                        sv::name_path(import.package));
-                    wildcard_candidates.insert(
-                        wildcard_candidates.end(), imported.candidates.begin(),
-                        imported.candidates.end());
-                }
-                import_result = declaration_result(
-                    std::move(wildcard_candidates));
-                if (import_result.status != CompiledResolutionStatus::not_found) {
-                    return import_result;
-                }
+                },
+                member, source_order, package_tier, no_declarations);
+            if (!imported.empty()) {
+                return declaration_result(std::move(imported));
             }
             if (systemverilog_genvar_scope(*design_, scope, member)) {
                 return { CompiledResolutionStatus::not_found, { } };
@@ -2806,32 +2832,15 @@ CompiledDesignResolver::resolve_systemverilog(
         return declaration_result(std::move(class_candidates));
     }
 
-    std::vector<DeclarationId> explicit_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (!import.member || import.member->spelling != member) {
-            continue;
-        }
-        const auto tier = package_tier(sv::name_path(import.package));
-        explicit_candidates.insert(explicit_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    auto result = declaration_result(std::move(explicit_candidates));
-    if (result.status != CompiledResolutionStatus::not_found) {
-        return result;
-    }
-
-    std::vector<DeclarationId> wildcard_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (!import.wildcard) {
-            continue;
-        }
-        const auto tier = package_tier(sv::name_path(import.package));
-        wildcard_candidates.insert(wildcard_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    // The unit's wildcard imports are the last tier: a package the unit
-    // does not import is visible only through `p::` (IEEE 1800-2023 26.3).
-    return declaration_result(std::move(wildcard_candidates));
+    // A package the unit does not import is visible only through `p::`
+    // (IEEE 1800-2023 26.3).
+    // The unit's tiers take no source order here: an actual a typedef's
+    // class specialization copies to its use is analyzed in the use's scope
+    // with the order of the typedef's text (tracker
+    // SV-TYPEDEF-ACTUALS-USE-SCOPE), so an order would hide the use's imports.
+    return declaration_result(import_tiers<DeclarationId>(
+        unit_imports(*owner->systemverilog), member, 0U, package_tier,
+        compilation_unit_declarations));
 }
 
 std::optional<sv::TypeReference>
@@ -3073,33 +3082,22 @@ CompiledDesignResolver::resolve_systemverilog_let(
         return { status_for(lexical.size()), std::move(lexical) };
     }
 
-    std::vector<const sv::LetDeclaration*> explicit_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (!import.member || import.member->spelling != member) {
-            continue;
+    // The compilation unit's lets are the members of its package (IEEE
+    // 1800-2023 3.12.1), searched after the unit's imports (26.3).
+    const auto compilation_unit_lets = [&] {
+        std::vector<const sv::LetDeclaration*> found;
+        for (const auto& import : owner->systemverilog->imports) {
+            if (import.compilation_unit_package) {
+                found = package_tier(sv::name_path(import.package)).candidates;
+            }
         }
-        const auto tier = package_tier(sv::name_path(import.package));
-        explicit_candidates.insert(explicit_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    if (!explicit_candidates.empty()) {
-        sort_unique(explicit_candidates);
-        return { status_for(explicit_candidates.size()),
-            std::move(explicit_candidates) };
-    }
-
-    std::vector<const sv::LetDeclaration*> wildcard_candidates;
-    for (const auto& import : owner->systemverilog->imports) {
-        if (!import.wildcard) {
-            continue;
-        }
-        const auto tier = package_tier(sv::name_path(import.package));
-        wildcard_candidates.insert(wildcard_candidates.end(),
-            tier.candidates.begin(), tier.candidates.end());
-    }
-    sort_unique(wildcard_candidates);
-    return { status_for(wildcard_candidates.size()),
-        std::move(wildcard_candidates) };
+        return found;
+    };
+    auto candidates = import_tiers<const sv::LetDeclaration*>(
+        unit_imports(*owner->systemverilog), member, 0U, package_tier,
+        compilation_unit_lets);
+    sort_unique(candidates);
+    return { status_for(candidates.size()), std::move(candidates) };
 }
 
 CompiledDeclarationResolution

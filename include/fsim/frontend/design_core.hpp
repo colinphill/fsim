@@ -2240,6 +2240,11 @@ struct SystemVerilogImport {
     // The import of the compilation-unit package of the design file (IEEE
     // 1800-2023 3.12.1).
     bool compilation_unit_package { };
+    // An import of the compilation-unit scope: written outside every design
+    // element, or the compilation-unit package's. A unit's list starts with
+    // them; the unit's own imports (header and body, 26.4) follow. The
+    // compilation-unit scope is searched after the unit's (26.3).
+    bool compilation_unit_scope { };
 };
 
 enum class SystemVerilogAssertionControlKind {

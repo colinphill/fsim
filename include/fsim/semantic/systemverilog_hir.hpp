@@ -563,6 +563,9 @@ struct Import {
     std::uint64_t source_order { };
     // The import of the compilation-unit package of the design file.
     bool compilation_unit_package { };
+    // An import of the compilation-unit scope, not the unit's own (IEEE
+    // 1800-2023 26.3): frontend::SystemVerilogImport::compilation_unit_scope.
+    bool compilation_unit_scope { };
 };
 
 struct AssignmentPatternAssociation {

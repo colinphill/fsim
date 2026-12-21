@@ -195,6 +195,18 @@ inline void inherit_named_systemverilog_type_shape(
     return sv::TypeForm::packed_integral;
 }
 
+// The fields of a parsed import its HIR import keeps besides its names, for
+// every builder: the declaration's source order, and whether it is the
+// compilation-unit package's import or one of the compilation-unit scope
+// (IEEE 1800-2023 26.3).
+inline void copy_import_fields(
+    sv::Import& output, const frontend::SystemVerilogImport& input)
+{
+    output.source_order = input.systemverilog_source_order;
+    output.compilation_unit_package = input.compilation_unit_package;
+    output.compilation_unit_scope = input.compilation_unit_scope;
+}
+
 // Records the class member a class-operation call (sv_new_constructor,
 // sv_method, ...) names, and the member's class when the expression has
 // none.

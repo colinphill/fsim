@@ -712,9 +712,7 @@ semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
                           input_import.name, input_import.span, unit.scope) },
                 input_import.name.empty(),
                 source(input_import.span) };
-            imported.source_order = input_import.systemverilog_source_order;
-            imported.compilation_unit_package
-                = input_import.compilation_unit_package;
+            copy_import_fields(imported, input_import);
             unit.imports.push_back(std::move(imported));
         }
     };
