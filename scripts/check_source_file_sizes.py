@@ -5,33 +5,37 @@
 Owner decision 2026-12-20: files too large to review hide duplicate code
 paths. A source file under src/ or include/fsim/ may hold at most LIMIT
 lines. A file already over it has its own ceiling (CEILINGS): it may shrink
-but never grow. The Lowerer class may not gain member functions: the
-definitions `Lowerer::name(` at the start of a line under src/elaboration
-(also `Lowerer::operator==(` and the out-of-line members of its nested types,
-`Lowerer::HirUnitSwap::HirUnitSwap(`) are counted against LOWERER_MEMBERS. New logic goes into a component with its own
-interface, not into another Lowerer member (CLAUDE.md).
+but never grow. New logic goes into a component with its own interface, not
+into the elaboration Lowerer class (CLAUDE.md).
 
-Owner decision 2026-12-21: a type or a data member declared inside the
-Lowerer class grows it as a member function does. The class body in
-LOWERER_HEADER is parsed (comments, string, character and raw string literals
-blanked, braces matched), with the nested types defined out of line in any
-file under src/elaboration (`struct Lowerer::X { ... }`), and four more counts
-are held to LOWERER_BODY:
-  - types: the types declared in it at any depth, once per qualified name (a
-    forward declaration and its definition are one type), anonymous ones and
-    those a typedef or alias declaration defines (`typedef struct {..} X;`)
-    included;
-  - data: its data members and those of its nested types, each declarator of
-    a declaration that declares no function (a parenthesis of `decltype`,
-    `alignas`, `sizeof`, an array bound or a function pointer declarator
-    `(*f)(...)` does not make a function; `operator=` and `= default` do);
-  - mutable data: the data members declared `mutable` (owner 12-21: no field
-    is made `mutable` so that `const` functions can write it);
-  - inline functions: the member functions defined in a class body (a braced
-    default argument `= { }` does not define one).
-A type or a function local to a function body defined in the class is part
-of that function, not a member, and is not counted. Not seen: members a
-macro expands to (the class body has no macro invocations today).
+Owner decisions 2026-12-21: a type or a data member declared inside the
+Lowerer grows it as a member function does, and no field is made `mutable`
+so that `const` functions can write it. The class body in LOWERER_HEADER is
+read by a census of its tokens (comments dropped; string, character and raw
+string literals of any encoding one token each) and four counts are held to
+LOWERER_BODY:
+  - types: the types declared in it at any depth, once per qualified name;
+    anonymous ones and those an alias declares (`typedef struct {..} X;`,
+    `using X = struct {..};`) included. A nested type declared in the
+    class must be defined in its body (a definition elsewhere is refused),
+    so every member of a nested type is in the census;
+  - data: the data members of the class and of its nested types, one per
+    declarator (static ones included);
+  - mutable data: those declared `mutable`;
+  - functions: the member function declarations of the class and of its
+    nested types, each (defined in the body, defaulted, deleted, or defined
+    out of line: C++ declares every member in its class, 11.4.1, so a
+    member defined in any file is counted where it is declared).
+Function bodies and initializers are not members and are skipped. An
+explicit specialization of a member template defined out of line defines
+an existing member and adds none.
+
+A construct the census cannot count exactly is refused, never guessed: a
+preprocessing directive inside the class, a macro defined in the tree used
+in a member declaration, a base clause of the Lowerer, a requires-clause, a
+function try block, a friend defined in the class, a parenthesized form
+that is neither a function nor a declarator, a declarator list after an
+initializer with `<`, and so on (Census).
 
 Checks (exit 1 on any failure):
   - a file over its ceiling, or over LIMIT without a ceiling;
@@ -39,14 +43,13 @@ Checks (exit 1 on any failure):
     more under its ceiling (run --update to lower the table, so the freed
     lines cannot be spent again);
   - a ceiling for a file that no longer exists;
-  - the Lowerer member count over LOWERER_MEMBERS, or LOWER_BY_MEMBERS or
-    more under it;
-  - a Lowerer body count over its LOWERER_BODY ceiling, or LOWER_BY_MEMBERS
-    or more under it, or a Lowerer class that cannot be found.
---update rewrites the table in place but only LOWERS ceilings (lowered();
-a kind without a ceiling gets 0): it refuses (exit 1) while anything is
-over. Raising a ceiling is a hand edit, reviewed
-with its reason in the commit.
+  - a Lowerer count over its LOWERER_BODY ceiling (or without one), or
+    LOWER_BY_MEMBERS or more under it;
+  - a Lowerer class that cannot be found or whose census is refused.
+--update rewrites the tables in place but only LOWERS ceilings (lowered(),
+the one rule for files and counts): it refuses (exit 1) while anything is
+over or refused. Raising a ceiling is a hand edit, reviewed with its
+reason in the commit.
 
 The files are every source file under SCAN_PREFIXES (build trees live
 elsewhere), so the check also runs in an unpacked source package.
@@ -58,22 +61,21 @@ Usage: check_source_file_sizes.py [--root DIR] [--update] [--report]
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 LIMIT = 5000
 LOWER_BY = 200
 LOWER_BY_MEMBERS = 10
 SCAN_PREFIXES = ("src", "include/fsim")
-SCAN_SUFFIXES = (".cpp", ".hpp", ".h", ".c", ".inc")
-MEMBER_PREFIX = "src/elaboration/"
-# `Lowerer::name(`, `Lowerer::operator==(`, and the members of its nested
-# types defined out of line (`Lowerer::HirUnitSwap::HirUnitSwap(`).
-MEMBER_PATTERN = re.compile(
-    r"^(?:[\w:<>,\s\*&]*\s)?Lowerer(?:::\w+)*::"
-    r"(?:~?\w+|operator\s*(?:\(\)|[^\s(]+))\s*\(", re.M)
+SCAN_SUFFIXES = (".cpp", ".hpp", ".h", ".c", ".inc", ".cc", ".ipp", ".tpp")
 LOWERER_HEADER = "src/elaboration/lowerer_internal.hpp"
+MACRO = re.compile(r"^\s*#\s*define\s+(\w+)", re.M)
+INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+INCLUDE_DIRECTORIES = ("include", "src")
 
 # file -> ceiling (lines); generated by --update.
 CEILINGS: dict[str, int] = {
@@ -115,9 +117,605 @@ CEILINGS: dict[str, int] = {
     "src/semantic/compiled_design_vhdl_typing.cpp": 9435,
     "src/semantic/systemverilog_class_specialization.cpp": 5915,
 }
-LOWERER_MEMBERS = 1534
-# Lowerer class body counts (owner 2026-12-21); generated by --update.
-LOWERER_BODY: dict[str, int] = {"types": 265, "data": 1536, "mutable data": 114, "inline functions": 93}
+# Lowerer class counts (owner 2026-12-21); generated by --update.
+LOWERER_BODY: dict[str, int] = {"types": 265, "data": 1536, "mutable data": 114, "functions": 1650}
+
+
+BODY_KINDS = ("types", "data", "mutable data", "functions")
+# Raw string prefixes and the encoding prefixes of ordinary literals (5.13.5).
+RAW_PREFIXES = ("R", "u8R", "uR", "UR", "LR")
+LITERAL_PREFIXES = ("u8", "u", "U", "L")
+PUNCTUATORS = ("<=>", "...", "->*", "::", "->", "==", "!=", "<=", ">=", "&&",
+               "||", "<<", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=",
+               "|=", "^=", ".*")
+# decl-specifiers that name no type (9.2); a declaration needs a type before
+# its declarator-id unless it declares a constructor, destructor or
+# conversion function.
+SPECIFIERS = {"static", "inline", "constexpr", "consteval", "constinit",
+              "mutable", "virtual", "explicit", "thread_local", "extern",
+              "typename", "const", "volatile", "register"}
+FUNDAMENTAL = {"void", "bool", "char", "wchar_t", "char8_t", "char16_t",
+               "char32_t", "short", "int", "long", "signed", "unsigned",
+               "float", "double", "auto", "decltype"}
+# Keywords whose parenthesized operand is part of a type or a specifier,
+# never a declarator.
+WRAPPERS = {"decltype", "alignas", "sizeof", "alignof", "noexcept",
+            "__attribute__", "__declspec", "_Alignas", "typeof",
+            "__typeof__"}
+# Attribute-like specifiers skipped wherever they stand (9.12, 9.13.2).
+ATTRIBUTE_WRAPPERS = {"alignas", "_Alignas", "__attribute__", "__declspec"}
+CLASS_KEYS = {"struct", "class", "union", "enum"}
+# C++ keywords: a macro of the same name (a C header's `#define bool`) is
+# not told apart from the keyword.
+KEYWORDS = SPECIFIERS | FUNDAMENTAL | CLASS_KEYS | {
+    "true", "false", "nullptr", "this", "operator", "template", "typedef",
+    "using", "namespace", "friend", "public", "private", "protected",
+    "return", "if", "else", "for", "while", "do", "switch", "case",
+    "default", "break", "continue", "goto", "new", "delete", "throw",
+    "try", "catch", "noexcept", "static_assert", "static_cast",
+    "dynamic_cast", "const_cast", "reinterpret_cast", "sizeof", "alignof",
+    "typeid", "char", "wchar_t", "override", "final", "requires",
+    "concept", "co_await", "co_return", "co_yield", "export", "module",
+    "import", "asm", "restrict", "inline"}
+# Statements whose members cannot be counted without a compiler; the census
+# refuses them instead of guessing.
+REFUSED = {"requires": "a requires-clause", "try": "a function try block",
+           "concept": "a concept", "asm": "an asm declaration",
+           "co_await": "a coroutine", "export": "an export declaration"}
+
+
+class Unclassified(Exception):
+    """A construct of the class body the census cannot count exactly."""
+
+
+def tokens(text: str) -> list[str]:
+    """The preprocessing tokens of text (5.4): comments dropped; each
+    string, character or raw string literal, with any encoding prefix, one
+    token "\"\""; a preprocessing directive one token "#" (the census
+    refuses it inside the class); numbers with digit separators one
+    token."""
+    text = text.replace("\\\n", "")  # line splicing (5.2)
+    out: list[str] = []
+    i, n = 0, len(text)
+    line_start = True
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line_start = True
+            i += 1
+            continue
+        if c in " \t\r\f\v":
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if c == "#" and line_start:
+            out.append("#")
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        line_start = False
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            word = text[i:j]
+            if j < n and text[j] == '"' and word in RAW_PREFIXES:
+                open_paren = text.find("(", j)
+                delimiter = text[j + 1:open_paren]
+                close = text.find(")" + delimiter + '"', open_paren)
+                if open_paren < 0 or close < 0:
+                    raise Unclassified("an unterminated raw string literal")
+                out.append('""')
+                i = close + len(delimiter) + 2
+                continue
+            if j < n and text[j] in "\"'" and word in LITERAL_PREFIXES:
+                i = j
+                continue
+            out.append(word)
+            i = j
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_.'"
+                             or (text[j] in "+-" and text[j - 1] in "eEpP")):
+                j += 1
+            out.append("0")
+            i = j
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append('""')
+            i = j + 1
+            continue
+        for punctuator in PUNCTUATORS:
+            if text.startswith(punctuator, i):
+                out.append(punctuator)
+                i += len(punctuator)
+                break
+        else:
+            out.append(c)
+            i += 1
+    return out
+
+
+CLOSERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+def group_end(toks: list[str], i: int) -> int:
+    """The index after the group opened at toks[i] ("(", "[", "{", or "<"
+    of a template argument or parameter list); brackets of the other kinds
+    nest inside it, and inside (), [] and {} a "<" is an operator."""
+    stack = [toks[i]]
+    j = i + 1
+    while j < len(toks):
+        t = toks[j]
+        if t in "([{":
+            stack.append(t)
+        elif t == "<" and stack[-1] == "<":
+            stack.append(t)
+        elif t in ")]}" or (t == ">" and stack[-1] == "<"):
+            if CLOSERS[stack[-1]] != t:
+                if stack[-1] == "<" and t in ")]}":
+                    stack.pop()
+                    continue
+                raise Unclassified(f"unbalanced '{t}'")
+            stack.pop()
+            if not stack:
+                return j + 1
+        elif t == ";" and stack[-1] == "<":
+            raise Unclassified("an unterminated template argument list")
+        j += 1
+    raise Unclassified(f"unterminated '{toks[i]}'")
+
+
+def statement_end(toks: list[str], i: int) -> int:
+    """The index after the ";" ending the statement at i (brackets
+    skipped)."""
+    while i < len(toks) and toks[i] != ";":
+        i = group_end(toks, i) if toks[i] in "([{" else i + 1
+    if i >= len(toks):
+        raise Unclassified("a declaration without ';'")
+    return i + 1
+
+
+def skip_attributes(toks: list[str], i: int) -> int:
+    while i < len(toks):
+        if toks[i] == "[" and i + 1 < len(toks) and toks[i + 1] == "[":
+            i = group_end(toks, i)
+        elif toks[i] in ATTRIBUTE_WRAPPERS \
+                and i + 1 < len(toks) and toks[i + 1] == "(":
+            i = group_end(toks, i + 1)
+        else:
+            return i
+    return i
+
+
+class Census:
+    """The members of a class body, counted from its tokens: nested types
+    (once per qualified name; a forward declaration must be completed in
+    the same class body), data members (each declarator, `mutable` ones
+    also apart) and member function declarations (each, whether defined in
+    the body, defaulted, deleted or defined out of line: a member defined
+    out of line is declared in its class, 11.4.1). Function bodies and
+    initializers are skipped. A construct whose count is not certain from
+    its tokens raises Unclassified."""
+
+    def __init__(self, macros: frozenset[str] = frozenset()) -> None:
+        self.macros = macros
+        self.types: set[tuple[str, ...]] = set()
+        self.forward: dict[tuple[str, ...], str] = {}
+        self.anonymous = 0
+        self.data = 0
+        self.mutable = 0
+        self.functions = 0
+
+    def counts(self) -> dict[str, int]:
+        if self.forward:
+            name = "::".join(next(iter(self.forward)))
+            raise Unclassified(f"nested type {name} is declared in the class "
+                               "but not defined in its body")
+        return {"types": len(self.types) + self.anonymous, "data": self.data,
+                "mutable data": self.mutable, "functions": self.functions}
+
+    def check_macros(self, toks: list[str], start: int, end: int) -> None:
+        for t in toks[start:end]:
+            if t in self.macros:
+                raise Unclassified(f"macro {t} used in a member declaration")
+
+    def add_type(self, path: tuple[str, ...], name: str | None,
+                 complete: bool) -> tuple[str, ...]:
+        if name is None:
+            self.anonymous += 1
+            return path + ("<anonymous>",)
+        qualified = path + (name,)
+        if complete:
+            self.forward.pop(qualified, None)
+            self.types.add(qualified)
+        elif qualified not in self.types:
+            self.forward[qualified] = name
+            self.types.add(qualified)
+        return qualified
+
+    def body(self, toks: list[str], i: int, path: tuple[str, ...]) -> int:
+        """Counts the member declarations from toks[i] (after "{") to the
+        matching "}"; returns the index after it."""
+        name = path[-1] if path else ""
+        while True:
+            if i >= len(toks):
+                raise Unclassified("an unterminated class body")
+            t = toks[i]
+            if t == "}":
+                return i + 1
+            if t == ";":
+                i += 1
+            elif t in REFUSED:
+                raise Unclassified(REFUSED[t])
+            elif t in ("public", "private", "protected") \
+                    and toks[i + 1] == ":":
+                i += 2
+            elif t in ("static_assert", "friend"):
+                end = statement_end(toks, i)
+                if "{" in toks[i:end]:
+                    raise Unclassified("a friend defined in the class")
+                i = end
+            elif t == "using":
+                i = self.alias(toks, i, path)
+            elif t == "typedef":
+                i = self.typedef(toks, i, path)
+            elif t == "template":
+                if toks[i + 1] != "<":
+                    raise Unclassified("'template' without a parameter list")
+                i = group_end(toks, i + 1)
+            else:
+                try:
+                    i = self.declaration(toks, i, path, name)
+                except (Unclassified, IndexError) as error:
+                    if str(error).startswith("in "):
+                        raise
+                    where = " ".join(toks[i:i + 14])
+                    raise Unclassified(f"in {'::'.join(path)}: {error}: "
+                                       f"{where} ...") from None
+
+    def alias(self, toks: list[str], i: int, path: tuple[str, ...]) -> int:
+        # using X = <type>; -- a type when <type> defines a class or enum.
+        if toks[i + 2] == "=" and toks[i + 1] not in ("enum", "namespace"):
+            j = skip_attributes(toks, i + 3)
+            while toks[j] in ("const", "volatile"):
+                j += 1
+            if toks[j] in CLASS_KEYS:
+                end, defined = self.class_head(toks, j, path,
+                                               alias=toks[i + 1])
+                if defined:
+                    if toks[end - 1] == ";":
+                        raise Unclassified("an alias of a class declared in "
+                                           "the alias")
+                    if toks[end] != ";":
+                        raise Unclassified("an alias of a class definition "
+                                           "with declarators")
+                    return end + 1
+        return statement_end(toks, i)
+
+    def typedef(self, toks: list[str], i: int, path: tuple[str, ...]) -> int:
+        j = skip_attributes(toks, i + 1)
+        while toks[j] in ("const", "volatile"):
+            j += 1
+        if toks[j] in CLASS_KEYS:
+            end, defined = self.class_head(toks, j, path, alias=None)
+            if defined:
+                if toks[end - 1] == ";":
+                    raise Unclassified("a typedef of a class declared in "
+                                       "the typedef")
+                return statement_end(toks, end)
+        return statement_end(toks, i)
+
+    def class_head(self, toks: list[str], i: int, path: tuple[str, ...],
+                   alias: str | None) -> tuple[int, bool]:
+        """A class-key at toks[i]. Returns (index after the definition's
+        "}" -- or after the forward declaration's ";" --, True) for a
+        definition or a forward declaration, and (i, False) for an
+        elaborated type specifier, which is part of a declaration."""
+        key = toks[i]
+        j = i + 1
+        if key == "enum" and toks[j] in ("class", "struct"):
+            j += 1
+        j = skip_attributes(toks, j)
+        name = None
+        if toks[j] not in ("{", ":"):
+            if not (toks[j][0].isalpha() or toks[j][0] == "_"):
+                raise Unclassified(f"an unexpected '{toks[j]}' after {key}")
+            name = toks[j]
+            j += 1
+            if toks[j] == "::":
+                raise Unclassified("a qualified class name in the class")
+            if toks[j] == "<":
+                close = group_end(toks, j)
+                name += "<" + " ".join(toks[j + 1:close - 1]) + ">"
+                j = close
+            if toks[j] == "final":
+                j += 1
+        if toks[j] == ";" and name is not None:
+            self.add_type(path, name, complete=key == "enum")
+            return j + 1, True
+        if toks[j] == ":":
+            # base clause or enum base: up to the "{" (or ";": opaque enum)
+            while toks[j] not in ("{", ";"):
+                j = group_end(toks, j) if toks[j] in "([" else j + 1
+            if toks[j] == ";":
+                if key != "enum" or name is None:
+                    raise Unclassified("a base clause without a body")
+                self.add_type(path, name, complete=True)
+                return j + 1, True
+        if toks[j] != "{":
+            return i, False  # elaborated type specifier: `struct X* p_;`
+        if name is None and alias is not None:
+            name = alias
+        qualified = self.add_type(path, name, complete=True)
+        if key == "enum":
+            return group_end(toks, j), True
+        return self.body(toks, j + 1, qualified), True
+
+    def declaration(self, toks: list[str], i: int, path: tuple[str, ...],
+                    class_name: str) -> int:
+        start = i
+        i = skip_attributes(toks, i)
+        mutable = False
+        while toks[i] in SPECIFIERS:
+            mutable = mutable or toks[i] == "mutable"
+            if toks[i] == "explicit" and toks[i + 1] == "(":
+                i = group_end(toks, i + 1)
+                continue
+            i += 1
+            i = skip_attributes(toks, i)
+        if toks[i] in CLASS_KEYS:
+            end, defined = self.class_head(toks, i, path, alias=None)
+            if defined:
+                if toks[end - 1] == ";":
+                    return end
+                if toks[end] == ";":
+                    return end + 1
+                return self.declarators(toks, end, start, mutable,
+                                        class_name, type_seen=True)
+        return self.declarators(toks, i, start, mutable, class_name,
+                                type_seen=False)
+
+    def declarators(self, toks: list[str], i: int, start: int, mutable: bool,
+                    class_name: str, type_seen: bool) -> int:
+        """The declarators of a member declaration from toks[i] (its type,
+        unless type_seen, then its declarators) to its end."""
+        data = 0
+        while True:
+            i, function = self.declarator(toks, i, class_name, type_seen)
+            self.check_macros(toks, start, i)
+            if function:
+                self.functions += 1
+                end = self.function_rest(toks, i)
+                if data:
+                    raise Unclassified("data and functions in one declaration")
+                return end
+            data += 1
+            mutable = mutable or "mutable" in depth_zero(toks, start, i)
+            i = self.initializer(toks, i)
+            if toks[i] == ";":
+                self.data += data
+                self.mutable += data if mutable else 0
+                return i + 1
+            if toks[i] != ",":
+                raise Unclassified(f"an unexpected '{toks[i]}' after a "
+                                   "data member")
+            i += 1
+            type_seen = True
+
+    def declarator(self, toks: list[str], i: int, class_name: str,
+                   type_seen: bool) -> tuple[int, bool]:
+        """Scans one declarator (with the declaration's type before it
+        unless type_seen) up to its initializer, bit-field width or end.
+        Returns (index, True) for a function declarator. A data declarator
+        needs a type and a name: two names, or one after a type already
+        seen (a `decltype`, an earlier declarator of the list)."""
+        names = 0
+        while True:
+            t = toks[i]
+            if t in (";", ",", "=", "{", ":"):
+                if names >= (1 if type_seen else 2):
+                    return i, False
+                raise Unclassified("a declaration without a type and a "
+                                   f"name before '{t}': "
+                                   + " ".join(toks[max(0, i - 4):i + 1]))
+            if t == "operator":
+                # operator-function-id: `operator()`, `operator=`,
+                # `operator[]`, a conversion `operator const char*`.
+                j = i + 2 if toks[i + 1] != "(" else i + 3
+                while toks[j] != "(":
+                    if toks[j] in (";", "{"):
+                        raise Unclassified("an operator without parameters")
+                    j += 1
+                return group_end(toks, j), True
+            if t in ATTRIBUTE_WRAPPERS or (t == "[" and toks[i + 1] == "["):
+                after = skip_attributes(toks, i)
+                if after == i:
+                    raise Unclassified(f"an attribute '{t}' without operand")
+                i = after
+                continue
+            if t in WRAPPERS and toks[i + 1] == "(":
+                i = group_end(toks, i + 1)
+                type_seen = True
+                continue
+            if t == "<":
+                i = group_end(toks, i)
+                continue
+            if t == "[":
+                if names < (1 if type_seen else 2):
+                    raise Unclassified("an array bound before a name")
+                i = group_end(toks, i)
+                continue
+            if t == "(":
+                previous = toks[i - 1]
+                if is_name(previous) and previous not in FUNDAMENTAL \
+                        and previous not in SPECIFIERS \
+                        and toks[i - 2] != "::" and (
+                            type_seen or names >= 2
+                            or previous == class_name
+                            or toks[i - 2] == "~"):
+                    return group_end(toks, i), True
+                # A parenthesized declarator: `int (*f)(int)`,
+                # `void (*(*g)(int))(int)`, `T (x)`, `T (f)(int)`.
+                return parenthesized_declarator(toks, i)
+            if is_name(t) and t not in SPECIFIERS:
+                names += 1
+            i += 1
+
+    def initializer(self, toks: list[str], i: int) -> int:
+        """Skips a data member's bit-field width and initializer; returns
+        the index of the "," or ";" after them. A "<" in an initializer is
+        an operator; a "," there separates declarators only when what
+        follows reads as a declarator, so such a list is refused."""
+        if toks[i] == ":":
+            i += 1
+            while toks[i] not in (";", ",", "=", "{"):
+                i = group_end(toks, i) if toks[i] in "([" else i + 1
+        if toks[i] == "{":
+            return group_end(toks, i)
+        if toks[i] == "=":
+            i += 1
+            less = False
+            while toks[i] not in (";", ","):
+                if toks[i] == "<":
+                    less = True
+                i = group_end(toks, i) if toks[i] in "([{" else i + 1
+            if toks[i] == "," and less:
+                raise Unclassified("a declarator list after an initializer "
+                                   "with '<': declare one member per line")
+        return i
+
+    def function_rest(self, toks: list[str], i: int) -> int:
+        """After a function declarator's parameters: qualifiers, a
+        trailing return type, `= 0 / default / delete`, a constructor's
+        member initializers, and the body or ";"."""
+        while True:
+            t = toks[i]
+            if t == ";":
+                return i + 1
+            if t in REFUSED:
+                raise Unclassified(REFUSED[t])
+            if t == ",":
+                raise Unclassified("several functions in one declaration")
+            if t == "=":
+                end = statement_end(toks, i)
+                return end
+            if t == "{":
+                end = group_end(toks, i)
+                return end + 1 if end < len(toks) and toks[end] == ";" \
+                    else end
+            if t == ":":
+                # member initializers: name[<...>](...) or name{...}, ...
+                i += 1
+                while True:
+                    while toks[i] not in ("(", "{"):
+                        i = group_end(toks, i) if toks[i] == "<" else i + 1
+                    i = group_end(toks, i)
+                    if toks[i] == "...":
+                        i += 1
+                    if toks[i] == ",":
+                        i += 1
+                        continue
+                    if toks[i] != "{":
+                        raise Unclassified("a member initializer list "
+                                           "without a body")
+                    break
+                continue
+            i = group_end(toks, i) if t in "([<" else i + 1
+
+
+def parenthesized_declarator(toks: list[str], i: int) -> tuple[int, bool]:
+    """The declarator from the "(" at toks[i]: (index after it, whether it
+    declares a function). Its declarator-id is its first name outside a
+    parameter list; what binds to that name first decides (9.3.4): a
+    parameter list right after it makes a function, an array bound or a
+    "*" / "&" of the group closing around it makes data, a group with
+    neither is redundant and the binding goes on outside it."""
+    stack: list[int] = []
+    j = i
+    identifier = None
+    while True:
+        t = toks[j]
+        if t == "(" and identifier is None:
+            if stack and (is_name(toks[j - 1]) or toks[j - 1] == ")"):
+                raise Unclassified("a parameter list before the name")
+            stack.append(j)
+            j += 1
+        elif t == ")" or not stack:
+            raise Unclassified("a parenthesized form that is neither a "
+                               "function nor a declarator: "
+                               + " ".join(toks[i - 1:group_end(toks, i)]))
+        elif t == "::" or t in ("*", "&", "&&", "^", "const", "volatile"):
+            j += 1
+        elif is_name(t) and toks[j + 1] != "::":
+            identifier = j
+            break
+        elif is_name(t):
+            j += 1
+        else:
+            raise Unclassified("a parenthesized form that is neither a "
+                               "function nor a declarator: "
+                               + " ".join(toks[i - 1:group_end(toks, i)]))
+    j = identifier + 1
+    function = None
+    while True:
+        t = toks[j]
+        if t == "(" and function is None:
+            function = True
+            j = group_end(toks, j)
+        elif t == "[" and function is None:
+            function = False
+            j = group_end(toks, j)
+        elif t in ("(", "["):
+            j = group_end(toks, j)  # applies to what the inner part denotes
+        elif t in ("const", "volatile", "&", "&&") and toks[j - 1] == ")":
+            j += 1  # qualifiers of a function type: `(C::*f)(int) const`
+        elif t == "noexcept":
+            j += 1
+            if toks[j] == "(":
+                j = group_end(toks, j)
+        elif t == ")" and stack:
+            opened = stack.pop()
+            if function is None and any(
+                    toks[k] in ("*", "&", "&&", "^")
+                    for k in range(opened + 1, identifier)
+                    if not any(o > opened and o < k for o in stack)):
+                function = False
+            j += 1
+        elif stack:
+            raise Unclassified("a parenthesized form that is neither a "
+                               "function nor a declarator: "
+                               + " ".join(toks[i - 1:group_end(toks, i)]))
+        else:
+            return j, bool(function)
+
+
+def depth_zero(toks: list[str], start: int, end: int) -> list[str]:
+    """The tokens of toks[start:end] outside brackets."""
+    out = []
+    i = start
+    while i < end:
+        if toks[i] in ("(", "[", "{"):
+            i = group_end(toks, i)
+        else:
+            out.append(toks[i])
+            i += 1
+    return out
+
+
+def is_name(token: str) -> bool:
+    return token[0].isalpha() or token[0] == "_"
 
 
 def tracked_files(root: Path) -> list[str]:
@@ -135,434 +733,172 @@ def line_count(path: Path) -> int:
         return sum(1 for _ in handle)
 
 
-BODY_KINDS = ("types", "data", "mutable data", "inline functions")
-TYPE_KEYWORD = r"(?:struct|class|union|enum(?:\s+class|\s+struct)?)"
-TYPE_HEAD = re.compile(
-    r"^(?:template\s*<.*>\s*)?(?:typedef\s+)?(" + TYPE_KEYWORD + r")\b\s*"
-    r"(\w+(?:\s*::\s*\w+)*)?\s*(?:final\b)?\s*(?::[^{]*)?$", re.S)
-USING_TYPE = re.compile(
-    r"^(?:template\s*<.*>\s*)?using\s+\w+\s*=\s*(struct|class|union)\b\s*(\w+)?"
-    r"\s*(?::[^{]*)?$", re.S)
-FORWARD = re.compile(
-    r"(?:template\s*<.*>\s*)?(" + TYPE_KEYWORD + r")\s+(\w+(?:\s*::\s*\w+)*)"
-    r"(?:\s*:\s*[\w:\s]+)?", re.S)
-ACCESS = re.compile(r"^(?:public|private|protected)\s*:\s*")
-OUT_OF_LINE_TYPE = re.compile(
-    r"^(?:template\s*<[^;{]*>\s*)?(" + TYPE_KEYWORD + r")\s+Lowerer((?:\s*::\s*\w+)+)"
-    r"\s*(?:final\b)?\s*(?::[^;{]*)?\{", re.M)
-# Wrappers whose parentheses belong to a declaration's type, not to a
-# function declarator (`decltype(x) y`, `alignas(8) int z`, `char b[sizeof(int)]`).
-TYPE_WRAPPERS = re.compile(
-    r"\b(?:decltype|alignas|sizeof|alignof|noexcept|__attribute__)\s*\(")
-
-
-def strip_code(text: str) -> str:
-    """text with comments and string and character literals blanked; the
-    newlines stay, so offsets keep their line numbers."""
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            end = text.find("\n", i)
-            i = n if end < 0 else end
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            end = n if end < 0 else end + 2
-            out.append("\n" * text.count("\n", i, end))
-            i = end
-        elif c == "R" and text.startswith('R"', i) and (
-                i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            # A raw string literal `R"delim( ... )delim"`.
-            open_paren = text.find("(", i + 2)
-            delimiter = text[i + 2:open_paren]
-            end = text.find(")" + delimiter + '"', open_paren)
-            end = n if open_paren < 0 or end < 0 else end + len(delimiter) + 2
-            out.append('""' + "\n" * text.count("\n", i, end))
-            i = end
-        elif c == "'" and in_number(text, i):
-            out.append(c)  # a digit separator (`0xffff'ffffU`)
-            i += 1
-        elif c in "\"'":
-            end = i + 1
-            while end < n and text[end] != c:
-                end += 2 if text[end] == "\\" else 1
-            out.append(c + c)
-            i = end + 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def in_number(text: str, i: int) -> bool:
-    """Whether the quote at text[i] is inside a numeric literal."""
-    start = i
-    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_'."):
-        start -= 1
-    return start < i and text[start].isdigit()
-
-
-def without_angles(text: str) -> str:
-    """text without its template argument lists (`<...>`, balanced)."""
-    out: list[str] = []
-    depth = 0
-    for i, c in enumerate(text):
-        if c == "<" and not text[:i].rstrip().endswith("operator") \
-                and text[i + 1:i + 2] not in ("<", "=") and text[i - 1:i] != "<":
-            depth += 1
-        elif c == ">" and depth > 0 and text[i - 1:i] != "-":
-            depth -= 1
-        elif depth == 0:
-            out.append(c)
-    return "".join(out)
-
-
-def without_group(text: str, start: int, open_char: str, close_char: str) -> int:
-    """The offset after the group opened at text[start] == open_char."""
-    depth = 0
-    for i in range(start, len(text)):
-        if text[i] == open_char:
-            depth += 1
-        elif text[i] == close_char:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return len(text)
-
-
-def declarator_text(head: str) -> str:
-    """The declaration without its initializer, template arguments,
-    attributes, array bounds and type wrappers, with a function pointer or
-    reference declarator `(*name)` reduced to its name."""
-    text = without_angles(head)
-    text = re.sub(r"\[\[.*?\]\]", " ", text, flags=re.S)
-    while (found := TYPE_WRAPPERS.search(text)) is not None:
-        end = without_group(text, found.end() - 1, "(", ")")
-        text = text[:found.start()] + " " + text[end:]
-    while "[" in text:
-        start = text.index("[")
-        text = text[:start] + " " + text[without_group(text, start, "[", "]"):]
-    # The initializer: the first `=` outside brackets that is not part of
-    # an operator name or a comparison.
-    depth = 0
-    for i, c in enumerate(text):
-        if c in "({":
-            depth += 1
-        elif c in ")}":
-            depth -= 1
-        elif c == "=" and depth == 0 and text[i + 1:i + 2] != "=" \
-                and text[i - 1:i] not in ("=", "!", "<", ">") \
-                and not re.search(r"\boperator\s*$", text[:i]):
-            text = text[:i]
+def lowerer_census(header: str,
+                   macros: frozenset[str] = frozenset()) -> dict[str, int] | str:
+    """The LOWERER_BODY counts of the `class Lowerer` defined in header, or
+    the reason the census refuses it."""
+    try:
+        toks = tokens(header)
+    except Unclassified as error:
+        return str(error)
+    for k in range(len(toks) - 2):
+        if toks[k] == "class" and toks[k + 1] == "Lowerer" \
+                and toks[k + 2] in ("final", "{", ":"):
             break
-    # `int (*hook)(int)`, `void (Class::*method)()`: data, named `hook`.
-    text = re.sub(r"\(\s*(?:[\w:]+\s*::\s*)?[*&]+\s*(\w+)\s*\)\s*(?:\([^()]*\))?",
-                  r" \1 ", text)
-    return text
+    else:
+        return f"Lowerer class not found in {LOWERER_HEADER}"
+    k += 3 if toks[k + 2] == "final" else 2
+    if toks[k] != "{":
+        return "the Lowerer has a base clause: its members would not be counted"
+    census = Census(macros)
+    try:
+        end = census.body(toks, k + 1, ("Lowerer",))
+        if "#" in toks[k:end]:
+            raise Unclassified("a preprocessing directive in the class")
+        return census.counts()
+    except (Unclassified, IndexError) as error:
+        return f"Lowerer census refused: {error}"
 
 
-def is_function(head: str) -> bool:
-    return "(" in declarator_text(head)
-
-
-def declarators(head: str) -> int:
-    """The declarators of a data member declaration (`int a, b`)."""
-    text = declarator_text(head)
-    depth = 0
-    parts = 1
-    for c in text:
-        if c in "({":
-            depth += 1
-        elif c in ")}":
-            depth -= 1
-        elif c == "," and depth == 0:
-            parts += 1
-    return parts if text.strip() else 0
-
-
-def skip_block(text: str, i: int) -> int:
-    """The offset after the brace block opened at text[i] == '{'."""
-    return without_group(text, i, "{", "}")
-
-
-class BodyCounter:
-    """The members of the Lowerer class: its nested types (once per
-    qualified name, forward declarations and out-of-line definitions
-    included), data members (each declarator; `mutable` ones also apart),
-    and member functions defined in a class body."""
-
-    def __init__(self) -> None:
-        self.types: set[tuple[str, ...]] = set()
-        self.anonymous = 0
-        self.data = 0
-        self.mutable = 0
-        self.inline_functions = 0
-
-    def counts(self) -> dict[str, int]:
-        return {"types": len(self.types) + self.anonymous, "data": self.data,
-                "mutable data": self.mutable,
-                "inline functions": self.inline_functions}
-
-    def name_type(self, path: tuple[str, ...], name: str | None) -> tuple[str, ...]:
-        if not name:
-            self.anonymous += 1
-            return path + (f"<anonymous {self.anonymous}>",)
-        parts = tuple(part.strip() for part in name.split("::"))
-        self.types.add(path + parts)
-        return path + parts
-
-    def add_data(self, head: str) -> None:
-        count = declarators(head)
-        self.data += count
-        if re.search(r"\bmutable\b", head):
-            self.mutable += count
-
-    def body(self, text: str, i: int, path: tuple[str, ...],
-             enum: bool = False) -> int:
-        """Counts the members of the type body opened at text[i] == '{';
-        returns the offset after it."""
-        i += 1
-        declaration = ""
-        parens = 0
-        after_type: str | None = None
-        while i < len(text):
-            c = text[i]
-            if c == "}" and parens == 0:
-                return i + 1
-            if c == "{":
-                if enum:
-                    i = skip_block(text, i)
-                    continue
-                if parens > 0:
-                    # A braced default argument (`int x = { }` in a list).
-                    i = skip_block(text, i)
-                    declaration += " {}"
-                    continue
-                head = ACCESS.sub("", declaration.strip())
-                head = re.sub(r"\[\[.*?\]\]|\balignas\s*\([^()]*\)", " ", head,
-                              flags=re.S).strip()
-                typed = TYPE_HEAD.match(head)
-                aliased = USING_TYPE.match(head)
-                if typed and "(" not in without_angles(head):
-                    nested = self.name_type(path, typed.group(2))
-                    i = self.body(text, i, nested,
-                                  enum=typed.group(1).startswith("enum"))
-                    after_type = "typedef" if head.startswith(
-                        ("typedef", "template")) and "typedef" in head else "type"
-                    declaration = ""
-                    continue
-                if aliased:
-                    nested = self.name_type(path, aliased.group(2))
-                    i = self.body(text, i, nested)
-                    after_type = "typedef"
-                    declaration = ""
-                    continue
-                if is_function(head):
-                    # A function defined in the body; its body (local types
-                    # included) is part of it.
-                    self.inline_functions += 1
-                    i = skip_block(text, i)
-                    declaration = ""
-                    continue
-                i = skip_block(text, i)  # a braced default member initializer
-                declaration += " {}"
-                continue
-            if c == ";" and parens == 0:
-                head = ACCESS.sub("", declaration.strip())
-                declaration = ""
-                i += 1
-                if after_type is not None:
-                    # `struct X { ... } x, y;`: the declarators after the body
-                    # (none for a typedef's, which names the type).
-                    kind, after_type = after_type, None
-                    if head and kind == "type":
-                        self.add_data(head)
-                    continue
-                if enum or not head or re.match(
-                        r"(?:template\s*<.*>\s*)?(?:using|typedef|friend|static_assert)\b",
-                        head, re.S):
-                    continue
-                forward = FORWARD.fullmatch(head)
-                if forward and "(" not in without_angles(head):
-                    self.name_type(path, forward.group(2))
-                    continue
-                if is_function(head):
-                    continue  # a member function declared, defined elsewhere
-                self.add_data(head)
-                continue
-            if c == "(":
-                parens += 1
-            elif c == ")":
-                parens -= 1
-            declaration += c
-            if c == ":" and parens == 0 and ACCESS.match(declaration.strip()):
-                declaration = ""
-            i += 1
-        return i
-
-
-def lowerer_body_counts(header: str,
-                        others: list[str] | None = None) -> dict[str, int] | None:
-    """The LOWERER_BODY counts of the `class Lowerer` defined in header,
-    with the nested types others (and header) define out of line
-    (`struct Lowerer::X { ... }`)."""
-    code = strip_code(header)
-    match = re.search(r"^class\s+Lowerer\b[^;{]*\{", code, re.M)
-    if not match:
-        return None
-    counter = BodyCounter()
-    counter.body(code, match.end() - 1, ())
-    for text in [code] + [strip_code(other) for other in (others or [])]:
-        for found in OUT_OF_LINE_TYPE.finditer(text):
-            path = tuple(part.strip() for part in found.group(2).split("::")
-                         if part.strip())
-            counter.types.add(path)
-            counter.body(text, found.end() - 1, path,
-                         enum=found.group(1).startswith("enum"))
-    return counter.counts()
-
-
-def measure(root: Path) -> tuple[dict[str, int], int, dict[str, int] | None]:
-    sizes: dict[str, int] = {}
-    members = 0
-    elaboration: list[str] = []
-    for name in tracked_files(root):
-        path = root / name
-        if not path.is_file():
+def visible_macros(root: Path, header: Path) -> frozenset[str]:
+    """The macros the tree's headers define that the class body can see:
+    those of header and of every file of the tree it includes, directly
+    or not (searched beside the including file, then in
+    INCLUDE_DIRECTORIES). System headers are not read. C++ keywords are
+    left out (a macro of a keyword's name is not told apart from it)."""
+    macros: set[str] = set()
+    seen: set[Path] = set()
+    pending = [header]
+    while pending:
+        path = pending.pop()
+        if path in seen or not path.is_file():
             continue
-        sizes[name] = line_count(path)
-        if name.startswith(MEMBER_PREFIX) and name.endswith((".cpp", ".hpp")):
-            text = path.read_text(encoding="utf-8", errors="replace")
-            members += len(MEMBER_PATTERN.findall(strip_code(text)))
-            if name != LOWERER_HEADER:
-                elaboration.append(text)
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        macros.update(MACRO.findall(text))
+        for name in INCLUDE.findall(text):
+            for base in (path.parent,) + tuple(
+                    root / directory for directory in INCLUDE_DIRECTORIES):
+                if (base / name).is_file():
+                    pending.append((base / name).resolve())
+                    break
+    return frozenset(macros - KEYWORDS)
+
+
+def measure(root: Path) -> tuple[dict[str, int], dict[str, int] | str]:
+    sizes: dict[str, int] = {}
+    for name in tracked_files(root):
+        sizes[name] = line_count(root / name)
     header = root / LOWERER_HEADER
-    body = lowerer_body_counts(header.read_text(
-        encoding="utf-8", errors="replace"), elaboration) \
-        if header.is_file() else None
-    return sizes, members, body
+    macros = visible_macros(root, header.resolve())
+    body = lowerer_census(header.read_text(encoding="utf-8", errors="replace"),
+                          frozenset(macros)) \
+        if header.is_file() else f"{LOWERER_HEADER} not found"
+    return sizes, body
 
 
-def problems(sizes: dict[str, int], members: int,
-             ceilings: dict[str, int], member_ceiling: int,
-             body: dict[str, int] | None = None,
-             body_ceilings: dict[str, int] | None = None) -> list[str]:
-    found: list[str] = []
+OVER, UNDER, REFUSED_CENSUS = "over", "under", "refused"
+
+
+def problems(sizes: dict[str, int], ceilings: dict[str, int],
+             body: dict[str, int] | str,
+             body_ceilings: dict[str, int]) -> list[tuple[str, str]]:
+    """(kind, message) per problem: OVER (a file or count over its ceiling
+    or without one), UNDER (far enough under it, or a gone file, that
+    --update must lower the table) or REFUSED_CENSUS."""
+    found: list[tuple[str, str]] = []
     for name, count in sizes.items():
         ceiling = ceilings.get(name)
         if ceiling is None:
             if count > LIMIT:
-                found.append(f"{name}: {count} lines, over the {LIMIT}-line limit")
+                found.append((OVER, f"{name}: {count} lines, over the "
+                              f"{LIMIT}-line limit"))
             continue
         if count > ceiling:
-            found.append(f"{name}: {count} lines, over its ceiling {ceiling} "
-                         "(the file may not grow)")
+            found.append((OVER, f"{name}: {count} lines, over its ceiling "
+                          f"{ceiling} (the file may not grow)"))
         elif count <= LIMIT:
-            found.append(f"{name}: {count} lines, now within the limit: "
-                         "run --update to drop its ceiling")
+            found.append((UNDER, f"{name}: {count} lines, now within the "
+                          "limit: run --update to drop its ceiling"))
         elif count <= ceiling - LOWER_BY:
-            found.append(f"{name}: {count} lines, {ceiling - count} under its "
-                         f"ceiling {ceiling}: run --update to lower it")
+            found.append((UNDER, f"{name}: {count} lines, {ceiling - count} "
+                          f"under its ceiling {ceiling}: run --update to "
+                          "lower it"))
     for name in ceilings:
         if name not in sizes:
-            found.append(f"{name}: has a ceiling but is gone: run --update")
-    if members > member_ceiling:
-        found.append(f"Lowerer members: {members}, over {member_ceiling} "
-                     "(new logic goes into a component, not the Lowerer)")
-    elif members <= member_ceiling - LOWER_BY_MEMBERS:
-        found.append(f"Lowerer members: {members}, {member_ceiling - members} "
-                     f"under {member_ceiling}: run --update to lower it")
-    if body_ceilings is not None:
-        if body is None:
-            found.append(f"Lowerer class not found in {LOWERER_HEADER}")
-            return found
-        for kind in BODY_KINDS:
-            count, ceiling = body[kind], body_ceilings[kind]
-            if count > ceiling:
-                found.append(f"Lowerer body {kind}: {count}, over {ceiling} "
-                             "(a type or data member inside the Lowerer grows "
-                             "it as a member function does)")
-            elif count <= ceiling - LOWER_BY_MEMBERS:
-                found.append(f"Lowerer body {kind}: {count}, {ceiling - count} "
-                             f"under {ceiling}: run --update to lower it")
+            found.append((UNDER, f"{name}: has a ceiling but is gone: run "
+                          "--update"))
+    if isinstance(body, str):
+        found.append((REFUSED_CENSUS, body))
+        return found
+    for kind in BODY_KINDS:
+        count, ceiling = body[kind], body_ceilings.get(kind)
+        if ceiling is None or count > ceiling:
+            found.append((OVER, f"Lowerer {kind}: {count}, over {ceiling} "
+                          "(new logic goes into a component with its own "
+                          "interface, not into the Lowerer)"))
+        elif count <= ceiling - LOWER_BY_MEMBERS:
+            found.append((UNDER, f"Lowerer {kind}: {count}, "
+                          f"{ceiling - count} under {ceiling}: run --update "
+                          "to lower it"))
     return found
 
 
-def rewrite(script: Path, ceilings: dict[str, int], member_ceiling: int,
+def lowered(counts: dict[str, int], ceilings: dict[str, int]) -> dict[str, int]:
+    """The one rule for the ceilings --update writes, for files and for the
+    Lowerer counts: each existing ceiling lowered to its count, never
+    raised; nothing without a ceiling gets one."""
+    return {key: min(count, ceilings[key])
+            for key, count in counts.items() if key in ceilings}
+
+
+def rewrite(script: Path, ceilings: dict[str, int],
             body_ceilings: dict[str, int]) -> None:
     text = script.read_text(encoding="utf-8")
-    body = "".join(f'    "{name}": {count},\n'
-                   for name, count in sorted(ceilings.items()))
-    text = re.sub(r"CEILINGS: dict\[str, int\] = \{\n.*?\n?\}",
-                  "CEILINGS: dict[str, int] = {\n" + body + "}", text,
-                  count=1, flags=re.S)
-    text = re.sub(r"^LOWERER_MEMBERS = \d+$",
-                  f"LOWERER_MEMBERS = {member_ceiling}", text, count=1,
-                  flags=re.M)
+    table = "".join(f'    "{name}": {count},\n'
+                    for name, count in sorted(ceilings.items()))
+    text, files = re.subn(r"CEILINGS: dict\[str, int\] = \{\n.*?\n?\}",
+                          lambda _: "CEILINGS: dict[str, int] = {\n" + table
+                          + "}", text, count=1, flags=re.S)
     body = ", ".join(f'"{kind}": {body_ceilings[kind]}' for kind in BODY_KINDS)
-    text = re.sub(r"^LOWERER_BODY: dict\[str, int\] = \{.*\}$",
-                  "LOWERER_BODY: dict[str, int] = {" + body + "}", text,
-                  count=1, flags=re.M)
+    text, counts = re.subn(r"^LOWERER_BODY: dict\[str, int\] = \{.*\}$",
+                           lambda _: "LOWERER_BODY: dict[str, int] = {"
+                           + body + "}", text, count=1, flags=re.M)
+    if files != 1 or counts != 1:
+        raise RuntimeError(f"{script}: the ceiling tables were not found")
     script.write_text(text, encoding="utf-8")
 
 
-def lowered(counts: dict[str, int], ceilings: dict[str, int]) -> dict[str, int]:
-    """The Lowerer body ceilings --update writes: never above the old ones
-    (a kind without a ceiling has none to lower and stays at 0, so the
-    check reports it until a reviewed hand edit seeds it)."""
-    return {kind: min(counts[kind], ceilings.get(kind, 0)) for kind in BODY_KINDS}
-
-
-def update(root: Path, script: Path) -> int:
-    sizes, members, body = measure(root)
-    if body is None:
-        print(f"refusing to update: Lowerer class not found in {LOWERER_HEADER}")
+def update(root: Path, script: Path, ceilings: dict[str, int],
+           body_ceilings: dict[str, int]) -> int:
+    sizes, body = measure(root)
+    blocking = [message for kind, message in problems(
+        sizes, ceilings, body, body_ceilings) if kind != UNDER]
+    if blocking or isinstance(body, str):
+        print("refusing to update:\n  " + "\n  ".join(blocking))
         return 1
-    over = [p for p in problems(sizes, members, CEILINGS, LOWERER_MEMBERS,
-                                body, LOWERER_BODY)
-            if ("over" in p and "under" not in p) or "not found" in p]
-    if over and (CEILINGS or LOWERER_MEMBERS):
-        print("refusing to update while over:\n  " + "\n  ".join(over))
-        return 1
-    ceilings = {name: count for name, count in sizes.items() if count > LIMIT}
-    if CEILINGS:
-        ceilings = {name: min(count, CEILINGS.get(name, count))
-                    for name, count in ceilings.items()}
-    member_ceiling = members if not LOWERER_MEMBERS else min(
-        members, LOWERER_MEMBERS)
-    body_ceilings = lowered(body, LOWERER_BODY)
-    rewrite(script, ceilings, member_ceiling, body_ceilings)
-    print(f"{len(ceilings)} files over {LIMIT} lines; Lowerer members "
-          f"{member_ceiling}; body {body_ceilings}")
+    files = lowered({name: count for name, count in sizes.items()
+                     if count > LIMIT}, ceilings)
+    counts = lowered(body, body_ceilings)
+    rewrite(script, files, counts)
+    print(f"{len(files)} files over {LIMIT} lines; Lowerer {counts}")
     return 0
 
 
-def self_test() -> int:
-    ceilings = {"a.cpp": 6000}
-    cases = [
-        ({"a.cpp": 6001}, 10, ["over its ceiling"]),
-        ({"a.cpp": 5900}, 10, []),
-        ({"a.cpp": 5700}, 10, ["under its ceiling"]),
-        ({"a.cpp": 4000}, 10, ["within the limit"]),
-        ({"a.cpp": 6000, "b.cpp": 5001}, 10, ["over the 5000-line limit"]),
-        ({}, 10, ["is gone"]),
-        ({"a.cpp": 6000}, 11, ["Lowerer members: 11, over"]),
-        ({"a.cpp": 6000}, 0, ["under 10"]),
-    ]
-    failed = 0
-    for sizes, members, expected in cases:
-        found = problems(sizes, members, ceilings, 10)
-        ok = len(found) == len(expected) and all(
-            any(text in line for line in found) for text in expected)
-        if not ok:
-            failed += 1
-            print(f"self-test failed for {sizes} {members}: {found}")
-    # The Lowerer body counts: each construct of a class body is counted
-    # once (the sample's comments give the count), and every way to grow
-    # the class raises a count; what a function body declares, comments,
-    # literals and type aliases of existing types do not.
-    base = """
+def read_tables(script: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """The two tables as a script's text holds them (for the self-test)."""
+    text = script.read_text(encoding="utf-8")
+    files = re.search(r"CEILINGS: dict\[str, int\] = (\{.*?\})", text, re.S)
+    body = re.search(r"^LOWERER_BODY: dict\[str, int\] = (\{.*\})$", text,
+                     re.M)
+    return ast.literal_eval(files.group(1)), ast.literal_eval(body.group(1))
+
+
+# The self-test's sample class: the comments give each construct's counts.
+SAMPLE = """
+#include <map>
+#define FSIM_SAMPLE_FIELD(type, name) type name;
+class Other { int not_counted; };
 class Lowerer final {
 public:
     struct Record {                        // type 1
@@ -571,117 +907,282 @@ public:
         static constexpr int k = 3;        // data 4
         const int ck = 4;                  // data 5
         mutable int mk { };                // data 6, mutable 1
+        Record() = default;                // function 1
+        explicit Record(int v) : a{v} { }  // function 2
+        struct Inner { int z; };           // type 2; data 7
     };
-    enum class Kind : std::uint8_t { one, two };  // type 2
-    struct Forward;                        // type 3 ...
-    struct Forward { int f; };             // ... the same; data 7
-    template <typename T> struct Box { T value; };  // type 4; data 8
-    typedef struct { int t; } Plain;       // type 5; data 9
-    using Alias = struct { int u; };       // type 6; data 10
-    struct alignas(8) Aligned { int v; };  // type 7; data 11
+    enum class Kind : decltype(sizeof(int)) { one, two };  // type 3
+    enum { first, second };                // type 4
+    struct Forward;                        // type 5 ...
+    struct Forward { int f; };             // ... the same; data 8
+    template <typename T> struct Box { T value; };  // type 6; data 9
+    template <typename T> struct Box<T*> { T* p; void f() { } };  // type 7; data 10; function 3
+    typedef struct { int t; } Plain, *PlainPointer;  // type 8; data 11
+    using Alias = struct { int u; int w; };  // type 9; data 12, 13
+    using Mode = enum { m1, m2 };          // type 10
+    struct alignas(alignof(double)) Aligned { int v; };  // type 11; data 14
     using Other = int;
     typedef int Number;
     friend class Friend;
-    // struct Commented { int x; };
-    void member(int x, const std::vector<int>& v = { });
-    Lowerer& operator=(const Lowerer&) = delete;
-    bool operator==(const Lowerer&) const = default;
-    int inline_member() const              // inline function 1
+    static_assert(sizeof(int) == 4, "}{");
+    // struct Commented { int x; }; void commented();
+    void member(int x, const std::vector<int>& v = { });  // function 4
+    [[nodiscard]] std::function<void(int)> make(int) const;  // function 5
+    auto trailing(int) -> std::map<int, int>;  // function 6
+    template <typename T> T convert(T value) const;  // function 7
+    Lowerer& operator=(const Lowerer&) = delete;  // function 8
+    bool operator==(const Lowerer&) const = default;  // function 9
+    auto operator<=>(const Lowerer&) const = default;  // function 10
+    explicit operator bool() const noexcept;  // function 11
+    std::size_t operator()(int) const;     // function 12
+    Lowerer(Lowerer&&) = delete;           // function 13
+    ~Lowerer();                            // function 14
+    int inline_member() const              // function 15
     {
         struct Local { int y; };
-        return "}{"[0] + '}' + R"x(a"};struct Z { int q; };")x"[0];
+        return "}{"[0] + '}' + R"x(a"};struct Z { int q; };")x"[0]
+            + u8R"y(" ) } struct W { };)y"[0];
     }
-    Lowerer(int a) : d_(a) { }             // inline function 2
+    explicit Lowerer(int a) : d_{a}, e_(a) { }  // function 16
 private:
-    std::optional<int> d_ { };             // data 12
-    struct { int e; } anonymous_;          // type 8; data 13, 14
-    decltype(1 + 2) dt_;                   // data 15
-    alignas(8) std::size_t al_;            // data 16
-    char buffer_[sizeof(int) * 2];         // data 17
-    int (*hook_)(int, int);                // data 18
-    std::function<void(int)> callback_;    // data 19
-    unsigned bits_ : 3;                    // data 20
-    mutable std::vector<int> cache_;       // data 21, mutable 2
-    [[no_unique_address]] Empty empty_;    // data 22
-    static inline int counter_ = 0;        // data 23
-    struct Outside;                        // type 9 ...
-};
-struct Lowerer::Outside {                  // ... the same
-    int o1, o2;                            // data 24, 25
-    void f() { }                           // inline function 3
+    std::optional<int> d_ { };             // data 15
+    int e_;                                // data 16
+    struct { int e; } anonymous_;          // type 12; data 17, 18
+    const struct { mutable int m; } constant_ { };  // type 13; data 19, 20, mutable 2
+    decltype(1 + 2) dt_;                   // data 21
+    alignas(8) std::size_t al_;            // data 22
+    char buffer_[sizeof(int) * 2];         // data 23
+    int (*hook_)(int, int);                // data 24
+    void (*visit_)(void*, void (*)(void*));  // data 25
+    void (*(*factory_)(int))(int);         // data 26
+    std::function<void(int)> callback_ = [](int) { };  // data 27
+    unsigned bits_ : 3, more_bits_ : 2;    // data 28, 29
+    mutable std::vector<int> cache_;       // data 30, mutable 3
+    int mutable late_mutable_;             // data 31, mutable 4
+    [[no_unique_address]] Empty empty_;    // data 32
+    static inline int counter_ = 0;        // data 33
+    Kind kind_ = Kind::one;                // data 34
 };
 struct Unrelated { int z; };
 """
-    expected_base = {"types": 9, "data": 25, "mutable data": 2,
-                     "inline functions": 3}
-    grown = [
-        ("types", base.replace("    struct Forward;",
-                                "    struct Forward;\n    struct Helper { };")),
-        ("types", base.replace("    struct Outside;", "    struct Outside;\n"
-                                "    struct Later;").replace(
-            "struct Unrelated", "struct Lowerer::Later { };\nstruct Unrelated")),
-        ("types", base.replace("    using Other = int;",
-                                "    typedef struct { int a; int b; } Pair;")),
-        ("data", base.replace("private:", "private:\n    int g_ { };")),
-        ("data", base.replace("private:", "private:\n    static int s_;")),
-        ("data", base.replace("private:", "private:\n    const int c_ = 1;")),
-        ("data", base.replace("private:", "private:\n    decltype(d_) y_;")),
-        ("data", base.replace("private:", "private:\n    alignas(4) int z_;")),
-        ("data", base.replace("private:", "private:\n    void (*h_)();")),
-        ("data", base.replace("int a {", "int z;\n        int a {")),
-        ("data", base.replace("int o1, o2;", "int o1, o2, o3;")),
-        ("mutable data", base.replace("        int a {", "        mutable int a {")),
-        ("inline functions", base.replace(
-            "    void member(int x, const std::vector<int>& v = { });",
-            "    void member(int x, const std::vector<int>& v = { }) { }")),
+SAMPLE_COUNTS = {"types": 13, "data": 34, "mutable data": 4, "functions": 16}
+SAMPLE_MACROS = frozenset({"FSIM_SAMPLE_FIELD"})
+# Each edit grows the class: (kind it raises, edited sample).
+GROWN = [
+    ("types", ("    struct Forward;", "    struct Forward;\n    struct H { };")),
+    ("types", ("    using Other = int;", "    using M2 = enum { x };")),
+    ("data", ("private:", "private:\n    int g_ { };")),
+    ("data", ("private:", "private:\n    static int s_;")),
+    ("data", ("private:", "private:\n    decltype(d_) y_;")),
+    ("data", ("private:", "private:\n    void (*h_)();")),
+    ("data", ("private:", "private:\n    F (x_);")),
+    ("data", ("private:", "private:\n    int (Lowerer::*pm_)(int) const;")),
+    ("data", ("private:", "private:\n    void (*nx_)() noexcept;")),
+    ("data", ("        int a {", "        int z;\n        int a {")),
+    ("data", ("bits_ : 3, ", "bits_ : 3, b2_ : 1, ")),
+    ("data", ("    int e_;", "    int e_;\n    static constexpr auto r_ = u8R\"q(\" )q\"; int hidden_;")),
+    ("mutable data", ("        int a {", "        mutable int a {")),
+    ("mutable data", ("    int e_;", "    int mutable e_;")),
+    ("mutable data", ("    struct { int e; }", "    struct { mutable int e; }")),
+    ("mutable data", ("    explicit Lowerer(int a) : d_{a}, e_(a) { }",
+                      "    explicit Lowerer(int a) : d_{a}, e_(a) { }\n"
+                      "    struct Saved { mutable int depth; };")),
+    ("functions", ("    void member(int x, const std::vector<int>& v = { });",
+                   "    void member(int x, const std::vector<int>& v = { });\n"
+                   "    void added();")),
+    ("functions", ("    Lowerer(Lowerer&&) = delete;",
+                   "    Lowerer(Lowerer&&) = delete;\n    Lowerer(const Lowerer&) = default;")),
+    ("functions", ("        Record() = default;",
+                   "        Record() = default;\n        void g() const { }")),
+    ("functions", ("    explicit operator bool() const noexcept;",
+                   "    explicit operator bool() const noexcept;\n"
+                   "    operator const char*() const;")),
+    ("functions", ("    ~Lowerer();", "    ~Lowerer();\n    std::vector<int> (sizes)(int) const;")),
+]
+# Each edit is refused: the census cannot count it exactly.
+REFUSED_EDITS = [
+    ("private:", "private:\n#if 0\n    int a_;\n#endif"),
+    ("private:", "private:\n    FSIM_SAMPLE_FIELD(int, x_)"),
+    ("private:", "private:\n    FSIM_SAMPLE_FIELD(x_);"),
+    ("private:", "private:\n    WRAP(int, x_);"),
+    ("private:", "private:\n    bool s_ = 1 < 2, t_ = true;"),
+    ("private:", "private:\n    std::map<int, int> m_ = std::map<int, int> { }, n_;"),
+    ("private:", "private:\n    template <class T> requires (sizeof(T) > 1) void r(T);"),
+    ("private:", "private:\n    void t() try { } catch (...) { }"),
+    ("private:", "private:\n    friend void f() { }"),
+    ("    struct Forward;", "    struct Forward;\n    struct Outside;"),
+    ("class Lowerer final {", "class Lowerer final : private Extras {"),
+    ("private:", "private:\n    LOOSE_MACRO;"),
+    ("private:", "private:\n    template <class T> requires C<T> void r(T);"),
+    ("private:", "private:\n    template <class T> concept C = true;"),
+]
+# Each edit changes no count: what is no member, and layout.
+SAME = [
+    ("std::optional<int> d_ { };", "std::optional<int> d_ = std::optional<int>();"),
+    ("    // struct Commented", "    /* struct C2 { int x; }; */ // struct Commented"),
+    ("    int e_;", "    int\n        e_;"),
+    ("    // struct Commented", "    // a spliced comment \\\n int spliced_;\n    // struct Commented"),
+]
+
+
+def self_test() -> int:
+    failed = 0
+
+    def fail(message: str) -> None:
+        nonlocal failed
+        failed += 1
+        print(f"self-test failed: {message}")
+
+    ceilings = {"a.cpp": 6000}
+    body_ceilings = dict(SAMPLE_COUNTS)
+    file_cases = [
+        ({"a.cpp": 6001}, [(OVER, "over its ceiling")]),
+        ({"a.cpp": 5900}, []),
+        ({"a.cpp": 5700}, [(UNDER, "under its ceiling")]),
+        ({"a.cpp": 4000}, [(UNDER, "within the limit")]),
+        ({"a.cpp": 6000, "b.cpp": 5001}, [(OVER, "over the 5000-line limit")]),
+        ({"a.cpp": 6000, "under/b.cpp": 5001}, [(OVER, "over the 5000-line")]),
+        ({}, [(UNDER, "is gone")]),
     ]
-    counted = lowerer_body_counts(base)
-    if counted != expected_base:
-        failed += 1
-        print(f"self-test failed: body counts {counted}, not {expected_base}")
-    for kind, text in grown:
-        found = problems({}, 10, {}, 10, lowerer_body_counts(text),
-                         expected_base)
-        if not any(f"Lowerer body {kind}: " in line and "over" in line
-                   for line in found):
-            failed += 1
-            print(f"self-test failed: a grown {kind} was not reported: {found}")
-    if problems({}, 10, {}, 10, counted, expected_base):
-        failed += 1
-        print("self-test failed: the unchanged body was reported")
-    shrunk = dict(expected_base, data=expected_base["data"] - LOWER_BY_MEMBERS)
-    if not any("Lowerer body data: " in line and "run --update" in line
-               for line in problems({}, 10, {}, 10, shrunk, expected_base)):
-        failed += 1
-        print("self-test failed: a body count far under its ceiling was not "
-              "reported for --update")
-    if lowerer_body_counts("class Other { int a; };") is not None \
-            or "not found" not in " ".join(
-                problems({}, 10, {}, 10, None, expected_base)):
-        failed += 1
-        print("self-test failed: a missing Lowerer class was not reported")
-    # --update never raises a body ceiling, and a kind without one stays 0.
-    high = {kind: count + 5 for kind, count in expected_base.items()}
-    low = {kind: count - 1 for kind, count in expected_base.items()}
-    if lowered(high, expected_base) != expected_base \
-            or lowered(low, expected_base) != low \
-            or lowered(high, {})["types"] != 0:
-        failed += 1
-        print("self-test failed: --update would raise a body ceiling")
-    # Members defined out of line: of the class, its operators, and the
-    # members of its nested types.
-    members_text = strip_code(
-        "bool Lowerer::f(int a)\n{\n}\n"
-        "Lowerer::HirUnitSwap::HirUnitSwap(int a)\n"
-        "bool Lowerer::operator==(const Lowerer& other) const\n"
-        "std::size_t Lowerer::Hash::operator()(const Key& key) const\n"
-        "Lowerer::Kind kind;\n// Lowerer::g(\n")
-    if len(MEMBER_PATTERN.findall(members_text)) != 4:
-        failed += 1
-        print("self-test failed: out-of-line members miscounted: "
-              f"{MEMBER_PATTERN.findall(members_text)}")
+    for sizes, expected in file_cases:
+        found = problems(sizes, ceilings, SAMPLE_COUNTS, body_ceilings)
+        if len(found) != len(expected) or not all(
+                any(kind == k and text in m for k, m in found)
+                for kind, text in expected):
+            fail(f"file sizes {sizes}: {found}")
+    counted = lowerer_census(SAMPLE, SAMPLE_MACROS)
+    if counted != SAMPLE_COUNTS:
+        fail(f"sample counts {counted}, not {SAMPLE_COUNTS}")
+    for kind, (old, new) in GROWN:
+        assert SAMPLE.count(old) == 1, old
+        grown = lowerer_census(SAMPLE.replace(old, new), SAMPLE_MACROS)
+        found = problems({}, {}, grown, body_ceilings)
+        if not any(k == OVER and f"Lowerer {kind}: " in m for k, m in found):
+            fail(f"a grown {kind} ({new.strip()}) was not reported: {found}")
+    for old, new in REFUSED_EDITS:
+        assert SAMPLE.count(old) == 1, old
+        refused = lowerer_census(SAMPLE.replace(old, new),
+                                 SAMPLE_MACROS | {"WRAP"})
+        if not isinstance(refused, str) or not any(
+                k == REFUSED_CENSUS for k, _ in problems(
+                    {}, {}, refused, body_ceilings)):
+            fail(f"not refused ({new.strip()}): {refused}")
+    for old, new in SAME:
+        assert SAMPLE.count(old) == 1, old
+        same = lowerer_census(SAMPLE.replace(old, new), SAMPLE_MACROS)
+        if same != SAMPLE_COUNTS:
+            fail(f"a change that adds no member ({new.strip()}) counted {same}")
+    if problems({}, {}, counted, body_ceilings):
+        fail("the unchanged sample was reported")
+    if not any(k == UNDER for k, _ in problems(
+            {}, {}, dict(SAMPLE_COUNTS, data=SAMPLE_COUNTS["data"]
+                         - LOWER_BY_MEMBERS), body_ceilings)):
+        fail("a count far under its ceiling was not reported for --update")
+    if not any(k == OVER for k, _ in problems(
+            {}, {}, counted, {k: v for k, v in body_ceilings.items()
+                              if k != "types"})):
+        fail("a count without a ceiling was not reported")
+    if lowerer_census("class Other { int a; };") != (
+            f"Lowerer class not found in {LOWERER_HEADER}"):
+        fail("a missing Lowerer class was not refused")
+    # lowered(): never raises, never creates a ceiling.
+    if lowered({"a": 5, "b": 9, "c": 1}, {"a": 7, "b": 8}) != {"a": 5, "b": 8}:
+        fail("lowered() raised or created a ceiling")
+    failed += self_test_update()
     print("self-test " + ("failed" if failed else "passed"))
     return 1 if failed else 0
+
+
+def self_test_update() -> int:
+    """measure(), update() and rewrite() on a scratch tree and a scratch
+    copy of the ceiling tables."""
+    failed = 0
+    tables = ('CEILINGS: dict[str, int] = {\n    "src/big.cpp": 6000,\n}\n'
+              "LOWERER_BODY: dict[str, int] = {"
+              + ", ".join(f'"{k}": {v + 20}' for k, v in SAMPLE_COUNTS.items())
+              + "}\n")
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch) / "tree"
+        (root / "src/elaboration").mkdir(parents=True)
+        (root / "include/fsim").mkdir(parents=True)
+        (root / LOWERER_HEADER).write_text(SAMPLE, encoding="utf-8")
+        (root / "src/big.cpp").write_text("x\n" * 5900, encoding="utf-8")
+        suffixes = (".cpp", ".hpp", ".h", ".c", ".inc", ".cc", ".ipp", ".tpp")
+        for suffix in suffixes:
+            (root / f"include/fsim/f{suffix}").write_text("y\n" * 3,
+                                                          encoding="utf-8")
+        script = Path(scratch) / "tables.py"
+        script.write_text(tables, encoding="utf-8")
+        ceilings, body_ceilings = read_tables(script)
+        sizes, body = measure(root)
+        if body != SAMPLE_COUNTS or sizes.get("src/big.cpp") != 5900 or any(
+                sizes.get(f"include/fsim/f{suffix}") != 3
+                for suffix in suffixes):
+            failed += 1
+            print(f"self-test failed: measure() read {sizes} {body}")
+        if update(root, script, ceilings, body_ceilings) != 0 \
+                or read_tables(script) != ({"src/big.cpp": 5900},
+                                           SAMPLE_COUNTS):
+            failed += 1
+            print(f"self-test failed: --update wrote {read_tables(script)}")
+        # A macro of a header the class's header includes is seen; one of a
+        # header it does not include is not.
+        header = root / LOWERER_HEADER
+        (root / "include/fsim/sample_macros.hpp").write_text(
+            "#pragma once\n#define FSIM_INCLUDED_FIELD(n) int n;\n",
+            encoding="utf-8")
+        (root / "include/fsim/unrelated.h").write_text(
+            "#define member 0\n", encoding="utf-8")
+        header.write_text(SAMPLE.replace(
+            "#include <map>", "#include <map>\n#include <fsim/sample_macros.hpp>"),
+            encoding="utf-8")
+        if measure(root)[1] != SAMPLE_COUNTS:
+            failed += 1
+            print("self-test failed: a macro of an unincluded header refused "
+                  f"the census: {measure(root)[1]}")
+        header.write_text(SAMPLE.replace(
+            "#include <map>", "#include <map>\n#include <fsim/sample_macros.hpp>"
+        ).replace("private:", "private:\n    FSIM_INCLUDED_FIELD(i_);"),
+            encoding="utf-8")
+        if not isinstance(measure(root)[1], str):
+            failed += 1
+            print("self-test failed: a macro of an included header was not "
+                  "refused")
+        # A quoted include is found beside the including file first.
+        (root / "src/elaboration/beside.hpp").write_text(
+            "#define FSIM_BESIDE_FIELD(n) int n;\n", encoding="utf-8")
+        header.write_text(SAMPLE.replace(
+            "#include <map>", '#include <map>\n#include "beside.hpp"'
+        ).replace("private:", "private:\n    FSIM_BESIDE_FIELD(b_);"),
+            encoding="utf-8")
+        if not isinstance(measure(root)[1], str):
+            failed += 1
+            print("self-test failed: a macro of a header included beside it "
+                  "was not refused")
+        (root / "src/elaboration/beside.hpp").unlink()
+        header.write_text(SAMPLE, encoding="utf-8")
+        (root / "include/fsim/unrelated.h").unlink()
+        (root / "include/fsim/sample_macros.hpp").unlink()
+        # Over (a new large file, whatever its name) or refused: no update.
+        before = script.read_text(encoding="utf-8")
+        for name, text in (("src/underflow.cpp", "z\n" * 6000),
+                           ("src/big.cpp", "x\n" * 5901),
+                           (LOWERER_HEADER, SAMPLE.replace(
+                               "private:", "private:\n#if 1\n#endif"))):
+            path = root / name
+            old = path.read_text(encoding="utf-8") if path.exists() else None
+            path.write_text(text, encoding="utf-8")
+            ceilings, body_ceilings = read_tables(script)
+            if update(root, script, ceilings, body_ceilings) != 1 \
+                    or script.read_text(encoding="utf-8") != before:
+                failed += 1
+                print(f"self-test failed: --update ran with {name} over or "
+                      "refused")
+            if old is None:
+                path.unlink()
+            else:
+                path.write_text(old, encoding="utf-8")
+    return failed
 
 
 def main() -> int:
@@ -695,24 +1196,22 @@ def main() -> int:
     if arguments.self_test:
         return self_test()
     if arguments.update:
-        return update(arguments.root, Path(__file__).resolve())
-    sizes, members, body = measure(arguments.root)
+        return update(arguments.root, Path(__file__).resolve(), CEILINGS,
+                      LOWERER_BODY)
+    sizes, body = measure(arguments.root)
     if arguments.report:
         large = sorted(((count, name) for name, count in sizes.items()
                         if count > LIMIT), reverse=True)
         for count, name in large:
             print(f"{count:7d} {name}")
         print(f"{len(large)} files over {LIMIT} lines, "
-              f"{sum(c for c, _ in large)} lines in them; "
-              f"Lowerer members {members}")
-    found = problems(sizes, members, CEILINGS, LOWERER_MEMBERS, body,
-                     LOWERER_BODY)
-    for line in found:
-        print(line)
+              f"{sum(c for c, _ in large)} lines in them")
+    found = problems(sizes, CEILINGS, body, LOWERER_BODY)
+    for _, message in found:
+        print(message)
     print(f"source file sizes: {len(sizes)} files, "
           f"{sum(1 for c in sizes.values() if c > LIMIT)} over {LIMIT} lines, "
-          f"Lowerer members {members}, body {body}"
-          + ("" if not found else f"; {len(found)} problems"))
+          f"Lowerer {body}" + ("" if not found else f"; {len(found)} problems"))
     return 1 if found else 0
 
 
