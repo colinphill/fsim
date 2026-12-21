@@ -24643,9 +24643,21 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // A class parameter folds in the specialization it belongs to
         // (IEEE 1800-2017 8.25).
         if (property->constant && property->constant_specialization) {
+            // A real initializer of a constant of another type, or another
+            // initializer of a real constant, needs the conversion of IEEE
+            // 1800-2023 6.12.1, which this fold does not make: refused, not
+            // read as bits (tracker SV-CLASS-CONSTANT-REAL-CONVERSION).
+            const auto read_kind = hir_systemverilog_scalar_kind(expression_id);
             const HirUnitSwap class_unit { *this,
                 hir_class_specialization_unit(
                     *property->constant_specialization) };
+            const auto initializer_kind
+                = hir_systemverilog_scalar_kind(*property->constant);
+            if (read_kind != initializer_kind
+                && (frontend::is_real_scalar_kind(read_kind)
+                    || frontend::is_real_scalar_kind(initializer_kind))) {
+                return std::nullopt;
+            }
             const auto mark = process_.operations.size();
             const auto frames_mark = hir_callable_frames_.size();
             if (const auto folded = lower_hir_expression(

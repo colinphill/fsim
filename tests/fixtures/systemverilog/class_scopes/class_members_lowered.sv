@@ -67,6 +67,7 @@ class Kc;
   localparam bit [3:0] N4 = L * 5;
   localparam int SN = 4'sb1000;
   localparam shortint SS = 8'sd200;
+  localparam real KR = 2.5;
 endclass
 
 class CmV #(int W = 1);
@@ -141,6 +142,7 @@ module top;
   initial begin : class_constant_values
     localparam int CmA = 300;
     int sb, n4, uw, ul, dl, db, dw, qw, sn, ss, el, ex, ql;
+    real kr;
     sb = Kc::SB;
     n4 = Kc::N4;
     uw = cm_u_t::W;
@@ -154,6 +156,7 @@ module top;
     el = CmE#(3)::L2;
     ex = CmE#(3)::X1;
     ql = cm_q_t::QL;
+    kr = Kc::KR;
     if (sb != -56 || n4 != 4)
       $fatal(1, "a class localparam was not converted to its type: %0d %0d", sb, n4);
     if (uw != 3 || ul != 6)
@@ -164,6 +167,8 @@ module top;
       $fatal(1, "a value parameter through a specialization read %0d %0d", dw, qw);
     if (sn != -8 || ss != -56)
       $fatal(1, "a signed class constant initializer was not sign-extended: %0d %0d", sn, ss);
+    if (kr != 2.5)
+      $fatal(1, "a real class constant with a real initializer read %f", kr);
     if (el != 8 || ex != 3 || ql != 16)
       $fatal(1, "a class constant naming a specialization through its own parameters read %0d %0d %0d", el, ex, ql);
   end
