@@ -24614,29 +24614,48 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // A class parameter folds in the specialization it belongs to
         // (IEEE 1800-2017 8.25).
         if (property->constant && property->constant_specialization) {
-            // A real initializer of a constant of another type, or another
-            // initializer of a real constant, needs the conversion of IEEE
-            // 1800-2023 6.12.1, which this fold does not make: refused, not
-            // read as bits (tracker SV-CLASS-CONSTANT-REAL-CONVERSION).
+            using Kind = frontend::SystemVerilogScalarKind;
+            // 0 integral; 1 real or realtime, one representation (IEEE
+            // 1800-2023 6.12); 2 shortreal.
+            const auto representation = [](const Kind kind) {
+                return kind == Kind::ShortReal ? 2
+                    : frontend::is_real_scalar_kind(kind) ? 1 : 0;
+            };
             const auto read_kind = hir_systemverilog_scalar_kind(expression_id);
             const HirUnitSwap class_unit { *this,
                 hir_class_specialization_unit(
                     *property->constant_specialization) };
-            const auto initializer_kind
-                = hir_systemverilog_scalar_kind(*property->constant);
-            if (read_kind != initializer_kind
-                && (frontend::is_real_scalar_kind(read_kind)
-                    || frontend::is_real_scalar_kind(initializer_kind))) {
+            // The constant's type as its class declares it; an untyped one
+            // has its initializer's (6.20.2).
+            const auto declared = specialized_hir_unit_->find_declaration(
+                property->declaration);
+            const auto* const type = declared && declared->systemverilog
+                    && declared->systemverilog->type
+                ? &*declared->systemverilog->type : nullptr;
+            auto constant_kind = type != nullptr ? hir_declared_type_scalar_kind(
+                *type, declared->systemverilog->scope) : Kind::None;
+            if (constant_kind == Kind::None && (type == nullptr
+                    || (type->implicit && !type->packed_range
+                        && type->packed_dimensions.empty()))) {
+                constant_kind = hir_systemverilog_scalar_kind(*property->constant);
+            }
+            // A read taking the value for another representation than its
+            // type's would misread it: refused (tracker
+            // SV-CLASS-CONSTANT-REAL-CONVERSION).
+            if (representation(read_kind) != representation(constant_kind)) {
                 return std::nullopt;
             }
             const auto mark = process_.operations.size();
             const auto frames_mark = hir_callable_frames_.size();
-            if (const auto folded = lower_hir_expression(
-                    *property->constant, property->width)) {
-                // Converted to the constant's type (IEEE 1800-2023 6.20.2):
-                // a signed initializer is sign-extended (10.7); then to the
-                // context's width.
-                const auto typed = register_width(*folded) != property->width
+            // The initializer is assigned to the constant's type as an
+            // argument to its formal (both assignment-like, 10.8): integral
+            // and real values convert (6.12.2), a signed integral one is
+            // sign-extended (10.7); then to the context's width.
+            if (const auto folded = lower_hir_callable_actual(
+                    *property->constant, property->declaration,
+                    property->width)) {
+                const auto typed = representation(constant_kind) == 0
+                        && register_width(*folded) != property->width
                     ? resize_register(*folded, property->width,
                           hir_expression_signed(*property->constant))
                     : *folded;

@@ -7,7 +7,8 @@
 // event that one holds (15.5.5). A class localparam built from another one
 // reads its value, not uninitialized storage (8.25: `K::M` with `M = L * 3`),
 // converted to its type (6.20.2), a signed initializer sign-extended
-// (10.7); a class constant read through a class
+// (10.7), real and integral values converted (6.12.1, 6.12.2; realtime is
+// real); a class constant read through a class
 // scope is the selected specialization's: a typedef's actuals are its
 // declaration's, not names at the read (6.18, 8.25.1), and a derived
 // class reads its base specialization's localparams (8.25). A typedef of a
@@ -68,6 +69,10 @@ class Kc;
   localparam int SN = 4'sb1000;
   localparam shortint SS = 8'sd200;
   localparam real KR = 2.5;
+  localparam realtime KT = 2.5;
+  localparam int KI = -2.5;
+  localparam real KS = 4'sb1000;
+  localparam shortreal KH = 1.25;
 endclass
 
 class CmV #(int W = 1);
@@ -142,7 +147,8 @@ module top;
   initial begin : class_constant_values
     localparam int CmA = 300;
     int sb, n4, uw, ul, dl, db, dw, qw, sn, ss, el, ex, ql;
-    real kr;
+    real kr, kt, ks, kh;
+    int ki;
     sb = Kc::SB;
     n4 = Kc::N4;
     uw = cm_u_t::W;
@@ -157,6 +163,10 @@ module top;
     ex = CmE#(3)::X1;
     ql = cm_q_t::QL;
     kr = Kc::KR;
+    kt = Kc::KT;
+    ki = Kc::KI;
+    ks = Kc::KS;
+    kh = Kc::KH;
     if (sb != -56 || n4 != 4)
       $fatal(1, "a class localparam was not converted to its type: %0d %0d", sb, n4);
     if (uw != 3 || ul != 6)
@@ -169,6 +179,8 @@ module top;
       $fatal(1, "a signed class constant initializer was not sign-extended: %0d %0d", sn, ss);
     if (kr != 2.5)
       $fatal(1, "a real class constant with a real initializer read %f", kr);
+    if (kt != 2.5 || ki != -3 || ks != -8.0 || kh != 1.25)
+      $fatal(1, "a class constant initializer was not converted between real and integral: %f %0d %f %f", kt, ki, ks, kh);
     if (el != 8 || ex != 3 || ql != 16)
       $fatal(1, "a class constant naming a specialization through its own parameters read %0d %0d %0d", el, ex, ql);
   end
