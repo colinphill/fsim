@@ -214,13 +214,6 @@ bool simple_vhdl_type_mark(const std::string_view spelling) {
       && spelling.find_first_of(".:") == std::string_view::npos;
 }
 
-bool vhdl_type_declaration_form(
-    const semantic::vhdl::DeclarationForm form) {
-  using Form = semantic::vhdl::DeclarationForm;
-  return form == Form::type || form == Form::subtype
-      || form == Form::generic_type;
-}
-
 bool vhdl_declaration_directly_visible(
     const CompilationWorkspace& checked,
     const semantic::UnitId use_unit,
@@ -330,7 +323,7 @@ bool validate_vhdl_type_mark_visibility(
       const auto candidate = *subtype.written_type_mark->selected;
       const auto view = checked.find_declaration(candidate);
       if (!view || view->vhdl == nullptr
-          || !vhdl_type_declaration_form(view->vhdl->form)
+          || !semantic::vhdl::type_declaration_form(view->vhdl->form)
           || vhdl_declaration_directly_visible(
               checked, unit_id, declaration->scope, candidate)) {
         continue;

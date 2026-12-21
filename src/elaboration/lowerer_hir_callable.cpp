@@ -1161,13 +1161,8 @@ Lowerer::lower_hir_static_container_selection_offset(
     }
     const auto& dimensions = selection.base.type->dimensions;
     std::optional<RegisterId> linear;
-    const auto append_ordinal = [&](
-                                    const RegisterId ordinal,
-                                    const std::size_t dimension) {
-        if (!linear) {
-            linear = ordinal;
-            return;
-        }
+    // `linear` times the element count of `dimension`.
+    const auto scaled_by = [&](const std::size_t dimension) {
         const auto& bounds = dimensions[dimension];
         const auto count = static_cast<std::int64_t>(
             std::max(bounds.first, bounds.second))
@@ -1182,6 +1177,16 @@ Lowerer::lower_hir_static_container_selection_offset(
             *linear,
             count_register,
         });
+        return scaled;
+    };
+    const auto append_ordinal = [&](
+                                    const RegisterId ordinal,
+                                    const std::size_t dimension) {
+        if (!linear) {
+            linear = ordinal;
+            return;
+        }
+        const auto scaled = scaled_by(dimension);
         const auto combined = allocate_register(
             32U, frontend::ValueDomain::Integer);
         process_.operations.emplace_back(IntegerBinary {
@@ -1267,21 +1272,7 @@ Lowerer::lower_hir_static_container_selection_offset(
     }
     for (auto dimension = consumed;
         dimension < dimensions.size(); ++dimension) {
-        const auto& bounds = dimensions[dimension];
-        const auto count = static_cast<std::int64_t>(
-            std::max(bounds.first, bounds.second))
-            - std::min(bounds.first, bounds.second) + 1;
-        const auto count_register
-            = load_integer(count, 32U, frontend::ValueDomain::Integer);
-        const auto scaled = allocate_register(
-            32U, frontend::ValueDomain::Integer);
-        process_.operations.emplace_back(IntegerBinary {
-            IntegerBinaryOperator::multiply,
-            scaled,
-            *linear,
-            count_register,
-        });
-        linear = scaled;
+        linear = scaled_by(dimension);
     }
     return linear;
 }

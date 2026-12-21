@@ -121,11 +121,6 @@ std::size_t hash_vhdl_identifier(const std::string_view value) noexcept
     return result;
 }
 
-std::string_view vhdl_spelling(const vhdl::Name& name)
-{
-    return name.text();
-}
-
 constexpr std::uint8_t missing_record = 0U;
 constexpr std::uint8_t systemverilog_record_language = 1U;
 constexpr std::uint8_t vhdl_record_language = 2U;
@@ -1666,7 +1661,7 @@ bool CompiledDesign::build_core_lookup_section(
                     }
                     for (const auto& selected : item.selected_names) {
                         const auto parts = support::split_vhdl_selected_name(
-                            vhdl_spelling(selected));
+                            selected.text());
                         if (parts.size() != 2U && parts.size() != 3U) {
                             continue;
                         }

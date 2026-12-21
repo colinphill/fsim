@@ -8,6 +8,7 @@
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/ctype_whitespace.hpp"
+#include "fsim/support/sort_unique.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/support/design_library.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -1976,17 +1977,6 @@ void add_source_dependency(const CompiledDesign& design,
     }
     const auto& file = design.semantics.source_files().at(span.file.value());
     output.push_back({ owner, span.logical_name, file.content_digest });
-}
-
-template <typename Item, typename Projection>
-void sort_unique(std::vector<Item>& items, Projection projection)
-{
-    std::ranges::sort(items, {}, projection);
-    items.erase(std::unique(items.begin(), items.end(),
-                    [&](const Item& left, const Item& right) {
-                        return projection(left) == projection(right);
-                    }),
-        items.end());
 }
 
 using UnitKey = std::tuple<Language, UnitKind, std::string,
@@ -5112,12 +5102,12 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
         std::make_move_iterator(package_member_uses.end()));
     // Projections tie the members; copying the strings into each
     // comparison key dominated the sort.
-    sort_unique(dependencies, [](const CompiledDependency& dependency) {
+    support::sort_unique(dependencies, [](const CompiledDependency& dependency) {
         return std::tie(
             dependency.owner, dependency.logical_name,
             dependency.content_digest);
     });
-    sort_unique(references, [](const CompiledReference& reference) {
+    support::sort_unique(references, [](const CompiledReference& reference) {
         return std::tie(
             reference.owner, reference.kind, reference.library,
             reference.name, reference.secondary_name, reference.source,

@@ -990,6 +990,15 @@ const sv::ClassDeclaration* CompiledDesign::systemverilog_class(
                                   : nullptr;
 }
 
+const sv::ClassDeclaration*
+CompiledDesign::systemverilog_class_with_declaration_identity(
+    const std::string_view identity) const noexcept
+{
+    const auto positions = systemverilog_classes_with_declaration_identity(identity);
+    return positions.size() == 1U ? &systemverilog_hir.classes()[positions.front()]
+                                  : nullptr;
+}
+
 std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_named(
     const std::string_view name) const noexcept
 {

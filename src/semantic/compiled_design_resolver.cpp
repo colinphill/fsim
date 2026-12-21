@@ -2,6 +2,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
+#include "fsim/support/sort_unique.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/trace.hpp"
@@ -67,16 +68,6 @@ std::vector<const vhdl::Unit*> vhdl_stored_package_units(
         }
     }
     return packages;
-}
-
-// BD2 E1 R1: positions (table order) of the classes whose
-// class_declaration_identity() is `identity` (hub index, exact).
-std::vector<std::uint32_t> classes_with_declaration_identity(
-    const CompiledDesign& design, const std::string_view identity)
-{
-    const auto positions
-        = design.systemverilog_classes_with_declaration_identity(identity);
-    return { positions.begin(), positions.end() };
 }
 
 // BD2 E1 R1b: the package bodies of `package_unit` (same library and name as
@@ -205,11 +196,6 @@ bool simple_systemverilog_identifier(const std::string_view value)
             return std::isalnum(character) != 0 || raw == '_'
                 || raw == '$' || raw == '\\';
         });
-}
-
-std::string_view vhdl_spelling(const vhdl::Name& name)
-{
-    return name.text();
 }
 
 class VhdlNameParts {
@@ -341,7 +327,7 @@ std::optional<DeclarationId> vhdl_expanded_package_type_mark(
     const auto& mark = *subtype.written_type_mark;
     // The written mark's prefix is syntax (8.3), not a name looked up.
     if (!mark.analyzed || !mark.selected || mark.selected_parts != 0U
-        || vhdl_name_parts(vhdl_spelling(mark)).size() < 2U) {
+        || vhdl_name_parts(mark.text()).size() < 2U) {
         return std::nullopt;
     }
     const auto declaration = find_declaration(design, effective, *mark.selected);
@@ -548,14 +534,6 @@ std::optional<TypeId> systemverilog_declared_type(
     return indexed_result;
 }
 
-template <typename Value>
-void sort_unique(std::vector<Value>& values)
-{
-    std::ranges::sort(values);
-    const auto duplicate = std::ranges::unique(values);
-    values.erase(duplicate.begin(), duplicate.end());
-}
-
 CompiledResolutionStatus status_for(const std::size_t size)
 {
     return size == 0U ? CompiledResolutionStatus::not_found
@@ -576,7 +554,7 @@ bool same_callable_resolution_identity(
 CompiledDeclarationResolution declaration_result(
     std::vector<DeclarationId> candidates)
 {
-    sort_unique(candidates);
+    support::sort_unique(candidates);
     return { status_for(candidates.size()), std::move(candidates) };
 }
 
@@ -1783,7 +1761,7 @@ CompiledDesignResolver::resolve_systemverilog_package_let(
     std::unordered_set<std::uint32_t> visiting;
     collect_systemverilog_package_exports(*design_, *package, member,
         visiting, append_direct);
-    sort_unique(candidates);
+    support::sort_unique(candidates);
     return { status_for(candidates.size()), std::move(candidates) };
 }
 
@@ -2711,8 +2689,9 @@ CompiledDesignResolver::resolve_systemverilog(
             [&] {
                 std::vector<std::uint32_t> indexed;
                 if (bound_class) {
-                    for (const auto position : classes_with_declaration_identity(
-                             *design_, *bound_class)) {
+                    for (const auto position : design_
+                             ->systemverilog_classes_with_declaration_identity(
+                                 *bound_class)) {
                         if (!classes[position].forward_declaration) {
                             indexed.push_back(position);
                         }
@@ -3035,7 +3014,7 @@ CompiledDesignResolver::resolve_systemverilog_let(
     auto candidates = import_tiers<const sv::LetDeclaration*>(
         unit_imports(*owner->systemverilog), member, source_order, package_tier,
         [&] { return compilation_unit_members(*owner->systemverilog, package_tier); });
-    sort_unique(candidates);
+    support::sort_unique(candidates);
     return { status_for(candidates.size()), std::move(candidates) };
 }
 
@@ -3937,15 +3916,8 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
             return std::nullopt;
         }
         const std::string_view name { path.last() };
-        const auto class_named = [&](const std::string_view identity)
-            -> const sv::ClassDeclaration* {
-            const auto positions
-                = classes_with_declaration_identity(*design_, identity);
-            return positions.size() == 1U
-                ? &design_->systemverilog_hir.classes()[positions.front()]
-                : nullptr;
-        };
-        const auto* declaring = class_named(input.qualifier.class_identity);
+        const auto* declaring = design_->systemverilog_class_with_declaration_identity(
+            input.qualifier.class_identity);
         if (declaring == nullptr) {
             return std::nullopt;
         }
@@ -4060,14 +4032,6 @@ CompiledDesignResolver::systemverilog_class_chain_scope(
     const std::function<bool(const sv::ClassDeclaration&)>& stop,
     const bool self) const
 {
-    const auto class_named = [&](const std::string_view identity)
-        -> const sv::ClassDeclaration* {
-        const auto positions
-            = classes_with_declaration_identity(*design_, identity);
-        return positions.size() == 1U
-            ? &design_->systemverilog_hir.classes()[positions.front()]
-            : nullptr;
-    };
     ClassChainScope chain;
     chain.declaring = &start;
     chain.actuals = systemverilog_class_scope_actuals(start, owner);
@@ -4112,10 +4076,12 @@ CompiledDesignResolver::systemverilog_class_chain_scope(
             if (!bound || bound->class_identity.empty()) {
                 return std::nullopt;
             }
-            base = class_named(bound->class_identity);
+            base = design_->systemverilog_class_with_declaration_identity(
+                bound->class_identity);
             base_owner = std::move(bound);
         } else {
-            base = class_named(relation.declaration_identity);
+            base = design_->systemverilog_class_with_declaration_identity(
+                relation.declaration_identity);
             if (base != nullptr) {
                 base_owner = systemverilog_class_handle_type(
                     base->canonical_identity, relation.source);
@@ -4149,14 +4115,13 @@ CompiledDesignResolver::systemverilog_receiver_class(
     if (design_ == nullptr || receiver.class_identity.empty()) {
         return nullptr;
     }
-    const auto positions
-        = classes_with_declaration_identity(*design_, receiver.class_identity);
-    if (positions.size() != 1U) {
+    const auto* start = design_->systemverilog_class_with_declaration_identity(
+        receiver.class_identity);
+    if (start == nullptr) {
         return nullptr;
     }
-    const auto chain = systemverilog_class_chain_scope(
-        design_->systemverilog_hir.classes()[positions.front()], receiver,
-        accepts, self);
+    const auto chain
+        = systemverilog_class_chain_scope(*start, receiver, accepts, self);
     return chain ? chain->declaring : nullptr;
 }
 
@@ -4169,13 +4134,12 @@ CompiledDesignResolver::systemverilog_receiver_member_type(
         return std::nullopt;
     }
     const auto& receiver = sv::owner_class_type(design_->systemverilog_hir, written);
-    const auto positions = classes_with_declaration_identity(*design_, receiver.class_identity);
-    if (positions.size() != 1U) {
+    const auto* start = design_->systemverilog_class_with_declaration_identity(
+        receiver.class_identity);
+    if (start == nullptr) {
         return std::nullopt;
     }
-    const auto& start
-        = design_->systemverilog_hir.classes()[positions.front()];
-    const auto chain = systemverilog_class_chain_scope(start, receiver,
+    const auto chain = systemverilog_class_chain_scope(*start, receiver,
         [&](const sv::ClassDeclaration& candidate) {
             return candidate.canonical_identity == declaring;
         });
@@ -4265,19 +4229,18 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
         return std::nullopt;
     }
     const auto& classes = design_->systemverilog_hir.classes();
-    const auto class_positions
-        = classes_with_declaration_identity(*design_, owner->class_identity);
-    if (class_positions.size() != 1U) {
+    const auto* selected_class = design_->systemverilog_class_with_declaration_identity(
+        owner->class_identity);
+    if (selected_class == nullptr) {
         return std::nullopt;
     }
-    const auto selected_class = classes.begin() + class_positions.front();
     // `T::nested::name` selects through the class's nested classes (IEEE
     // 1800-2023 8.23): every segment before the last names a nested class.
     // Each segment is a selected name looked up in one known class scope,
     // the class body (8.23); a nested class is declared in its outer
     // class's body (the classes-in-scope index), a typedef there too (the
     // declarations-in-scope index).
-    const sv::ClassDeclaration* scope_class = &*selected_class;
+    const sv::ClassDeclaration* scope_class = selected_class;
     for (std::size_t segment = 1U; segment + 1U < path.size(); ++segment) {
         const std::string_view nested_name { path.components[segment] };
         const sv::ClassDeclaration* nested { };
@@ -4296,7 +4259,7 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
         }
         scope_class = nested;
     }
-    return DependentClassScope { &*selected_class, scope_class, path.last(),
+    return DependentClassScope { selected_class, scope_class, path.last(),
         *owner };
 }
 
@@ -4307,8 +4270,8 @@ CompiledDesignResolver::systemverilog_class_handle_type(
     if (design_ == nullptr || identity.empty()) {
         return std::nullopt;
     }
-    const auto positions = classes_with_declaration_identity(
-        *design_, identity);
+    const auto positions
+        = design_->systemverilog_classes_with_declaration_identity(identity);
     if (positions.empty()) {
         return std::nullopt;
     }
@@ -8278,7 +8241,7 @@ CompiledDeclarationResolution CompiledDesignResolver::resolve_vhdl(
         return { CompiledResolutionStatus::not_found, { } };
     }
     throw std::logic_error { "unanalyzed VHDL unit reached name resolution: '"
-        + std::string { vhdl_spelling(name) } + "'" };
+        + std::string { name.text() } + "'" };
 }
 
 CompiledDeclarationResolution
@@ -8624,7 +8587,7 @@ CompiledDesignResolver::resolve_vhdl_callable(
                         }
                     }
                 }
-                sort_unique(bodies);
+                support::sort_unique(bodies);
                 std::vector<CompiledVhdlCallableResolution> methods;
                 for (const auto body : bodies) {
                     methods.push_back({ requested, body, std::nullopt, { } });
@@ -8659,7 +8622,7 @@ CompiledDesignResolver::resolve_vhdl_callable(
                         local_bodies.push_back(candidate.id);
                     }
                 });
-            sort_unique(local_bodies);
+            support::sort_unique(local_bodies);
             std::vector<CompiledVhdlCallableResolution> local;
             for (const auto body : local_bodies) {
                 local.push_back({ requested, body, std::nullopt, { } });
@@ -8687,7 +8650,7 @@ CompiledDesignResolver::resolve_vhdl_callable(
                 }
             }
         }
-        sort_unique(bodies);
+        support::sort_unique(bodies);
         std::vector<CompiledVhdlCallableResolution> results;
         for (const auto body : bodies) {
             results.push_back(

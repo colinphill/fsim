@@ -2,6 +2,7 @@
 #include "fsim/app/sdf_artifact_identity.hpp"
 
 #include "fsim/compiler/object_cache.hpp"
+#include "fsim/support/sort_unique.hpp"
 
 #include <algorithm>
 #include <ranges>
@@ -69,12 +70,6 @@ namespace {
         key.add("edge", endpoint.edge_identity);
         key.add("condition", endpoint.condition_identity);
         return key.finish();
-    }
-
-    void sort_unique(std::vector<std::string>& values)
-    {
-        std::ranges::sort(values);
-        values.erase(std::ranges::unique(values).begin(), values.end());
     }
 
     std::size_t identity_bytes(const artifact::DesignSdfAnnotation& annotation)
@@ -208,9 +203,9 @@ SdfArtifactIdentityResult build_sdf_artifact_identity(
                 compute_sdf_semantic_object_identity(node, endpoint));
         }
     }
-    sort_unique(annotation.selected_root_identities);
-    sort_unique(annotation.semantic_unit_identities);
-    sort_unique(annotation.semantic_object_identities);
+    support::sort_unique(annotation.selected_root_identities);
+    support::sort_unique(annotation.semantic_unit_identities);
+    support::sort_unique(annotation.semantic_object_identities);
     if (annotation.selected_root_identities.empty()
         || annotation.semantic_unit_identities.empty()
         || annotation.semantic_object_identities.empty()

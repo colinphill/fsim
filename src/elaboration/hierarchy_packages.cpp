@@ -2,6 +2,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "specialization_cache.hpp"
 #include "elaboration_vhdl_configuration_hir.hpp"
+#include "fsim/support/sort_unique.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "hierarchy_builder_internal.hpp"
 #include "hierarchy_compiled_occurrence.hpp"
@@ -28227,10 +28228,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                 }
             }
         }
-        const auto sort_unique = [](auto& values) {
-            std::ranges::sort(values);
-            values.erase(std::unique(values.begin(), values.end()), values.end());
-        };
+        using support::sort_unique;
         sort_unique(writable.signals);
         sort_unique(writable.strings);
         sort_unique(writable.containers);
@@ -29375,11 +29373,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
             writable.owners.insert(writable.owners.end(),
                 objects.owners.begin(), objects.owners.end());
         }
-        const auto sort_unique = [](auto& values) {
-            std::ranges::sort(values);
-            values.erase(
-                std::unique(values.begin(), values.end()), values.end());
-        };
+        using support::sort_unique;
         sort_unique(writable.signals);
         sort_unique(writable.strings);
         sort_unique(writable.containers);

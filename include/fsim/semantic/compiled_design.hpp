@@ -501,6 +501,11 @@ public:
     /// The unique class with this canonical identity, or null.
     [[nodiscard]] const sv::ClassDeclaration* systemverilog_class(
         std::string_view canonical_identity) const noexcept;
+    /// The unique class whose class_declaration_identity is `identity`, or
+    /// null.
+    [[nodiscard]] const sv::ClassDeclaration*
+    systemverilog_class_with_declaration_identity(
+        std::string_view identity) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t> systemverilog_classes_named(
         std::string_view name) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t>

@@ -112,6 +112,15 @@ enum class DeclarationForm : std::uint8_t {
     package_body,
 };
 
+/// Whether a declaration of `form` declares a type or subtype (IEEE
+/// 1076-2019 6.2, 6.3), a formal generic type included (6.5.3).
+[[nodiscard]] constexpr bool type_declaration_form(
+    const DeclarationForm form) noexcept
+{
+    return form == DeclarationForm::type || form == DeclarationForm::subtype
+        || form == DeclarationForm::generic_type;
+}
+
 enum class TypeForm : std::uint8_t {
     unresolved,
     scalar,

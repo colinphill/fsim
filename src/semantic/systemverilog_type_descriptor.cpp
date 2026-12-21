@@ -965,17 +965,6 @@ namespace {
             receiver, declared->owner, *declared->type, declared->scope);
     }
 
-    // The class whose declaration identity is `identity`, when one is.
-    [[nodiscard]] const sv::ClassDeclaration* class_with_identity(
-        const CompiledDesign& design, const std::string_view identity)
-    {
-        const auto positions
-            = design.systemverilog_classes_with_declaration_identity(identity);
-        return positions.size() == 1U
-            ? &design.systemverilog_hir.classes()[positions.front()]
-            : nullptr;
-    }
-
     // Whether `unit` binds parameters of `declaration` (a class-scope
     // unit, SpecializedHirUnit::with_class_scope_actuals, IEEE 1800-2023
     // 8.25).
@@ -1019,7 +1008,8 @@ namespace {
             return std::nullopt;
         }
         const auto* const owner
-            = class_with_identity(unit.design(), declared->owner);
+            = unit.design().systemverilog_class_with_declaration_identity(
+                declared->owner);
         if (owner == nullptr || !owner->parameters.empty()) {
             return std::nullopt;
         }
@@ -1041,7 +1031,8 @@ namespace {
             return std::nullopt;
         }
         const auto* const owner
-            = class_with_identity(unit.design(), declared->owner);
+            = unit.design().systemverilog_class_with_declaration_identity(
+                declared->owner);
         if (owner == nullptr || !binds_class_parameters(unit, *owner)) {
             return std::nullopt;
         }
@@ -1319,22 +1310,14 @@ namespace {
         if (visibility == sv::ClassVisibility::public_access) {
             return std::nullopt;
         }
-        const auto& classes = design.systemverilog_hir.classes();
-        const auto class_with = [&](const std::string_view identity)
-            -> const sv::ClassDeclaration* {
-            const auto positions
-                = design.systemverilog_classes_with_declaration_identity(
-                    identity);
-            return positions.size() == 1U ? &classes[positions.front()]
-                                          : nullptr;
-        };
         const auto derives = [&](const sv::ClassDeclaration& derived) {
             std::set<std::string_view> seen;
             for (const auto* current = &derived;
                  current != nullptr
                  && seen.insert(current->canonical_identity).second;
                  current = current->base
-                     ? class_with(current->base->declaration_identity)
+                     ? design.systemverilog_class_with_declaration_identity(
+                         current->base->declaration_identity)
                      : nullptr) {
                 if (current->canonical_identity == owner) {
                     return true;

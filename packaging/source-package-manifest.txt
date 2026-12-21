@@ -587,6 +587,7 @@ include/fsim/support/process_method.hpp
 include/fsim/support/rare_vector.hpp
 include/fsim/support/scoped_name.hpp
 include/fsim/support/sha256.hpp
+include/fsim/support/sort_unique.hpp
 include/fsim/support/sqlite_database.hpp
 include/fsim/support/stack_growth.hpp
 include/fsim/support/sva_marker.hpp

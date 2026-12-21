@@ -704,16 +704,9 @@ bool vhdl_evaluable_value_form(const vhdl::DeclarationForm form)
         || form == vhdl::DeclarationForm::generate_parameter;
 }
 
-bool vhdl_type_declaration_form(const vhdl::DeclarationForm form)
-{
-    return form == vhdl::DeclarationForm::type
-        || form == vhdl::DeclarationForm::subtype
-        || form == vhdl::DeclarationForm::generic_type;
-}
-
 bool vhdl_attribute_prefix_form(const vhdl::DeclarationForm form)
 {
-    return vhdl_type_declaration_form(form)
+    return vhdl::type_declaration_form(form)
         || vhdl_evaluable_value_form(form)
         || form == vhdl::DeclarationForm::signal
         || form == vhdl::DeclarationForm::alias;
@@ -14383,7 +14376,7 @@ private:
         // element's subtype under the object's element constraints (IEEE
         // 1076-2008 8.3, 6.5.6.3).
         if (effective_subtype && declaration && declaration->vhdl != nullptr
-            && !vhdl_type_declaration_form(declaration->vhdl->form)
+            && !vhdl::type_declaration_form(declaration->vhdl->form)
             && !declaration->vhdl->callable
             && prefix->vhdl->kind == vhdl::ExpressionKind::name
             && prefix->vhdl->text.find('.') != std::string::npos) {
@@ -14455,7 +14448,7 @@ private:
             && !vhdl::attribute_name_node(*prefix->vhdl)
             && prefix->vhdl->marker == support::ExpressionMarker::none;
         if (declaration && declaration->vhdl != nullptr
-            && !vhdl_type_declaration_form(declaration->vhdl->form)
+            && !vhdl::type_declaration_form(declaration->vhdl->form)
             && !declaration->vhdl->callable
             && (prefix->vhdl->kind == vhdl::ExpressionKind::index
                 || prefix->vhdl->kind == vhdl::ExpressionKind::slice
@@ -16407,7 +16400,7 @@ private:
                 const CompiledDeclarationPredicate type_declaration
                     = [](const CompiledDeclarationView& candidate) {
                           return candidate.vhdl != nullptr
-                              && vhdl_type_declaration_form(
+                              && vhdl::type_declaration_form(
                                   candidate.vhdl->form);
                       };
                 const auto conversion = named_declaration(
@@ -19954,7 +19947,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
                         const auto* record
                             = design.vhdl_hir.find_declaration(record_id);
                         if (record == nullptr
-                            || !vhdl_type_declaration_form(record->form)
+                            || !vhdl::type_declaration_form(record->form)
                             || !support::equal_ignoring_ascii_case(
                                 record->name, type_name)) {
                             continue;
@@ -19971,7 +19964,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
                     std::optional<DeclarationId> unique;
                     for (const auto& record : design.vhdl_hir.declarations()) {
                         if (record.scope != *scope
-                            || !vhdl_type_declaration_form(record.form)
+                            || !vhdl::type_declaration_form(record.form)
                             || !support::equal_ignoring_ascii_case(
                                 record.name, type_name)) {
                             continue;
@@ -20012,7 +20005,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
                     const auto* record
                         = design.vhdl_hir.find_declaration(record_id);
                     if (record == nullptr
-                        || !vhdl_type_declaration_form(record->form)
+                        || !vhdl::type_declaration_form(record->form)
                         || !support::equal_ignoring_ascii_case(
                             record->name, simple_type_name)) {
                         continue;
@@ -20028,7 +20021,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
             [&] {
                 std::optional<DeclarationId> unique;
                 for (const auto& record : design.vhdl_hir.declarations()) {
-                    if (!vhdl_type_declaration_form(record.form)
+                    if (!vhdl::type_declaration_form(record.form)
                         || !support::equal_ignoring_ascii_case(
                             record.name, simple_type_name)) {
                         continue;
@@ -20046,7 +20039,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
     if (declaration) {
         const auto selected = design.find_declaration(*declaration);
         if (!selected || selected->vhdl == nullptr
-            || !vhdl_type_declaration_form(
+            || !vhdl::type_declaration_form(
                 selected->vhdl->form)) {
             return std::nullopt;
         }
