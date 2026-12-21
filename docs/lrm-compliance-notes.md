@@ -1153,7 +1153,7 @@ gives fsim's result in each case checked.
   1800-2017 9.4.2). A control of one event lowers to `do @(e); while
   (!g);`. Each event of a control of several may carry its own guard
   (`@(posedge clk iff en or posedge rst)`); the wake tests the guard of the
-  event that fired (9.4.2.3; `sv_event_iff_guards_ab4`). A process whose
+  event that fired (9.4.2.3; `fsim.compliance.sv2017_event`, section sv_event_iff_guards_ab4). A process whose
   events are plain scalar signals keeps its static edge sensitivity; its body
   begins by finding which events fired (`SignalEvent`, `SignalLastValue`) and
   testing their guards. Gate note: `@(posedge a or negedge b iff g)` now binds

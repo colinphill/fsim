@@ -954,6 +954,10 @@ src/compiler/cached_object_linker.hpp
 src/compiler/object_cache.cpp
 src/compiler/static_kernel_codegen.cpp
 src/compiler/static_kernel_codegen_loader.cpp
+src/compiler/static_kernel_sva_automaton.cpp
+src/compiler/static_kernel_sva_automaton.hpp
+src/compiler/static_kernel_sva_symbols.cpp
+src/compiler/static_kernel_sva_symbols.hpp
 src/compiler/static_kernel_warm_manifest.hpp
 src/diagnostic/artifact_identity.cpp
 src/diagnostic/artifact_identity.hpp
@@ -3210,6 +3214,7 @@ tests/fixtures/systemverilog/kernel_monitor/kernel_monitor.sv
 tests/fixtures/systemverilog/kernel_monitor/run_kernel_monitor.cmake
 tests/fixtures/systemverilog/kernel_real/kernel_real.sv
 tests/fixtures/systemverilog/kernel_real/run_kernel_real.cmake
+tests/fixtures/systemverilog/kernel_shared_cache/run_kernel_shared_cache.cmake
 tests/fixtures/systemverilog/mixed_standard/call_2017.sv
 tests/fixtures/systemverilog/mixed_standard/extends_2012.sv
 tests/fixtures/systemverilog/mixed_standard/import_2023.sv

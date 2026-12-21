@@ -9,6 +9,9 @@
 #     GUARD_LINE; a case header after it must fail the file, not go unchecked.
 #   GUARD_MODE=drop_top: FSIM_FIXTURE with its header's last top= removed; the
 #     section of that top must fail the file, not be compiled and never run.
+#   GUARD_MODE=replace: FSIM_FIXTURE with the text GUARD_FROM, found exactly
+#     once, replaced by GUARD_TO (a top named twice, a top declared in two
+#     sections).
 #   GUARD_MODE=fatal_report: a two-case analysis file whose stand-in compiler
 #     reports fatal[CODE] in case 1 and error[CODE] in case 2; case 1 must
 #     fail (only error reports meet a case's code), case 2 must pass.
@@ -21,13 +24,24 @@ string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef guard_id)
 set(guard_dir "${CMAKE_CURRENT_BINARY_DIR}/fsim-runner-guard-${GUARD_MODE}-${guard_id}")
 file(MAKE_DIRECTORY "${guard_dir}")
 
-if(GUARD_MODE STREQUAL "blank_line" OR GUARD_MODE STREQUAL "drop_top")
+if(GUARD_MODE STREQUAL "blank_line" OR GUARD_MODE STREQUAL "drop_top"
+   OR GUARD_MODE STREQUAL "replace")
   get_filename_component(guard_name "${FSIM_FIXTURE}" NAME)
   file(READ "${FSIM_FIXTURE}" guard_text)
   string(REPLACE ";" "<semicolon>" guard_text "${guard_text}")
   string(REPLACE "\n" ";" guard_lines "${guard_text}")
   if(GUARD_MODE STREQUAL "blank_line")
     list(INSERT guard_lines ${GUARD_LINE} "")
+  elseif(GUARD_MODE STREQUAL "replace")
+    string(REPLACE ";" "<semicolon>" guard_from "${GUARD_FROM}")
+    string(REPLACE ";" "<semicolon>" guard_to "${GUARD_TO}")
+    string(FIND "${guard_text}" "${guard_from}" guard_first)
+    string(FIND "${guard_text}" "${guard_from}" guard_last REVERSE)
+    if(guard_first EQUAL -1 OR NOT guard_first EQUAL guard_last)
+      message(FATAL_ERROR "guard: '${GUARD_FROM}' is not in ${FSIM_FIXTURE} exactly once")
+    endif()
+    string(REPLACE "${guard_from}" "${guard_to}" guard_text "${guard_text}")
+    string(REPLACE "\n" ";" guard_lines "${guard_text}")
   else()
     list(GET guard_lines 0 guard_header)
     # the last top= of the header (the greedy first group ends before it)

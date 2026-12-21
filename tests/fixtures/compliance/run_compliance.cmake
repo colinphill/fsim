@@ -126,16 +126,86 @@ endif()
 list(GET tops 0 top)
 get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
-# A file of several tops holds one section (`-- ==== <stem> ====`) per top:
-# a section without its top would be compiled and never run.
+# A file of several tops holds one section (`-- ==== <stem> ====`) per top,
+# and each section declares exactly one of the header's tops (as an entity,
+# configuration, module, program or interface): a section without its top
+# would be compiled and never run. A top is named once. A file of one top
+# has no section lines.
+set(section_tops "")
+foreach(section_top IN LISTS tops)
+  # The design unit's name: without a library (`work.`) and architecture.
+  string(REGEX REPLACE "\\([^()]*\\)$" "" section_top "${section_top}")
+  string(REGEX REPLACE "^[A-Za-z_][A-Za-z0-9_]*\\.(.+)$" "\\1" section_top "${section_top}")
+  string(REPLACE "\\" "/" section_top "${section_top}")
+  if(NOT FSIM_FIXTURE MATCHES "\\.sv$|\\.v$")
+    string(TOLOWER "${section_top}" section_top)
+  endif()
+  if(section_top IN_LIST section_tops)
+    message(FATAL_ERROR "${FSIM_FIXTURE}: top '${section_top}' is named twice")
+  endif()
+  list(APPEND section_tops "${section_top}")
+endforeach()
+file(READ "${FSIM_FIXTURE}" section_text)
+# List-safe lines: `;`, `[`, `]` and `\` would join or split list elements
+# (an extended identifier's backslashes become `/`, in the tops too).
+string(REPLACE ";" "," section_text "${section_text}")
+string(REPLACE "[" "(" section_text "${section_text}")
+string(REPLACE "]" ")" section_text "${section_text}")
+string(REPLACE "\\" "/" section_text "${section_text}")
+string(REPLACE "\n" ";" section_lines "${section_text}")
+set(section_count 0)
+foreach(section_line IN LISTS section_lines)
+  if(section_line MATCHES "^(--|//) ==== [A-Za-z0-9_$]+ ====$")
+    math(EXPR section_count "${section_count} + 1")
+    set(section_units_${section_count} "")
+    continue()
+  endif()
+  if(section_count EQUAL 0)
+    continue()
+  endif()
+  if(NOT FSIM_FIXTURE MATCHES "\\.sv$|\\.v$")
+    string(TOLOWER "${section_line}" section_line)
+  endif()
+  if(section_line MATCHES "(^|[ \t])(entity|configuration|module|macromodule|program|interface)[ \t]+(automatic[ \t]+|static[ \t]+)?(/[^ \t]+|[A-Za-z_][A-Za-z0-9_$]*)")
+    list(APPEND section_units_${section_count} "${CMAKE_MATCH_4}")
+  endif()
+endforeach()
+if(top_count EQUAL 1 AND section_count GREATER 0)
+  message(FATAL_ERROR
+    "${FSIM_FIXTURE}: ${section_count} sections for one top; a file of one top has no sections")
+endif()
 if(top_count GREATER 1)
-  file(STRINGS "${FSIM_FIXTURE}" section_lines REGEX "^(--|//) ==== [A-Za-z0-9_$]+ ====$")
-  list(LENGTH section_lines section_count)
   if(NOT section_count EQUAL top_count)
     message(FATAL_ERROR
-      "${FSIM_FIXTURE}: ${section_count} sections for ${top_count} tops; "
-      "every section's top is named in the header")
+      "${FSIM_FIXTURE}: ${section_count} sections for ${top_count} tops")
   endif()
+  foreach(section_top IN LISTS section_tops)
+    set(section_homes 0)
+    foreach(section_index RANGE 1 ${section_count})
+      if(section_top IN_LIST section_units_${section_index})
+        math(EXPR section_homes "${section_homes} + 1")
+      endif()
+    endforeach()
+    if(NOT section_homes EQUAL 1)
+      message(FATAL_ERROR
+        "${FSIM_FIXTURE}: top '${section_top}' is declared in ${section_homes} sections; "
+        "each top is declared in one")
+    endif()
+  endforeach()
+  foreach(section_index RANGE 1 ${section_count})
+    set(section_found "")
+    foreach(section_top IN LISTS section_tops)
+      if(section_top IN_LIST section_units_${section_index})
+        list(APPEND section_found "${section_top}")
+      endif()
+    endforeach()
+    list(LENGTH section_found section_found_count)
+    if(NOT section_found_count EQUAL 1)
+      message(FATAL_ERROR
+        "${FSIM_FIXTURE}: section ${section_index} declares ${section_found_count} "
+        "of the header's tops (${section_found}); each section declares one")
+    endif()
+  endforeach()
 endif()
 if(top_count GREATER 1 AND (NOT with STREQUAL ""
    OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""))

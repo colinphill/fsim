@@ -7282,7 +7282,8 @@ if(TARGET fsim)
     TIMEOUT 300)
   # The runners' file checks, on inputs each guard derives in the build tree
   # (run_runner_guard.cmake): a case header after a blank line fails the file
-  # instead of going unchecked; a section without its top fails the file;
+  # instead of going unchecked; a section without its top, a top named twice
+  # and a top declared in two sections fail the file;
   # only an error report meets a case's code (audit of the consolidation).
   add_test(
     NAME fsim.runtime-error-runner-late-header-guard
@@ -7337,6 +7338,38 @@ if(TARGET fsim)
   set_tests_properties(fsim.compliance-runner-section-without-top-guard PROPERTIES
     LABELS "application;compliance;negative"
     PASS_REGULAR_EXPRESSION "4 sections for 3 tops"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-top-named-twice-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=gd "
+      "-DGUARD_TO=top=gc "
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-top-named-twice-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "top 'gc' is named twice"
+    TIMEOUT 300)
+  add_test(
+    NAME fsim.compliance-runner-top-in-two-sections-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=entity gd is end entity;"
+      "-DGUARD_TO=entity gc is end entity;"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-top-in-two-sections-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "top 'gc' is declared in 2 sections"
     TIMEOUT 300)
   # The stand-in compiler of this guard is a POSIX shell script.
   if(NOT WIN32)
@@ -11209,6 +11242,20 @@ add_test(
 )
 set_tests_properties(fsim.application.vhdl-protected-in-place PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
+# Two designs with concurrent assertions share one workspace's kernel code
+# cache: the second restores a template from the first's stored object, whose
+# other templates call the first design's automata.
+add_test(
+  NAME fsim.application.sv-kernel-shared-cache
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/kernel_shared_cache/run_kernel_shared_cache.cmake"
+)
+set_tests_properties(fsim.application.sv-kernel-shared-cache PROPERTIES
+  LABELS "application;systemverilog;static-kernel;positive"
   TIMEOUT 600)
 
 # One field of one element of a protected object's private array of

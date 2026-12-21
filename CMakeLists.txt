@@ -1480,6 +1480,8 @@ if(FSIM_WITH_LLVM)
     fsim_compiler
     MODULE
       src/compiler/static_kernel_codegen.cpp
+      src/compiler/static_kernel_sva_automaton.cpp
+      src/compiler/static_kernel_sva_symbols.cpp
   )
   add_library(fsim::compiler ALIAS fsim_compiler)
   fsim_configure_subsystem_library(fsim_compiler EXPORT_LIST OWN_EXPORTS)
