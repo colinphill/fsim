@@ -17,6 +17,9 @@
 #     reports fatal[CODE] in case 1 and error[CODE] in case 2; case 1 must
 #     fail (only error reports meet a case's code), case 2 must pass.
 
+# The driver's policies stay its own: the runner, included at the end, runs
+# with the policies it has when ctest runs it directly with -P.
+cmake_policy(PUSH)
 cmake_policy(SET CMP0007 NEW)  # empty lines stay list elements
 if(NOT DEFINED FSIM_RUNNER OR NOT EXISTS "${FSIM_RUNNER}")
   message(FATAL_ERROR "FSIM_RUNNER must name the runner script")
@@ -88,4 +91,5 @@ else()
   message(FATAL_ERROR "guard: unknown GUARD_MODE '${GUARD_MODE}'")
 endif()
 
+cmake_policy(POP)
 include("${FSIM_RUNNER}")

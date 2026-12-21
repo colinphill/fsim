@@ -7444,6 +7444,22 @@ if(TARGET fsim)
     PASS_REGULAR_EXPRESSION "unit 'ga' is a top 2 times; each of its tops names its architecture"
     TIMEOUT 300)
   add_test(
+    NAME fsim.compliance-runner-architecture-unnamed-first-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_RUNNER=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake"
+      -DGUARD_MODE=replace
+      "-DGUARD_FROM=top=ga "
+      "-DGUARD_TO=top=ga top=ga(t) "
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/run_runner_guard.cmake")
+  set_tests_properties(fsim.compliance-runner-architecture-unnamed-first-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "unit 'ga' is a top 2 times; each of its tops names its architecture"
+    TIMEOUT 300)
+  add_test(
     NAME fsim.compliance-runner-top-in-two-sections-guard
     COMMAND "${CMAKE_COMMAND}"
       "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
