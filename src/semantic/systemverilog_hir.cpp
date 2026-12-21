@@ -2317,20 +2317,35 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
     }
 }
 
+namespace {
+
+// The type the typedef `reference` names declares, when it is a typedef of
+// `reference`'s class with no actuals of its own written at `reference`
+// (6.18): followed through a typedef of a typedef to the last.
+const TypeReference& typedef_class_type(const Hir& hir, const TypeReference& reference)
+{
+    if (reference.class_identity.empty() || !reference.interface_parameter_actuals.empty()
+        || !reference.class_specialization.empty() || !reference.target.target.valid()) {
+        return reference;
+    }
+    const auto* definition = hir.find_type(reference.target.target);
+    const auto* declaration = definition != nullptr
+        ? hir.find_declaration(definition->declaration) : nullptr;
+    if (declaration == nullptr || declaration->form != DeclarationForm::typedef_declaration
+        || !definition->members.empty()
+        || definition->base.value_form != TypeForm::class_handle
+        || definition->base.class_identity != reference.class_identity) {
+        return reference;
+    }
+    return typedef_class_type(hir, definition->base);
+}
+
+} // namespace
+
 const TypeReference& owner_class_type(const Hir& hir, const TypeReference& owner)
 {
-    if (owner.class_identity.empty() || !owner.interface_parameter_actuals.empty()
-        || !owner.class_specialization.empty() || !owner.target.target.valid()) {
-        return owner;
-    }
-    const auto* definition = hir.find_type(owner.target.target);
-    if (definition == nullptr || !definition->members.empty()
-        || definition->base.value_form != TypeForm::class_handle
-        || definition->base.class_identity != owner.class_identity) {
-        return owner;
-    }
-    // A typedef of a typedef of the class (6.18) follows to the last.
-    return owner_class_type(hir, definition->base);
+    // Only an owner the selection wrote through a typedef names one.
+    return owner.through_typedef ? typedef_class_type(hir, owner) : owner;
 }
 
 const TypeReference* class_owner_type(const Hir& hir, const Expression& expression)

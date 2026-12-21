@@ -2535,12 +2535,13 @@ Resolver::resolve_own_class_selection(
         !resolved.systemverilog_class_parameter_actuals.empty()) {
       alias_type = std::move(resolved);
     } else if (auto imported =
-                   imported_class_alias_anchored(written.last(), scope);
-        imported
-        && !imported->systemverilog_class_parameter_actuals.empty()) {
-      // A typedef made visible by a package import (26.3).
-      alias_type = std::move(*imported);
+                   imported_class_alias_anchored(written.last(), scope)) {
+      // A typedef made visible by a package import (26.3), also of the
+      // class's default specialization.
       unit_typedef = true;
+      if (!imported->systemverilog_class_parameter_actuals.empty()) {
+        alias_type = std::move(*imported);
+      }
     }
   } else if (written.scoped()) {
     const auto owner = written.qualifier();

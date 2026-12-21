@@ -12,7 +12,8 @@
 // A typedef's actual the package imported (`imported_width`) is read in that package, not where the type is used.
 // A module's own class hides an imported typedef of the same name (26.3): `lc #(5)::t` is the module's class.
 // A static call through a class typedef takes the typedef's specialization in a class method (also of a class
-// extending another specialization), inside a parameterized class or module, and before a later import.
+// extending another specialization), inside a parameterized class or module, and before a later import; an
+// imported typedef of the default specialization is not a module typedef spelled like its class.
 package sv_imported_union_forms_types;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
 endpackage
@@ -73,6 +74,7 @@ package sv_imported_union_forms_i;
     endclass
     typedef AC #(anchor_width) ac_t;
     typedef AC #(6) ac6_t;
+    typedef AC dflt_ac_t;
 endpackage
 
 package sv_imported_union_forms_j;
@@ -136,6 +138,7 @@ module sv_imported_union_write_forms;
         typedef logic [W-1:0] t;
     endclass
     lc #(5)::t hidden_by_class;
+    typedef sv_imported_union_forms_i::AC #(7) AC;
     class IufU;
         function int g();
             return sv_imported_union_forms_i::ac6_t::width();
@@ -191,6 +194,9 @@ module sv_imported_union_write_forms;
         end
         if (IufD #(7)::g() != 7)
             $fatal(1, "a typedef of a class parameter's specialization took the default: %0d", IufD #(7)::g());
+        if (dflt_ac_t::width() != 2)
+            $fatal(1, "a typedef of the default specialization took a module typedef of the class's name: %0d",
+                dflt_ac_t::width());
         if (iuf_cu_t::w() != 6)
             $fatal(1, "a typedef imported after the static call hid the compilation unit's: %0d", iuf_cu_t::w());
         if ($bits(hidden_by_class) != 5)

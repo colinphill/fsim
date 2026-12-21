@@ -986,6 +986,10 @@ struct Type {
     // package, enclosing classes, class); set both through
     // set_class_declaration (gate BE R5).
     support::RareVector<std::string> systemverilog_class_declaration_path;
+    // The class owner of a static selection written through a typedef of
+    // another design unit (`c_t::f()`, `p::c_t::f()`; IEEE 1800-2023 6.18):
+    // the name is that typedef's (sv::TypeReference::through_typedef).
+    bool systemverilog_through_typedef { };
     // A virtual-interface variable is a nullable handle to one interface
     // instance, optionally restricted to a named modport view.
     bool systemverilog_virtual_interface { };

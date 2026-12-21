@@ -218,6 +218,7 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     output.source_order = input.systemverilog_source_order;
     output.implicit = input.implicit_type;
     output.named = !input.named_type.empty();
+    output.through_typedef = input.systemverilog_through_typedef;
     // A std package class is a named type (IEEE 1800-2023 9.7, 15.3,
     // 15.4, 8.30); its kind travels whether or not the name is kept. A
     // type or class of that name visible here hides the std package's

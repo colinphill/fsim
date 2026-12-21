@@ -181,6 +181,7 @@ struct ClassSelection {
   if (selection.unit_typedef) {
     auto owner = *selection.unit_typedef;
     owner.systemverilog_source_order = order;
+    owner.systemverilog_through_typedef = true;
     return owner;
   }
   return selection.through_typedef ? *selection.through_typedef

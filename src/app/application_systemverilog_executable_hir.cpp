@@ -1787,6 +1787,7 @@ namespace {
                     = frontend::named_type_name(input).components;
             }
             output.named = !input.named_type.empty();
+            output.through_typedef = input.systemverilog_through_typedef;
             // A std package class is a named type (IEEE 1800-2023 9.7, 15.3,
             // 15.4, 8.30); its kind travels whether or not the name is kept. A
             // type or class of that name visible here hides the std package's

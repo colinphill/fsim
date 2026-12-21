@@ -3306,8 +3306,7 @@ private:
         // (sv::owner_class_type).
         const bool through_class = type.class_identity.empty()
             && !type.qualifier.class_identity.empty();
-        const bool unit_typedef = !type.class_identity.empty() && type.named
-            && type.interface_parameter_actuals.empty();
+        const bool unit_typedef = type.through_typedef;
         if (!type.target.target.valid() && !type.qualifier.type_parameter
             && (through_class || unit_typedef)) {
             if (const auto id = resolver
