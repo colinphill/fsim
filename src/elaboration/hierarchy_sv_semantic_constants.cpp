@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_sv_constant_evaluator.hpp"
+#include "hierarchy_sv_constant_strings.hpp"
 
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
@@ -159,26 +160,22 @@ bool register_semantic_constant_evaluators()
             const semantic::ExpressionId expression,
             const semantic::sv::TypeReference& element_type)
             -> std::optional<std::string> {
-            if (element_type.value_form == semantic::sv::TypeForm::string
-                || element_type.builtin
-                    == support::SystemVerilogBuiltinType::string) {
-                const auto text = unit.evaluate_string_expression(expression);
-                return text ? std::optional {
-                                  semantic::systemverilog_string_identity(
-                                      *text) }
-                            : std::nullopt;
-            }
             std::string error;
             const auto view = unit.find_expression(expression);
             const auto value = view && view->systemverilog != nullptr
-                    && view->systemverilog->kind
-                        == ExpressionKind::assignment_pattern
+                    && (view->systemverilog->kind
+                            == ExpressionKind::assignment_pattern
+                        || hir_systemverilog_string_type(element_type))
                 ? evaluate_hir_systemverilog_typed_constant(
                       unit, expression, element_type, error)
                 : evaluate_hir_systemverilog_value(unit, expression, error);
             return value ? std::optional { value->canonical() }
                          : std::nullopt;
-        } };
+        },
+        evaluate_hir_systemverilog_string,
+        evaluate_hir_systemverilog_string_declaration,
+        evaluate_hir_systemverilog_effects,
+        evaluate_hir_systemverilog_statement_effects };
     semantic::set_systemverilog_constant_evaluator(&constants);
 
     // The value of a class parameter or actual (IEEE 1800-2023 6.20.2, 8.25).

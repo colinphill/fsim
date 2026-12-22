@@ -10,7 +10,8 @@ import tempfile
 
 
 def simulate(fsim, engine, path, work):
-    """The output of a design's simulation, and the problem that stopped it."""
+    """What elaborating and simulating a design prints, and the problem that
+    stopped it."""
     directory = tempfile.mkdtemp(prefix=path.stem + "-", dir=work)
     output = ""
     for command in (["compile", "--standard", "2023", str(path)],
@@ -19,9 +20,10 @@ def simulate(fsim, engine, path, work):
         result = subprocess.run([fsim, *command], cwd=directory, text=True,
             errors="replace", stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=300, check=False)
-        output = result.stdout
         if result.returncode != 0:
-            return output, f"{path}: {command[0]} failed:\n{output}"
+            return output, f"{path}: {command[0]} failed:\n{result.stdout}"
+        if command[0] != "compile":
+            output += result.stdout
     return output, None
 
 

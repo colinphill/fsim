@@ -37,6 +37,9 @@ struct HirSystemVerilogConstant {
     // packed value then holds its conversion to an integer (6.12.2), which
     // is what an integral context reads.
     std::optional<frontend::SystemVerilogScalarConstant> scalar;
+    // A value of type string (6.16); the packed value then holds its
+    // characters as a string literal's does (5.9).
+    std::optional<std::string> text;
 
     [[nodiscard]] bool known() const noexcept;
     [[nodiscard]] std::optional<std::int64_t>
@@ -237,6 +240,31 @@ evaluate_hir_systemverilog_declaration_value(
     const semantic::SpecializedHirUnit& specialization,
     semantic::DeclarationId declaration,
     std::string& error);
+
+/// The characters of a string constant: an expression of type string, or one
+/// made of string literals; none for any other expression.
+[[nodiscard]] std::optional<std::string> evaluate_hir_systemverilog_string(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression);
+
+/// The characters of a constant of type string or initialized with string
+/// literals; none for any other declaration.
+[[nodiscard]] std::optional<std::string>
+evaluate_hir_systemverilog_string_declaration(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::DeclarationId declaration);
+
+/// The severity tasks (IEEE 1800-2023 20.10) that the constant functions an
+/// expression calls execute (13.4.3), or that `statements` are; none when a
+/// statement is no constant severity task.
+[[nodiscard]] std::vector<semantic::SpecializedHirConstantEffect>
+evaluate_hir_systemverilog_effects(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression);
+[[nodiscard]] std::optional<std::vector<semantic::SpecializedHirConstantEffect>>
+evaluate_hir_systemverilog_statement_effects(
+    const semantic::SpecializedHirUnit& specialization,
+    std::span<const semantic::StatementId> statements);
 
 /// The type of a constant declared with `declared`: that type, or the type of
 /// the constant's value for one declared without a type (IEEE 1800-2023

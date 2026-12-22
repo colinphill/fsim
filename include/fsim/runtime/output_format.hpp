@@ -86,10 +86,14 @@ namespace fsim::runtime::simir {
 /// The text of a run-time format applied to its arguments (IEEE 1800-2017
 /// 21.3.3), with values read through `packed` and `text`. Throws for a
 /// malformed format or one that needs more arguments than it has.
+/// `enumeration_name` gives the literal %p shows for a value of an enumeration
+/// type (21.2.1.7).
 [[nodiscard]] std::string format_runtime_string(
     const RuntimeStringFormat& operation, std::string_view format,
     const std::function<PackedLogic4(const RuntimeFormatArgument&)>& packed,
     const std::function<std::string(const RuntimeFormatArgument&)>& text,
-    SimulationTick tick, const SystemVerilogTimeFormat& time_format);
+    SimulationTick tick, const SystemVerilogTimeFormat& time_format,
+    const std::function<std::optional<std::string>(
+        const RuntimeFormatArgument&)>& enumeration_name = { });
 
 } // namespace fsim::runtime::simir

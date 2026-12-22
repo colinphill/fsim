@@ -90,10 +90,8 @@ void append_compiled_constant_effects(
             && form != semantic::sv::DeclarationForm::local_parameter) {
             continue;
         }
-        auto evaluation
-            = specialized->evaluate_integral_expression_with_effects(
-                *declaration->systemverilog->initializer);
-        append_effects(std::move(evaluation.effects));
+        append_effects(specialized->systemverilog_constant_effects(
+            *declaration->systemverilog->initializer));
     }
     if (root.systemverilog->kind == semantic::sv::UnitKind::program) {
         std::vector<semantic::StatementId> program_statements {

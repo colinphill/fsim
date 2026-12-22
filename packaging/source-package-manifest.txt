@@ -1001,12 +1001,16 @@ src/elaboration/hierarchy_specify.cpp
 src/elaboration/hierarchy_specify_expression.cpp
 src/elaboration/hierarchy_sv_aliases.cpp
 src/elaboration/hierarchy_sv_configuration.cpp
+src/elaboration/hierarchy_sv_constant_enumerations.cpp
+src/elaboration/hierarchy_sv_constant_enumerations.hpp
 src/elaboration/hierarchy_sv_constant_evaluator.cpp
 src/elaboration/hierarchy_sv_constant_evaluator.hpp
 src/elaboration/hierarchy_sv_constant_operands.cpp
 src/elaboration/hierarchy_sv_constant_operands.hpp
 src/elaboration/hierarchy_sv_constant_program.cpp
 src/elaboration/hierarchy_sv_constant_program.hpp
+src/elaboration/hierarchy_sv_constant_strings.cpp
+src/elaboration/hierarchy_sv_constant_strings.hpp
 src/elaboration/hierarchy_sv_constant_values.cpp
 src/elaboration/hierarchy_sv_constant_values.hpp
 src/elaboration/hierarchy_sv_declarations.cpp
@@ -4479,6 +4483,7 @@ tests/library/library_artifact_test.cpp
 tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py
+tests/oracle/check_systemverilog_strings.py
 tests/oracle/generated_designs.py
 tests/oracle/systemverilog_constant_model.py
 tests/project/project_config_test.cpp

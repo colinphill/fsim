@@ -483,11 +483,6 @@ struct SpecializedHirConstantEffect {
     SourceSpanId source;
 };
 
-struct SpecializedHirIntegralEvaluation {
-    std::optional<std::int64_t> value;
-    std::vector<SpecializedHirConstantEffect> effects;
-};
-
 /// A subtype check a folded VHDL call still owes at run time (IEEE
 /// 1076-2008 4.2.2.2, 14.6): its scalar actual, read where the folded
 /// expression is evaluated, belongs to the formal's range low..high.
@@ -555,6 +550,22 @@ struct SystemVerilogConstantEvaluator {
     /// integers (real, string, wide or structure elements, 6.20.2).
     std::optional<std::string> (*element)(const SpecializedHirUnit& unit,
         ExpressionId expression, const sv::TypeReference& element_type) { };
+    /// The characters of an expression of type string or made of string
+    /// literals (6.16, 5.9); none for any other expression.
+    std::optional<std::string> (*string)(
+        const SpecializedHirUnit& unit, ExpressionId expression) { };
+    /// The characters of a constant of type string or initialized with string
+    /// literals.
+    std::optional<std::string> (*string_declaration)(
+        const SpecializedHirUnit& unit, DeclarationId declaration) { };
+    /// The severity tasks the constant functions of an expression run, in the
+    /// order they run (13.4.3, 20.10).
+    std::vector<SpecializedHirConstantEffect> (*effects)(
+        const SpecializedHirUnit& unit, ExpressionId expression) { };
+    /// The same of statements; none when one is no constant severity task.
+    std::optional<std::vector<SpecializedHirConstantEffect>> (
+        *statement_effects)(const SpecializedHirUnit& unit,
+        std::span<const StatementId> statements) { };
 };
 /// `evaluator` stays valid for the life of the program.
 void set_systemverilog_constant_evaluator(
@@ -829,12 +840,10 @@ public:
     [[nodiscard]] std::optional<std::size_t>
     evaluate_systemverilog_type_width(const sv::TypeReference& type) const;
 
-    /// Evaluate an integral expression and retain ordered severity-system-task
-    /// effects from every constant-callable invocation. Cached calls replay
-    /// effects in call order rather than suppressing observable messages.
-    [[nodiscard]] SpecializedHirIntegralEvaluation
-    evaluate_integral_expression_with_effects(
-        ExpressionId expression) const;
+    /// The severity tasks the constant functions a SystemVerilog expression
+    /// calls run, in the order they run, also for a repeated call.
+    [[nodiscard]] std::vector<SpecializedHirConstantEffect>
+    systemverilog_constant_effects(ExpressionId expression) const;
 
     /// Execute the constant statement subset retained directly by a program
     /// unit. These statements are elaboration actions, not runtime processes.

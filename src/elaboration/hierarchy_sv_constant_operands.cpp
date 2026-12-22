@@ -20,39 +20,6 @@ using sv_constant_values::ScalarKind;
 
 namespace {
 
-// Whether an operand is of type string: a string constant, a function that
-// returns one, or a concatenation of one (IEEE 1800-2023 6.16).
-bool string_operand(const semantic::SpecializedHirUnit& specialization,
-    const semantic::ExpressionId id)
-{
-    const auto view = specialization.find_expression(id);
-    if (!view || view->systemverilog == nullptr) {
-        return false;
-    }
-    const auto& record = *view->systemverilog;
-    if (record.kind == ExpressionKind::concatenation) {
-        return std::ranges::any_of(record.operands, [&](const auto operand) {
-            return string_operand(specialization, operand);
-        });
-    }
-    const auto* const function = constant_call_function(specialization, record);
-    const auto* type
-        = function != nullptr ? &function->callable->return_type : nullptr;
-    if (type == nullptr && record.kind == ExpressionKind::name) {
-        const auto selected = systemverilog_constant_name_declaration(
-            specialization, record);
-        const auto declaration = selected
-            ? specialization.find_declaration(*selected) : std::nullopt;
-        if (declaration && declaration->systemverilog != nullptr
-            && declaration->systemverilog->type) {
-            type = &*declaration->systemverilog->type;
-        }
-    }
-    return type != nullptr && !type->container_form
-        && (type->value_form == semantic::sv::TypeForm::string
-            || type->builtin == support::SystemVerilogBuiltinType::string);
-}
-
 bool scalar_expression_applicable(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression,
@@ -196,31 +163,6 @@ const semantic::sv::Declaration* constant_call_function(
             || (!type.packed_range->left_expression
                 && !type.packed_range->right_expression));
     return !method || fixed ? declaration->systemverilog : nullptr;
-}
-
-std::optional<bool> compare_constant_strings(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::sv::Expression& relation)
-{
-    if (!string_operand(specialization, relation.operands.front())
-        && !string_operand(specialization, relation.operands.back())) {
-        return std::nullopt;
-    }
-    const auto left = specialization.evaluate_string_expression(
-        relation.operands.front());
-    const auto right = specialization.evaluate_string_expression(
-        relation.operands.back());
-    if (!left || !right) {
-        return std::nullopt;
-    }
-    const auto order = left->compare(*right);
-    const auto& op = relation.text;
-    return op == "==" || op == "===" ? order == 0
-        : op == "!=" || op == "!=="  ? order != 0
-        : op == "<"                  ? order < 0
-        : op == "<="                 ? order <= 0
-        : op == ">"                  ? order > 0
-                                     : order >= 0;
 }
 
 bool hir_systemverilog_scalar_expression_applicable(

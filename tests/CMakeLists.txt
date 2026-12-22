@@ -1851,7 +1851,7 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
       TIMEOUT 600)
   endforeach()
   # Generated designs against a model written from the standard (IEEE
-  # 1800-2023 6.20, 6.24.1, 11.4 to 11.8, 13.4.3, 18.5, 18.7, 27.4, 27.5). The
+  # 1800-2023 6.16, 6.20, 6.24.1, 11.4 to 11.8, 13.4.3, 18.5, 18.7, 27.4, 27.5). The
   # seed fixes the designs; other seeds still find faults that are tracked (a
   # case item narrower than its selector, selects in inline constraints).
   if(FSIM_WITH_LLVM)
@@ -1859,8 +1859,8 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
   else()
     set(oracle_engine interpreter)
   endif()
-  foreach(oracle_set "class_parameters;24;1" "constants;24;5"
-      "constraints;12;1")
+  foreach(oracle_set "class_parameters;12;29" "constants;24;5"
+      "constraints;12;1" "strings;24;1")
     list(GET oracle_set 0 oracle_name)
     list(GET oracle_set 1 oracle_count)
     list(GET oracle_set 2 oracle_seed)

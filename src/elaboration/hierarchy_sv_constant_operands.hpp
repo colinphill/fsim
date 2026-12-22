@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What the operands of a constant expression are, from their declarations
-// alone: the function a call names, strings, and real, time and handle values.
+// alone: the function a call names, and real, time and handle values.
 #pragma once
 
 #include "fsim/semantic/compiled_design_specialization.hpp"
@@ -26,13 +26,6 @@ constant_static_method(const semantic::SpecializedHirUnit& specialization,
 [[nodiscard]] const semantic::sv::Declaration* constant_call_function(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& call);
-
-/// A relational operator on strings, compared in lexicographic order (IEEE
-/// 1800-2023 6.16); none unless an operand has type string and both are
-/// constant. Two string literals are packed values (5.9), not strings.
-[[nodiscard]] std::optional<bool> compare_constant_strings(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::sv::Expression& relation);
 
 /// Return true when an expression contains real-family, time, or chandle HIR
 /// that requires the scalar evaluator instead of the packed evaluator.

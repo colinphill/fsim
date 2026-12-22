@@ -6775,24 +6775,24 @@ void test_specialized_hir_parameter_bit_selection()
     assert_selected(descending_right, "0", 0, false);
     assert_selected(ascending_left, "1", 1, true);
     assert_selected(ascending_right, "0", 0, false);
-    assert_selected(unknown_x, "x", std::nullopt, std::nullopt);
-    assert_selected(unknown_z, "z", std::nullopt, std::nullopt);
+    assert_selected(unknown_x, "x", std::nullopt, false);
+    assert_selected(unknown_z, "z", std::nullopt, false);
     assert_selected(unsized_based_x, std::string(32U, 'x'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_based_z, std::string(32U, 'z'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_based_hex_x, std::string(32U, 'x'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_based_one,
         std::string(31U, '0') + "1", 1, true);
     assert_selected(unsized_based_decimal_x, std::string(32U, 'x'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_based_decimal_one,
         std::string(31U, '0') + "1", 1, true);
     assert_selected(sized_based_decimal_x, std::string(8U, 'x'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_signed_x, std::string(32U, 'x'),
-        std::nullopt, std::nullopt);
+        std::nullopt, false);
     assert_selected(unsized_signed_one,
         std::string(31U, '0') + "1", 1, true);
     assert_selected(unsized_signed_all_ones, std::string(32U, '1'),
@@ -6802,8 +6802,8 @@ void test_specialized_hir_parameter_bit_selection()
     assert_selected(unsized_unsigned_all_ones, std::string(32U, '1'),
         4'294'967'295LL, true);
     assert_selected(sized_based_x, std::string(8U, 'x'),
-        std::nullopt, std::nullopt);
-    assert_selected(unbased_unsized_x, "x", std::nullopt, std::nullopt);
+        std::nullopt, false);
+    assert_selected(unbased_unsized_x, "x", std::nullopt, false);
     assert_selected(unbased_unsized_one, "1", 1, true);
     assert_selected(unsized_signed_decimal_2p31,
         "010000000000000000000000000000000", 2'147'483'648LL, true);
@@ -6811,19 +6811,19 @@ void test_specialized_hir_parameter_bit_selection()
         "011111111111111111111111111111111", 4'294'967'295LL, true);
     assert_selected(unsized_based_hex_leading_zeroes,
         std::string(36U, '0'), 0, false);
-    assert_selected(out_of_range, "x", std::nullopt, std::nullopt);
+    assert_selected(out_of_range, "x", std::nullopt, false);
     assert_selected(signed_sign_bit, "0", 0, false);
     assert_selected(signed_value_bit, "1", 1, true);
-    assert_selected(extended_x_bit, "x", std::nullopt, std::nullopt);
-    assert_selected(extended_z_bit, "z", std::nullopt, std::nullopt);
+    assert_selected(extended_x_bit, "x", std::nullopt, false);
+    assert_selected(extended_z_bit, "z", std::nullopt, false);
     assert_selected(converted_signed_bit, "1", 1, true);
     assert_selected(decimal_bit, "1", 1, true);
     assert_selected(negative_left, "1", 1, true);
-    assert_selected(extreme_left, "x", std::nullopt, std::nullopt);
+    assert_selected(extreme_left, "x", std::nullopt, false);
     assert_selected(descending_slice, "1000", 8, true);
     assert_selected(ascending_slice, "1000", 8, true);
     assert_selected(
-        unknown_slice, "x0z", std::nullopt, std::nullopt);
+        unknown_slice, "x0z", std::nullopt, false);
     assert_selected(out_of_range_slice, "x1x", std::nullopt, true);
     assert_selected(field_poly_slice, "00011101", 29, true);
     assert_selected(descending_indexed_up, "1001", 9, true);

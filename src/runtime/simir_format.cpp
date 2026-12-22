@@ -901,7 +901,9 @@ std::string format_runtime_string(const RuntimeStringFormat& operation,
     const std::string_view format,
     const std::function<PackedLogic4(const RuntimeFormatArgument&)>& packed,
     const std::function<std::string(const RuntimeFormatArgument&)>& text,
-    const SimulationTick tick, const SystemVerilogTimeFormat& time_format)
+    const SimulationTick tick, const SystemVerilogTimeFormat& time_format,
+    const std::function<std::optional<std::string>(
+        const RuntimeFormatArgument&)>& enumeration_name)
 {
     using Format = frontend::OutputFormat;
     const auto parsed = frontend::parse_output_format(format);
@@ -940,6 +942,11 @@ std::string format_runtime_string(const RuntimeStringFormat& operation,
                                   const RuntimeFormatArgument& argument) {
         append(conversion.prefix);
         if (conversion.format == Format::Pattern) {
+            if (const auto name = enumeration_name
+                    ? enumeration_name(argument) : std::nullopt) {
+                append(*name);
+                return;
+            }
             if (argument.string) {
                 append("\"");
                 append(text(argument));

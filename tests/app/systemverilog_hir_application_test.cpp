@@ -11,6 +11,7 @@
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/frontend/class_resolution.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
+#include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/compiled_design_normalization.hpp"
 
 #include "../../src/app/application_internal.hpp"
@@ -24,6 +25,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -146,6 +148,28 @@ void assert_projected_source_token(
     assert(projected.expansion_stack == expansions);
 }
 
+// The unary minus applied to the signed literal 987654321.
+fsim::semantic::ExpressionId negative_literal(
+    const fsim::semantic::sv::Hir& hir)
+{
+    using fsim::semantic::sv::ExpressionKind;
+    const auto negation = std::ranges::find_if(
+        hir.expressions(), [&](const auto& candidate) {
+            if (candidate.kind != ExpressionKind::unary
+                || candidate.text != "-" || candidate.operands.size() != 1U) {
+                return false;
+            }
+            const auto operand = std::ranges::find(hir.expressions(),
+                candidate.operands.front(),
+                &fsim::semantic::sv::Expression::id);
+            return operand != hir.expressions().end()
+                && operand->kind == ExpressionKind::integer_literal
+                && operand->text == "987654321" && operand->signed_value;
+        });
+    return negation == hir.expressions().end()
+        ? fsim::semantic::ExpressionId { } : negation->id;
+}
+
 void assert_signed_expression_retention(
     const fsim::semantic::sv::Hir& hir)
 {
@@ -160,8 +184,9 @@ void assert_signed_expression_retention(
     };
     assert_signed(
         fsim::semantic::sv::ExpressionKind::integer_literal, "987654321");
-    assert_signed(
-        fsim::semantic::sv::ExpressionKind::integer_literal, "-987654321");
+    // A minus sign is an operator applied to the literal (IEEE 1800-2023
+    // 5.7.1).
+    assert(negative_literal(hir).valid());
     assert_signed(
         fsim::semantic::sv::ExpressionKind::logic_literal, "16'shbeef");
     assert_signed(fsim::semantic::sv::ExpressionKind::call, "$random");
@@ -1328,6 +1353,17 @@ endmodule
         }));
     // check_project() has destroyed its compile-local AST workspace.
     assert_signed_expression_retention(checked->systemverilog_hir);
+    const auto negated_unit = std::ranges::find(
+        checked->systemverilog_hir.units(),
+        std::string { "semantic_hir_top" }, &fsim::semantic::sv::Unit::name);
+    assert(negated_unit != checked->systemverilog_hir.units().end());
+    const auto negated = fsim::semantic::make_specialized_hir_unit(*checked,
+        negated_unit->id,
+        std::span<const fsim::semantic::SpecializedHirActualIdentity> { });
+    assert(negated);
+    assert(negated->evaluate_integral_expression(
+               negative_literal(checked->systemverilog_hir))
+        == std::optional<std::int64_t> { -987654321 });
     const std::vector<std::optional<std::string>> expected_port_slots {
         std::string { "a" }, std::nullopt, std::string { "b" },
         std::nullopt };

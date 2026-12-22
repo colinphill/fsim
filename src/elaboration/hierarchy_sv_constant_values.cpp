@@ -1057,6 +1057,9 @@ std::string HirSystemVerilogConstant::canonical() const
     if (scalar) {
         return scalar->canonical();
     }
+    if (text) {
+        return semantic::systemverilog_string_identity(*text);
+    }
     auto bits = packed.to_msb_string();
     std::ranges::transform(bits, bits.begin(), sv_constant_values::ascii_lower);
     return "svconst-v3:b=" + std::to_string(unbounded ? 1U : 0U)

@@ -1642,32 +1642,6 @@ std::optional<std::int64_t> parse_integral_identity(
     return parse_integral_identity_uncached(input);
 }
 
-std::optional<bool> systemverilog_unbounded_identity(
-    const std::string_view identity)
-{
-    if (normalized_token(identity) == "$") {
-        return true;
-    }
-    static constexpr std::string_view prefix { "svconst-v3:b=" };
-    if (identity.starts_with(prefix)) {
-        const auto remainder = identity.substr(prefix.size());
-        if (remainder.size() < 2U || remainder[1U] != ':') {
-            return std::nullopt;
-        }
-        if (remainder.front() == '0') {
-            return false;
-        }
-        return remainder.front() == '1'
-            ? std::optional<bool> { true }
-            : std::nullopt;
-    }
-    if (parse_integral_identity(identity)
-        || parse_systemverilog_string_identity(identity)) {
-        return false;
-    }
-    return std::nullopt;
-}
-
 constexpr std::uint64_t maximum_systemverilog_constant_work_units
     = 64U * 1024U * 1024U;
 
@@ -1888,143 +1862,6 @@ std::optional<std::int64_t> checked_multiply(
         return std::nullopt;
     }
     return left * right;
-}
-
-// A SystemVerilog unary operator (IEEE 1800-2017 11.4) of an integral
-// value. VHDL operators fold by their stored operation
-// (evaluate_vhdl_unary).
-std::optional<std::int64_t> evaluate_unary(
-    const std::string_view raw_operator, const std::int64_t operand)
-{
-    const auto operation = normalized_token(raw_operator);
-    if (operation.empty() || operation == "+") {
-        return operand;
-    }
-    if (operation == "-") {
-        return operand == std::numeric_limits<std::int64_t>::min()
-            ? std::nullopt
-            : std::optional<std::int64_t> { -operand };
-    }
-    if (operation == "!") {
-        return operand == 0 ? 1 : 0;
-    }
-    if (operation == "~") {
-        return ~operand;
-    }
-    if (operation == "++" || operation == "post++") {
-        return checked_add(operand, 1);
-    }
-    if (operation == "--" || operation == "post--") {
-        return checked_subtract(operand, 1);
-    }
-    return std::nullopt;
-}
-
-// A SystemVerilog binary operator (IEEE 1800-2017 11.4) of integral
-// values. VHDL operators fold by their stored operation
-// (evaluate_vhdl_integer_binary).
-std::optional<std::int64_t> evaluate_binary(
-    const std::string_view raw_operator, const std::int64_t left,
-    const std::int64_t right)
-{
-    const auto operation = normalized_token(raw_operator);
-    if (operation == "+") {
-        return checked_add(left, right);
-    }
-    if (operation == "-") {
-        return checked_subtract(left, right);
-    }
-    if (operation == "*") {
-        return checked_multiply(left, right);
-    }
-    if (operation == "/") {
-        if (right == 0
-            || (left == std::numeric_limits<std::int64_t>::min()
-                && right == -1)) {
-            return std::nullopt;
-        }
-        return left / right;
-    }
-    if (operation == "%") {
-        if (right == 0
-            || (left == std::numeric_limits<std::int64_t>::min()
-                && right == -1)) {
-            return std::nullopt;
-        }
-        return left % right;
-    }
-    if (operation == "<") {
-        return left < right ? 1 : 0;
-    }
-    if (operation == "<=") {
-        return left <= right ? 1 : 0;
-    }
-    if (operation == ">") {
-        return left > right ? 1 : 0;
-    }
-    if (operation == ">=") {
-        return left >= right ? 1 : 0;
-    }
-    if (operation == "==" || operation == "===") {
-        return left == right ? 1 : 0;
-    }
-    if (operation == "!=" || operation == "!==") {
-        return left != right ? 1 : 0;
-    }
-    if (operation == "&&") {
-        return left != 0 && right != 0 ? 1 : 0;
-    }
-    if (operation == "||") {
-        return left != 0 || right != 0 ? 1 : 0;
-    }
-    if (operation == "&") {
-        return left & right;
-    }
-    if (operation == "|") {
-        return left | right;
-    }
-    if (operation == "^") {
-        return left ^ right;
-    }
-    if (operation == "<<" || operation == "<<<") {
-        if (right < 0 || right >= 63 || left < 0
-            || static_cast<std::uint64_t>(left)
-                > (static_cast<std::uint64_t>(
-                       std::numeric_limits<std::int64_t>::max())
-                    >> static_cast<unsigned>(right))) {
-            return std::nullopt;
-        }
-        return left << static_cast<unsigned>(right);
-    }
-    if (operation == ">>" || operation == ">>>") {
-        if (right < 0 || right >= 63) {
-            return std::nullopt;
-        }
-        // A logical shift of a negative value depends on its width, which
-        // this integral evaluation does not keep (IEEE 1800-2017 11.4.10).
-        if (left < 0 && operation == ">>") {
-            return std::nullopt;
-        }
-        return left >> static_cast<unsigned>(right);
-    }
-    if (operation == "**") {
-        if (right < 0) {
-            return std::nullopt;
-        }
-        std::int64_t result = 1;
-        for (std::int64_t step { }; step < right; ++step) {
-            const auto product = checked_multiply(result, left);
-            if (!product) {
-                return std::nullopt;
-            }
-            result = *product;
-            if (result == 0 || result == 1) {
-                break;
-            }
-        }
-        return result;
-    }
-    return std::nullopt;
 }
 
 // Whether a predefined operation is a logical operator (IEEE 1076-2019
@@ -2285,11 +2122,7 @@ class HirIntegralEvaluator {
         std::map<DeclarationId, std::optional<std::int64_t>> values;
         std::map<DeclarationId, std::optional<std::string>> string_values;
         std::map<DeclarationId, VhdlConstantValue> vhdl_values;
-        // The pattern variables a match bound, by their declarations (IEEE
-        // 1800-2023 12.6).
-        std::map<std::uint32_t, std::optional<std::int64_t>> pattern_values;
         std::optional<std::int64_t> result;
-        std::optional<std::string> string_result;
         std::optional<VhdlConstantValue> vhdl_result;
         // The actual of each formal of a VHDL call, as written.
         std::map<DeclarationId, ExpressionId> actuals;
@@ -2325,8 +2158,6 @@ class HirIntegralEvaluator {
     enum class StatementFlow : std::uint8_t {
         normal,
         returned,
-        broke,
-        continued,
         failed,
     };
 
@@ -2514,16 +2345,10 @@ public:
     }
 
     explicit HirIntegralEvaluator(const SpecializedHirUnit& unit,
-        std::vector<SpecializedHirConstantEffect>* effects = nullptr,
-        const std::string_view effect_code = "FSIM-ELAB-SVCONST-002",
-        const std::string_view effect_context = "constant evaluation",
         const SpecializedHirIntegralBinding* binding = nullptr,
         std::shared_ptr<detail::VhdlInitializerMemoContext>
             initializer_memo_context = { })
         : unit_ { unit }
-        , effects_ { effects }
-        , effect_code_ { effect_code }
-        , effect_context_ { effect_context }
         , binding_ { binding }
         , initializer_memo_context_ {
               std::move(initializer_memo_context)
@@ -3114,11 +2939,7 @@ public:
         const auto view = unit_.find_expression(expression);
         std::optional<std::int64_t> result;
         if (view && view->systemverilog != nullptr) {
-            // Only a function run here for its string value or its messages
-            // has values of its own.
-            result = call_frames_.empty() && effects_ == nullptr
-                ? shared_constant_integral(unit_, expression)
-                : evaluate_expression(*view->systemverilog);
+            result = shared_constant_integral(unit_, expression);
         } else if (view && view->vhdl != nullptr) {
             result = evaluate_vhdl_record_constant_element(*view->vhdl);
             // An element of a record-valued constant, generic or function
@@ -3383,7 +3204,7 @@ public:
         const auto view = unit_.find_expression(expression);
         std::optional<std::string> result;
         if (view && view->systemverilog != nullptr) {
-            result = evaluate_string_expression(*view->systemverilog);
+            result = unit_.evaluate_string_expression(expression);
         } else if (view && view->vhdl != nullptr) {
             result = evaluate_string_expression(*view->vhdl);
         }
@@ -3392,18 +3213,6 @@ public:
             string_expressions_.insert_or_assign(expression, result);
         }
         return result;
-    }
-
-    [[nodiscard]] std::optional<bool> evaluate_truth(
-        const ExpressionId expression)
-    {
-        return evaluate_nonzero(expression);
-    }
-
-    [[nodiscard]] std::optional<std::string>
-    evaluate_systemverilog_bits(const ExpressionId expression)
-    {
-        return canonical_systemverilog_bits(expression);
     }
 
     // A bound of a VHDL range as a position in its type (IEEE 1076-2019
@@ -3629,20 +3438,6 @@ public:
             : std::nullopt;
     }
 
-    [[nodiscard]] bool execute_program_statements(
-        const std::span<const StatementId> statements)
-    {
-        call_frames_.push_back(CallFrame { });
-        for (const auto statement : statements) {
-            if (execute_statement(statement) != StatementFlow::normal) {
-                call_frames_.pop_back();
-                return false;
-            }
-        }
-        call_frames_.pop_back();
-        return true;
-    }
-
     [[nodiscard]] std::optional<std::size_t>
     evaluate_systemverilog_type_width(const sv::TypeReference& type)
     {
@@ -3672,7 +3467,6 @@ private:
         return initializer_memo_context_ != nullptr
             && unit_.language() == Language::vhdl
             && call_frames_.empty() && binding_ == nullptr
-            && effects_ == nullptr
             && active_vhdl_declarations_.size() == 1U
             && unit_.systemverilog_declarations().empty()
             && unit_.vhdl_declarations().empty()
@@ -9718,145 +9512,6 @@ private:
         return std::nullopt;
     }
 
-    // `path`: a SystemVerilog name's identifiers (gate BE R5); else
-    // `name` is one identifier.
-    [[nodiscard]] std::optional<DeclarationId> find_actual_declaration(
-        const std::string_view name, const ScopeId use_scope,
-        const bool systemverilog,
-        const std::uint64_t source_order = 0U,
-        const support::ScopedName* const path = nullptr) const
-    {
-        const CompiledDesignResolver resolver { unit_ };
-        if (systemverilog) {
-            const CompiledDeclarationPredicate actual = [](const auto& view) {
-                return view.systemverilog != nullptr
-                    && systemverilog_actual_form(
-                        view.systemverilog->form);
-            };
-            return resolver.resolve_systemverilog(
-                path != nullptr ? *path : support::scoped_name(std::string { name }),
-                use_scope, actual, std::nullopt, source_order)
-                .unique();
-        }
-        note_unstored_spelling(
-            "specialization::find_actual_declaration", name, use_scope);
-        vhdl::Name reference;
-        reference.spelling = std::string { name };
-        reference.canonical = reference.spelling;
-        const CompiledDeclarationPredicate actual = [](const auto& view) {
-            return view.vhdl != nullptr
-                && vhdl::is_generic_formal(view.vhdl->form);
-        };
-        return resolver.resolve_vhdl(reference, use_scope, actual).unique();
-    }
-
-    [[nodiscard]] std::optional<DeclarationId>
-    find_systemverilog_package_declaration(
-        const support::ScopedName& name, const ScopeId lookup_scope,
-        const std::uint64_t source_order = 0U) const
-    {
-        return CompiledDesignResolver { unit_ }
-            .resolve_systemverilog_constant(
-                name, lookup_scope, source_order)
-            .unique();
-    }
-
-    [[nodiscard]] std::optional<bool>
-    evaluate_systemverilog_unbounded_declaration(
-        const DeclarationId declaration)
-    {
-        if (!active_unbounded_declarations_.insert(declaration).second) {
-            return std::nullopt;
-        }
-        const auto finish = [&](const std::optional<bool> result) {
-            active_unbounded_declarations_.erase(declaration);
-            return result;
-        };
-        const auto& actuals = unit_.specialization().actual_identities;
-        const auto actual = std::ranges::find(actuals, declaration,
-            &SpecializedHirActualIdentity::declaration);
-        if (actual != actuals.end()) {
-            if (const auto unbounded
-                = systemverilog_unbounded_identity(actual->identity)) {
-                return finish(unbounded);
-            }
-            if (actual->actual_expression) {
-                return finish(evaluate_systemverilog_unbounded_expression(
-                    *actual->actual_expression));
-            }
-            if (actual->actual_declaration) {
-                return finish(evaluate_systemverilog_unbounded_declaration(
-                    *actual->actual_declaration));
-            }
-            return finish(std::nullopt);
-        }
-        const auto view = unit_.find_declaration(declaration);
-        if (!view || view->systemverilog == nullptr) {
-            return finish(std::nullopt);
-        }
-        const auto form = view->systemverilog->form;
-        const auto constant = form == sv::DeclarationForm::parameter
-            || form == sv::DeclarationForm::local_parameter
-            || form == sv::DeclarationForm::enumeration_literal;
-        if (constant && view->systemverilog->initializer) {
-            return finish(evaluate_systemverilog_unbounded_expression(
-                *view->systemverilog->initializer));
-        }
-        return finish(evaluate_declaration(declaration)
-                ? std::optional<bool> { false }
-                : std::nullopt);
-    }
-
-    [[nodiscard]] std::optional<bool>
-    evaluate_systemverilog_unbounded_expression(
-        const ExpressionId expression)
-    {
-        if (!active_unbounded_expressions_.insert(expression).second) {
-            return std::nullopt;
-        }
-        const auto finish = [&](const std::optional<bool> result) {
-            active_unbounded_expressions_.erase(expression);
-            return result;
-        };
-        const auto view = unit_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr) {
-            return finish(std::nullopt);
-        }
-        const auto& record = *view->systemverilog;
-        if (record.kind == sv::ExpressionKind::name) {
-            if (normalized_token(record.text) == "$") {
-                return finish(true);
-            }
-            if (record.referenced_name
-                && record.referenced_name->selected) {
-                return finish(
-                    evaluate_systemverilog_unbounded_declaration(
-                        *record.referenced_name->selected));
-            }
-            const auto source_order = semantic::sv::reference_order(record);
-            const auto record_path = sv::expression_path(record);
-            if (const auto declaration = find_actual_declaration(
-                    record.text, record.scope, true, source_order,
-                    &record_path)) {
-                return finish(
-                    evaluate_systemverilog_unbounded_declaration(
-                        *declaration));
-            }
-            if (const auto declaration
-                = find_systemverilog_package_declaration(
-                    record_path, record.scope, source_order)) {
-                return finish(
-                    evaluate_systemverilog_unbounded_declaration(
-                        *declaration));
-            }
-        }
-        if (evaluate(expression) || evaluate_string(expression)
-            || canonical_systemverilog_bits(expression)) {
-            return finish(false);
-        }
-        return finish(std::nullopt);
-    }
-
     [[nodiscard]] std::optional<std::int64_t>
     evaluate_vhdl_enumeration_literal(
         const vhdl::SubtypeIndication& subtype,
@@ -10033,9 +9688,6 @@ public:
                 value != frame->string_values.end()) {
                 return value->second;
             }
-            if (frame->callable == declaration && frame->string_result) {
-                return frame->string_result;
-            }
         }
         // A STRING generic whose actual was evaluated when the parent
         // region was elaborated (IEEE 1076-2019 14.4.2.1) has that value,
@@ -10086,14 +9738,7 @@ public:
         const auto view = unit_.find_declaration(declaration);
         std::optional<std::string> result;
         if (view && view->systemverilog != nullptr) {
-            const auto form = view->systemverilog->form;
-            const auto constant
-                = form == sv::DeclarationForm::parameter
-                || form == sv::DeclarationForm::local_parameter;
-            if (constant && view->systemverilog->initializer) {
-                result = evaluate_string(
-                    *view->systemverilog->initializer);
-            }
+            result = unit_.evaluate_string_declaration(declaration);
         } else if (view && view->vhdl != nullptr) {
             const auto form = view->vhdl->form;
             const auto constant
@@ -10212,316 +9857,6 @@ private:
         return offset;
     }
 
-    /// The packed width of the typedef or object a name denotes,
-    /// following typedefs and enumeration base types.
-    [[nodiscard]] std::optional<std::size_t> systemverilog_named_bits(
-        const ExpressionId operand)
-    {
-        const auto view = unit_.find_expression(operand);
-        // A member selection (`word.high`) names part of its object.
-        if (!view || view->systemverilog == nullptr
-            || view->systemverilog->kind != sv::ExpressionKind::name
-            || view->systemverilog->text.find('.') != std::string::npos) {
-            return std::nullopt;
-        }
-        if (const auto dependent
-            = systemverilog_dependent_type(unit_, operand)) {
-            return systemverilog_specialized_type_bit_width(*dependent, 0U);
-        }
-        const CompiledDesignResolver resolver { unit_ };
-        auto declaration_id = expression_declaration(operand);
-        if (!declaration_id) {
-            declaration_id
-                = resolver.resolve_systemverilog_expression(operand).unique();
-        }
-        const auto declaration = declaration_id
-            ? unit_.find_declaration(*declaration_id) : std::nullopt;
-        if (!declaration || declaration->systemverilog == nullptr) {
-            return std::nullopt;
-        }
-        const auto retained_actual_base_width = [](
-            const SpecializedHirActualIdentity& actual)
-            -> std::optional<std::size_t> {
-            if (!actual.systemverilog_type
-                || actual.systemverilog_type->container_form
-                || !actual.systemverilog_type->unpacked_dimensions.empty()
-                || actual.systemverilog_type->virtual_interface
-                || !actual.systemverilog_type->interface_type.empty()) {
-                return std::nullopt;
-            }
-            if (const auto width = systemverilog_native_integral_width(
-                    *actual.systemverilog_type)) {
-                return width;
-            }
-            if (!actual.systemverilog_type->executable_width
-                || *actual.systemverilog_type->executable_width == 0U
-                || *actual.systemverilog_type->executable_width
-                    > maximum_systemverilog_constant_work_units) {
-                return std::nullopt;
-            }
-            return static_cast<std::size_t>(
-                *actual.systemverilog_type->executable_width);
-        };
-        const auto retained_actual_reference_width = [&](
-            const SpecializedHirActualIdentity& actual,
-            const sv::TypeReference& reference)
-            -> std::optional<std::size_t> {
-            const auto base_width = retained_actual_base_width(actual);
-            if (!base_width
-                || (reference.container_form
-                    && *reference.container_form
-                        != sv::TypeForm::static_array)
-                || (reference.container_form
-                    == sv::TypeForm::static_array
-                    && (reference.unpacked_dimensions.empty()
-                        || reference.container_element_types.size() > 1U))
-                || reference.virtual_interface
-                || !reference.interface_type.empty()) {
-                return std::nullopt;
-            }
-            std::size_t extent { 1U };
-            const auto include_range = [&](const sv::PackedRange& range) {
-                return include_packed_extent(range, true, extent);
-            };
-            for (const auto& dimension : reference.packed_dimensions) {
-                if (!include_range(dimension)) {
-                    return std::nullopt;
-                }
-            }
-            // A native fixed-width integral type already contributes its
-            // intrinsic packed extent to base_width. When substitution
-            // projects the same range onto the formal reference, count it
-            // once. Other retained ranges continue through extent folding.
-            const auto& actual_type = *actual.systemverilog_type;
-            const auto native_actual_width
-                = systemverilog_native_integral_width(actual_type);
-            // A packed aggregate's own flat range is likewise already its
-            // width (7.2.1).
-            const bool flat_actual_range = actual_type.packed_range
-                && actual_type.packed_dimensions.empty()
-                && actual_type.packed_range->left
-                && actual_type.packed_range->right
-                && support::index_distance(*actual_type.packed_range->left,
-                       *actual_type.packed_range->right)
-                        + 1U
-                    == *base_width;
-            const bool native_range_is_already_in_base
-                = (native_actual_width || flat_actual_range)
-                && reference.packed_range
-                && reference.packed_dimensions.empty()
-                && reference.packed_range->left
-                    == actual_type.packed_range->left
-                && reference.packed_range->right
-                    == actual_type.packed_range->right
-                && reference.packed_range->descending
-                    == actual_type.packed_range->descending
-                && !reference.packed_range->left_expression
-                && !reference.packed_range->right_expression
-                && !actual_type.packed_range->left_expression
-                && !actual_type.packed_range->right_expression;
-            if (reference.packed_dimensions.empty()
-                && reference.packed_range
-                && !native_range_is_already_in_base
-                && !include_range(*reference.packed_range)) {
-                return std::nullopt;
-            }
-            for (const auto& dimension : reference.unpacked_dimensions) {
-                if (!include_range(dimension)) {
-                    return std::nullopt;
-                }
-            }
-            if (extent
-                > maximum_systemverilog_constant_work_units / *base_width) {
-                return std::nullopt;
-            }
-            return extent * *base_width;
-        };
-        // An untyped parameter takes its width from its value (6.20.2).
-        if ((declaration->systemverilog->form == sv::DeclarationForm::parameter
-                || declaration->systemverilog->form
-                    == sv::DeclarationForm::local_parameter)
-            && (!declaration->systemverilog->type
-                || declaration->systemverilog->type->type_of_value())) {
-            return std::nullopt;
-        }
-        if (declaration->systemverilog->form
-            == sv::DeclarationForm::type_parameter) {
-            // A type parameter's declared type is a formal marker, not the
-            // selected type. Use the exact type actual retained by this
-            // specialization while folding `$bits(T)` in its parent scope.
-            const auto& actuals
-                = unit_.specialization().actual_identities;
-            const auto actual = std::ranges::find(actuals,
-                *declaration_id,
-                &SpecializedHirActualIdentity::declaration);
-            if (actual != actuals.end() && actual->systemverilog_type) {
-                if (const auto width = retained_actual_base_width(*actual)) {
-                    return width;
-                }
-                return systemverilog_specialized_type_bit_width(
-                    *actual->systemverilog_type, 0U);
-            }
-        }
-        std::optional<sv::TypeReference> type;
-        if (declaration->systemverilog->type) {
-            type = declaration->systemverilog->type;
-        } else if (declaration->systemverilog->declared_type) {
-            sv::TypeReference reference;
-            reference.target.target = *declaration->systemverilog->declared_type;
-            type = std::move(reference);
-        }
-        if (!type
-            || (type->container_form
-                && *type->container_form != sv::TypeForm::static_array)) {
-            return std::nullopt;
-        }
-        // An object declared with a type parameter (for example `T data` in
-        // a parameterized interface) has the same retained type actual as
-        // that formal in this owner specialization. Use the exact formal
-        // identity before asking packed-member layout code to inspect a
-        // possibly specialized aggregate; the latter cannot size such a
-        // member from the template declaration alone. Resolving the original
-        // reference preserves its packed declarator dimensions.
-        std::optional<DeclarationId> type_parameter_id;
-        bool ambiguous_type_parameter { };
-        const auto& actuals = unit_.specialization().actual_identities;
-        if (type->target.target.valid()) {
-            for (const auto& actual : actuals) {
-                const auto formal = unit_.find_declaration(
-                    actual.declaration);
-                if (!formal || formal->systemverilog == nullptr
-                    || formal->systemverilog->form
-                        != sv::DeclarationForm::type_parameter
-                    || !formal->systemverilog->declared_type
-                    || *formal->systemverilog->declared_type
-                        != type->target.target) {
-                    continue;
-                }
-                if (type_parameter_id
-                    && *type_parameter_id != actual.declaration) {
-                    type_parameter_id.reset();
-                    ambiguous_type_parameter = true;
-                    break;
-                }
-                type_parameter_id = actual.declaration;
-            }
-        }
-        if (!ambiguous_type_parameter && !type_parameter_id
-            && type->names_type()
-            && !sv::names_builtin_type(*type)) {
-            const auto named = resolver.resolve_systemverilog_named_type(
-                                           type->target.spelling,
-                                           declaration->systemverilog->scope)
-                                   .unique();
-            const auto formal = named
-                ? unit_.find_declaration(*named)
-                : std::nullopt;
-            if (formal && formal->systemverilog != nullptr
-                && formal->systemverilog->form
-                    == sv::DeclarationForm::type_parameter) {
-                type_parameter_id = *named;
-            }
-        }
-        if (type_parameter_id) {
-            const auto actual = std::ranges::find(actuals,
-                *type_parameter_id,
-                &SpecializedHirActualIdentity::declaration);
-            if (actual != actuals.end() && actual->systemverilog_type) {
-                if (const auto width
-                    = retained_actual_reference_width(*actual, *type)) {
-                    return width;
-                }
-                const auto effective = resolver.effective_systemverilog_type(
-                    *type, declaration->systemverilog->scope);
-                if (effective) {
-                    if (const auto width
-                        = systemverilog_specialized_type_bit_width(
-                            *effective, 0U)) {
-                        return width;
-                    }
-                }
-            }
-        }
-        if (const auto width = systemverilog_unpacked_structure_bits(
-                *type, declaration->systemverilog->scope, 0U)) {
-            return width;
-        }
-        // A fixed-size unpacked array's bit-stream width counts every
-        // element (IEEE 1800-2017 20.6.2).
-        if (type->container_form == sv::TypeForm::static_array) {
-            const auto described = describe_systemverilog_type(
-                unit_, *type, declaration->systemverilog->scope);
-            const auto total = described ? described->total_bits()
-                                         : std::nullopt;
-            if (!total || *total == 0U
-                || *total > static_cast<std::uint64_t>(
-                       std::numeric_limits<std::int64_t>::max())) {
-                return std::nullopt;
-            }
-            return static_cast<std::size_t>(*total);
-        }
-        if (type->container_form) {
-            return std::nullopt;
-        }
-        std::vector<sv::TypeReference> visited_types;
-        for (int depth = 0;; ++depth) {
-            if (std::ranges::find(visited_types, *type)
-                != visited_types.end()) {
-                return std::nullopt;
-            }
-            visited_types.push_back(*type);
-            // A typedef taken from an element of an interface instance
-            // array (`if0[0].rq_t`) has that element's specialization; the
-            // lowering sizes it.
-            // A structure's member widths may depend on another unit's
-            // specialization; the lowering sizes it.
-            if (systemverilog_packed_members(*type) != nullptr) {
-                // $bits is constant for packed aggregates. Resolve member
-                // types in this specialization and keep the walk bounded.
-                return systemverilog_specialized_type_bit_width(*type, 0U);
-            }
-            const auto alias = type->target.target.valid()
-                ? unit_.find_type(type->target.target) : std::nullopt;
-            if (type->target.spelling.find('[') != std::string::npos
-                || (alias && alias->systemverilog != nullptr
-                    && alias->systemverilog->form == sv::TypeForm::alias
-                    && alias->systemverilog->base.target.spelling.find('[')
-                        != std::string::npos)) {
-                return std::nullopt;
-            }
-            // A packed array of a named type (`w_t [1:0]`) has elements of
-            // that type's width (IEEE 1800-2017 7.4.1).
-            if (type->target.target.valid()
-                && (type->packed_range || !type->packed_dimensions.empty())
-                && depth == 0) {
-                if (const auto width
-                    = systemverilog_specialized_type_bit_width(*type, 0U)) {
-                    return width;
-                }
-            }
-            if (const auto width = systemverilog_type_bit_width(*type)) {
-                return width;
-            }
-            if (type->target.target.valid()) {
-                const auto definition = unit_.find_type(type->target.target);
-                if (definition && definition->systemverilog != nullptr
-                    && (definition->systemverilog->form
-                            == sv::TypeForm::alias
-                        || definition->systemverilog->form
-                            == sv::TypeForm::enumeration)) {
-                    type = definition->systemverilog->base;
-                    continue;
-                }
-            }
-            const auto effective = resolver.effective_systemverilog_type(
-                *type, declaration->systemverilog->scope);
-            if (!effective || *effective == *type) {
-                return std::nullopt;
-            }
-            type = *effective;
-        }
-    }
-
     /// The native width already includes the built-in packed range. The
     /// range survives HIR projection, so generic packed-shape code must not
     /// multiply it by the built-in width a second time. Require the exact
@@ -10585,60 +9920,7 @@ private:
         return true;
     }
 
-    support::ActiveSet<sv::TypeReference> unpacked_structure_active_;
     support::ActiveSet<sv::TypeReference> specialized_width_active_;
-
-    /// The bit width of a packed type, when evident.
-    /// The bit-stream width of an unpacked structure: every member element,
-    /// unpacked array members included (IEEE 1800-2017 6.24.3, 20.6.2).
-    [[nodiscard]] std::optional<std::size_t>
-    systemverilog_unpacked_structure_bits(const sv::TypeReference& type,
-        const ScopeId scope, const std::size_t depth)
-    {
-        if (type.container_form || !type.unpacked_dimensions.empty()) {
-            return std::nullopt;
-        }
-        // A structure that holds itself has no width.
-        if (!unpacked_structure_active_.enter(type)) {
-            return std::nullopt;
-        }
-        const support::ActiveSet<sv::TypeReference>::Entry
-            unpacked_structure_entry { unpacked_structure_active_ };
-        const auto layout = CompiledDesignResolver { unit_ }
-                                .underlying_systemverilog_type(type, scope)
-                                .value_or(type);
-        const auto definition = layout.target.target.valid()
-            ? unit_.find_type(layout.target.target)
-            : std::nullopt;
-        if (!definition || definition->systemverilog == nullptr
-            || definition->systemverilog->form
-                != sv::TypeForm::unpacked_structure
-            || definition->systemverilog->members.empty()) {
-            return std::nullopt;
-        }
-        std::size_t total { };
-        for (const auto& member : definition->systemverilog->members) {
-            const SystemVerilogMemberType member_type { layout, member.type };
-            const auto described
-                = describe_systemverilog_type(unit_, *member_type, scope);
-            auto width = described ? described->total_bits() : std::nullopt;
-            if (!width || !described->bits || *described->bits == 0U) {
-                return std::nullopt;
-            }
-            auto element = *member_type;
-            element.container_form.reset();
-            element.unpacked_dimensions.clear();
-            if (const auto nested = support::with_stack([&] { return systemverilog_unpacked_structure_bits(
-                    element, scope, depth + 1U); })) {
-                width = *width / *described->bits * *nested;
-            }
-            if (*width > maximum_systemverilog_constant_work_units - total) {
-                return std::nullopt;
-            }
-            total += static_cast<std::size_t>(*width);
-        }
-        return total;
-    }
 
     [[nodiscard]] std::optional<std::size_t> systemverilog_type_bit_width(
         const sv::TypeReference& type)
@@ -10792,8 +10074,7 @@ private:
                         scoped->type, depth + 1U);
                 });
             } else {
-                HirIntegralEvaluator nested { *derived, effects_,
-                    effect_code_, effect_context_, binding_ };
+                HirIntegralEvaluator nested { *derived, binding_ };
                 width = support::with_stack([&] {
                     return nested.systemverilog_specialized_type_bit_width(
                         scoped->type, depth + 1U);
@@ -10943,847 +10224,6 @@ private:
         return std::nullopt;
     }
 
-    /// The bits, most significant first, of a value of a packed type: an
-    /// assignment pattern keyed by member names and `default:` places each
-    /// value in its member (IEEE 1800-2017 10.9.2).
-    [[nodiscard]] std::optional<std::string> systemverilog_typed_bits(
-        const ExpressionId value, const sv::TypeReference& type)
-    {
-        const auto width = systemverilog_type_bit_width(type);
-        if (!width) {
-            return std::nullopt;
-        }
-        const auto view = unit_.find_expression(value);
-        sv::TypeReference aggregate;
-        const auto* const members
-            = systemverilog_packed_members(type, &aggregate);
-        if (view && view->systemverilog != nullptr && members != nullptr
-            && view->systemverilog->kind == sv::ExpressionKind::assignment_pattern
-            && !std::ranges::all_of(view->systemverilog->associations,
-                [](const auto& association) {
-                    return association.choice_spelling.empty()
-                        && association.choice_marker
-                            == support::ExpressionMarker::none;
-                })) {
-            std::string bits(*width, 'x');
-            std::unordered_set<std::string> assigned;
-            std::optional<ExpressionId> default_value;
-            const auto place = [&](const sv::PackedMember& member,
-                                   const ExpressionId member_value) {
-                const SystemVerilogMemberType member_type {
-                    aggregate, member.type };
-                const auto member_width
-                    = systemverilog_type_bit_width(*member_type);
-                auto member_bits = member_width
-                    ? systemverilog_typed_bits(member_value, *member_type)
-                    : std::nullopt;
-                const auto lsb = systemverilog_member_lsb(aggregate,
-                    *members,
-                    static_cast<std::size_t>(&member - members->data()));
-                if (!member_bits || !lsb
-                    || *lsb + *member_width > *width) {
-                    return false;
-                }
-                member_bits = resize_systemverilog_bits(
-                    std::move(*member_bits), *member_width, false);
-                for (std::size_t bit { }; bit < *member_width; ++bit) {
-                    bits[*width - 1U - (*lsb + bit)]
-                        = (*member_bits)[*member_width - 1U - bit];
-                }
-                return true;
-            };
-            for (const auto& association : view->systemverilog->associations) {
-                if (association.choice_marker == support::ExpressionMarker::sv_default_choice) {
-                    default_value = association.value;
-                    continue;
-                }
-                std::string_view member_name = association.choice_spelling;
-                if (association.choice_marker
-                        == support::ExpressionMarker::key
-                    && association.choices.size() == 1U) {
-                    const auto choice
-                        = unit_.find_expression(association.choices.front());
-                    if (choice && choice->systemverilog != nullptr
-                        && choice->systemverilog->kind
-                            == sv::ExpressionKind::name) {
-                        member_name = choice->systemverilog->text;
-                    }
-                }
-                const auto member = std::ranges::find(*members,
-                    member_name, &sv::PackedMember::name);
-                if (member == members->end()
-                    || !place(*member, association.value)) {
-                    return std::nullopt;
-                }
-                assigned.insert(member->name);
-            }
-            if (default_value) {
-                for (const auto& member : *members) {
-                    if (!assigned.contains(member.name)
-                        && !place(member, *default_value)) {
-                        return std::nullopt;
-                    }
-                }
-            }
-            return bits;
-        }
-        if (auto bits = canonical_systemverilog_bits(value)) {
-            return resize_systemverilog_bits(std::move(*bits), *width, false);
-        }
-        if (const auto integral = evaluate(value)) {
-            return systemverilog_integer_bits(*integral, *width);
-        }
-        return std::nullopt;
-    }
-
-    /// The bits of a structure-typed parameter's value: its actual's
-    /// canonical value or its initializer.
-    [[nodiscard]] std::optional<std::string> systemverilog_declaration_bits(
-        const DeclarationId declaration)
-    {
-        const auto selected = unit_.find_declaration(declaration);
-        if (!selected || selected->systemverilog == nullptr
-            || !selected->systemverilog->type) {
-            return std::nullopt;
-        }
-        const auto& actuals = unit_.specialization().actual_identities;
-        const auto actual = std::ranges::find(actuals, declaration,
-            &SpecializedHirActualIdentity::declaration);
-        if (actual != actuals.end()) {
-            const std::string_view identity = actual->identity;
-            const auto marker = identity.rfind(":v=");
-            if (!identity.starts_with("svconst-v3:")
-                || marker == std::string_view::npos) {
-                return std::nullopt;
-            }
-            return std::string { identity.substr(marker + 3U) };
-        }
-        if (!selected->systemverilog->initializer) {
-            return std::nullopt;
-        }
-        return systemverilog_typed_bits(*selected->systemverilog->initializer,
-            *selected->systemverilog->type);
-    }
-
-    /// The value of `P.m` (`P.m.n`) for a structure-typed parameter `P`.
-    [[nodiscard]] std::optional<std::int64_t> systemverilog_member_value(
-        const DeclarationId declaration, std::string_view path)
-    {
-        const auto selected = unit_.find_declaration(declaration);
-        if (!selected || selected->systemverilog == nullptr
-            || !selected->systemverilog->type) {
-            return std::nullopt;
-        }
-        const auto bits = systemverilog_declaration_bits(declaration);
-        if (!bits) {
-            return std::nullopt;
-        }
-        auto type = *selected->systemverilog->type;
-        std::uint64_t offset { };
-        while (!path.empty()) {
-            const auto separator = path.find('.');
-            const auto segment = path.substr(0U, separator);
-            sv::TypeReference aggregate;
-            const auto* const members
-                = systemverilog_packed_members(type, &aggregate);
-            if (members == nullptr) {
-                return std::nullopt;
-            }
-            const auto member = std::ranges::find(
-                *members, segment, &sv::PackedMember::name);
-            if (member == members->end()) {
-                return std::nullopt;
-            }
-            const auto lsb = systemverilog_member_lsb(aggregate, *members,
-                static_cast<std::size_t>(member - members->begin()));
-            if (!lsb) {
-                return std::nullopt;
-            }
-            offset += *lsb;
-            type = *SystemVerilogMemberType { aggregate, member->type };
-            path = separator == std::string_view::npos
-                ? std::string_view { }
-                : path.substr(separator + 1U);
-        }
-        const auto width = systemverilog_type_bit_width(type);
-        if (!width || *width > 63U || offset + *width > bits->size()) {
-            return std::nullopt;
-        }
-        std::uint64_t value { };
-        for (std::size_t bit = *width; bit > 0U; --bit) {
-            const auto character
-                = (*bits)[bits->size() - 1U - (offset + bit - 1U)];
-            if (character != '0' && character != '1') {
-                return std::nullopt;
-            }
-            value = (value << 1U) | static_cast<std::uint64_t>(character == '1');
-        }
-        const bool signed_member = type.signed_value
-            || support::systemverilog_builtin_default_signed(type.builtin);
-        if (signed_member && *width < 64U
-            && (value >> (*width - 1U)) != 0U) {
-            value |= ~std::uint64_t { 0 } << *width;
-        }
-        return static_cast<std::int64_t>(value);
-    }
-
-    [[nodiscard]] std::optional<std::size_t>
-    systemverilog_declaration_bit_width(
-        const DeclarationId declaration)
-    {
-        const auto selected = unit_.find_declaration(declaration);
-        if (!selected || selected->systemverilog == nullptr
-            || !selected->systemverilog->type) {
-            return std::nullopt;
-        }
-        const auto& type = *selected->systemverilog->type;
-        if (type.executable_width) {
-            return *type.executable_width
-                    > maximum_systemverilog_constant_work_units
-                ? std::nullopt
-                : std::optional<std::size_t> {
-                      static_cast<std::size_t>(*type.executable_width) };
-        }
-        if (!type.packed_range) {
-            return std::nullopt;
-        }
-        const auto boundary
-            = [&](const std::optional<std::int64_t> folded,
-                  const std::optional<ExpressionId> residual) {
-                  return folded ? folded
-                      : residual ? evaluate(*residual) : std::nullopt;
-              };
-        const auto left = boundary(type.packed_range->left,
-            type.packed_range->left_expression);
-        const auto right = boundary(type.packed_range->right,
-            type.packed_range->right_expression);
-        if (!left || !right) {
-            return std::nullopt;
-        }
-        const auto distance = support::index_distance(*left, *right);
-        return distance >= maximum_systemverilog_constant_work_units
-            ? std::nullopt
-            : std::optional<std::size_t> {
-                  static_cast<std::size_t>(distance + 1U) };
-    }
-
-    [[nodiscard]] static std::string systemverilog_integer_bits(
-        const std::int64_t value, const std::size_t width)
-    {
-        std::string bits(width, value < 0 ? '1' : '0');
-        const auto encoded = static_cast<std::uint64_t>(value);
-        const auto bounded = std::min<std::size_t>(width, 64U);
-        for (std::size_t offset { }; offset < bounded; ++offset) {
-            bits[width - 1U - offset]
-                = (encoded & (std::uint64_t { 1U } << offset)) != 0U
-                ? '1' : '0';
-        }
-        return bits;
-    }
-
-    [[nodiscard]] static std::string resize_systemverilog_bits(
-        std::string bits, const std::size_t width,
-        const bool signed_source)
-    {
-        if (bits.size() < width) {
-            const auto unknown = !bits.empty()
-                && (bits.front() == 'x' || bits.front() == 'z');
-            const auto extension = !bits.empty()
-                    && (unknown || signed_source)
-                ? bits.front() : '0';
-            bits.insert(bits.begin(), width - bits.size(), extension);
-        } else if (bits.size() > width) {
-            bits.erase(0U, bits.size() - width);
-        }
-        return bits;
-    }
-
-    [[nodiscard]] std::optional<char> systemverilog_selected_bit(
-        const ExpressionId base, const std::string_view bits,
-        const std::int64_t index)
-    {
-        std::optional<std::uint64_t> offset;
-        const auto declaration = expression_declaration(base);
-        if (declaration) {
-            const auto selected = unit_.find_declaration(*declaration);
-            if (selected && selected->systemverilog != nullptr
-                && selected->systemverilog->type
-                && selected->systemverilog->type->packed_range) {
-                const auto& range
-                    = *selected->systemverilog->type->packed_range;
-                const auto boundary
-                    = [&](const std::optional<std::int64_t> folded,
-                          const std::optional<ExpressionId> residual) {
-                          return folded ? folded
-                              : residual ? evaluate(*residual)
-                                         : std::nullopt;
-                      };
-                const auto left = boundary(
-                    range.left, range.left_expression);
-                const auto right = boundary(
-                    range.right, range.right_expression);
-                if (!left || !right) {
-                    return std::nullopt;
-                }
-                if (index < std::min(*left, *right)
-                    || index > std::max(*left, *right)) {
-                    return 'x';
-                }
-                offset = *left >= *right
-                    ? static_cast<std::uint64_t>(index)
-                        - static_cast<std::uint64_t>(*right)
-                    : static_cast<std::uint64_t>(*right)
-                        - static_cast<std::uint64_t>(index);
-            }
-        }
-        if (!offset) {
-            if (index < 0) {
-                return 'x';
-            }
-            offset = static_cast<std::uint64_t>(index);
-        }
-        if (*offset >= bits.size()) {
-            return 'x';
-        }
-        return bits[bits.size() - 1U
-            - static_cast<std::size_t>(*offset)];
-    }
-
-    [[nodiscard]] std::optional<bool> systemverilog_range_descending(
-        const ExpressionId expression)
-    {
-        const auto declaration = expression_declaration(expression);
-        if (!declaration) {
-            return true;
-        }
-        const auto selected = unit_.find_declaration(*declaration);
-        if (!selected || selected->systemverilog == nullptr
-            || !selected->systemverilog->type
-            || !selected->systemverilog->type->packed_range) {
-            return true;
-        }
-        const auto& range = *selected->systemverilog->type->packed_range;
-        const auto boundary
-            = [&](const std::optional<std::int64_t> folded,
-                  const std::optional<ExpressionId> residual) {
-                  return folded ? folded
-                      : residual ? evaluate(*residual) : std::nullopt;
-              };
-        const auto left = boundary(range.left, range.left_expression);
-        const auto right = boundary(range.right, range.right_expression);
-        if (!left || !right
-            || (*left != *right
-                && range.descending != (*left > *right))) {
-            return std::nullopt;
-        }
-        return range.descending;
-    }
-
-    [[nodiscard]] std::optional<std::string>
-    canonical_systemverilog_bits(const ExpressionId expression)
-    {
-        if (!active_bit_expressions_.insert(expression).second) {
-            return std::nullopt;
-        }
-        auto result = canonical_systemverilog_bits_impl(expression);
-        active_bit_expressions_.erase(expression);
-        return result;
-    }
-
-    [[nodiscard]] std::optional<std::string>
-    canonical_systemverilog_bits_impl(const ExpressionId expression)
-    {
-        const auto view = unit_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr) {
-            return std::nullopt;
-        }
-        const auto& expression_record = *view->systemverilog;
-        if (expression_record.kind == sv::ExpressionKind::index
-            && expression_record.operands.size() == 2U) {
-            // An index of a multidimensional packed array selects an
-            // element, not a bit (IEEE 1800-2017 7.4.5); leave it unfolded.
-            if (const auto declaration
-                = expression_declaration(expression_record.operands.front());
-                declaration) {
-                const auto selected = unit_.find_declaration(*declaration);
-                if (selected && selected->systemverilog != nullptr
-                    && selected->systemverilog->type) {
-                    auto type = *selected->systemverilog->type;
-                    if (const auto effective
-                        = CompiledDesignResolver { unit_ }
-                              .effective_systemverilog_type(
-                                  type, selected->systemverilog->scope)) {
-                        type = *effective;
-                    }
-                    std::vector<sv::TypeReference> visited_types;
-                    for (;;) {
-                        if (type.packed_dimensions.size() > 1U) {
-                            return std::nullopt;
-                        }
-                        if (std::ranges::find(visited_types, type)
-                            != visited_types.end()) {
-                            break;
-                        }
-                        visited_types.push_back(type);
-                        const auto definition = type.packed_dimensions.empty()
-                                && type.target.target.valid()
-                            ? unit_.find_type(type.target.target)
-                            : std::nullopt;
-                        if (!definition
-                            || definition->systemverilog == nullptr) {
-                            break;
-                        }
-                        type = definition->systemverilog->base;
-                    }
-                }
-            }
-            const auto bits = canonical_systemverilog_bits(
-                expression_record.operands.front());
-            const auto index = evaluate(
-                expression_record.operands.back());
-            if (!bits || !index) {
-                return std::nullopt;
-            }
-            const auto selected = systemverilog_selected_bit(
-                expression_record.operands.front(), *bits, *index);
-            return selected
-                ? std::optional<std::string> {
-                      std::string(1U, *selected) }
-                : std::nullopt;
-        }
-        if (expression_record.kind == sv::ExpressionKind::slice
-            && expression_record.operands.size() == 3U) {
-            const auto bits = canonical_systemverilog_bits(
-                expression_record.operands[0]);
-            const auto first = bits
-                ? evaluate(expression_record.operands[1]) : std::nullopt;
-            const auto second = first
-                ? evaluate(expression_record.operands[2]) : std::nullopt;
-            if (!bits || !first || !second) {
-                return std::nullopt;
-            }
-            const auto descending = systemverilog_range_descending(
-                expression_record.operands[0]);
-            if (!descending) {
-                return std::nullopt;
-            }
-            std::uint64_t width;
-            if (expression_record.text == "+:"
-                || expression_record.text == "-:") {
-                if (*second <= 0) {
-                    return std::nullopt;
-                }
-                width = static_cast<std::uint64_t>(*second);
-            } else {
-                const auto distance = support::index_distance(*first, *second);
-                if (distance == std::numeric_limits<std::uint64_t>::max()) {
-                    return std::nullopt;
-                }
-                width = distance + 1U;
-            }
-            if (expression_record.text != "+:"
-                && expression_record.text != "-:"
-                && *first != *second
-                && *descending != (*first > *second)) {
-                return std::nullopt;
-            }
-            if (width == 0U
-                || width > maximum_systemverilog_constant_work_units) {
-                return std::nullopt;
-            }
-            const auto distance = width - 1U;
-            if ((expression_record.text == "+:"
-                    && *first > std::numeric_limits<std::int64_t>::max()
-                        - static_cast<std::int64_t>(distance))
-                || (expression_record.text == "-:"
-                    && *first < std::numeric_limits<std::int64_t>::min()
-                        + static_cast<std::int64_t>(distance))) {
-                return std::nullopt;
-            }
-            std::string result;
-            result.reserve(static_cast<std::size_t>(width));
-            for (std::uint64_t position { }; position < width;
-                ++position) {
-                const auto delta = static_cast<std::int64_t>(position);
-                const auto source_index = expression_record.text == "+:"
-                    ? *descending
-                        ? *first + static_cast<std::int64_t>(distance)
-                            - delta
-                        : *first + delta
-                    : expression_record.text == "-:"
-                    ? *descending ? *first - delta
-                                  : *first
-                            - static_cast<std::int64_t>(distance) + delta
-                    : *first >= *second ? *first - delta : *first + delta;
-                const auto selected = systemverilog_selected_bit(
-                    expression_record.operands[0], *bits, source_index);
-                if (!selected) {
-                    return std::nullopt;
-                }
-                result.push_back(*selected);
-            }
-            return result;
-        }
-        if (expression_record.kind == sv::ExpressionKind::concatenation
-            || expression_record.kind == sv::ExpressionKind::replication) {
-            std::size_t first { };
-            std::uint64_t repetitions { 1U };
-            if (expression_record.kind
-                == sv::ExpressionKind::replication) {
-                if (expression_record.operands.size() < 2U) {
-                    return std::nullopt;
-                }
-                const auto count = evaluate(
-                    expression_record.operands.front());
-                if (!count || *count < 0
-                    || static_cast<std::uint64_t>(*count)
-                        > maximum_systemverilog_constant_work_units) {
-                    return std::nullopt;
-                }
-                repetitions = static_cast<std::uint64_t>(*count);
-                first = 1U;
-            }
-            std::string element;
-            for (auto index = first;
-                index < expression_record.operands.size(); ++index) {
-                const auto operand = canonical_systemverilog_bits(
-                    expression_record.operands[index]);
-                if (!operand
-                    || operand->size()
-                        > maximum_systemverilog_constant_work_units
-                            - element.size()) {
-                    return std::nullopt;
-                }
-                element += *operand;
-            }
-            if (element.empty() || repetitions == 0U) {
-                return std::string { };
-            }
-            if (repetitions
-                > maximum_systemverilog_constant_work_units
-                    / element.size()) {
-                return std::nullopt;
-            }
-            std::string result;
-            result.reserve(element.size() * repetitions);
-            for (std::uint64_t index { }; index < repetitions; ++index) {
-                result += element;
-            }
-            return result;
-        }
-        auto identity = std::string_view { expression_record.text };
-        std::optional<std::size_t> contextual_width;
-        bool contextual_signed_source { };
-        const auto finish_bits = [&](std::string bits) {
-            return contextual_width
-                ? resize_systemverilog_bits(std::move(bits),
-                      *contextual_width, contextual_signed_source)
-                : bits;
-        };
-        if (expression_record.kind == sv::ExpressionKind::name
-            && expression_record.referenced_name
-            && expression_record.referenced_name->selected) {
-            const auto declaration
-                = *expression_record.referenced_name->selected;
-            const auto selected = unit_.find_declaration(declaration);
-            const bool requires_context = selected
-                && selected->systemverilog != nullptr
-                && selected->systemverilog->type
-                && (selected->systemverilog->type->executable_width
-                    || selected->systemverilog->type->packed_range);
-            contextual_width
-                = systemverilog_declaration_bit_width(declaration);
-            if (requires_context && !contextual_width) {
-                return std::nullopt;
-            }
-            if (contextual_width) {
-                if (const auto value = evaluate_declaration(declaration)) {
-                    return systemverilog_integer_bits(
-                        *value, *contextual_width);
-                }
-            }
-            const auto& actuals
-                = unit_.specialization().actual_identities;
-            const auto actual = std::ranges::find(actuals, declaration,
-                &SpecializedHirActualIdentity::declaration);
-            if (actual != actuals.end()) {
-                identity = actual->identity;
-                contextual_signed_source
-                    = identity.find(":s=1:") != std::string_view::npos
-                    || (identity.find('\'') != std::string_view::npos
-                        && identity.find('\'') + 1U < identity.size()
-                        && std::tolower(static_cast<unsigned char>(
-                               identity[identity.find('\'') + 1U]))
-                            == 's');
-            } else {
-                // A variable's initializer is only its starting value.
-                const auto form = selected && selected->systemverilog != nullptr
-                    ? selected->systemverilog->form
-                    : sv::DeclarationForm::variable;
-                if (!selected || selected->systemverilog == nullptr
-                    || !selected->systemverilog->initializer
-                    || ((form == sv::DeclarationForm::variable
-                            || form == sv::DeclarationForm::net
-                            || form == sv::DeclarationForm::port)
-                        && !selected->systemverilog->array_local_parameter)) {
-                    return std::nullopt;
-                }
-                const auto initializer
-                    = *selected->systemverilog->initializer;
-                const auto initializer_view
-                    = unit_.find_expression(initializer);
-                contextual_signed_source = initializer_view
-                    && initializer_view->systemverilog != nullptr
-                    && (initializer_view->systemverilog->signed_value
-                        || normalized_token(
-                               initializer_view->systemverilog->text)
-                               .find("'s")
-                            != std::string::npos);
-                auto bits = selected->systemverilog->type
-                        && systemverilog_packed_members(
-                            *selected->systemverilog->type)
-                    ? systemverilog_typed_bits(initializer,
-                          *selected->systemverilog->type)
-                    : canonical_systemverilog_bits(initializer);
-                return bits ? std::optional<std::string> {
-                                  finish_bits(std::move(*bits)) }
-                            : std::nullopt;
-            }
-        } else if (expression_record.kind
-                != sv::ExpressionKind::integer_literal
-            && expression_record.kind
-                != sv::ExpressionKind::logic_literal
-            && expression_record.kind
-                != sv::ExpressionKind::boolean_literal) {
-            return std::nullopt;
-        }
-        if (identity.starts_with("svconst-v3:")) {
-            const auto marker = identity.rfind(":v=");
-            if (marker == std::string::npos) {
-                return std::nullopt;
-            }
-            auto bits = identity.substr(marker + 3U);
-            if (bits.empty()
-                || std::ranges::any_of(bits, [](const char bit) {
-                       return bit != '0' && bit != '1'
-                           && bit != 'x' && bit != 'z';
-                   })) {
-                return std::nullopt;
-            }
-            return finish_bits(std::string { bits });
-        }
-        const auto quote = identity.find('\'');
-        if (quote == std::string::npos || quote + 2U > identity.size()) {
-            return std::nullopt;
-        }
-        const bool unsized_based = quote == 0U;
-        std::size_t width { };
-        if (!unsized_based) {
-            const auto parsed_width = std::from_chars(
-                identity.data(), identity.data() + quote, width);
-            if (parsed_width.ec != std::errc { }
-                || parsed_width.ptr != identity.data() + quote
-                || width == 0U || width > 1'048'576U) {
-                return std::nullopt;
-            }
-        }
-        auto cursor = quote + 1U;
-        const bool signed_value = cursor < identity.size()
-            && (identity[cursor] == 's'
-                || identity[cursor] == 'S');
-        if (signed_value) {
-            ++cursor;
-        }
-        if (cursor >= identity.size()) {
-            return std::nullopt;
-        }
-        // Unbased unsized literals are self-determined one-bit values; an
-        // unsized based number below uses the 32-bit minimum from 5.7.1.
-        if (unsized_based && !signed_value
-            && cursor + 1U == identity.size()) {
-            const auto fill = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(identity[cursor])));
-            if (fill == '0' || fill == '1' || fill == 'x'
-                || fill == 'z') {
-                return std::string(1U, fill);
-            }
-        }
-        const auto base = static_cast<char>(std::tolower(
-            static_cast<unsigned char>(identity[cursor++])));
-        std::string bits;
-        const auto append_digit = [&](const char digit,
-                                      const unsigned digit_width) {
-            unsigned value { };
-            if (digit >= '0' && digit <= '9') {
-                value = static_cast<unsigned>(digit - '0');
-            } else if (digit >= 'a' && digit <= 'f') {
-                value = static_cast<unsigned>(digit - 'a' + 10);
-            } else if (digit >= 'A' && digit <= 'F') {
-                value = static_cast<unsigned>(digit - 'A' + 10);
-            } else {
-                return false;
-            }
-            if (value >= (1U << digit_width)) {
-                return false;
-            }
-            for (auto bit = digit_width; bit > 0U; --bit) {
-                bits.push_back(
-                    (value & (1U << (bit - 1U))) != 0U ? '1' : '0');
-            }
-            return true;
-        };
-        const auto digits = identity.substr(cursor);
-        const auto bits_per_digit = base == 'b' ? 1U
-            : base == 'o'                       ? 3U
-            : base == 'h'                       ? 4U
-                                                : 0U;
-        const auto digit_count = static_cast<std::size_t>(
-            std::ranges::count_if(digits, [](const char digit) {
-                return digit != '_';
-            }));
-        if (digit_count == 0U) {
-            return std::nullopt;
-        }
-        if (base == 'd') {
-            const auto unknown = std::ranges::find_if(
-                digits, [](const char digit) {
-                    const auto folded = static_cast<char>(std::tolower(
-                        static_cast<unsigned char>(digit)));
-                    return folded == 'x' || folded == 'z' || folded == '?';
-                });
-            if (unknown != digits.end()) {
-                if (digit_count != 1U) {
-                    return std::nullopt;
-                }
-                if (unsized_based) {
-                    width = 32U;
-                }
-                const auto folded = static_cast<char>(std::tolower(
-                    static_cast<unsigned char>(*unknown)));
-                bits.assign(width, folded == 'x' ? 'x' : 'z');
-                return finish_bits(std::move(bits));
-            }
-            std::string decimal_digits;
-            decimal_digits.reserve(digit_count);
-            for (const auto digit : digits) {
-                if (digit == '_') {
-                    continue;
-                }
-                if (digit < '0' || digit > '9') {
-                    return std::nullopt;
-                }
-                decimal_digits.push_back(digit);
-            }
-            const auto value = parse_unsigned(decimal_digits, 10U);
-            if (!value) {
-                return std::nullopt;
-            }
-            if (unsized_based) {
-                std::size_t value_bits = 1U;
-                for (auto remaining = *value; remaining > 1U;
-                    remaining >>= 1U) {
-                    ++value_bits;
-                }
-                width = std::max<std::size_t>(
-                    32U, value_bits + (signed_value ? 1U : 0U));
-            }
-            bits.assign(width, '0');
-            for (std::size_t bit = 0U;
-                bit < width && bit < 64U; ++bit) {
-                if (((*value >> bit) & 1U) != 0U) {
-                    bits[width - bit - 1U] = '1';
-                }
-            }
-            return finish_bits(std::move(bits));
-        }
-        if (bits_per_digit == 0U) {
-            return std::nullopt;
-        }
-        if (unsized_based) {
-            if (digit_count
-                > maximum_systemverilog_constant_work_units
-                    / bits_per_digit) {
-                return std::nullopt;
-            }
-            width = std::max<std::size_t>(
-                32U, digit_count * bits_per_digit);
-            if (width > maximum_systemverilog_constant_work_units) {
-                return std::nullopt;
-            }
-        }
-        for (; cursor < identity.size(); ++cursor) {
-            const auto digit = identity[cursor];
-            if (digit == '_') {
-                continue;
-            }
-            const auto normalized = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(digit)));
-            if (normalized == 'x' || normalized == 'z'
-                || normalized == '?') {
-                const auto digit_width = bits_per_digit;
-                bits.append(digit_width,
-                    normalized == 'x' ? 'x' : 'z');
-                continue;
-            }
-            if (!append_digit(digit, bits_per_digit)) {
-                return std::nullopt;
-            }
-        }
-        if (bits.size() < width) {
-            const auto extension = !bits.empty()
-                    && (bits.front() == 'x' || bits.front() == 'z')
-                ? bits.front()
-                : '0';
-            bits.insert(bits.begin(), width - bits.size(), extension);
-        } else if (bits.size() > width) {
-            bits.erase(0U, bits.size() - width);
-        }
-        return finish_bits(std::move(bits));
-    }
-
-    [[nodiscard]] std::optional<bool> evaluate_nonzero(
-        const ExpressionId expression)
-    {
-        if (const auto narrowed = evaluate(expression)) {
-            return *narrowed != 0;
-        }
-        if (const auto bits = canonical_systemverilog_bits(expression)) {
-            if (bits->find('1') != std::string_view::npos) {
-                return true;
-            }
-            return bits->find_first_of("xz") == std::string_view::npos
-                ? std::optional<bool> { false }
-                : std::nullopt;
-        }
-        const auto view = unit_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr) {
-            return std::nullopt;
-        }
-        const auto& record = *view->systemverilog;
-        if (record.kind == sv::ExpressionKind::binary
-            && record.text == ">>" && record.operands.size() == 2U) {
-            const auto bits = canonical_systemverilog_bits(
-                record.operands.front());
-            const auto shift = evaluate(record.operands.back());
-            if (!bits || !shift || *shift < 0) {
-                return std::nullopt;
-            }
-            const auto count = static_cast<std::uint64_t>(*shift);
-            if (count >= bits->size()) {
-                return false;
-            }
-            return bits->substr(0U, bits->size() - count).find('1')
-                != std::string_view::npos;
-        }
-        if (record.kind == sv::ExpressionKind::unary
-            && record.text == "!" && record.operands.size() == 1U) {
-            const auto operand = evaluate_nonzero(record.operands.front());
-            return operand ? std::optional<bool> { !*operand }
-                           : std::nullopt;
-        }
-        return std::nullopt;
-    }
-
     [[nodiscard]] std::optional<DeclarationId> expression_declaration(
         const ExpressionId expression) const
     {
@@ -11826,1022 +10266,6 @@ private:
         return child != callable->systemverilog->children.end()
             ? std::optional<DeclarationId> { *child }
             : std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<DeclarationId> callable_declaration(
-        const sv::Expression& expression) const
-    {
-        if (expression.referenced_name
-            && expression.referenced_name->selected) {
-            const auto selected
-                = *expression.referenced_name->selected;
-            const auto declaration = unit_.find_declaration(selected);
-            if (declaration && declaration->systemverilog != nullptr
-                && declaration->systemverilog->callable
-                && declaration->systemverilog->callable->function) {
-                return selected;
-            }
-        }
-        // Inside a function its name is also the result variable; a call
-        // of that name is a recursive call (IEEE 1800-2017 13.4.1).
-        for (auto frame = call_frames_.rbegin();
-            frame != call_frames_.rend(); ++frame) {
-            const auto active = unit_.find_declaration(frame->callable);
-            if (active && active->systemverilog != nullptr
-                && active->systemverilog->name == expression.text
-                && active->systemverilog->callable
-                && active->systemverilog->callable->function) {
-                return frame->callable;
-            }
-        }
-        const CompiledDeclarationPredicate function
-            = [](const CompiledDeclarationView& candidate) {
-                  return candidate.systemverilog != nullptr
-                      && candidate.systemverilog->form
-                          == sv::DeclarationForm::function
-                      && candidate.systemverilog->callable
-                      && candidate.systemverilog->callable->function;
-              };
-        return CompiledDesignResolver { unit_ }
-            .resolve_systemverilog(
-                sv::expression_path(expression), expression.scope, function)
-            .unique();
-    }
-
-    [[nodiscard]] std::size_t expression_bit_width(
-        const ExpressionId expression) const
-    {
-        const auto declaration = expression_declaration(expression);
-        if (!declaration) {
-            return 64U;
-        }
-        const auto view = unit_.find_declaration(*declaration);
-        if (!view || view->systemverilog == nullptr
-            || !view->systemverilog->type) {
-            return 64U;
-        }
-        return static_cast<std::size_t>(
-            view->systemverilog->type->executable_width.value_or(64U));
-    }
-
-    [[nodiscard]] static std::string formatted_integer(
-        const std::int64_t value, const char format,
-        const std::size_t minimum_width,
-        const std::size_t expression_width,
-        const bool zero_pad)
-    {
-        std::ostringstream stream;
-        auto width = minimum_width;
-        if (format == 'h' || format == 'x') {
-            width = std::max(width, (expression_width + 3U) / 4U);
-            stream << std::hex;
-        } else if (format == 'o') {
-            width = std::max(width, (expression_width + 2U) / 3U);
-            stream << std::oct;
-        }
-        if (zero_pad || format == 'h' || format == 'x'
-            || format == 'o') {
-            stream << std::setfill('0');
-        }
-        stream << std::setw(static_cast<int>(width));
-        if (format == 'c') {
-            stream << static_cast<char>(value);
-        } else if (format == 'h' || format == 'x'
-            || format == 'o') {
-            stream << static_cast<std::uint64_t>(value);
-        } else {
-            stream << value;
-        }
-        return stream.str();
-    }
-
-    [[nodiscard]] std::optional<std::string> format_effect(
-        const sv::Statement& statement)
-    {
-        std::vector<ExpressionId> values;
-        // A format literal is both the message text and the first value;
-        // it formats the remaining arguments (IEEE 1800-2017 20.10).
-        const auto format_literal = [&] {
-            const auto view = statement.value
-                ? unit_.find_expression(*statement.value)
-                : std::nullopt;
-            return view && view->systemverilog != nullptr
-                && view->systemverilog->kind == sv::ExpressionKind::string_literal
-                && view->systemverilog->decoded_string
-                && *view->systemverilog->decoded_string
-                    == statement.output_text;
-        };
-        if (statement.value && !format_literal()) {
-            values.push_back(*statement.value);
-        }
-        for (const auto& argument : statement.task_arguments) {
-            if (argument.actual) {
-                values.push_back(*argument.actual);
-            }
-        }
-        return format_values(statement.output_text, values);
-    }
-
-    /// Whether a declaration, or a function's result, has type string.
-    [[nodiscard]] bool systemverilog_string_typed(
-        const DeclarationId declaration) const
-    {
-        const auto view = unit_.find_declaration(declaration);
-        if (!view || view->systemverilog == nullptr) {
-            return false;
-        }
-        // A typedef of string names no `string` spelling but carries the
-        // form of its definition (IEEE 1800-2023 6.18, 6.16).
-        const auto is_string = [](const sv::TypeReference& type) {
-            return type.builtin == support::SystemVerilogBuiltinType::string
-                || (!type.container_form
-                    && type.value_form == sv::TypeForm::string);
-        };
-        if (view->systemverilog->callable) {
-            return is_string(view->systemverilog->callable->return_type);
-        }
-        return view->systemverilog->type
-            && is_string(*view->systemverilog->type);
-    }
-
-    /// The literals of the enumerated type of an expression that names a
-    /// variable or applies an enumeration method to one, in declaration
-    /// order; null otherwise.
-    [[nodiscard]] const std::vector<sv::EnumerationLiteral>*
-    expression_enumeration_literals(const ExpressionId expression)
-    {
-        const auto view = unit_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr) {
-            return nullptr;
-        }
-        const auto& source = *view->systemverilog;
-        if (source.kind == sv::ExpressionKind::call
-            && !source.operands.empty()
-            && (source.builtin_method == support::BuiltinMethod::next
-                || source.builtin_method == support::BuiltinMethod::prev
-                || source.builtin_method == support::BuiltinMethod::first
-                || source.builtin_method == support::BuiltinMethod::last)) {
-            return expression_enumeration_literals(
-                source.operands.front());
-        }
-        if (const auto dotted = systemverilog_enumeration_methods(unit_, source)) {
-            return systemverilog_enumeration_literals(unit_, dotted->declaration);
-        }
-        const auto declaration = expression_declaration(expression);
-        return declaration
-            ? systemverilog_enumeration_literals(unit_, *declaration)
-            : nullptr;
-    }
-
-    /// The position of an enumerated value among its type's literals.
-    [[nodiscard]] std::optional<std::size_t> systemverilog_enumeration_index(
-        const std::vector<sv::EnumerationLiteral>& literals,
-        const std::int64_t value)
-    {
-        for (std::size_t index { }; index < literals.size(); ++index) {
-            if (evaluate_declaration(literals[index].declaration) == value) {
-                return index;
-            }
-        }
-        return std::nullopt;
-    }
-
-    /// An enumeration method of a constant receiver (IEEE 1800-2017
-    /// 6.19.5): first, last, next, prev or num.
-    [[nodiscard]] std::optional<std::int64_t>
-    evaluate_systemverilog_enumeration_method(const sv::Expression& call)
-    {
-        if (call.operands.empty()) {
-            return std::nullopt;
-        }
-        const auto* literals = expression_enumeration_literals(
-            call.operands.front());
-        if (literals == nullptr) {
-            return std::nullopt;
-        }
-        return systemverilog_enumeration_method_value(*literals,
-            call.builtin_method,
-            [&] { return evaluate(call.operands.front()); },
-            call.operands.size() > 1U
-                ? evaluate(call.operands[1])
-                : std::optional<std::int64_t> { 1 });
-    }
-
-    template <typename Receiver>
-    [[nodiscard]] std::optional<std::int64_t>
-    systemverilog_enumeration_method_value(
-        const std::vector<sv::EnumerationLiteral>& literals,
-        const support::BuiltinMethod method, const Receiver& receiver_value,
-        const std::optional<std::int64_t> step)
-    {
-        if (literals.empty()) {
-            return std::nullopt;
-        }
-        if (method == support::BuiltinMethod::num) {
-            return static_cast<std::int64_t>(literals.size());
-        }
-        if (method == support::BuiltinMethod::first) {
-            return evaluate_declaration(literals.front().declaration);
-        }
-        if (method == support::BuiltinMethod::last) {
-            return evaluate_declaration(literals.back().declaration);
-        }
-        if (method != support::BuiltinMethod::next && method != support::BuiltinMethod::prev) {
-            return std::nullopt;
-        }
-        const auto receiver = receiver_value();
-        if (!receiver || !step || *step < 0) {
-            return std::nullopt;
-        }
-        const auto index = systemverilog_enumeration_index(
-            literals, *receiver);
-        if (!index) {
-            return std::nullopt;
-        }
-        const auto count = static_cast<std::int64_t>(literals.size());
-        const auto offset = *step % count;
-        const auto position = method == support::BuiltinMethod::next
-            ? (static_cast<std::int64_t>(*index) + offset) % count
-            : (static_cast<std::int64_t>(*index) - offset + count) % count;
-        return evaluate_declaration(
-            literals[static_cast<std::size_t>(position)].declaration);
-    }
-
-    /// The value of a chain of enumeration methods up to, not including,
-    /// a final `name` or `num`.
-    [[nodiscard]] std::optional<std::int64_t>
-    evaluate_dotted_enumeration_value(const SystemVerilogEnumerationMethods& dotted,
-        const bool through_final)
-    {
-        const auto& literals = *systemverilog_enumeration_literals(unit_, dotted.declaration);
-        auto value = evaluate_declaration(dotted.declaration);
-        const auto count = through_final
-            ? dotted.methods.size()
-            : dotted.methods.size() - 1U;
-        for (std::size_t index { }; index < count; ++index) {
-            value = systemverilog_enumeration_method_value(literals,
-                dotted.methods[index], [&] { return value; },
-                std::optional<std::int64_t> { 1 });
-        }
-        return value;
-    }
-
-    /// Whether a function keeps state between calls: a static function
-    /// whose variables are initialized once (IEEE 1800-2017 13.4.2).
-    [[nodiscard]] bool systemverilog_retains_state(
-        const DeclarationId callable) const
-    {
-        const auto view = unit_.find_declaration(callable);
-        if (!view || view->systemverilog == nullptr
-            || !view->systemverilog->callable) {
-            return true;
-        }
-        const auto lifetime = view->systemverilog->callable->lifetime;
-        if (lifetime == sv::Lifetime::static_lifetime) {
-            return true;
-        }
-        return std::ranges::any_of(view->systemverilog->children,
-            [&](const DeclarationId child) {
-                const auto local = unit_.find_declaration(child);
-                if (!local || local->systemverilog == nullptr
-                    || local->systemverilog->form
-                        != sv::DeclarationForm::variable) {
-                    return false;
-                }
-                const auto local_lifetime = local->systemverilog->lifetime;
-                return local_lifetime == sv::Lifetime::static_lifetime
-                    || (lifetime == sv::Lifetime::implicit
-                        && local_lifetime != sv::Lifetime::automatic
-                        && local->systemverilog->initializer.has_value());
-            });
-    }
-
-    /// Whether the declaration an expression names has a signed type.
-    [[nodiscard]] bool expression_signed(const ExpressionId expression)
-    {
-        const auto declaration = expression_declaration(expression);
-        const auto view = declaration
-            ? unit_.find_declaration(*declaration) : std::nullopt;
-        return view && view->systemverilog != nullptr
-            && view->systemverilog->type
-            && view->systemverilog->type->signed_value;
-    }
-
-    /// `format` with its conversions applied to `values` in order
-    /// (IEEE 1800-2017 21.2.1).
-    [[nodiscard]] std::optional<std::string> format_values(
-        const std::string_view format,
-        const std::span<const ExpressionId> values)
-    {
-        std::string output;
-        std::size_t value_index { };
-        for (std::size_t index { }; index < format.size(); ++index) {
-            if (format[index] != '%') {
-                output.push_back(format[index]);
-                continue;
-            }
-            if (++index >= format.size()) {
-                return std::nullopt;
-            }
-            if (format[index] == '%') {
-                output.push_back('%');
-                continue;
-            }
-            bool zero_pad { };
-            std::size_t minimum_width { };
-            if (format[index] == '0') {
-                zero_pad = true;
-                ++index;
-            }
-            while (index < format.size()
-                && std::isdigit(static_cast<unsigned char>(format[index]))) {
-                minimum_width = minimum_width * 10U
-                    + static_cast<std::size_t>(format[index] - '0');
-                ++index;
-            }
-            if (index >= format.size()) {
-                return std::nullopt;
-            }
-            const auto conversion = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(format[index])));
-            if (conversion == 'm') {
-                output += call_frames_.empty()
-                    ? std::string { "<elaboration>" }
-                    : unit_.find_declaration(call_frames_.back().callable)
-                              ->systemverilog->name;
-                continue;
-            }
-            if (conversion == 't') {
-                output += "0";
-                continue;
-            }
-            if (value_index >= values.size()) {
-                return std::nullopt;
-            }
-            const auto value_expression = values[value_index++];
-            if (conversion == 's') {
-                const auto value = evaluate_string(value_expression);
-                if (!value) {
-                    return std::nullopt;
-                }
-                output += *value;
-                continue;
-            }
-            if (conversion != 'd' && conversion != 'h'
-                && conversion != 'x' && conversion != 'o'
-                && conversion != 'c' && conversion != 'b') {
-                return std::nullopt;
-            }
-            const auto value = evaluate(value_expression);
-            if (!value) {
-                return std::nullopt;
-            }
-            if (conversion == 'b') {
-                auto width = std::max(
-                    minimum_width, expression_bit_width(value_expression));
-                std::string bits(width, '0');
-                auto raw = static_cast<std::uint64_t>(*value);
-                for (std::size_t bit { }; bit < width && bit < 64U; ++bit) {
-                    bits[width - bit - 1U]
-                        = (raw & (std::uint64_t { 1U } << bit)) != 0U
-                        ? '1'
-                        : '0';
-                }
-                output += bits;
-            } else {
-                const auto bits = expression_bit_width(value_expression);
-                // `%d` without a width pads to the widest value of the
-                // expression's type (21.2.1.3).
-                if (conversion == 'd' && !zero_pad && minimum_width == 0U
-                    && bits > 0U && bits <= 64U) {
-                    const auto signed_value
-                        = expression_signed(value_expression);
-                    const auto magnitude = signed_value
-                        ? std::uint64_t { 1U } << (bits - 1U)
-                        : (bits == 64U
-                              ? std::numeric_limits<std::uint64_t>::max()
-                              : (std::uint64_t { 1U } << bits) - 1U);
-                    minimum_width = std::to_string(magnitude).size()
-                        + (signed_value ? 1U : 0U);
-                }
-                output += formatted_integer(*value, conversion,
-                    minimum_width, bits, zero_pad);
-            }
-        }
-        for (; value_index < values.size(); ++value_index) {
-            const auto value = evaluate(values[value_index]);
-            if (!value) {
-                return std::nullopt;
-            }
-            output += std::to_string(*value);
-        }
-        return output;
-    }
-
-    [[nodiscard]] StatementFlow execute_statement(
-        const StatementId statement_id)
-    {
-        if (!fsim::support::stack_growth_detail::has_room()) {
-            return fsim::support::with_stack(
-                [&] { return execute_statement(statement_id); });
-        }
-        const auto view = unit_.find_statement(statement_id);
-        if (!view || view->systemverilog == nullptr
-            || call_frames_.empty()) {
-            return StatementFlow::failed;
-        }
-        const auto& statement = *view->systemverilog;
-        const auto execute = [&](const std::span<const StatementId> body) {
-            for (const auto child : body) {
-                const auto flow = execute_statement(child);
-                if (flow != StatementFlow::normal) {
-                    return flow;
-                }
-            }
-            return StatementFlow::normal;
-        };
-        const auto assign = [&](const ExpressionId target,
-                                const ExpressionId value) {
-            const auto declaration = expression_declaration(target);
-            if (!declaration) {
-                return false;
-            }
-            // A step such as `i++` written as `i = i++` updates the
-            // variable once.
-            if (const auto record = unit_.find_expression(value);
-                record && record->systemverilog != nullptr
-                && record->systemverilog->kind == sv::ExpressionKind::update
-                && record->systemverilog->operands.size() == 1U
-                && expression_declaration(
-                       record->systemverilog->operands.front())
-                    == declaration) {
-                return evaluate(value).has_value();
-            }
-            const auto string_target
-                = systemverilog_string_typed(*declaration);
-            auto integral = string_target
-                ? std::optional<std::int64_t> { }
-                : coerce_systemverilog_value(*declaration, evaluate(value));
-            // A value is evaluated once, so its side effects happen once.
-            auto string = integral
-                ? std::optional<std::string> { }
-                : evaluate_string(value);
-            if (!integral && !string) {
-                return false;
-            }
-            auto& frame = call_frames_.back();
-            if (*declaration == frame.callable) {
-                frame.result = integral;
-                frame.string_result = std::move(string);
-            } else {
-                frame.values.insert_or_assign(
-                    *declaration, std::move(integral));
-                frame.string_values.insert_or_assign(
-                    *declaration, std::move(string));
-            }
-            return true;
-        };
-        // When any case operand is unsigned, the comparison is unsigned at
-        // the widest operand's width (IEEE 1800-2017 12.5).
-        // The selector's and the current choice's own-width masks.
-        std::optional<std::pair<std::uint64_t, std::uint64_t>> case_mask;
-        const auto match_pattern = [&](const auto& self,
-                                       const ExpressionId pattern_id,
-                                       const std::int64_t selector,
-                                       const bool pattern_matching,
-                                       const bool inside_matching)
-            -> std::optional<bool> {
-            const auto pattern = unit_.find_expression(pattern_id);
-            if (!pattern || pattern->systemverilog == nullptr) {
-                return std::nullopt;
-            }
-            const auto& source = *pattern->systemverilog;
-            if (pattern_matching
-                && source.kind == sv::ExpressionKind::pattern) {
-                if (source.pattern == sv::PatternKind::wildcard) {
-                    return true;
-                }
-                if (source.pattern == sv::PatternKind::guard) {
-                    if (source.operands.size() != 2U) {
-                        return std::nullopt;
-                    }
-                    const auto bindings
-                        = call_frames_.back().pattern_values;
-                    const auto raw = self(
-                        self, source.operands[0], selector, true, false);
-                    if (!raw || !*raw) {
-                        call_frames_.back().pattern_values = bindings;
-                        return raw;
-                    }
-                    const auto guard = evaluate_nonzero(
-                        source.operands[1]);
-                    if (!guard || !*guard) {
-                        call_frames_.back().pattern_values = bindings;
-                    }
-                    return guard;
-                }
-                if (source.pattern == sv::PatternKind::bind) {
-                    if (!source.referenced_name
-                        || !source.referenced_name->selected) {
-                        return std::nullopt;
-                    }
-                    call_frames_.back().pattern_values.insert_or_assign(
-                        source.referenced_name->selected->value(), selector);
-                    return true;
-                }
-                return std::nullopt;
-            }
-            if (inside_matching
-                && source.kind == sv::ExpressionKind::call
-                && source.marker == support::ExpressionMarker::inside_range) {
-                if (source.operands.size() != 2U) {
-                    return std::nullopt;
-                }
-                const auto low = evaluate(source.operands[0]);
-                const auto high = evaluate(source.operands[1]);
-                if (!low || !high) {
-                    return std::nullopt;
-                }
-                return *low <= *high
-                    && selector >= *low && selector <= *high;
-            }
-            const auto value = evaluate(pattern_id);
-            if (value && case_mask) {
-                return std::optional {
-                    (static_cast<std::uint64_t>(*value) & case_mask->second)
-                    == (static_cast<std::uint64_t>(selector)
-                        & case_mask->first) };
-            }
-            return value ? std::optional { *value == selector }
-                         : std::nullopt;
-        };
-        const auto operand_signed = [&](const auto& self,
-                                        const ExpressionId id)
-            -> std::optional<bool> {
-            const auto view = unit_.find_expression(id);
-            if (!view || view->systemverilog == nullptr) {
-                return std::nullopt;
-            }
-            const auto& record = *view->systemverilog;
-            if (record.kind == sv::ExpressionKind::integer_literal
-                || record.kind == sv::ExpressionKind::logic_literal) {
-                const auto quote = record.text.find('\'');
-                if (quote == std::string::npos) {
-                    return record.text.find_first_of(".eE")
-                            == std::string::npos
-                        ? std::optional { true } : std::nullopt;
-                }
-                return quote + 1U < record.text.size()
-                    && (record.text[quote + 1U] == 's'
-                        || record.text[quote + 1U] == 'S');
-            }
-            if (record.kind == sv::ExpressionKind::unary
-                && record.operands.size() == 1U
-                && (record.text == "-" || record.text == "+")) {
-                return self(self, record.operands.front());
-            }
-            if (record.kind == sv::ExpressionKind::name) {
-                const auto declaration = expression_declaration(id);
-                const auto found = declaration
-                    ? unit_.find_declaration(*declaration) : std::nullopt;
-                if (!found || found->systemverilog == nullptr
-                    || !found->systemverilog->type) {
-                    return std::nullopt;
-                }
-                const auto& type = *found->systemverilog->type;
-                if (support::systemverilog_real_family(type.builtin)) {
-                    return std::nullopt;
-                }
-                return type.signed_value
-                    || support::systemverilog_builtin_default_signed(
-                        type.builtin);
-            }
-            return std::nullopt;
-        };
-        const auto unsigned_case_mask = [&](const sv::Statement& selection)
-            -> std::optional<std::uint64_t> {
-            if (selection.case_match != sv::CaseMatchKind::exact
-                || !selection.condition) {
-                return std::nullopt;
-            }
-            std::vector<ExpressionId> operands { *selection.condition };
-            for (const auto& alternative : selection.case_alternatives) {
-                for (const auto choice : alternative.choices) {
-                    operands.push_back(choice);
-                }
-            }
-            bool all_signed = true;
-            std::uint64_t width { };
-            for (const auto operand : operands) {
-                const auto is_signed = operand_signed(operand_signed, operand);
-                std::set<ExpressionId> active;
-                const auto operand_width = systemverilog_expression_width(
-                    unit_, operand, active);
-                if (!is_signed || !operand_width) {
-                    return std::nullopt;
-                }
-                all_signed = all_signed && *is_signed;
-                width = std::max(width, *operand_width);
-            }
-            if (all_signed || width == 0U || width >= 64U) {
-                return std::nullopt;
-            }
-            return width;
-        };
-        const auto own_mask = [&](const ExpressionId id) -> std::uint64_t {
-            std::set<ExpressionId> active;
-            const auto width = systemverilog_expression_width(
-                unit_, id, active).value_or(64U);
-            return width >= 64U ? ~std::uint64_t { 0 }
-                                : (std::uint64_t { 1 } << width) - 1U;
-        };
-        switch (statement.kind) {
-        case sv::StatementKind::block:
-            return execute(statement.statements);
-        case sv::StatementKind::conditional: {
-            if (!statement.condition) {
-                return StatementFlow::failed;
-            }
-            const auto condition = evaluate_nonzero(*statement.condition);
-                if (!condition) {
-                return StatementFlow::failed;
-            }
-            return execute(*condition
-                    ? std::span<const StatementId> { statement.statements }
-                    : std::span<const StatementId> {
-                        statement.else_statements });
-        }
-        case sv::StatementKind::selection: {
-            if (!statement.condition) {
-                return StatementFlow::failed;
-            }
-            const auto selector = evaluate(*statement.condition);
-            if (!selector) {
-                return StatementFlow::failed;
-            }
-            const auto pattern_matching
-                = statement.case_match == sv::CaseMatchKind::matches;
-            const auto inside_matching
-                = statement.case_match == sv::CaseMatchKind::inside;
-            const auto selection_mask = unsigned_case_mask(statement);
-            const sv::CaseAlternative* default_alternative = nullptr;
-            for (const auto& alternative :
-                statement.case_alternatives) {
-                if (alternative.is_default) {
-                    default_alternative = &alternative;
-                    continue;
-                }
-                for (const auto choice : alternative.choices) {
-                    const auto bindings
-                        = call_frames_.back().pattern_values;
-                    if (selection_mask) {
-                        case_mask = std::pair {
-                            own_mask(*statement.condition), own_mask(choice) };
-                    }
-                    const auto matched = match_pattern(
-                        match_pattern, choice, *selector,
-                        pattern_matching, inside_matching);
-                    case_mask.reset();
-                    if (!matched) {
-                        call_frames_.back().pattern_values = bindings;
-                        return StatementFlow::failed;
-                    }
-                    if (!*matched) {
-                        call_frames_.back().pattern_values = bindings;
-                        continue;
-                    }
-                    const auto flow = execute(alternative.statements);
-                    call_frames_.back().pattern_values = bindings;
-                    return flow;
-                }
-            }
-            return default_alternative != nullptr
-                ? execute(default_alternative->statements)
-                : StatementFlow::failed;
-        }
-        case sv::StatementKind::assignment: {
-            if (!statement.target || !statement.value) {
-                return StatementFlow::failed;
-            }
-            {
-            const auto ok_assign = assign(*statement.target, *statement.value);
-                return ok_assign ? StatementFlow::normal : StatementFlow::failed;
-            }
-        }
-        case sv::StatementKind::loop: {
-            if (statement.loop_repeat) {
-                if (!statement.loop_limit) {
-                    return StatementFlow::failed;
-                }
-                const auto count = evaluate(*statement.loop_limit);
-                if (!count || *count < 0
-                    || static_cast<std::uint64_t>(*count)
-                        > maximum_systemverilog_constant_work_units) {
-                    return StatementFlow::failed;
-                }
-                for (std::int64_t iteration { };
-                    iteration < *count; ++iteration) {
-                    if (!consume_constant_work_unit()) {
-                        return StatementFlow::failed;
-                    }
-                    const auto flow = execute(statement.statements);
-                    if (flow == StatementFlow::returned
-                        || flow == StatementFlow::failed) {
-                        return flow;
-                    }
-                    if (flow == StatementFlow::broke) {
-                        return StatementFlow::normal;
-                    }
-                }
-                return StatementFlow::normal;
-            }
-            if (statement.loop_initial) {
-                const auto target = statement.target
-                    ? statement.target : statement.loop_update_target;
-                if (!target
-                    || !assign(*target, *statement.loop_initial)) {
-                    return StatementFlow::failed;
-                }
-            }
-            // The further for-loop initializations run once, after the
-            // first (IEEE 1800-2023 12.7.1).
-            if (const auto initialization
-                = execute(statement.loop_initializations);
-                initialization != StatementFlow::normal) {
-                return initialization == StatementFlow::returned
-                    ? initialization
-                    : StatementFlow::failed;
-            }
-            while (consume_constant_work_unit()) {
-                if (!statement.loop_post_test && statement.condition) {
-                    const auto condition = evaluate_nonzero(
-                        *statement.condition);
-                    if (!condition) {
-                        return StatementFlow::failed;
-                    }
-                    if (!*condition) {
-                        return StatementFlow::normal;
-                    }
-                }
-                const auto body = execute(statement.statements);
-                if (body == StatementFlow::returned
-                    || body == StatementFlow::failed) {
-                    return body;
-                }
-                if (body == StatementFlow::broke) {
-                    return StatementFlow::normal;
-                }
-                if (statement.value) {
-                    const auto target = statement.loop_update_target
-                        ? statement.loop_update_target : statement.target;
-                    if (!target || !assign(*target, *statement.value)) {
-                        return StatementFlow::failed;
-                    }
-                }
-                const auto update = execute(statement.loop_updates);
-                if (update == StatementFlow::returned
-                    || update == StatementFlow::failed) {
-                    return update;
-                }
-                if (update == StatementFlow::broke) {
-                    return StatementFlow::normal;
-                }
-                if (statement.loop_post_test && statement.condition) {
-                    const auto condition = evaluate_nonzero(
-                        *statement.condition);
-                    if (!condition) {
-                        return StatementFlow::failed;
-                    }
-                    if (!*condition) {
-                        return StatementFlow::normal;
-                    }
-                }
-            }
-            return StatementFlow::failed;
-        }
-        case sv::StatementKind::break_loop:
-            return StatementFlow::broke;
-        case sv::StatementKind::continue_loop:
-            return StatementFlow::continued;
-        case sv::StatementKind::return_statement:
-            if (systemverilog_string_typed(call_frames_.back().callable)) {
-                if (statement.value) {
-                    call_frames_.back().string_result
-                        = evaluate_string(*statement.value);
-                }
-                return call_frames_.back().string_result
-                    ? StatementFlow::returned
-                    : StatementFlow::failed;
-            }
-            if (statement.value) {
-                call_frames_.back().result = evaluate(*statement.value);
-            }
-            return call_frames_.back().result
-                ? StatementFlow::returned
-                : StatementFlow::failed;
-        case sv::StatementKind::display:
-            // A $display in a constant function call is ignored
-            // (IEEE 1800-2017 13.4.3); severity tasks are reported.
-            return StatementFlow::normal;
-        case sv::StatementKind::report: {
-            if (effects_ != nullptr && effects_->size() >= 4'096U) {
-                return StatementFlow::failed;
-            }
-            const auto text = format_effect(statement);
-            if (!text) {
-                return StatementFlow::failed;
-            }
-            if (effects_ == nullptr) {
-                return StatementFlow::normal;
-            }
-            const auto task = statement.assertion_severity
-                    == sv::AssertionSeverity::note
-                ? "$info"
-                : statement.assertion_severity
-                        == sv::AssertionSeverity::warning
-                ? "$warning"
-                : statement.assertion_severity
-                        == sv::AssertionSeverity::failure
-                ? "$fatal"
-                : "$error";
-            SpecializedHirConstantEffect effect;
-            effect.severity = static_cast<
-                SpecializedHirConstantEffectSeverity>(
-                statement.assertion_severity);
-            effect.code = effect_code_;
-            effect.message = std::string { task }
-                + " during " + effect_context_;
-            if (!text->empty()) {
-                effect.message += ": " + *text;
-            }
-            effect.source = statement.source;
-            effects_->push_back(std::move(effect));
-            return StatementFlow::normal;
-        }
-        case sv::StatementKind::null_statement:
-            return StatementFlow::normal;
-        default:
-            return StatementFlow::failed;
-        }
-    }
-
-    [[nodiscard]] std::optional<std::int64_t> evaluate_callable(
-        const sv::Expression& expression,
-        std::optional<std::string>* const string_result = nullptr)
-    {
-        return support::with_stack([&] {
-            return evaluate_callable_in_stack(expression, string_result);
-        });
-    }
-
-    [[nodiscard]] std::optional<std::int64_t> evaluate_callable_in_stack(
-        const sv::Expression& expression,
-        std::optional<std::string>* const string_result)
-    {
-        const auto callable_id = callable_declaration(expression);
-        if (!callable_id || !consume_constant_work_unit()) {
-            return std::nullopt;
-        }
-        const auto callable = unit_.find_declaration(*callable_id);
-        if (!callable || callable->systemverilog == nullptr
-            || !callable->systemverilog->callable) {
-            return std::nullopt;
-        }
-        const auto& declaration = *callable->systemverilog;
-        const auto& formals = declaration.callable->formals;
-        if (expression.call_arguments.size() > formals.size()
-            || (expression.call_arguments.empty()
-                && expression.operands.size() > formals.size())) {
-            return std::nullopt;
-        }
-        // A real result or argument is outside integral evaluation.
-        const auto real_type = [](const sv::TypeReference& type) {
-            return support::systemverilog_real_family(type.builtin);
-        };
-        if (real_type(declaration.callable->return_type)
-            || std::ranges::any_of(formals, [&](const DeclarationId formal) {
-                   const auto view = unit_.find_declaration(formal);
-                   return view && view->systemverilog != nullptr
-                       && view->systemverilog->type
-                       && real_type(*view->systemverilog->type);
-               })) {
-            return std::nullopt;
-        }
-        CallFrame frame;
-        frame.callable = *callable_id;
-        // Actuals bind to formals by position, then by name (13.5.4).
-        std::vector<std::optional<ExpressionId>> bound(formals.size());
-        if (expression.call_arguments.empty()) {
-            for (std::size_t index { };
-                index < expression.operands.size(); ++index) {
-                bound[index] = expression.operands[index];
-            }
-        } else {
-            std::size_t positional { };
-            for (const auto& association : expression.call_arguments) {
-                if (!association.actual) {
-                    return std::nullopt;
-                }
-                auto target = positional;
-                if (association.formal && !association.formal->empty()) {
-                    target = formals.size();
-                    for (std::size_t index { }; index < formals.size();
-                        ++index) {
-                        const auto formal = unit_.find_declaration(
-                            formals[index]);
-                        if (formal && formal->systemverilog != nullptr
-                            && formal->systemverilog->name
-                                == *association.formal) {
-                            target = index;
-                            break;
-                        }
-                    }
-                } else {
-                    ++positional;
-                }
-                if (target >= formals.size() || bound[target]) {
-                    return std::nullopt;
-                }
-                bound[target] = association.actual;
-            }
-        }
-        for (std::size_t index { }; index < formals.size(); ++index) {
-            if (!bound[index]) {
-                continue;
-            }
-            const auto actual = bound[index];
-            // An argument is assigned to its formal, taking the formal's
-            // width and signedness (IEEE 1800-2017 13.3).
-            const auto formal_view = unit_.find_declaration(formals[index]);
-            auto value = evaluate(*actual);
-            if (value && formal_view && formal_view->systemverilog != nullptr
-                && formal_view->systemverilog->type) {
-                value = sv::fit_integral_to_type(
-                    *value, *formal_view->systemverilog->type);
-            }
-            frame.values.emplace(formals[index], value);
-            frame.string_values.emplace(
-                formals[index], evaluate_string(*actual));
-        }
-        for (std::size_t index { }; index < formals.size(); ++index) {
-            if (bound[index]) {
-                continue;
-            }
-            const auto formal = unit_.find_declaration(formals[index]);
-            if (!formal || formal->systemverilog == nullptr
-                || !formal->systemverilog->initializer) {
-                return std::nullopt;
-            }
-            frame.values.emplace(formals[index], evaluate(
-                *formal->systemverilog->initializer));
-            frame.string_values.emplace(formals[index], evaluate_string(
-                *formal->systemverilog->initializer));
-        }
-        call_frames_.push_back(std::move(frame));
-        for (const auto child : declaration.children) {
-            const auto local = unit_.find_declaration(child);
-            if (!local || local->systemverilog == nullptr
-                || local->systemverilog->form
-                    != sv::DeclarationForm::variable) {
-                continue;
-            }
-            const auto initializer = local->systemverilog->initializer;
-            const auto value = initializer
-                ? evaluate(*initializer)
-                : std::optional<std::int64_t> { 0 };
-            auto string_value = initializer
-                ? evaluate_string(*initializer)
-                : std::nullopt;
-            call_frames_.back().values.emplace(child, value);
-            call_frames_.back().string_values.emplace(
-                child, std::move(string_value));
-        }
-        const auto flow = [&]() {
-            for (const auto statement : declaration.statements) {
-                const auto result = execute_statement(statement);
-                if (result != StatementFlow::normal) {
-                    return result;
-                }
-            }
-            return StatementFlow::normal;
-        }();
-        auto result = flow == StatementFlow::returned
-                || (flow == StatementFlow::normal
-                    && call_frames_.back().result)
-            ? call_frames_.back().result
-            : std::nullopt;
-        if (string_result != nullptr) {
-            *string_result = flow == StatementFlow::returned
-                    || flow == StatementFlow::normal
-                ? call_frames_.back().string_result
-                : std::nullopt;
-        }
-        call_frames_.pop_back();
-        if (result && declaration.callable->function) {
-            result = sv::fit_integral_to_type(
-                *result, declaration.callable->return_type);
-        }
-        return result;
     }
 
     [[nodiscard]] std::optional<DeclarationId> callable_declaration(
@@ -13144,9 +10568,6 @@ private:
                     if (flow == StatementFlow::returned
                         || flow == StatementFlow::failed) {
                         return finish(flow);
-                    }
-                    if (flow == StatementFlow::broke) {
-                        return finish(StatementFlow::normal);
                     }
                     if (value == limit) {
                         return finish(StatementFlow::normal);
@@ -15312,104 +12733,40 @@ private:
         return std::nullopt;
     }
 
-    template <typename Expression>
     [[nodiscard]] std::optional<std::int64_t> evaluate_expression(
-        const Expression& expression)
+        const vhdl::Expression& expression)
     {
         using Kind = decltype(expression.kind);
-        constexpr bool systemverilog
-            = std::is_same_v<Expression, sv::Expression>;
-        if constexpr (!systemverilog) {
-            // INTEGER(x) of a REAL value rounds to the nearest integer
-            // (IEEE 1076-2008 9.3.6).
-            if ((expression.kind == Kind::call
-                    || expression.kind == Kind::index)
-                && !expression.operands.empty()) {
-                const auto operand = expression.kind == Kind::index
-                    ? (expression.operands.size() == 2U
-                            ? std::optional { expression.operands[1] }
-                            : std::nullopt)
-                    : (expression.operands.size() == 1U
-                            ? std::optional { expression.operands[0] }
-                            : std::nullopt);
-                auto mark = vhdl_call_designator(expression);
-                const vhdl::Name* mark_name = vhdl_call_mark_name(expression);
-                if (expression.kind == Kind::index) {
-                    const auto designator = unit_.find_expression(
-                        expression.operands.front());
-                    mark = designator && designator->vhdl != nullptr
-                        ? std::string_view { designator->vhdl->text }
-                        : std::string_view { };
-                    mark_name = designator && designator->vhdl != nullptr
-                            && designator->vhdl->referenced_name
-                        ? &*designator->vhdl->referenced_name
-                        : nullptr;
-                }
-                if (operand && !mark.empty()
-                    && vhdl_integer_type_mark(
-                        expression, mark, expression.scope, mark_name)) {
-                    if (const auto real = vhdl_real_expression(*operand)) {
-                        const auto rounded = std::round(*real);
-                        if (std::isfinite(rounded)
-                            && rounded >= static_cast<double>(
-                                std::numeric_limits<std::int64_t>::min())
-                            && rounded < static_cast<double>(
-                                std::numeric_limits<std::int64_t>::max())) {
-                            return static_cast<std::int64_t>(rounded);
-                        }
-                    }
-                }
+        // INTEGER(x) of a REAL value rounds to the nearest integer
+        // (IEEE 1076-2008 9.3.6).
+        if ((expression.kind == Kind::call
+                || expression.kind == Kind::index)
+            && !expression.operands.empty()) {
+            const auto operand = expression.kind == Kind::index
+                ? (expression.operands.size() == 2U
+                        ? std::optional { expression.operands[1] }
+                        : std::nullopt)
+                : (expression.operands.size() == 1U
+                        ? std::optional { expression.operands[0] }
+                        : std::nullopt);
+            auto mark = vhdl_call_designator(expression);
+            const vhdl::Name* mark_name = vhdl_call_mark_name(expression);
+            if (expression.kind == Kind::index) {
+                const auto designator = unit_.find_expression(
+                    expression.operands.front());
+                mark = designator && designator->vhdl != nullptr
+                    ? std::string_view { designator->vhdl->text }
+                    : std::string_view { };
+                mark_name = designator && designator->vhdl != nullptr
+                        && designator->vhdl->referenced_name
+                    ? &*designator->vhdl->referenced_name
+                    : nullptr;
             }
-        }
-        if constexpr (!systemverilog) {
-            // A physical value multiplied or divided by a REAL is rounded to
-            // its primary unit (IEEE 1076-2008 9.2.7).
-            const auto physical_operation
-                = vhdl_folded_operation(expression).operation;
-            if (expression.kind == Kind::binary
-                && expression.operands.size() == 2U
-                && (physical_operation == vhdl::PredefinedOperation::multiply
-                    || physical_operation
-                        == vhdl::PredefinedOperation::divide)) {
-                const auto is_real_literal = [&](const ExpressionId id) {
-                    const auto operand = unit_.find_expression(id);
-                    return operand && operand->vhdl != nullptr
-                        && operand->vhdl->kind == Kind::real_literal;
-                };
-                // Elaboration folds a physical literal to its primary-unit
-                // count, keeping the physical type as its nominal type; an
-                // untyped integer literal is universal_integer (9.2.7).
-                const auto physical_literal = [&](const ExpressionId id) {
-                    const auto operand = unit_.find_expression(id);
-                    return operand && operand->vhdl != nullptr
-                        && ((operand->vhdl->kind == Kind::call
-                                && operand->vhdl->marker
-                                    == support::ExpressionMarker::
-                                        vhdl_physical)
-                            || (operand->vhdl->kind == Kind::integer_literal
-                                && !operand->vhdl->nominal_type.empty()));
-                };
-                const auto& left = expression.operands[0];
-                const auto& right = expression.operands[1];
-                std::optional<std::int64_t> physical;
-                std::optional<double> factor;
-                if (physical_literal(left) && is_real_literal(right)) {
-                    physical = evaluate(left);
-                    factor = vhdl_real_expression(right);
-                } else if (physical_operation
-                        == vhdl::PredefinedOperation::multiply
-                    && is_real_literal(left) && physical_literal(right)) {
-                    physical = evaluate(right);
-                    factor = vhdl_real_expression(left);
-                }
-                if (physical && factor) {
-                    const auto scaled = physical_operation
-                            == vhdl::PredefinedOperation::multiply
-                        ? static_cast<double>(*physical) * *factor
-                        : (*factor == 0.0
-                                ? std::numeric_limits<double>::infinity()
-                                : static_cast<double>(*physical) / *factor);
-                    const auto rounded = std::round(scaled);
+            if (operand && !mark.empty()
+                && vhdl_integer_type_mark(
+                    expression, mark, expression.scope, mark_name)) {
+                if (const auto real = vhdl_real_expression(*operand)) {
+                    const auto rounded = std::round(*real);
                     if (std::isfinite(rounded)
                         && rounded >= static_cast<double>(
                             std::numeric_limits<std::int64_t>::min())
@@ -15417,430 +12774,253 @@ private:
                             std::numeric_limits<std::int64_t>::max())) {
                         return static_cast<std::int64_t>(rounded);
                     }
-                    return std::nullopt;
                 }
             }
         }
-        if constexpr (systemverilog) {
-            if (const auto dotted
-                = systemverilog_enumeration_methods(unit_, expression)) {
-                // Folded only inside constant functions, as for the
-                // parenthesized methods.
-                return dotted->methods.back() == support::BuiltinMethod::name
-                        || (call_frames_.empty()
-                            && dotted->methods.back() != support::BuiltinMethod::num)
-                    ? std::nullopt
-                    : evaluate_dotted_enumeration_value(*dotted, true);
+        // A physical value multiplied or divided by a REAL is rounded to
+        // its primary unit (IEEE 1076-2008 9.2.7).
+        const auto physical_operation
+            = vhdl_folded_operation(expression).operation;
+        if (expression.kind == Kind::binary
+            && expression.operands.size() == 2U
+            && (physical_operation == vhdl::PredefinedOperation::multiply
+                || physical_operation
+                    == vhdl::PredefinedOperation::divide)) {
+            const auto is_real_literal = [&](const ExpressionId id) {
+                const auto operand = unit_.find_expression(id);
+                return operand && operand->vhdl != nullptr
+                    && operand->vhdl->kind == Kind::real_literal;
+            };
+            // Elaboration folds a physical literal to its primary-unit
+            // count, keeping the physical type as its nominal type; an
+            // untyped integer literal is universal_integer (9.2.7).
+            const auto physical_literal = [&](const ExpressionId id) {
+                const auto operand = unit_.find_expression(id);
+                return operand && operand->vhdl != nullptr
+                    && ((operand->vhdl->kind == Kind::call
+                            && operand->vhdl->marker
+                                == support::ExpressionMarker::
+                                    vhdl_physical)
+                        || (operand->vhdl->kind == Kind::integer_literal
+                            && !operand->vhdl->nominal_type.empty()));
+            };
+            const auto& left = expression.operands[0];
+            const auto& right = expression.operands[1];
+            std::optional<std::int64_t> physical;
+            std::optional<double> factor;
+            if (physical_literal(left) && is_real_literal(right)) {
+                physical = evaluate(left);
+                factor = vhdl_real_expression(right);
+            } else if (physical_operation
+                    == vhdl::PredefinedOperation::multiply
+                && is_real_literal(left) && physical_literal(right)) {
+                physical = evaluate(right);
+                factor = vhdl_real_expression(left);
+            }
+            if (physical && factor) {
+                const auto scaled = physical_operation
+                        == vhdl::PredefinedOperation::multiply
+                    ? static_cast<double>(*physical) * *factor
+                    : (*factor == 0.0
+                            ? std::numeric_limits<double>::infinity()
+                            : static_cast<double>(*physical) / *factor);
+                const auto rounded = std::round(scaled);
+                if (std::isfinite(rounded)
+                    && rounded >= static_cast<double>(
+                        std::numeric_limits<std::int64_t>::min())
+                    && rounded < static_cast<double>(
+                        std::numeric_limits<std::int64_t>::max())) {
+                    return static_cast<std::int64_t>(rounded);
+                }
+                return std::nullopt;
             }
         }
         // A character literal that fits more than one overload is
         // ambiguous (IEEE 1076-2019 12.5): no value, so that the lowering
         // that follows reports it.
-        if constexpr (!systemverilog) {
-            if (expression.kind == Kind::logic_literal
-                && expression.ambiguous_literal) {
-                return std::nullopt;
-            }
+        if (expression.kind == Kind::logic_literal
+            && expression.ambiguous_literal) {
+            return std::nullopt;
         }
         if (expression.kind == Kind::integer_literal
             || expression.kind == Kind::boolean_literal
             || expression.kind == Kind::logic_literal) {
             const auto literal = [&]() -> std::optional<std::int64_t> {
-                if constexpr (systemverilog) {
-                    if (expression.kind == Kind::logic_literal) {
-                        if (expression.text.starts_with("svconst-v3:")) {
-                            return parse_systemverilog_canonical(
-                                expression.text);
-                        }
-                        if (const auto bits
-                            = canonical_systemverilog_bits(expression.id)) {
-                            const auto quote
-                                = expression.text.find('\'');
-                            const bool signed_literal
-                                = quote != std::string::npos
-                                && quote + 1U < expression.text.size()
-                                && (expression.text[quote + 1U] == 's'
-                                    || expression.text[quote + 1U] == 'S');
-                            return parse_systemverilog_bits(
-                                *bits, signed_literal);
-                        }
-                    }
-                }
                 return parse_integral_identity(expression.text);
             }();
-            if constexpr (!systemverilog) {
-                // A decimal integer literal with an exponent (`2E9`, IEEE
-                // 1076-2008 15.5.2).
-                if (!literal && expression.kind == Kind::integer_literal
-                    && expression.text.find('#') == std::string::npos) {
-                    const auto exponent_at = expression.text.find_first_of("eE");
-                    if (exponent_at != std::string::npos) {
-                        std::string mantissa;
-                        for (const auto character : expression.text.substr(0, exponent_at)) {
-                            if (character != '_') {
-                                mantissa.push_back(character);
+            // A decimal integer literal with an exponent (`2E9`, IEEE
+            // 1076-2008 15.5.2).
+            if (!literal && expression.kind == Kind::integer_literal
+                && expression.text.find('#') == std::string::npos) {
+                const auto exponent_at = expression.text.find_first_of("eE");
+                if (exponent_at != std::string::npos) {
+                    std::string mantissa;
+                    for (const auto character : expression.text.substr(0, exponent_at)) {
+                        if (character != '_') {
+                            mantissa.push_back(character);
+                        }
+                    }
+                    auto exponent_text = expression.text.substr(exponent_at + 1U);
+                    if (!exponent_text.empty() && exponent_text.front() == '+') {
+                        exponent_text.erase(0, 1);
+                    }
+                    std::int64_t value { };
+                    std::int64_t exponent { };
+                    const auto parsed_mantissa = std::from_chars(mantissa.data(),
+                        mantissa.data() + mantissa.size(), value);
+                    const auto parsed_exponent = std::from_chars(exponent_text.data(),
+                        exponent_text.data() + exponent_text.size(), exponent);
+                    if (!mantissa.empty() && parsed_mantissa.ec == std::errc { }
+                        && parsed_mantissa.ptr == mantissa.data() + mantissa.size()
+                        && parsed_exponent.ec == std::errc { }
+                        && parsed_exponent.ptr == exponent_text.data() + exponent_text.size()
+                        && exponent >= 0 && exponent <= 18) {
+                        for (std::int64_t step { }; step < exponent; ++step) {
+                            if (__builtin_mul_overflow(value, std::int64_t { 10 }, &value)) {
+                                return std::nullopt;
                             }
                         }
-                        auto exponent_text = expression.text.substr(exponent_at + 1U);
-                        if (!exponent_text.empty() && exponent_text.front() == '+') {
-                            exponent_text.erase(0, 1);
-                        }
-                        std::int64_t value { };
-                        std::int64_t exponent { };
-                        const auto parsed_mantissa = std::from_chars(mantissa.data(),
-                            mantissa.data() + mantissa.size(), value);
-                        const auto parsed_exponent = std::from_chars(exponent_text.data(),
-                            exponent_text.data() + exponent_text.size(), exponent);
-                        if (!mantissa.empty() && parsed_mantissa.ec == std::errc { }
-                            && parsed_mantissa.ptr == mantissa.data() + mantissa.size()
-                            && parsed_exponent.ec == std::errc { }
-                            && parsed_exponent.ptr == exponent_text.data() + exponent_text.size()
-                            && exponent >= 0 && exponent <= 18) {
-                            for (std::int64_t step { }; step < exponent; ++step) {
-                                if (__builtin_mul_overflow(value, std::int64_t { 10 }, &value)) {
-                                    return std::nullopt;
-                                }
-                            }
-                            return value;
-                        }
+                        return value;
                     }
                 }
             }
-            if constexpr (!systemverilog) {
-                // A character literal of a user enumeration type (resolved
-                // by its context, IEEE 1076-2008 9.3.2) is its position in
-                // that type, not a bit value. BIT, CHARACTER and the IEEE
-                // logic types keep their established encodings.
-                if (expression.kind == Kind::logic_literal
-                    && expression.type.kind == vhdl::TypeIdentity::Kind::declared) {
-                    if (const auto ordinal = vhdl_user_character_ordinal(
-                            expression.type.declared, expression.text)) {
-                        return ordinal;
-                    }
-                }
-                // A CHARACTER or STD_ULOGIC literal is its position in its
-                // type (16.3, 16.7): this fold's value of every enumeration
-                // value, '0' of STD_ULOGIC included.
-                if (expression.kind == Kind::logic_literal) {
-                    if (const auto intrinsic
-                        = vhdl_intrinsic_literal(expression.id);
-                        intrinsic
-                        && (intrinsic->first
-                                == support::VhdlIntrinsicEnumeration::character
-                            || intrinsic->first
-                                == support::VhdlIntrinsicEnumeration::
-                                    std_ulogic)) {
-                        return intrinsic->second;
-                    }
+            // A character literal of a user enumeration type (resolved
+            // by its context, IEEE 1076-2008 9.3.2) is its position in
+            // that type, not a bit value. BIT, CHARACTER and the IEEE
+            // logic types keep their established encodings.
+            if (expression.kind == Kind::logic_literal
+                && expression.type.kind == vhdl::TypeIdentity::Kind::declared) {
+                if (const auto ordinal = vhdl_user_character_ordinal(
+                        expression.type.declared, expression.text)) {
+                    return ordinal;
                 }
             }
-            if (literal || systemverilog
-                || expression.kind != Kind::logic_literal) {
+            // A CHARACTER or STD_ULOGIC literal is its position in its
+            // type (16.3, 16.7): this fold's value of every enumeration
+            // value, '0' of STD_ULOGIC included.
+            if (expression.kind == Kind::logic_literal) {
+                if (const auto intrinsic
+                    = vhdl_intrinsic_literal(expression.id);
+                    intrinsic
+                    && (intrinsic->first
+                            == support::VhdlIntrinsicEnumeration::character
+                        || intrinsic->first
+                            == support::VhdlIntrinsicEnumeration::
+                                std_ulogic)) {
+                    return intrinsic->second;
+                }
+            }
+            if (literal || expression.kind != Kind::logic_literal) {
                 return literal;
             }
         }
-        if constexpr (!systemverilog) {
-            if (expression.kind == Kind::string_literal) {
-                return vhdl_string_literal_holds_bits(expression)
-                    ? parse_vhdl_bit_string(expression.text)
-                    : std::nullopt;
-            }
+        if (expression.kind == Kind::string_literal) {
+            return vhdl_string_literal_holds_bits(expression)
+                ? parse_vhdl_bit_string(expression.text)
+                : std::nullopt;
         }
         if (expression.kind == Kind::name
-            || (!systemverilog
-                && expression.kind == Kind::logic_literal)) {
-            if constexpr (systemverilog) {
+            || expression.kind == Kind::logic_literal) {
+            if (const auto position
+                = vhdl_typed_standard_ordinal(expression)) {
+                return position;
+            }
+            const CompiledDeclarationPredicate value_declaration
+                = [](const CompiledDeclarationView& candidate) {
+                      return candidate.vhdl != nullptr
+                          && vhdl_evaluable_value_form(
+                              candidate.vhdl->form);
+                  };
+            const auto declaration = named_declaration(
+                detail::ResolutionMemo::NamedDeclaration::evaluable_value,
+                expression.id, value_declaration);
+            if (declaration) {
+                // A member of a package is held by no call frame or
+                // generic binding, so it has its declaration's value; a
+                // member of a package instance is the instance's 4.9 copy
+                // analysis selected (gate BD2 K3), whose initializer
+                // names the instance's actuals.
                 for (auto frame = call_frames_.rbegin();
-                    frame != call_frames_.rend()
-                    && expression.referenced_name
-                    && expression.referenced_name->selected;
-                    ++frame) {
-                    if (const auto value = frame->pattern_values.find(
-                            expression.referenced_name->selected->value());
-                        value != frame->pattern_values.end()) {
+                    frame != call_frames_.rend(); ++frame) {
+                    if (const auto value = frame->values.find(
+                            *declaration);
+                        value != frame->values.end()) {
                         return value->second;
                     }
                 }
-            }
-            if constexpr (!systemverilog) {
-                if (const auto position
-                    = vhdl_typed_standard_ordinal(expression)) {
-                    return position;
-                }
-                const CompiledDeclarationPredicate value_declaration
-                    = [](const CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && vhdl_evaluable_value_form(
-                                  candidate.vhdl->form);
-                      };
-                const auto declaration = named_declaration(
-                    detail::ResolutionMemo::NamedDeclaration::evaluable_value,
-                    expression.id, value_declaration);
-                if (declaration) {
-                    // A member of a package is held by no call frame or
-                    // generic binding, so it has its declaration's value; a
-                    // member of a package instance is the instance's 4.9 copy
-                    // analysis selected (gate BD2 K3), whose initializer
-                    // names the instance's actuals.
-                    for (auto frame = call_frames_.rbegin();
-                        frame != call_frames_.rend(); ++frame) {
-                        if (const auto value = frame->values.find(
-                                *declaration);
-                            value != frame->values.end()) {
-                            return value->second;
-                        }
-                    }
-                    if (binding_ != nullptr) {
-                        if (const auto actual = (*binding_)(*declaration)) {
-                            if (*actual == expression.id) {
-                                return std::nullopt;
-                            }
-                            return evaluate(*actual);
-                        }
-                    }
-                    return evaluate_declaration(*declaration);
-                }
-                // An object alias has the value of the object it denotes
-                // (IEEE 1076-2008 6.6.2).
-                const CompiledDeclarationPredicate alias_declaration
-                    = [](const CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && candidate.vhdl->form
-                              == vhdl::DeclarationForm::alias;
-                      };
-                if (const auto alias = named_declaration(
-                        detail::ResolutionMemo::NamedDeclaration::alias,
-                        expression.id, alias_declaration)) {
-                    const auto view = unit_.find_declaration(*alias);
-                    if (view && view->vhdl != nullptr) {
-                        if (view->vhdl->initializer
-                            && *view->vhdl->initializer != expression.id) {
-                            return evaluate(*view->vhdl->initializer);
-                        }
-                        if (view->vhdl->alias_target
-                            && view->vhdl->alias_target->selected
-                            && *view->vhdl->alias_target->selected
-                                != *alias) {
-                            return evaluate_declaration(
-                                *view->vhdl->alias_target->selected);
-                        }
-                    }
-                }
-                // A parameterless function called by its name (`limit`,
-                // IEEE 1076-2008 9.3.4) evaluates like the call.
-                const CompiledDeclarationPredicate function_declaration
-                    = [](const CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && candidate.vhdl->form
-                              == vhdl::DeclarationForm::function;
-                      };
-                if (named_declaration(
-                        detail::ResolutionMemo::NamedDeclaration::function,
-                        expression.id, function_declaration)) {
-                    if (const auto value = evaluate_vhdl_value(expression.id)) {
-                        if (const auto integral
-                            = vhdl_scalar_integral(*value, expression.id)) {
-                            return integral;
-                        }
-                    }
-                }
-                if (const auto hierarchy = hierarchy_identities_.find(
-                        std::string { expression.text });
-                    hierarchy != hierarchy_identities_.end()) {
-                    ++hierarchy_reads_;
-                    return hierarchy->second;
-                }
-                if (const auto ordinal
-                    = vhdl_predefined_enumeration_ordinal(expression)) {
-                    return ordinal;
-                }
-                return parse_integral_identity(expression.text);
-            }
-            if (expression.referenced_name) {
-                // A binding substitutes the actual of a parameter the
-                // caller specializes (a class value parameter, 8.25).
-                if (binding_ != nullptr && expression.referenced_name->selected) {
-                    if (const auto actual = (*binding_)(
-                            *expression.referenced_name->selected)) {
+                if (binding_ != nullptr) {
+                    if (const auto actual = (*binding_)(*declaration)) {
                         if (*actual == expression.id) {
                             return std::nullopt;
                         }
                         return evaluate(*actual);
                     }
                 }
-                if (expression.referenced_name->selected) {
-                    // A member of a structure parameter (`P.m`, 7.2.1).
-                    const auto selected_view = unit_.find_declaration(
-                        *expression.referenced_name->selected);
-                    const auto dot = expression.text.find('.');
-                    if (dot != std::string::npos && selected_view
-                        && selected_view->systemverilog != nullptr
-                        && selected_view->systemverilog->name
-                            == std::string_view { expression.text }.substr(
-                                0U, dot)) {
-                        return systemverilog_member_value(
-                            *expression.referenced_name->selected,
-                            std::string_view { expression.text }.substr(
-                                dot + 1U));
-                    }
-                    if (const auto value = evaluate_declaration(
-                            *expression.referenced_name->selected)) {
-                        return value;
-                    }
-                }
-                std::optional<std::int64_t> overload_value;
-                for (const auto declaration :
-                    expression.referenced_name->overloads) {
-                    const auto value = evaluate_declaration(declaration);
-                    if (!value) {
-                        continue;
-                    }
-                    if (overload_value && *overload_value != *value) {
-                        return std::nullopt;
-                    }
-                    overload_value = value;
-                }
-                if (overload_value) {
-                    return overload_value;
-                }
-            }
-            if constexpr (systemverilog) {
-                // A member of a structure parameter (`P.m`, 7.2.1) the
-                // reference left unresolved.
-                if (const auto dot = expression.text.find('.');
-                    dot != std::string::npos) {
-                    const auto prefix = expression.text.substr(0U, dot);
-                    const auto source_order = semantic::sv::reference_order(expression);
-                    const auto prefix_path = sv::root_path(expression, prefix);
-                    auto declaration = find_actual_declaration(
-                        prefix, expression.scope, systemverilog,
-                        source_order, &prefix_path);
-                    if (!declaration) {
-                        declaration = find_systemverilog_package_declaration(
-                            prefix_path, expression.scope, source_order);
-                    }
-                    if (declaration) {
-                        const auto selected
-                            = unit_.find_declaration(*declaration);
-                        if (selected && selected->systemverilog != nullptr
-                            && selected->systemverilog->type
-                            && systemverilog_packed_members(
-                                *selected->systemverilog->type)) {
-                            return systemverilog_member_value(*declaration,
-                                std::string_view { expression.text }.substr(
-                                    dot + 1U));
-                        }
-                    }
-                }
-            }
-            const auto source_order = [&] {
-                if constexpr (systemverilog) {
-                    return semantic::sv::reference_order(expression);
-                }
-                return std::uint64_t { 0U };
-            }();
-            const auto written = written_systemverilog_path(expression);
-            if (const auto declaration = find_actual_declaration(
-                    expression.text, expression.scope, systemverilog,
-                    source_order, systemverilog ? &written : nullptr)) {
-                // A member of a structure parameter (`P.m`) is not the
-                // whole parameter's value.
-                const auto selected = unit_.find_declaration(*declaration);
-                if (systemverilog && selected
-                    && selected->systemverilog != nullptr) {
-                    if (const auto hierarchy = hierarchy_identities_.find(
-                            std::string { expression.text });
-                        hierarchy != hierarchy_identities_.end()
-                        && systemverilog_genvar_hides(unit_.design(),
-                            expression.scope,
-                            selected->systemverilog->scope,
-                            expression.text)) {
-                        ++hierarchy_reads_;
-                        return hierarchy->second;
-                    }
-                }
-                const auto dot = expression.text.find('.');
-                if (dot != std::string::npos && selected
-                    && selected->systemverilog != nullptr
-                    && selected->systemverilog->name
-                        == std::string_view { expression.text }.substr(
-                            0U, dot)) {
-                    if constexpr (systemverilog) {
-                        return systemverilog_member_value(*declaration,
-                            std::string_view { expression.text }.substr(
-                                dot + 1U));
-                    }
-                    return std::nullopt;
-                }
                 return evaluate_declaration(*declaration);
             }
-            if (const auto declaration
-                = find_systemverilog_package_declaration(
-                    written, expression.scope, source_order)) {
-                return evaluate_declaration(*declaration);
+            // An object alias has the value of the object it denotes
+            // (IEEE 1076-2008 6.6.2).
+            const CompiledDeclarationPredicate alias_declaration
+                = [](const CompiledDeclarationView& candidate) {
+                      return candidate.vhdl != nullptr
+                          && candidate.vhdl->form
+                          == vhdl::DeclarationForm::alias;
+                  };
+            if (const auto alias = named_declaration(
+                    detail::ResolutionMemo::NamedDeclaration::alias,
+                    expression.id, alias_declaration)) {
+                const auto view = unit_.find_declaration(*alias);
+                if (view && view->vhdl != nullptr) {
+                    if (view->vhdl->initializer
+                        && *view->vhdl->initializer != expression.id) {
+                        return evaluate(*view->vhdl->initializer);
+                    }
+                    if (view->vhdl->alias_target
+                        && view->vhdl->alias_target->selected
+                        && *view->vhdl->alias_target->selected
+                            != *alias) {
+                        return evaluate_declaration(
+                            *view->vhdl->alias_target->selected);
+                    }
+                }
+            }
+            // A parameterless function called by its name (`limit`,
+            // IEEE 1076-2008 9.3.4) evaluates like the call.
+            const CompiledDeclarationPredicate function_declaration
+                = [](const CompiledDeclarationView& candidate) {
+                      return candidate.vhdl != nullptr
+                          && candidate.vhdl->form
+                          == vhdl::DeclarationForm::function;
+                  };
+            if (named_declaration(
+                    detail::ResolutionMemo::NamedDeclaration::function,
+                    expression.id, function_declaration)) {
+                if (const auto value = evaluate_vhdl_value(expression.id)) {
+                    if (const auto integral
+                        = vhdl_scalar_integral(*value, expression.id)) {
+                        return integral;
+                    }
+                }
             }
             if (const auto hierarchy = hierarchy_identities_.find(
                     std::string { expression.text });
                 hierarchy != hierarchy_identities_.end()) {
                 ++hierarchy_reads_;
-                    return hierarchy->second;
+                return hierarchy->second;
+            }
+            if (const auto ordinal
+                = vhdl_predefined_enumeration_ordinal(expression)) {
+                return ordinal;
             }
             return parse_integral_identity(expression.text);
         }
         // A VHDL user operator is a call of the function typing chose
         // (12.5).
-        if constexpr (!systemverilog) {
-            if (vhdl_user_operator_call(expression)) {
-                const auto value = evaluate_vhdl_overloaded_operator(expression);
-                return value && value->kind == VhdlConstantValue::Kind::integer
-                    ? std::optional { value->integer }
-                    : std::nullopt;
-            }
-        }
-        // An increment or decrement in a constant function updates its
-        // variable and yields the old (post) or new (pre) value (IEEE
-        // 1800-2017 11.4.2); elsewhere it is not a constant.
-        if constexpr (systemverilog) {
-            if (expression.kind == Kind::update) {
-                if (expression.operands.size() != 1U
-                    || call_frames_.empty()) {
-                    return std::nullopt;
-                }
-                const auto operand = unit_.find_expression(
-                    expression.operands.front());
-                if (!operand || operand->systemverilog == nullptr
-                    || operand->systemverilog->kind != Kind::name) {
-                    return std::nullopt;
-                }
-                const auto source_order
-                    = sv::reference_order(*operand->systemverilog);
-                const auto operand_path
-                    = sv::expression_path(*operand->systemverilog);
-                const auto declaration = find_actual_declaration(
-                    operand->systemverilog->text,
-                    operand->systemverilog->scope, systemverilog,
-                    source_order, &operand_path);
-                if (!declaration) {
-                    return std::nullopt;
-                }
-                auto& frame = call_frames_.back();
-                const auto found = frame.values.find(*declaration);
-                if (found == frame.values.end() || !found->second) {
-                    return std::nullopt;
-                }
-                const auto old_value = *found->second;
-                const bool increment = expression.text.ends_with("++");
-                const auto new_value = increment
-                    ? checked_add(old_value, 1)
-                    : checked_subtract(old_value, 1);
-                if (!new_value) {
-                    return std::nullopt;
-                }
-                frame.values.insert_or_assign(*declaration, *new_value);
-                return expression.text.starts_with("post")
-                    ? std::optional<std::int64_t> { old_value }
-                    : new_value;
-            }
+        if (vhdl_user_operator_call(expression)) {
+            const auto value = evaluate_vhdl_overloaded_operator(expression);
+            return value && value->kind == VhdlConstantValue::Kind::integer
+                ? std::optional { value->integer }
+                : std::nullopt;
         }
         if (expression.kind == Kind::unary
             || expression.kind == Kind::update) {
@@ -15849,133 +13029,71 @@ private:
             }
             // The predefined NOT of an array is elementwise (IEEE 1076-2008
             // 9.2.2): an array value has no integer result.
-            if constexpr (!systemverilog) {
-                if (!expression.resolved_declaration
-                    && vhdl_array_typed(expression.operands.front())) {
-                    return std::nullopt;
-                }
-                const auto folded = vhdl_folded_operation(expression);
-                if (folded.operation == vhdl::PredefinedOperation::none) {
-                    return std::nullopt;
-                }
-                const auto operand = evaluate(expression.operands.front());
-                return operand ? vhdl_integer_unary(folded, *operand)
-                               : std::nullopt;
-            } else {
-                const auto operand = evaluate(expression.operands.front());
-                return operand
-                    ? evaluate_unary(expression.text, *operand)
-                    : std::nullopt;
+            if (!expression.resolved_declaration
+                && vhdl_array_typed(expression.operands.front())) {
+                return std::nullopt;
             }
+            const auto folded = vhdl_folded_operation(expression);
+            if (folded.operation == vhdl::PredefinedOperation::none) {
+                return std::nullopt;
+            }
+            const auto operand = evaluate(expression.operands.front());
+            return operand ? vhdl_integer_unary(folded, *operand)
+                           : std::nullopt;
         }
         if (expression.kind == Kind::binary) {
             if (expression.operands.size() != 2U) {
                 return std::nullopt;
-            }
-            // An unsized `'1`, `'x` or `'z` fills the operation's width,
-            // which an integer value cannot express (5.7.1).
-            if constexpr (systemverilog) {
-                const auto fill_literal = [&](const auto operand) {
-                    const auto record = unit_.find_expression(operand);
-                    if (!record || record->systemverilog == nullptr
-                        || record->systemverilog->kind
-                            != Kind::logic_literal) {
-                        return false;
-                    }
-                    const auto& text = record->systemverilog->text;
-                    return text.size() == 2U && text.front() == '\''
-                        && std::string_view { "1xXzZ?" }.find(text[1])
-                            != std::string_view::npos;
-                };
-                if (fill_literal(expression.operands[0])
-                    || fill_literal(expression.operands[1])) {
-                    return std::nullopt;
-                }
-            }
-            if constexpr (systemverilog) {
-                // `type(a) == type(b)` compares two types for a match (IEEE
-                // 1800-2017 6.23, 6.22.1).
-                const auto type_operator = [&](const ExpressionId id) {
-                    const auto record = unit_.find_expression(id);
-                    return record && record->systemverilog != nullptr
-                        && record->systemverilog->kind == Kind::call
-                        && record->systemverilog->marker
-                            == support::ExpressionMarker::sv_type;
-                };
-                const auto operation = normalized_token(expression.text);
-                if ((operation == "==" || operation == "!="
-                        || operation == "===" || operation == "!==")
-                    && type_operator(expression.operands[0])
-                    && type_operator(expression.operands[1])) {
-                    const auto left_type
-                        = describe_systemverilog_expression_type(
-                            unit_, expression.operands[0]);
-                    const auto right_type
-                        = describe_systemverilog_expression_type(
-                            unit_, expression.operands[1]);
-                    if (!left_type || !right_type) {
-                        return std::nullopt;
-                    }
-                    const bool equal = systemverilog_types_match(
-                        *left_type, *right_type);
-                    return operation == "!=" || operation == "!=="
-                        ? !equal
-                        : equal;
-                }
             }
             // An array operand read as an integer has lost its length and
             // the order of its elements: the predefined relations order it
             // lexicographically (IEEE 1076-2008 9.2.3), the predefined
             // logical operators apply elementwise (9.2.2). Only the typed
             // value evaluator, which keeps them, folds such an operation.
-            bool array_operands { };
-            [[maybe_unused]] VhdlFoldedOperation folded;
-            if constexpr (!systemverilog) {
-                folded = vhdl_folded_operation(expression);
-                if (folded.operation == vhdl::PredefinedOperation::none) {
+            const auto folded = vhdl_folded_operation(expression);
+            if (folded.operation == vhdl::PredefinedOperation::none) {
+                return std::nullopt;
+            }
+            const bool array_operands = !expression.resolved_declaration
+                && (vhdl_array_typed(expression.operands[0])
+                    || vhdl_array_typed(expression.operands[1]));
+            if (array_operands) {
+                const auto typed = evaluate_vhdl_binary(
+                    expression.id, expression);
+                if (typed
+                    && typed->kind == VhdlConstantValue::Kind::integer) {
+                    return typed->integer;
+                }
+            }
+            // A relation of floating-point operands (IEEE 1076-2008
+            // 9.2.3) compares their static REAL values, which this
+            // integral evaluation does not hold.
+            if (!array_operands && !expression.resolved_declaration
+                && vhdl_real_relation(folded.operation)
+                && (vhdl_real_operand(expression.operands[0])
+                    || vhdl_real_operand(expression.operands[1]))) {
+                const auto left
+                    = vhdl_real_expression(expression.operands[0]);
+                const auto right = left
+                    ? vhdl_real_expression(expression.operands[1])
+                    : std::nullopt;
+                if (!left || !right) {
                     return std::nullopt;
                 }
-                array_operands = !expression.resolved_declaration
-                    && (vhdl_array_typed(expression.operands[0])
-                        || vhdl_array_typed(expression.operands[1]));
-                if (array_operands) {
-                    const auto typed = evaluate_vhdl_binary(
-                        expression.id, expression);
-                    if (typed
-                        && typed->kind == VhdlConstantValue::Kind::integer) {
-                        return typed->integer;
-                    }
-                }
-                // A relation of floating-point operands (IEEE 1076-2008
-                // 9.2.3) compares their static REAL values, which this
-                // integral evaluation does not hold.
-                if (!array_operands && !expression.resolved_declaration
-                    && vhdl_real_relation(folded.operation)
-                    && (vhdl_real_operand(expression.operands[0])
-                        || vhdl_real_operand(expression.operands[1]))) {
-                    const auto left
-                        = vhdl_real_expression(expression.operands[0]);
-                    const auto right = left
-                        ? vhdl_real_expression(expression.operands[1])
-                        : std::nullopt;
-                    if (!left || !right) {
-                        return std::nullopt;
-                    }
-                    using P = vhdl::PredefinedOperation;
-                    switch (folded.operation) {
-                    case P::eq:
-                        return *left == *right ? 1 : 0;
-                    case P::ne:
-                        return *left != *right ? 1 : 0;
-                    case P::lt:
-                        return *left < *right ? 1 : 0;
-                    case P::le:
-                        return *left <= *right ? 1 : 0;
-                    case P::gt:
-                        return *left > *right ? 1 : 0;
-                    default:
-                        return *left >= *right ? 1 : 0;
-                    }
+                using P = vhdl::PredefinedOperation;
+                switch (folded.operation) {
+                case P::eq:
+                    return *left == *right ? 1 : 0;
+                case P::ne:
+                    return *left != *right ? 1 : 0;
+                case P::lt:
+                    return *left < *right ? 1 : 0;
+                case P::le:
+                    return *left <= *right ? 1 : 0;
+                case P::gt:
+                    return *left > *right ? 1 : 0;
+                default:
+                    return *left >= *right ? 1 : 0;
                 }
             }
             const auto left = array_operands
@@ -15985,29 +13103,16 @@ private:
                 ? std::nullopt
                 : evaluate(expression.operands[1]);
             if (left && right) {
-                if constexpr (!systemverilog) {
-                    const auto value
-                        = vhdl_integer_binary(folded, *left, *right);
-                    return value ? vhdl_integer(*value) : std::nullopt;
-                } else {
-                    return evaluate_binary(expression.text, *left, *right);
-                }
+                const auto value
+                    = vhdl_integer_binary(folded, *left, *right);
+                return value ? vhdl_integer(*value) : std::nullopt;
             }
-            bool inequality { };
-            if constexpr (!systemverilog) {
-                if (folded.operation != vhdl::PredefinedOperation::eq
-                    && folded.operation != vhdl::PredefinedOperation::ne) {
-                    return std::nullopt;
-                }
-                inequality = folded.operation == vhdl::PredefinedOperation::ne;
-            } else {
-                const auto operation = normalized_token(expression.text);
-                if (operation != "==" && operation != "!="
-                    && operation != "===" && operation != "!==") {
-                    return std::nullopt;
-                }
-                inequality = operation == "!=" || operation == "!==";
+            if (folded.operation != vhdl::PredefinedOperation::eq
+                && folded.operation != vhdl::PredefinedOperation::ne) {
+                return std::nullopt;
             }
+            const bool inequality
+                = folded.operation == vhdl::PredefinedOperation::ne;
             const auto left_string = evaluate_string(
                 expression.operands[0]);
             const auto right_string = evaluate_string(
@@ -16018,493 +13123,74 @@ private:
             const bool equal = *left_string == *right_string;
             return inequality ? !equal : equal;
         }
-        if constexpr (systemverilog) {
-            if (expression.kind == Kind::concatenation
-                || expression.kind == Kind::replication
-                || expression.kind == Kind::index
-                || expression.kind == Kind::slice) {
-                const auto bits = canonical_systemverilog_bits(
-                    expression.id);
-                if (!bits || bits->size() > 63U
-                    || std::ranges::any_of(*bits, [](const char bit) {
-                           return bit != '0' && bit != '1';
-                       })) {
-                    return std::nullopt;
-                }
-                std::uint64_t value { };
-                for (const auto bit : *bits) {
-                    value = (value << 1U)
-                        | static_cast<std::uint64_t>(bit == '1');
-                }
-                return static_cast<std::int64_t>(value);
-            }
-            if (expression.kind == Kind::call
-                && expression.text == "?:"
-                && expression.operands.size() == 3U) {
-                const auto condition = evaluate_nonzero(
-                    expression.operands[0]);
-                return condition
-                    ? evaluate(expression.operands[*condition ? 1U : 2U])
-                    : std::nullopt;
-            }
-            if (expression.kind == Kind::call
-                && expression.system_tf == support::SystemTf::isunbounded) {
-                if (expression.operands.size() != 1U) {
-                    return std::nullopt;
-                }
-                const auto unbounded
-                    = evaluate_systemverilog_unbounded_expression(
-                        expression.operands.front());
-                return unbounded
-                    ? std::optional<std::int64_t> { *unbounded ? 1 : 0 }
-                    : std::nullopt;
-            }
-            if (expression.kind == Kind::call
-                && (expression.system_tf == support::SystemTf::signed_conversion
-                    || expression.system_tf == support::SystemTf::unsigned_conversion)) {
-                return expression.operands.size() == 1U
-                    ? evaluate(expression.operands.front())
-                    : std::nullopt;
-            }
-            // A size cast `N'(v)` keeps v when v fits as a nonnegative value
-            // of either signedness, and reduces an unsigned operand modulo
-            // 2**N (IEEE 1800-2017 6.24.1).
-            if (systemverilog && expression.kind == Kind::call
-                && expression.marker == support::ExpressionMarker::sv_cast
-                && expression.operands.size() == 1U) {
-                const auto width = parse_unsigned(
-                    std::string_view { expression.marker_argument }, 10U);
-                if (!width || *width == 0U || *width > 63U) {
-                    return std::nullopt;
-                }
-                const auto operand = evaluate(expression.operands.front());
-                if (!operand) {
-                    return std::nullopt;
-                }
-                const auto modulus = std::int64_t { 1 }
-                    << static_cast<unsigned>(*width);
-                if (*operand >= 0 && *operand < modulus / 2) {
-                    return operand;
-                }
-                const auto operand_view = unit_.find_expression(
-                    expression.operands.front());
-                if (operand_view && operand_view->systemverilog != nullptr
-                    && operand_view->systemverilog->kind == Kind::call
-                    && operand_view->systemverilog->system_tf == support::SystemTf::unsigned_conversion) {
-                    return ((*operand % modulus) + modulus) % modulus;
-                }
-                return std::nullopt;
-            }
-            if (expression.kind == Kind::call
-                && expression.system_tf == support::SystemTf::clog2) {
-                if (expression.operands.size() != 1U) {
-                    return std::nullopt;
-                }
-                // The argument is an unsigned value of its own width (IEEE
-                // 1800-2023 20.8.1): a negative number needs that width,
-                // which only the typed evaluator has.
-                const auto operand = evaluate(expression.operands.front());
-                if (!operand || *operand < 0) {
-                    return std::nullopt;
-                }
-                auto magnitude = static_cast<std::uint64_t>(*operand);
-                std::int64_t result { };
-                if (magnitude > 1U) {
-                    --magnitude;
-                    while (magnitude != 0U) {
-                        ++result;
-                        magnitude >>= 1U;
-                    }
-                }
-                return result;
-            }
-            // `$bits` of a typedef or a variable is its packed width
-            // (IEEE 1800-2017 20.6.2).
-            if (expression.kind == Kind::call
-                && expression.system_tf == support::SystemTf::bits
-                && expression.operands.size() == 1U) {
-                if (const auto value = evaluate_callable(expression)) {
-                    return value;
-                }
-                if (const auto bits = systemverilog_named_bits(
-                        expression.operands.front())) {
-                    return static_cast<std::int64_t>(*bits);
-                }
-                return std::nullopt;
-            }
-            // Enumeration methods are folded inside constant functions. In
-            // other expressions this width-free evaluator would lose the
-            // value's enumerated type (its width and signedness) that
-            // `$signed` and mixed-sign comparisons depend on (11.8.1).
-            if (expression.kind == Kind::call
-                && (expression.builtin_method
-                        == support::BuiltinMethod::first
-                    || expression.builtin_method
-                        == support::BuiltinMethod::last
-                    || expression.builtin_method
-                        == support::BuiltinMethod::next
-                    || expression.builtin_method
-                        == support::BuiltinMethod::prev
-                    || expression.builtin_method
-                        == support::BuiltinMethod::num)) {
-                if (call_frames_.empty()
-                    && expression.builtin_method
-                        != support::BuiltinMethod::num) {
-                    return std::nullopt;
-                }
-                return evaluate_systemverilog_enumeration_method(expression);
-            }
-            if (expression.kind == Kind::call) {
-                return evaluate_callable(expression);
-            }
+        if (const auto physical = evaluate_vhdl_physical(expression)) {
+            return physical;
         }
-        if constexpr (!systemverilog) {
-            if (const auto physical = evaluate_vhdl_physical(expression)) {
-                return physical;
+        if (const auto attribute = evaluate_vhdl_attribute(expression)) {
+            return attribute;
+        }
+        if (expression.kind == Kind::call) {
+            const CompiledDeclarationPredicate type_declaration
+                = [](const CompiledDeclarationView& candidate) {
+                      return candidate.vhdl != nullptr
+                          && vhdl::type_declaration_form(
+                              candidate.vhdl->form);
+                  };
+            const auto conversion = named_declaration(
+                detail::ResolutionMemo::NamedDeclaration::type,
+                expression.id, type_declaration);
+            const bool predefined_scalar_conversion
+                = vhdl_integer_type_mark(expression,
+                    vhdl_call_designator(expression), expression.scope,
+                    vhdl_call_mark_name(expression));
+            if (expression.operands.size() == 1U
+                && (conversion
+                    || predefined_scalar_conversion
+                    || expression.marker == support::ExpressionMarker::vhdl_qualified)) {
+                return evaluate(expression.operands.front());
             }
-            if (const auto attribute = evaluate_vhdl_attribute(expression)) {
-                return attribute;
+            if (const auto bound = evaluate_vhdl_fixed_bound(expression)) {
+                return *bound;
             }
-            if (expression.kind == Kind::call) {
-                const CompiledDeclarationPredicate type_declaration
-                    = [](const CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && vhdl::type_declaration_form(
-                                  candidate.vhdl->form);
-                      };
-                const auto conversion = named_declaration(
-                    detail::ResolutionMemo::NamedDeclaration::type,
-                    expression.id, type_declaration);
-                const bool predefined_scalar_conversion
-                    = vhdl_integer_type_mark(expression,
-                        vhdl_call_designator(expression), expression.scope,
-                        vhdl_call_mark_name(expression));
-                if (expression.operands.size() == 1U
-                    && (conversion
-                        || predefined_scalar_conversion
-                        || expression.marker == support::ExpressionMarker::vhdl_qualified)) {
-                    return evaluate(expression.operands.front());
-                }
-                if (const auto bound = evaluate_vhdl_fixed_bound(expression)) {
-                    return *bound;
-                }
-                return evaluate_callable(expression);
+            return evaluate_callable(expression);
+        }
+        if (expression.kind == Kind::conditional
+            && expression.operands.size() == 3U) {
+            const auto condition
+                = vhdl_untyped_condition(expression.operands[0]);
+            if (!condition) {
+                return std::nullopt;
             }
-            if (expression.kind == Kind::conditional
-                && expression.operands.size() == 3U) {
-                const auto condition
-                    = vhdl_untyped_condition(expression.operands[0]);
-                if (!condition) {
-                    return std::nullopt;
-                }
-                return evaluate(expression.operands[*condition != 0
-                        ? 1U
-                        : 2U]);
-            }
+            return evaluate(expression.operands[*condition != 0
+                    ? 1U
+                    : 2U]);
         }
         return std::nullopt;
     }
 
-    // Whether a $sformatf argument has a signed type; nothing when the
-    // type is not known here.
-    [[nodiscard]] std::optional<bool> format_argument_signed(
-        const ExpressionId id)
-    {
-        const auto view = unit_.find_expression(id);
-        if (!view || view->systemverilog == nullptr) {
-            return std::nullopt;
-        }
-        const auto& record = *view->systemverilog;
-        const auto signed_type = [](const sv::TypeReference& type) {
-            return type.signed_value
-                || support::systemverilog_builtin_default_signed(
-                    type.builtin);
-        };
-        if (record.kind == sv::ExpressionKind::integer_literal) {
-            return true;
-        }
-        if (record.kind == sv::ExpressionKind::logic_literal) {
-            const auto quote = record.text.find('\'');
-            return quote != std::string::npos && quote + 1U < record.text.size()
-                && (record.text[quote + 1U] == 's'
-                    || record.text[quote + 1U] == 'S');
-        }
-        if (record.kind == sv::ExpressionKind::unary
-            && record.operands.size() == 1U
-            && (record.text == "-" || record.text == "+")) {
-            return format_argument_signed(record.operands.front());
-        }
-        if (record.kind == sv::ExpressionKind::name) {
-            const auto declaration = expression_declaration(id);
-            const auto found = declaration
-                ? unit_.find_declaration(*declaration) : std::nullopt;
-            if (!found || found->systemverilog == nullptr
-                || !found->systemverilog->type) {
-                return std::nullopt;
-            }
-            return signed_type(*found->systemverilog->type);
-        }
-        if (record.kind == sv::ExpressionKind::call) {
-            const auto callable = callable_declaration(record);
-            const auto found = callable
-                ? unit_.find_declaration(*callable) : std::nullopt;
-            if (!found || found->systemverilog == nullptr
-                || !found->systemverilog->callable) {
-                return std::nullopt;
-            }
-            return signed_type(found->systemverilog->callable->return_type);
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<std::string> format_constant_string(
-        const sv::Expression& expression)
-    {
-        const auto format = evaluate_string(expression.operands.front());
-        if (!format) {
-            return std::nullopt;
-        }
-        std::string result;
-        std::size_t argument = 1U;
-        for (std::size_t index = 0; index < format->size(); ++index) {
-            const auto character = (*format)[index];
-            if (character != '%') {
-                result.push_back(character);
-                continue;
-            }
-            ++index;
-            std::optional<std::size_t> field;
-            std::size_t digits { };
-            while (index < format->size()
-                && std::isdigit(static_cast<unsigned char>(
-                    (*format)[index]))) {
-                digits = digits * 10U
-                    + static_cast<std::size_t>((*format)[index] - '0');
-                field = digits;
-                ++index;
-            }
-            if (index >= format->size()) {
-                return std::nullopt;
-            }
-            const auto conversion = static_cast<char>(std::tolower(
-                static_cast<unsigned char>((*format)[index])));
-            if (conversion == '%') {
-                result.push_back('%');
-                continue;
-            }
-            if (argument >= expression.operands.size()) {
-                return std::nullopt;
-            }
-            const auto operand = expression.operands[argument++];
-            if (conversion == 's') {
-                auto text = evaluate_string(operand);
-                // An integral value formats as its bytes, most significant
-                // first, without leading NULs (IEEE 1800-2017 21.2.1.2).
-                if (!text) {
-                    if (const auto value = evaluate(operand)) {
-                        std::set<ExpressionId> active;
-                        const auto width = std::clamp<std::uint64_t>(
-                            systemverilog_expression_width(unit_, operand, active)
-                                .value_or(64U), 8U, 64U);
-                        text.emplace();
-                        for (auto shift = static_cast<int>((width + 7U) / 8U) * 8 - 8;
-                             shift >= 0; shift -= 8) {
-                            const auto byte = static_cast<char>(
-                                (static_cast<std::uint64_t>(*value) >> shift)
-                                & 0xffU);
-                            if (byte != '\0' || !text->empty()) {
-                                text->push_back(byte);
-                            }
-                        }
-                    }
-                }
-                if (!text) {
-                    return std::nullopt;
-                }
-                if (field && text->size() < *field) {
-                    text->insert(0, *field - text->size(), ' ');
-                }
-                result += *text;
-                continue;
-            }
-            const auto value = evaluate(operand);
-            if (!value) {
-                return std::nullopt;
-            }
-            std::set<ExpressionId> active;
-            const auto width = static_cast<std::size_t>(std::clamp<std::uint64_t>(
-                systemverilog_expression_width(unit_, operand, active)
-                    .value_or(32U), 1U, 64U));
-            const auto mask = width >= 64U ? ~std::uint64_t { 0 }
-                : (std::uint64_t { 1 } << width) - 1U;
-            const auto bits = static_cast<std::uint64_t>(*value) & mask;
-            const auto signedness = format_argument_signed(operand);
-            if (!signedness) {
-                return std::nullopt;
-            }
-            const bool is_signed = *signedness;
-            std::string text;
-            std::size_t natural { };
-            if (conversion == 'c') {
-                result.push_back(static_cast<char>(bits & 0xffU));
-                continue;
-            }
-            // %p of an enumeration value is its literal name; of another
-            // integral value, its unpadded decimal (IEEE 1800-2017 21.2.1.7).
-            if (conversion == 'p') {
-                if (const auto* literals
-                    = expression_enumeration_literals(operand)) {
-                    if (const auto literal_index
-                        = systemverilog_enumeration_index(*literals, *value)) {
-                        result += (*literals)[*literal_index].name;
-                        continue;
-                    }
-                }
-                if (is_signed && width < 64U
-                    && ((bits >> (width - 1U)) & 1U) != 0U) {
-                    result += std::to_string(
-                        static_cast<std::int64_t>(bits | ~mask));
-                } else if (is_signed && width == 64U) {
-                    result += std::to_string(static_cast<std::int64_t>(bits));
-                } else {
-                    result += std::to_string(bits);
-                }
-                continue;
-            }
-            if (conversion == 'd') {
-                if (is_signed && width < 64U
-                    && ((bits >> (width - 1U)) & 1U) != 0U) {
-                    text = std::to_string(static_cast<std::int64_t>(
-                        bits | ~mask));
-                } else if (is_signed && width == 64U) {
-                    text = std::to_string(static_cast<std::int64_t>(bits));
-                } else {
-                    text = std::to_string(bits);
-                }
-                // The default field holds the largest value of the width
-                // (IEEE 1800-2017 21.2.1.3).
-                const auto largest = is_signed
-                    ? std::to_string(width >= 64U
-                          ? std::numeric_limits<std::uint64_t>::max() / 2U + 1U
-                          : std::uint64_t { 1 } << (width - 1U))
-                    : std::to_string(mask);
-                natural = largest.size() + (is_signed ? 1U : 0U);
-            } else if (conversion == 'h' || conversion == 'x'
-                || conversion == 'b' || conversion == 'o') {
-                const unsigned shift = conversion == 'b' ? 1U
-                    : conversion == 'o' ? 3U : 4U;
-                natural = (width + shift - 1U) / shift;
-                auto remaining = bits;
-                do {
-                    text.insert(text.begin(),
-                        "0123456789abcdef"[remaining & ((1U << shift) - 1U)]);
-                    remaining >>= shift;
-                } while (remaining != 0U);
-                if (!field && text.size() < natural) {
-                    text.insert(0, natural - text.size(), '0');
-                }
-            } else {
-                return std::nullopt;
-            }
-            const auto target = field ? *field : natural;
-            if (text.size() < target) {
-                text.insert(0, target - text.size(),
-                    conversion == 'd' ? ' ' : '0');
-            }
-            result += text;
-        }
-        if (argument != expression.operands.size()) {
-            return std::nullopt;
-        }
-        return result;
-    }
-
-    template <typename Expression>
     [[nodiscard]] std::optional<std::string> evaluate_string_expression(
-        const Expression& expression)
+        const vhdl::Expression& expression)
     {
         using Kind = decltype(expression.kind);
-        constexpr bool systemverilog
-            = std::is_same_v<Expression, sv::Expression>;
         if (expression.kind == Kind::string_literal) {
             return expression.decoded_string;
         }
-        if constexpr (systemverilog) {
-            if (const auto dotted
-                = systemverilog_enumeration_methods(unit_, expression);
-                dotted && dotted->methods.back() == support::BuiltinMethod::name) {
-                const auto* literals
-                    = systemverilog_enumeration_literals(unit_, dotted->declaration);
-                const auto value = evaluate_dotted_enumeration_value(
-                    *dotted, false);
-                if (!value) {
-                    return std::nullopt;
-                }
-                const auto index = systemverilog_enumeration_index(
-                    *literals, *value);
-                return index ? (*literals)[*index].name : std::string { };
-            }
-        }
         if (expression.kind == Kind::name) {
-            if constexpr (!systemverilog) {
-                const CompiledDeclarationPredicate value_declaration
-                    = [](const CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && vhdl_evaluable_value_form(
-                                  candidate.vhdl->form);
-                      };
-                const auto declaration = named_declaration(
-                    detail::ResolutionMemo::NamedDeclaration::evaluable_value,
-                    expression.id, value_declaration);
-                if (!declaration) {
-                    return std::nullopt;
-                }
-                // A member of a package instance is the instance's 4.9 copy
-                // analysis selected (gate BD2 K3).
-                return evaluate_string_declaration(*declaration);
+            const CompiledDeclarationPredicate value_declaration
+                = [](const CompiledDeclarationView& candidate) {
+                      return candidate.vhdl != nullptr
+                          && vhdl_evaluable_value_form(
+                              candidate.vhdl->form);
+                  };
+            const auto declaration = named_declaration(
+                detail::ResolutionMemo::NamedDeclaration::evaluable_value,
+                expression.id, value_declaration);
+            if (!declaration) {
+                return std::nullopt;
             }
-            if (expression.referenced_name) {
-                if (expression.referenced_name->selected) {
-                    if (const auto value = evaluate_string_declaration(
-                            *expression.referenced_name->selected)) {
-                        return value;
-                    }
-                }
-                std::optional<std::string> overload_value;
-                for (const auto declaration :
-                    expression.referenced_name->overloads) {
-                    const auto value = evaluate_string_declaration(
-                        declaration);
-                    if (!value) {
-                        continue;
-                    }
-                    if (overload_value && *overload_value != *value) {
-                        return std::nullopt;
-                    }
-                    overload_value = value;
-                }
-                if (overload_value) {
-                    return overload_value;
-                }
-            }
-            const auto source_order = [&] {
-                if constexpr (systemverilog) {
-                    return semantic::sv::reference_order(expression);
-                }
-                return std::uint64_t { 0U };
-            }();
-            const auto written = written_systemverilog_path(expression);
-            if (const auto declaration = find_actual_declaration(
-                    expression.text, expression.scope, systemverilog,
-                    source_order, systemverilog ? &written : nullptr)) {
-                return evaluate_string_declaration(*declaration);
-            }
-            if (const auto declaration
-                = find_systemverilog_package_declaration(
-                    written, expression.scope, source_order)) {
-                return evaluate_string_declaration(*declaration);
-            }
-            return std::nullopt;
+            // A member of a package instance is the instance's 4.9 copy
+            // analysis selected (gate BD2 K3).
+            return evaluate_string_declaration(*declaration);
         }
         if (expression.kind == Kind::concatenation) {
             if (expression.operands.empty()) {
@@ -16523,103 +13209,55 @@ private:
             }
             return result;
         }
-        if constexpr (!systemverilog) {
-            // A VHDL qualified expression preserves its operand value. Fold
-            // only an unconstrained subtype whose resolved declaration proves
-            // it is the predefined STD.STANDARD.STRING type.
-            if (expression.kind == Kind::call
-                && expression.marker == support::ExpressionMarker::vhdl_qualified
-                && expression.operands.size() == 1U) {
-                const auto qualified_type = vhdl_marked_subtype(expression);
-                const auto effective_type = qualified_type
-                    ? CompiledDesignResolver { unit_ }
-                          .effective_vhdl_subtype(
-                              *qualified_type, expression.scope)
-                    : std::nullopt;
-                if (effective_type
-                    && vhdl_is_predefined_standard_string(
-                        unit_, *effective_type, expression.scope)
-                    && effective_type->constraints.empty()
-                    && effective_type->unconstrained) {
-                    return evaluate_string(expression.operands.front());
-                }
-            }
-            // VHDL's predefined string concatenation is represented as a
-            // binary operator by the parser. Keep this evaluator restricted
-            // to the predefined operator and string-valued operands so a
-            // user overload is never folded as string concatenation.
-            if (expression.kind == Kind::binary
-                && expression.operands.size() == 2U
-                && vhdl::applied_operator(expression).operation
-                    == vhdl::PredefinedOperation::concatenate) {
-                auto left = evaluate_string(expression.operands.front());
-                const auto right = evaluate_string(
-                    expression.operands.back());
-                if (!left || !right
-                    || right->size()
-                        > std::numeric_limits<std::size_t>::max()
-                            - left->size()) {
-                    return std::nullopt;
-                }
-                left->append(*right);
-                return left;
+        // A VHDL qualified expression preserves its operand value. Fold
+        // only an unconstrained subtype whose resolved declaration proves
+        // it is the predefined STD.STANDARD.STRING type.
+        if (expression.kind == Kind::call
+            && expression.marker == support::ExpressionMarker::vhdl_qualified
+            && expression.operands.size() == 1U) {
+            const auto qualified_type = vhdl_marked_subtype(expression);
+            const auto effective_type = qualified_type
+                ? CompiledDesignResolver { unit_ }
+                      .effective_vhdl_subtype(
+                          *qualified_type, expression.scope)
+                : std::nullopt;
+            if (effective_type
+                && vhdl_is_predefined_standard_string(
+                    unit_, *effective_type, expression.scope)
+                && effective_type->constraints.empty()
+                && effective_type->unconstrained) {
+                return evaluate_string(expression.operands.front());
             }
         }
-        if constexpr (systemverilog) {
-            if (expression.kind == Kind::call
-                && expression.text == "?:"
-                && expression.operands.size() == 3U) {
-                const auto condition = evaluate(expression.operands[0]);
-                return condition
-                    ? evaluate_string(expression.operands[*condition != 0
-                            ? 1U
-                            : 2U])
-                    : std::nullopt;
+        // VHDL's predefined string concatenation is represented as a
+        // binary operator by the parser. Keep this evaluator restricted
+        // to the predefined operator and string-valued operands so a
+        // user overload is never folded as string concatenation.
+        if (expression.kind == Kind::binary
+            && expression.operands.size() == 2U
+            && vhdl::applied_operator(expression).operation
+                == vhdl::PredefinedOperation::concatenate) {
+            auto left = evaluate_string(expression.operands.front());
+            const auto right = evaluate_string(
+                expression.operands.back());
+            if (!left || !right
+                || right->size()
+                    > std::numeric_limits<std::size_t>::max()
+                        - left->size()) {
+                return std::nullopt;
             }
-            if (expression.kind == Kind::call
-                && expression.builtin_method == support::BuiltinMethod::name
-                && expression.operands.size() == 1U) {
-                const auto* literals = expression_enumeration_literals(
-                    expression.operands.front());
-                const auto value = literals == nullptr
-                    ? std::nullopt
-                    : evaluate(expression.operands.front());
-                if (!value) {
-                    return std::nullopt;
-                }
-                const auto index = systemverilog_enumeration_index(
-                    *literals, *value);
-                // A value outside the enumeration has an empty name.
-                return index ? (*literals)[*index].name : std::string { };
-            }
-            // $sformatf in a constant expression (IEEE 1800-2017 21.3.3),
-            // for the integral and string conversions.
-            if (expression.kind == Kind::call
-                && expression.system_tf == support::SystemTf::sformatf
-                && !expression.operands.empty()) {
-                return format_constant_string(expression);
-            }
-            // A constant function returning a string (13.4.3).
-            if (expression.kind == Kind::call) {
-                if (const auto callable = callable_declaration(expression);
-                    callable && systemverilog_string_typed(*callable)
-                    && !systemverilog_retains_state(*callable)) {
-                    std::optional<std::string> result;
-                    static_cast<void>(evaluate_callable(expression, &result));
-                    return result;
-                }
-            }
-        } else {
-            if (expression.kind == Kind::conditional
-                && expression.operands.size() == 3U) {
-                const auto condition
-                    = vhdl_untyped_condition(expression.operands[0]);
-                return condition
-                    ? evaluate_string(expression.operands[*condition != 0
-                            ? 1U
-                            : 2U])
-                    : std::nullopt;
-            }
+            left->append(*right);
+            return left;
+        }
+        if (expression.kind == Kind::conditional
+            && expression.operands.size() == 3U) {
+            const auto condition
+                = vhdl_untyped_condition(expression.operands[0]);
+            return condition
+                ? evaluate_string(expression.operands[*condition != 0
+                        ? 1U
+                        : 2U])
+                : std::nullopt;
         }
         return std::nullopt;
     }
@@ -17578,16 +14216,10 @@ private:
     std::set<ExpressionId> active_vhdl_value_expressions_;
     std::set<DeclarationId> active_string_declarations_;
     std::set<ExpressionId> active_string_expressions_;
-    std::set<ExpressionId> active_bit_expressions_;
-    std::set<DeclarationId> active_unbounded_declarations_;
-    std::set<ExpressionId> active_unbounded_expressions_;
     std::uint64_t constant_work_units_ { };
     std::vector<CallFrame> call_frames_;
     // The argument keys of the pure integral calls being evaluated.
     std::unordered_set<std::string> active_integral_calls_;
-    std::vector<SpecializedHirConstantEffect>* effects_ { };
-    std::string effect_code_;
-    std::string effect_context_;
     const SpecializedHirIntegralBinding* binding_ { };
     std::shared_ptr<detail::VhdlInitializerMemoContext>
         initializer_memo_context_;
@@ -17962,9 +14594,7 @@ GenerateSelection select_generates(SpecializedHirUnit& specialization,
     const std::shared_ptr<detail::VhdlInitializerMemoContext>& memo_context)
 {
     GenerateSelection result;
-    HirIntegralEvaluator evaluator { specialization, nullptr,
-        "FSIM-ELAB-SVCONST-002", "constant evaluation", nullptr,
-        memo_context };
+    HirIntegralEvaluator evaluator { specialization, nullptr, memo_context };
     for (const auto unit : units) {
         const auto view = specialization.design().find_unit(unit);
         if (!view) {
@@ -21731,8 +18361,7 @@ SpecializedHirUnit::evaluate_integral_expression(
         value = shared_constant_integral(*this, expression, &consulted);
     } else {
         HirIntegralEvaluator evaluator {
-            *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-            nullptr, initializer_memo_context_
+            *this, nullptr, initializer_memo_context_
         };
         value = evaluator.runtime_integral(
             evaluator.evaluate(expression), expression);
@@ -21761,8 +18390,7 @@ SpecializedHirUnit::evaluate_integral_expression(
             });
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        &binding, initializer_memo_context_
+        *this, &binding, initializer_memo_context_
     };
     return evaluator.runtime_integral(
         evaluator.evaluate(expression), expression);
@@ -21780,8 +18408,7 @@ SpecializedHirUnit::evaluate_integral_expression_deferring_checks(
     // Not memoized with integral_values: a value that owes checks is not
     // the expression's static value.
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_deferring_checks(expression, checks);
 }
@@ -21794,8 +18421,7 @@ std::optional<std::int64_t> SpecializedHirUnit::evaluate_vhdl_position(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        binding, initializer_memo_context_
+        *this, binding, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_position(expression);
 }
@@ -21808,8 +18434,7 @@ SpecializedHirUnit::evaluate_vhdl_constant_expression(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_constant(expression);
 }
@@ -21821,8 +18446,7 @@ bool SpecializedHirUnit::vhdl_std_ulogic_expression(
         return false;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.std_ulogic_expression(expression);
 }
@@ -21834,8 +18458,7 @@ std::optional<std::int64_t> SpecializedHirUnit::evaluate_vhdl_condition(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_condition(expression);
 }
@@ -21848,8 +18471,7 @@ SpecializedHirUnit::evaluate_vhdl_record_expression(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_record_expression(expression);
 }
@@ -21862,8 +18484,7 @@ SpecializedHirUnit::evaluate_vhdl_packed_array_expression(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_packed_array_expression(expression);
 }
@@ -22093,8 +18714,7 @@ bool SpecializedHirUnit::is_vhdl_boolean_array_subtype(
         return false;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.is_vhdl_boolean_array_subtype(subtype, use_scope);
 }
@@ -22109,8 +18729,7 @@ SpecializedHirUnit::evaluate_vhdl_boolean_array_expression(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_boolean_array_expression(
         expression, expected_subtype, use_scope);
@@ -22124,8 +18743,7 @@ SpecializedHirUnit::evaluate_vhdl_packed_value_declaration(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_packed_value_declaration(declaration);
 }
@@ -22138,8 +18756,7 @@ SpecializedHirUnit::evaluate_vhdl_packed_array_declaration(
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_packed_array_declaration(declaration);
 }
@@ -22233,41 +18850,32 @@ SpecializedHirUnit::evaluate_systemverilog_type_width(
     const sv::TypeReference& type) const
 {
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_systemverilog_type_width(type);
 }
 
-SpecializedHirIntegralEvaluation
-SpecializedHirUnit::evaluate_integral_expression_with_effects(
+std::vector<SpecializedHirConstantEffect>
+SpecializedHirUnit::systemverilog_constant_effects(
     const ExpressionId expression) const
 {
-    SpecializedHirIntegralEvaluation result;
-    if (systemverilog_multiplication_exceeds_work_limit(
-            *this, expression)) {
-        return result;
-    }
-    HirIntegralEvaluator evaluator { *this, &result.effects,
-        "FSIM-ELAB-SVCONST-002", "constant evaluation", nullptr,
-        initializer_memo_context_ };
-    result.value = evaluator.runtime_integral(
-        evaluator.evaluate(expression), expression);
-    return result;
+    const auto* const shared
+        = shared_constants_.load(std::memory_order_acquire);
+    return shared != nullptr
+            && !systemverilog_multiplication_exceeds_work_limit(
+                *this, expression)
+        ? shared->effects(*this, expression)
+        : std::vector<SpecializedHirConstantEffect> { };
 }
 
 std::optional<std::vector<SpecializedHirConstantEffect>>
 SpecializedHirUnit::evaluate_systemverilog_program_statements(
     const std::span<const StatementId> statements) const
 {
-    std::vector<SpecializedHirConstantEffect> effects;
-    HirIntegralEvaluator evaluator { *this, &effects,
-        "FSIM-ELAB-SVPROGRAM-002", "program elaboration", nullptr,
-        initializer_memo_context_ };
-    if (!evaluator.execute_program_statements(statements)) {
-        return std::nullopt;
-    }
-    return effects;
+    const auto* const shared
+        = shared_constants_.load(std::memory_order_acquire);
+    return shared != nullptr ? shared->statement_effects(*this, statements)
+                             : std::nullopt;
 }
 
 std::optional<std::int64_t>
@@ -22279,8 +18887,7 @@ SpecializedHirUnit::evaluate_integral_declaration(
         return shared_constant_declaration(*this, declaration);
     }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.runtime_declaration_integral(
         evaluator.evaluate_declaration(declaration), declaration);
@@ -22348,9 +18955,15 @@ std::optional<std::string>
 SpecializedHirUnit::evaluate_string_expression(
     const ExpressionId expression) const
 {
+    if (const auto view = find_expression(expression);
+        view && view->systemverilog != nullptr) {
+        return ask_shared_constants(*this, expression,
+            [&](const SystemVerilogConstantEvaluator& shared) {
+                return shared.string(*this, expression);
+            });
+    }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_string(expression);
 }
@@ -22359,8 +18972,7 @@ std::optional<double> SpecializedHirUnit::evaluate_vhdl_real_expression(
     const ExpressionId expression) const
 {
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_real(expression);
 }
@@ -22369,9 +18981,15 @@ std::optional<std::string>
 SpecializedHirUnit::evaluate_string_declaration(
     const DeclarationId declaration) const
 {
+    if (const auto view = find_declaration(declaration);
+        view && view->systemverilog != nullptr) {
+        return ask_shared_constants(*this, declaration,
+            [&](const SystemVerilogConstantEvaluator& shared) {
+                return shared.string_declaration(*this, declaration);
+            });
+    }
     HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+        *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_string_declaration(declaration);
 }

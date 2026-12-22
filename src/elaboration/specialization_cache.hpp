@@ -111,6 +111,7 @@ struct SpecializationConstants {
         bool left_context { };
         bool real_operand { };
         bool chandle_operand { };
+        bool string_operand { };
     };
     /// By expression.
     std::unordered_map<std::uint32_t, BinaryPlan> binary_plans;

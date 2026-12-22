@@ -9,7 +9,6 @@
 #include "fsim/support/systemverilog_literal.hpp"
 #include "specialization_cache.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
-#include "fsim/semantic/systemverilog_enumeration_methods.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/systemverilog_scalar_folding.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
@@ -21,6 +20,8 @@
 #include "fsim/semantic/shared_cache_lock.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "hierarchy_sv_constant_operands.hpp"
+#include "hierarchy_sv_constant_enumerations.hpp"
+#include "hierarchy_sv_constant_strings.hpp"
 #include "hierarchy_sv_constant_program.hpp"
 #include "hierarchy_sv_constant_values.hpp"
 #include "fsim/support/trace.hpp"
@@ -537,6 +538,10 @@ namespace {
         kind != ScalarKind::None) {
         return convert_value_kind(std::move(value), kind, error);
     }
+    if (hir_systemverilog_string_type(type)) {
+        return string_constant(constant_text(value));
+    }
+    value.text.reset();
     // `$` may be the value of a parameter of an integer type (IEEE
     // 1800-2017 6.20.2); it stays unbounded at the type's width.
     const bool unbounded = value.unbounded;
@@ -567,7 +572,7 @@ namespace {
     return value;
 }
 
-class HirConstantEvaluator final {
+class HirConstantEvaluator final : private SystemVerilogConstantValues {
     using ExpressionType = SpecializationConstants::ExpressionType;
 
 public:
@@ -579,6 +584,21 @@ public:
         , error_(error)
         , operand_(operand)
     {
+    }
+
+    /// The severity tasks run from here on are recorded in `effects`.
+    void record_effects(SeverityTaskRecord& effects) { effects_ = &effects; }
+
+    /// Runs statements outside any function; false when one is no constant
+    /// severity task.
+    [[nodiscard]] bool execute(
+        const std::span<const semantic::StatementId> statements)
+    {
+        frames_.emplace_back();
+        const FramePop pop { frames_ };
+        return std::ranges::all_of(statements, [&](const auto statement) {
+            return execute_statement(statement) == Flow::normal;
+        });
     }
 
     /// Hierarchy identities this evaluator has read (hierarchy_reads_).
@@ -608,7 +628,8 @@ public:
         active_expressions_.push_back(active);
         auto result = evaluate_impl(expression, context);
         active_expressions_.pop_back();
-        if (result && context && !result->scalar && !result->unbounded
+        if (result && context && !result->scalar && !result->text
+            && !result->unbounded
             && result->width != 0U) {
             if (result->width > context->width) {
                 error_ = "a constant operand is wider than its expression";
@@ -691,6 +712,14 @@ public:
         if (result && integral) {
             result = convert_constant_to_type(std::move(*result), type, error_,
                 &owner, width, semantic::systemverilog_type_signed(owner, type));
+        }
+        if (result && hir_systemverilog_string_type(type)) {
+            if (!result->text && !hir_systemverilog_text_expression(
+                    specialization_, expression)) {
+                error_ = "a string needs a string value";
+                return std::nullopt;
+            }
+            result = string_constant(constant_text(*result));
         }
         return result;
     }
@@ -1610,7 +1639,8 @@ private:
         Value value, const semantic::sv::TypeReference& type)
     {
         if (typedef_real_kind(type, &specialization_) == ScalarKind::None) {
-            if (!hir_systemverilog_explicit_integral_type(type)) {
+            if (!hir_systemverilog_explicit_integral_type(type)
+                && !hir_systemverilog_string_type(type)) {
                 return value;
             }
             // A real value rounds to the integer it stands for (6.12.2).
@@ -1750,6 +1780,18 @@ private:
             if (auto parsed = parse_canonical(actual->identity)) {
                 return keep(std::move(parsed));
             }
+            if (auto text = semantic::parse_systemverilog_string_identity(
+                    actual->identity)) {
+                auto value = string_constant(std::move(*text));
+                const auto view = specialization_.find_declaration(declaration);
+                if (!view || view->systemverilog == nullptr
+                    || !view->systemverilog->type
+                    || !hir_systemverilog_string_type(
+                        *view->systemverilog->type)) {
+                    value.text.reset();
+                }
+                return keep(std::move(value));
+            }
             std::string ignored;
             if (auto parsed = parse_literal(
                     actual->identity, true, ignored)) {
@@ -1787,121 +1829,42 @@ private:
             return std::nullopt;
         }
         const auto& declared = view->systemverilog->type;
+        // What its functions report belongs to the declaration, not to the
+        // expression that names it.
+        auto* const effects = std::exchange(effects_, nullptr);
         auto result = evaluate_for_parameter(*initializer,
             declared ? &*declared : nullptr, specialization_,
             view->systemverilog->scope);
+        effects_ = effects;
         remove();
         return keep(std::move(result));
     }
 
-    /// The literals of the enumerated type of an expression that names an
-    /// object or applies an enumeration method to one, or null.
-    [[nodiscard]] const std::vector<semantic::sv::EnumerationLiteral>*
-    enumeration_literals(const semantic::ExpressionId expression) const
+    [[nodiscard]] std::optional<Value> operand(
+        const semantic::ExpressionId expression) override
     {
-        const auto view = specialization_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr) {
-            return nullptr;
-        }
-        const auto& record = *view->systemverilog;
-        using Method = support::BuiltinMethod;
-        if (record.kind == ExpressionKind::call && !record.operands.empty()
-            && (record.builtin_method == Method::first
-                || record.builtin_method == Method::last
-                || record.builtin_method == Method::next
-                || record.builtin_method == Method::prev)) {
-            return enumeration_literals(record.operands.front());
-        }
-        if (const auto dotted = semantic::systemverilog_enumeration_methods(
-                specialization_, record)) {
-            return semantic::systemverilog_enumeration_literals(
-                specialization_, dotted->declaration);
-        }
-        return record.referenced_name && record.referenced_name->selected
-            ? semantic::systemverilog_enumeration_literals(
-                  specialization_, *record.referenced_name->selected)
-            : nullptr;
+        return evaluate(expression);
     }
 
-    /// An enumeration method (IEEE 1800-2023 6.19.5). `receiver` gives the
-    /// value next() and prev() start from.
-    template <typename Receiver>
-    [[nodiscard]] std::optional<Value> enumeration_method(
-        const std::vector<semantic::sv::EnumerationLiteral>& literals,
-        const support::BuiltinMethod method, const Receiver& receiver,
-        const std::int64_t step)
+    [[nodiscard]] std::optional<Value> constant(
+        const semantic::DeclarationId declaration) override
     {
-        using Method = support::BuiltinMethod;
-        if (literals.empty()) {
-            return std::nullopt;
-        }
-        if (method == Method::num) {
-            return make_known(literals.size(), 32U, true, false,
-                frontend::ValueDomain::Bit2);
-        }
-        if (method == Method::first || method == Method::last) {
-            return value_for_declaration(method == Method::first
-                    ? literals.front().declaration
-                    : literals.back().declaration);
-        }
-        const auto value = method == Method::next || method == Method::prev
-            ? receiver() : std::nullopt;
-        if (!value || value->scalar || step < 0) {
-            return std::nullopt;
-        }
-        const auto count = literals.size();
-        for (std::size_t index { }; index < count; ++index) {
-            const auto literal
-                = value_for_declaration(literals[index].declaration);
-            if (!literal || literal->packed != value->packed) {
-                continue;
-            }
-            const auto offset = static_cast<std::size_t>(step) % count;
-            return value_for_declaration(literals[method == Method::next
-                    ? (index + offset) % count
-                    : (index + count - offset) % count].declaration);
-        }
-        return std::nullopt;
+        return value_for_declaration(declaration);
     }
 
-    /// `e.next.next`: the methods from first to last, of a variable of the
-    /// running function or of a constant.
-    [[nodiscard]] std::optional<Value> evaluate_enumeration_methods(
-        const semantic::SystemVerilogEnumerationMethods& dotted)
+    [[nodiscard]] std::optional<Value> object(
+        const semantic::DeclarationId declaration) override
     {
-        const auto& literals = *semantic::systemverilog_enumeration_literals(
-            specialization_, dotted.declaration);
-        std::optional<Value> value;
-        for (auto frame = frames_.rbegin(); frame != frames_.rend(); ++frame) {
-            if (const auto found = frame->values.find(dotted.declaration);
-                found != frame->values.end()) {
-                note_frame_read(frame);
-                value = found->second;
-                break;
-            }
-        }
-        if (!value && specialization_.design()
-                          .systemverilog_constant_declaration(
-                              dotted.declaration)) {
-            value = value_for_declaration(dotted.declaration);
-        }
-        for (const auto& method : dotted.methods) {
-            value = enumeration_method(
-                literals, method, [&] { return value; }, 1);
-        }
-        if (!value) {
-            error_ = "the enumeration method is not a constant";
-        }
-        return value;
+        return std::ranges::any_of(frames_, [&](const Frame& frame) {
+                   return frame.values.contains(declaration);
+               }) || specialization_.design()
+                         .systemverilog_constant_declaration(declaration)
+            ? value_for_declaration(declaration) : std::nullopt;
     }
 
     [[nodiscard]] std::optional<Value> evaluate_name(
         const semantic::sv::Expression& record)
     {
-        if (const auto dotted = semantic::systemverilog_enumeration_methods(
-                specialization_, record)) {
-            return evaluate_enumeration_methods(*dotted);
-        }
         if (record.text == "$") {
             auto result = make_known(0U, 1U, false, false,
                 frontend::ValueDomain::Bit2);
@@ -2433,6 +2396,7 @@ private:
         plan.relational_context = op == "==" || op == "!=" || op == "==="
             || op == "!==" || op == "==?" || op == "!=?" || op == "<"
             || op == "<=" || op == ">" || op == ">=";
+        plan.string_operand = string_operation(specialization_, record);
         plan.left_context = op == "**" || op == "<<" || op == ">>"
             || op == "<<<" || op == ">>>";
         // A plan once recorded never changes, so callers may keep it.
@@ -2485,12 +2449,9 @@ private:
                         ? Truth::true_value : Truth::false_value);
             }
         }
-        if (plan.relational_context && frames_.empty()) {
-            if (const auto strings
-                = compare_constant_strings(specialization_, record)) {
-                return logical_result(
-                    *strings ? Truth::true_value : Truth::false_value);
-            }
+        if (plan.string_operand) {
+            return evaluate_string_operation(
+                specialization_, record, *this, error_);
         }
         if (!plan.real_operator && !plan.logical_operator
             && plan.real_operand) {
@@ -3937,23 +3898,6 @@ private:
             }
             return result;
         }
-        using Method = support::BuiltinMethod;
-        if (record.kind == ExpressionKind::call && !record.operands.empty()
-            && (record.builtin_method == Method::first
-                || record.builtin_method == Method::last
-                || record.builtin_method == Method::next
-                || record.builtin_method == Method::prev
-                || record.builtin_method == Method::num)) {
-            if (const auto* const literals
-                = enumeration_literals(record.operands.front())) {
-                const auto step = record.operands.size() > 1U
-                    ? evaluate(record.operands[1]) : std::nullopt;
-                return enumeration_method(*literals, record.builtin_method,
-                    [&] { return evaluate(record.operands.front()); },
-                    record.operands.size() == 1U ? 1
-                        : step ? step->integer_value().value_or(-1) : -1);
-            }
-        }
         const auto cast_value
             = semantic::sv::systemverilog_cast_value_operand(record);
         if (cast_value) {
@@ -4713,7 +4657,7 @@ private:
         // evaluated each time.
         std::string memo_key;
         if (array_formals.empty() && array_result == nullptr
-            && std::ranges::none_of(frames_, [&](const Frame& active) {
+            && effects_ == nullptr && std::ranges::none_of(frames_, [&](const Frame& active) {
                    return active.callable == callable.id
                        || active.class_owner != nullptr;
                })) {
@@ -6640,6 +6584,16 @@ private:
             if (!base) {
                 return false;
             }
+            if (base->text) {
+                // `s[i] = c` is putc (6.16.3).
+                const auto index = record.operands.size() == 2U
+                    ? evaluate(record.operands.back()) : std::nullopt;
+                if (!index) {
+                    return false;
+                }
+                assign_character(*base->text, *index, value);
+                return assign_target(record.operands.front(), std::move(*base));
+            }
             const bool four_state
                 = base->domain != frontend::ValueDomain::Bit2;
             const auto shape = record.kind == ExpressionKind::index
@@ -6875,13 +6829,14 @@ private:
     }
 
     /// The value a variable of `type`, a function's result among them
-    /// (13.4.1), starts with: 0.0 for a real type, x bits for a 4-state
+    /// (13.4.1), starts with: "" for a string, 0.0 for a real type, x bits for a 4-state
     /// one, zeros for a 2-state one (IEEE 1800-2023 6.8 Table 6-7); none
     /// when the type has no packed width.
     [[nodiscard]] std::optional<Value> variable_start_value(
         const semantic::sv::TypeReference& type)
     {
-        if (typedef_real_kind(type, &specialization_) != ScalarKind::None) {
+        if (typedef_real_kind(type, &specialization_) != ScalarKind::None
+            || hir_systemverilog_string_type(type)) {
             return convert_constant_to_type(make_known(0U, 32U, true, false),
                 type, error_, &specialization_, std::nullopt, true);
         }
@@ -6914,11 +6869,12 @@ private:
                 if (frames_.back().arrays.contains(declaration_id)) {
                     continue;
                 }
-                // A real variable starts at 0.0 (6.8 Table 6-7).
+                // A real variable starts at 0.0, a string empty (6.8 Table 6-7).
                 if (source.form == semantic::sv::DeclarationForm::variable
                     && source.type
-                    && typedef_real_kind(*source.type, &specialization_)
-                        != ScalarKind::None) {
+                    && (hir_systemverilog_string_type(*source.type)
+                        || typedef_real_kind(*source.type, &specialization_)
+                            != ScalarKind::None)) {
                     auto zero = variable_start_value(*source.type);
                     if (!zero) {
                         return false;
@@ -7397,7 +7353,26 @@ private:
             return fallback ? execute_statements(fallback->statements)
                             : Flow::normal;
         }
-        if (record.kind == Kind::null_statement) {
+        if (record.kind == Kind::container_method && record.value) {
+            const auto call = specialization_.find_expression(*record.value);
+            if (call && call->systemverilog != nullptr
+                && !call->systemverilog->operands.empty()) {
+                const auto target = call->systemverilog->operands.front();
+                auto value = evaluate(target);
+                return value && value->text
+                        && execute_string_method_call(*call->systemverilog,
+                            *value->text, *this, error_)
+                        && assign_target(target, std::move(*value))
+                    ? Flow::normal : Flow::failed;
+            }
+        }
+        if (record.kind == Kind::report) {
+            return effects_ == nullptr
+                    || effects_->record(specialization_, record, *this, error_)
+                ? Flow::normal : Flow::failed;
+        }
+        // Every other system task is ignored (13.4.3).
+        if (record.kind == Kind::null_statement || record.kind == Kind::display) {
             return Flow::normal;
         }
         error_ = "unsupported statement in SystemVerilog constant function";
@@ -7471,7 +7446,8 @@ private:
 
     [[nodiscard]] static bool program_value(const Value& value)
     {
-        return !value.scalar && !value.unbounded && value.width != 0U
+        return !value.scalar && !value.text && !value.unbounded
+            && value.width != 0U
             && value.width <= 64U && !value.packed.is_logic9()
             && value.packed.width() == value.width;
     }
@@ -8537,8 +8513,9 @@ private:
                 return refuse_program("local declaration");
             }
             if (typedef_real_kind(*source.type, &specialization_)
-                != ScalarKind::None) {
-                return refuse_program("real local");
+                    != ScalarKind::None
+                || hir_systemverilog_string_type(*source.type)) {
+                return refuse_program("real or string local");
             }
             auto& slot = declare_program_slot(declaration_id);
             if (!source.initializer) {
@@ -9810,26 +9787,11 @@ private:
         }
         if (record.kind == ExpressionKind::string_literal
             && record.decoded_string) {
-            // A string literal in an integral context is an unsigned packed
-            // value of eight bits per character, the last character in the
-            // low byte (IEEE 1800-2017 5.9, 11.10); "" is one NUL byte.
-            const auto& text = *record.decoded_string;
-            const auto characters = std::max<std::size_t>(text.size(), 1U);
-            if (characters > hir_systemverilog_maximum_constant_width / 8U) {
-                error_ = "string literal exceeds the constant width limit";
-                return std::nullopt;
-            }
-            auto packed = PackedLogic4 { characters * 8U, Logic4::zero };
-            for (std::size_t at = 0; at < text.size(); ++at) {
-                const auto character = static_cast<unsigned char>(
-                    text[text.size() - 1U - at]);
-                for (std::size_t bit = 0; bit < 8U; ++bit) {
-                    if (((character >> bit) & 1U) != 0U) {
-                        packed.set(at * 8U + bit, Logic4::one);
-                    }
-                }
-            }
-            return make_value(std::move(packed), false, false);
+            return string_literal_constant(*record.decoded_string, error_);
+        }
+        if (enumeration_operation(specialization_, record)) {
+            return evaluate_enumeration_operation(
+                specialization_, record, *this, error_);
         }
         if (record.kind == ExpressionKind::name) {
             return evaluate_name(record);
@@ -9839,6 +9801,10 @@ private:
         }
         if (record.kind == ExpressionKind::binary) {
             return evaluate_binary(record, context);
+        }
+        if (string_operation(specialization_, record)) {
+            return evaluate_string_operation(
+                specialization_, record, *this, error_);
         }
         if (record.kind == ExpressionKind::index
             || record.kind == ExpressionKind::slice) {
@@ -9887,6 +9853,7 @@ private:
     // Whether expression_type read a value, whose type may differ by frame.
     bool type_of_value_read_ { };
     std::vector<Frame> frames_;
+    SeverityTaskRecord* effects_ { };
     std::uint64_t work_units_used_ { };
     support::ActiveSet<semantic::sv::TypeReference> aggregate_width_active_;
 };
@@ -10066,8 +10033,8 @@ evaluate_hir_systemverilog_constant(
 {
     auto value = evaluate_hir_systemverilog_value(
         specialization, expression, error);
-    if (value && value->scalar) {
-        error = "a real-family or chandle value is not an integral constant";
+    if (value && (value->scalar || value->text)) {
+        error = "a string, real or chandle value is not an integral constant";
         return std::nullopt;
     }
     return value;
@@ -10082,7 +10049,8 @@ evaluate_hir_systemverilog_constant(
     error.clear();
     auto value = HirConstantEvaluator { specialization, error, &operand }
                      .evaluate(expression);
-    return value && !value->scalar ? std::move(value) : std::nullopt;
+    return value && !value->scalar && !value->text ? std::move(value)
+                                                   : std::nullopt;
 }
 
 std::optional<HirSystemVerilogConstant>
@@ -10145,6 +10113,33 @@ evaluate_hir_systemverilog_value(
         results.emplace(expression.value(), std::pair { value, error });
     }
     return value;
+}
+
+std::vector<semantic::SpecializedHirConstantEffect>
+evaluate_hir_systemverilog_effects(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression)
+{
+    std::string error;
+    SeverityTaskRecord record { "FSIM-ELAB-SVCONST-002", "constant evaluation" };
+    HirConstantEvaluator evaluator { specialization, error };
+    evaluator.record_effects(record);
+    static_cast<void>(evaluator.evaluate(expression));
+    return std::move(record.effects);
+}
+
+std::optional<std::vector<semantic::SpecializedHirConstantEffect>>
+evaluate_hir_systemverilog_statement_effects(
+    const semantic::SpecializedHirUnit& specialization,
+    const std::span<const semantic::StatementId> statements)
+{
+    std::string error;
+    SeverityTaskRecord record {
+        "FSIM-ELAB-SVPROGRAM-002", "program elaboration" };
+    HirConstantEvaluator evaluator { specialization, error };
+    evaluator.record_effects(record);
+    return evaluator.execute(statements)
+        ? std::optional { std::move(record.effects) } : std::nullopt;
 }
 
 std::optional<double> evaluate_hir_systemverilog_real(
