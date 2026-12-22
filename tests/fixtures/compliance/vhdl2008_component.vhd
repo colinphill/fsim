@@ -1,6 +1,6 @@
--- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) std=2008
+-- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) top=component_binding_one_base_type(sim) top=component_binding_local_defaults_by_name(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== bf_vhdl_call_result_null_slice_equality ====
 -- A null slice, of a function's result with bounds only run time gives,
@@ -1181,4 +1181,144 @@ architecture sim of component_composite_generic_default_batch57 is
     use entity work.composite_default_array_leaf_batch57(rtl);
 begin
   child : composite_default_array_leaf_batch57;
+end architecture;
+
+-- ==== component_binding_one_base_type ====
+-- IEEE 1076-2008 6.3, 7.3.3: a local and a formal of one base type associate
+-- under the default binding, whatever subtype marks the component and the
+-- entity write.
+library ieee;
+use ieee.std_logic_1164.all;
+
+package component_binding_one_base_type_pk is
+  subtype small is integer range 5 to 9;
+  type color is (red, green, blue);
+  subtype warm is color range red to green;
+  subtype nibble is std_logic_vector(3 downto 0);
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.component_binding_one_base_type_pk.all;
+
+entity component_binding_one_base_type_leaf is
+  generic (gi : natural; gp : integer; gs : small; gt : time; gc : color;
+           function f(x : integer) return natural);
+  port (s : in std_ulogic; u : in std_logic; n : in integer; v : in nibble;
+        c : in warm; q : out positive);
+end entity;
+
+architecture a of component_binding_one_base_type_leaf is
+begin
+  q <= 7;
+  process
+  begin
+    wait for 1 ns;
+    assert gi = 6 and gp = 7 and gs = 8 report "integer subtype generics" severity failure;
+    assert gt = 3 ns report "time subtype generic" severity failure;
+    assert gc = green report "enumeration subtype generic" severity failure;
+    assert f(4) = 5 report "generic function of another subtype profile" severity failure;
+    assert s = '1' and u = '0' report "std_logic and std_ulogic ports" severity failure;
+    assert n = 6 report "integer subtype port" severity failure;
+    assert v = "1010" report "std_logic_vector subtype port" severity failure;
+    assert c = green report "enumeration subtype port" severity failure;
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.component_binding_one_base_type_pk.all;
+
+entity component_binding_one_base_type is
+end entity;
+
+architecture sim of component_binding_one_base_type is
+  component component_binding_one_base_type_leaf is
+    generic (gi : integer; gp : positive; gs : integer range 5 to 9;
+             gt : delay_length; gc : warm;
+             function f(x : natural) return integer);
+    port (s : in std_logic; u : in std_ulogic; n : in natural;
+          v : in std_logic_vector(3 downto 0); c : in color; q : out integer);
+  end component;
+  function successor(x : natural) return integer is
+  begin
+    return x + 1;
+  end function;
+  signal s : std_logic := '1';
+  signal u : std_ulogic := '0';
+  signal n : natural := 6;
+  signal v : std_logic_vector(3 downto 0) := "1010";
+  signal c : color := green;
+  signal q : integer;
+begin
+  u0 : component_binding_one_base_type_leaf
+    generic map (gi => 6, gp => 7, gs => 8, gt => 3 ns, gc => green, f => successor)
+    port map (s => s, u => u, n => n, v => v, c => c, q => q);
+  process
+  begin
+    wait for 2 ns;
+    assert q = 7 report "out port of another integer subtype" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+-- ==== component_binding_local_defaults_by_name ====
+-- IEEE 1076-2008 7.3.3, 14.5.4: locals pair with the formals of their names,
+-- so a local left open gives its own default to that formal, whatever the
+-- order of the component's declarations.
+entity component_binding_local_defaults_by_name_leaf is
+  port (a, b, c : in integer := 90; which : in natural);
+end entity;
+
+architecture a of component_binding_local_defaults_by_name_leaf is
+begin
+  process
+  begin
+    wait for 1 ns;
+    case which is
+      when 1 =>
+        assert a = 1 and b = 12 and c = 3
+          report "default of an open local declared in another order" severity failure;
+      when 2 =>
+        assert a = 11 and b = 2 and c = 3
+          report "default of a local left open by position" severity failure;
+      when others =>
+        assert a = 2 and b = 3 and c = 11
+          report "default of an open local under a binding port map" severity failure;
+    end case;
+    wait;
+  end process;
+end architecture;
+
+entity component_binding_local_defaults_by_name is
+end entity;
+
+architecture sim of component_binding_local_defaults_by_name is
+  component component_binding_local_defaults_by_name_leaf is
+    port (c : in integer := 13; a : in integer := 11; b : in integer := 12;
+          which : in natural);
+  end component;
+  component other is
+    port (a : in integer := 11; b : in integer := 12; c : in integer := 13;
+          which : in natural);
+  end component;
+  for u3 : other use entity work.component_binding_local_defaults_by_name_leaf
+    port map (a => b, b => c, c => a, which => which);
+  signal sa : integer := 1;
+  signal sb : integer := 2;
+  signal sc : integer := 3;
+begin
+  u1 : component_binding_local_defaults_by_name_leaf
+    port map (a => sa, c => sc, which => 1);
+  u2 : component_binding_local_defaults_by_name_leaf
+    port map (sc, open, sb, 2);
+  u3 : other port map (b => sb, c => sc, which => 3);
+  process
+  begin
+    wait for 2 ns;
+    report "PASS";
+    wait;
+  end process;
 end architecture;

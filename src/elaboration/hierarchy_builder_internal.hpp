@@ -1549,6 +1549,11 @@ private:
         const ReadOnlySignalSet* read_only_signals = nullptr,
         const ContainerMap* container_objects = nullptr);
 
+    // The component local port that is the actual of an entity port, by the
+    // entity port's declaration.
+    using VhdlLocalOfFormal
+        = std::unordered_map<std::uint32_t, semantic::DeclarationId>;
+
     // `binding_formal_conversions` receives the formal conversions of the
     // binding indication's port map, which are no associations of the
     // entity (lower_compiled_vhdl_binding_formal_conversions).
@@ -1559,6 +1564,7 @@ private:
         const semantic::vhdl::Declaration* component,
         const semantic::vhdl::Unit* target_entity,
         semantic::vhdl::Instance& effective_instance,
+        VhdlLocalOfFormal& port_local_of_formal,
         std::vector<const semantic::vhdl::Association*>*
             binding_formal_conversions = nullptr);
     // The local ports of a component instance bound with a port map: the
@@ -1607,18 +1613,15 @@ private:
     bool compiled_vhdl_component_subtype_compatible(
         const semantic::vhdl::Declaration& candidate,
         const semantic::vhdl::Declaration& entity_formal,
-        bool profile_interface,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
-    // Whether a component declaration's generic and port profiles conform
-    // to the entity's formals under the default binding (IEEE 1076-2019
-    // 7.3.3): locals pair with the formals of the same designator, else by
-    // position.
-    bool compiled_vhdl_component_profile_matches(
-        const semantic::vhdl::Declaration& candidate,
-        const std::vector<const semantic::vhdl::Declaration*>&
-            entity_generics,
-        const std::vector<const semantic::vhdl::Declaration*>& entity_ports,
+    // Whether a component's locals of one surface (generics or ports)
+    // conform to the entity's formals under the default map aspect (IEEE
+    // 1076-2008 7.3.3).
+    bool compiled_vhdl_component_surface_matches(
+        std::span<const semantic::DeclarationId> locals,
+        std::span<const semantic::DeclarationId> formals,
+        bool ports,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
     struct CompiledVhdlComponentCandidateSelection {
@@ -1636,13 +1639,14 @@ private:
         const semantic::vhdl::Instance& record,
         const semantic::vhdl::Unit* target_entity,
         const semantic::SpecializedHirUnit& working_specialization,
-        bool explicit_binding_maps = false);
+        bool generic_map_written = false,
+        bool port_map_written = false);
 
     std::unordered_set<std::uint32_t>
     materialize_compiled_vhdl_component_port_defaults(
         const semantic::vhdl::Instance& record,
         const semantic::vhdl::Declaration* component,
-        const semantic::vhdl::Unit* target_entity,
+        const VhdlLocalOfFormal& local_of_formal,
         std::vector<semantic::SpecializedHirAssociationBinding>&
             port_bindings);
 

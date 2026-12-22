@@ -587,19 +587,9 @@ first_class_with_declaration_identity(
     // The type a VHDL subtype chain denotes, through resolved subtypes and
     // aliases (`subtype r is resolve rec`) to its record definition.
     std::optional<semantic::CompiledTypeView> vhdl_record_through_subtypes(
-        const semantic::SpecializedHirUnit& unit, semantic::TypeId type_id)
+        const semantic::SpecializedHirUnit& unit, const semantic::TypeId type_id)
     {
-        auto definition = unit.find_type(type_id);
-        std::unordered_set<std::uint32_t> visited;
-        while (definition && definition->vhdl != nullptr
-            && (definition->vhdl->form == semantic::vhdl::TypeForm::subtype
-                || definition->vhdl->form == semantic::vhdl::TypeForm::alias)
-            && definition->vhdl->base.type_mark.target.valid()
-            && visited.insert(definition->vhdl->base.type_mark.target.value())
-                   .second) {
-            definition = unit.find_type(definition->vhdl->base.type_mark.target);
-        }
-        return definition;
+        return unit.find_type(semantic::vhdl_root_type(unit, type_id));
     }
 
 

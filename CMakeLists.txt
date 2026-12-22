@@ -771,6 +771,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/compiled_design_vhdl_analysis_walk.cpp
   src/semantic/compiled_design_vhdl_instantiation.cpp
   src/semantic/compiled_design_vhdl_object_subtype.cpp
+  src/semantic/vhdl_component_binding.cpp
   src/semantic/vhdl_interface_package_map.cpp
   src/semantic/compiled_design_vhdl_typing.cpp
   src/semantic/compiled_design_vhdl_typing_attributes.cpp

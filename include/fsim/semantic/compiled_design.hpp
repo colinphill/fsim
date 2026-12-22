@@ -1621,28 +1621,6 @@ struct VhdlIdentityTypeSelection {
     std::span<const vhdl::TypeDefinition* const> named,
     const VhdlDeclarationIdentity& identity);
 
-/// The definition at the end of a VHDL type's subtype/alias chain: the
-/// first that is neither a subtype nor an alias. Null for a missing link or
-/// a cycle. `Hir` is CompiledDesign or SpecializedHirUnit.
-template <typename Hir>
-[[nodiscard]] const vhdl::TypeDefinition* vhdl_base_type_definition(
-    const Hir& hir, TypeId type)
-{
-    std::unordered_set<std::uint32_t> visited;
-    while (type.valid() && visited.insert(type.value()).second) {
-        const auto record = hir.find_type(type);
-        if (!record || record->vhdl == nullptr) {
-            return nullptr;
-        }
-        if (record->vhdl->form != vhdl::TypeForm::subtype
-            && record->vhdl->form != vhdl::TypeForm::alias) {
-            return record->vhdl;
-        }
-        type = record->vhdl->base.type_mark.target;
-    }
-    return nullptr;
-}
-
 /// The last type along a VHDL subtype/alias chain whose base is still
 /// resolved; `type` itself when it is not a subtype or alias.
 template <typename Hir>
@@ -1660,6 +1638,25 @@ template <typename Hir>
         type = record->vhdl->base.type_mark.target;
     }
     return type;
+}
+
+/// The definition at the end of a VHDL type's subtype/alias chain: the
+/// first that is neither a subtype nor an alias. Null for a missing link or
+/// a cycle. `Hir` is CompiledDesign or SpecializedHirUnit.
+template <typename Hir>
+[[nodiscard]] const vhdl::TypeDefinition* vhdl_base_type_definition(
+    const Hir& hir, const TypeId type)
+{
+    const auto root = vhdl_root_type(hir, type);
+    if (!root.valid()) {
+        return nullptr;
+    }
+    const auto record = hir.find_type(root);
+    return record && record->vhdl != nullptr
+            && record->vhdl->form != vhdl::TypeForm::subtype
+            && record->vhdl->form != vhdl::TypeForm::alias
+        ? record->vhdl
+        : nullptr;
 }
 
 } // namespace fsim::semantic

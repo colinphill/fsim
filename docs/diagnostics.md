@@ -2237,7 +2237,6 @@ scheduler.
 | `FSIM-ELAB-VHCOMP-008` | error | A component generic association is unknown, duplicated, out of order, excessive, or omits a required formal. |
 | `FSIM-ELAB-VHCOMP-009` | error | A component port association is unknown, duplicated, out of order, excessive, omits a required formal, or opens a required input without a default. |
 | `FSIM-ELAB-VHCOMP-010` | error | A configuration binding map names an unknown component or entity formal. |
-| `FSIM-ELAB-VHCOMP-012` | error | No equally visible component overload matches the instance associations, modes, types, or dependent widths. |
 | `FSIM-ELAB-VHCOMP-013` | error | A selected component input default is dynamic, malformed, or incompatible with the bounded scalar/vector/enumeration/record/array port type. |
 | `FSIM-ELAB-VHCOMP-014` | error | A component generic association selects `<>`, but the selected component formal has no usable default. |
 | `FSIM-ELAB-VHCOMP-016` | error | A VHDL component instantiation names a component that is not declared (IEEE 1076-2008 11.7.1). |

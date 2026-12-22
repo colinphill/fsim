@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../semantic/vhdl_component_binding.hpp"
 #include "elaboration_vhdl_configuration_hir.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -534,53 +536,41 @@ std::unordered_set<std::uint32_t>
 HierarchyBuilder::materialize_compiled_vhdl_component_port_defaults(
     const semantic::vhdl::Instance& record,
     const semantic::vhdl::Declaration* const component,
-    const semantic::vhdl::Unit* const target_entity,
+    const VhdlLocalOfFormal& local_of_formal,
     std::vector<semantic::SpecializedHirAssociationBinding>& port_bindings)
 {
     std::unordered_set<std::uint32_t> defaulted_port_formals;
-    if (component == nullptr || !component->component
-        || target_entity == nullptr) {
+    if (component == nullptr || !component->component) {
         return defaulted_port_formals;
     }
 
-    std::vector<semantic::DeclarationId> target_ports;
-    for (const auto declaration_id : target_entity->declarations) {
-        const auto declaration = compiled_->find_declaration(declaration_id);
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->form
-                == semantic::vhdl::DeclarationForm::port) {
-            target_ports.push_back(declaration_id);
-        }
-    }
     std::vector<const semantic::vhdl::Association*> positional_actuals;
     for (const auto& association : record.port_map) {
         if (!association.formal) {
             positional_actuals.push_back(&association);
         }
     }
+    const auto& ports = component->component->ports;
     for (auto& binding : port_bindings) {
-        const auto target = std::ranges::find(target_ports, binding.formal);
-        if (target == target_ports.end()) {
+        // The local port that is the actual of this entity port.
+        const auto local = local_of_formal.find(binding.formal.value());
+        if (local == local_of_formal.end()) {
             continue;
         }
-        const auto index = static_cast<std::size_t>(
-            std::distance(target_ports.begin(), target));
-        if (index >= component->component->ports.size()) {
-            continue;
-        }
-        const auto component_formal = compiled_->find_declaration(
-            component->component->ports[index]);
+        const auto component_formal
+            = compiled_->find_declaration(local->second);
         if (!component_formal || component_formal->vhdl == nullptr
             || !component_formal->vhdl->initializer) {
             continue;
         }
+        const auto index = static_cast<std::size_t>(std::distance(
+            ports.begin(), std::ranges::find(ports, local->second)));
         const auto named_actual = std::ranges::find_if(
             record.port_map,
             [&](const semantic::vhdl::Association& association) {
                 return association.formal
                     && compiled_vhdl_formal_denotes(*association.formal,
-                        component->component->ports[index],
-                        component_formal->vhdl->name);
+                        local->second, component_formal->vhdl->name);
             });
         const auto* explicit_actual
             = named_actual != record.port_map.end()
@@ -636,6 +626,7 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
     const semantic::vhdl::Declaration* const component,
     const semantic::vhdl::Unit* const target_entity,
     semantic::vhdl::Instance& effective_instance,
+    VhdlLocalOfFormal& port_local_of_formal,
     std::vector<const semantic::vhdl::Association*>* const
         binding_formal_conversions)
 {
@@ -709,35 +700,61 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
                             name, formal_id, formal->vhdl->name);
                 });
         };
-        // Default binding pairs each local with the entity formal of the
-        // same simple name (IEEE 1076-2008 7.3.3); profiles whose names
-        // differ pair by position.
+        // Under the default aspect each local is the actual of the entity
+        // formal of its simple name (7.3.3); a binding map's positions are
+        // the entity's formals.
         std::vector<std::size_t> target_of(component_formals.size());
-        bool by_name = !binding_map;
-        for (std::size_t index { };
-            by_name && index < component_formals.size(); ++index) {
-            const auto component_formal = compiled_->find_declaration(
-                component_formals[index]);
-            const auto found = component_formal
-                    && component_formal->vhdl != nullptr
-                ? std::ranges::find_if(target_formals,
-                      [&](const auto formal_id) {
-                          const auto formal
-                              = compiled_->find_declaration(formal_id);
-                          return formal && formal->vhdl != nullptr
-                              && vhdl_configuration_detail::
-                                  configuration_name_equal(
-                                      formal->vhdl->name,
-                                      component_formal->vhdl->name);
-                      })
-                : target_formals.end();
-            by_name = found != target_formals.end();
-            target_of[index] = static_cast<std::size_t>(
-                std::distance(target_formals.begin(), found));
+        std::iota(target_of.begin(), target_of.end(), std::size_t { });
+        if (!binding_map) {
+            auto pairing = semantic::vhdl_default_binding_pairing(
+                *compiled_, component_formals, target_formals);
+            // A component whose locals do not all pair was refused.
+            if (!pairing) {
+                return;
+            }
+            target_of = std::move(*pairing);
         }
-        for (std::size_t index { }; !by_name && index < target_of.size();
-            ++index) {
-            target_of[index] = index;
+        if (ports && !binding_map) {
+            for (std::size_t index { }; index < target_of.size(); ++index) {
+                port_local_of_formal.emplace(
+                    target_formals[target_of[index]].value(),
+                    component_formals[index]);
+            }
+        } else if (ports) {
+            // The local each mapped entity port has as its actual.
+            std::size_t position { };
+            for (const auto& mapping : selected_rule->binding.port_map) {
+                std::optional<semantic::DeclarationId> formal;
+                if (mapping.formal) {
+                    const auto found = target_named(*mapping.formal);
+                    if (found != target_formals.end()) {
+                        formal = *found;
+                    }
+                } else if (position < target_formals.size()) {
+                    formal = target_formals[position++];
+                }
+                const auto name = compiled_vhdl_association_actual_name(
+                    *compiled_, mapping);
+                if (!formal || mapping.formal_conversion || !name) {
+                    continue;
+                }
+                const auto id = compiled_vhdl_association_actual_declaration(
+                    *compiled_, mapping);
+                const auto local = std::ranges::find_if(component_formals,
+                    [&](const semantic::DeclarationId declaration_id) {
+                        const auto declaration
+                            = compiled_->find_declaration(declaration_id);
+                        return declaration && declaration->vhdl != nullptr
+                            && (id ? declaration_id == *id
+                                   // BD2 E3/E6: non-analyzed units
+                                   : vhdl_configuration_detail::
+                                         configuration_name_equal(
+                                             declaration->vhdl->name, *name));
+                    });
+                if (local != component_formals.end()) {
+                    port_local_of_formal.emplace(formal->value(), *local);
+                }
+            }
         }
         std::size_t positional { };
         std::vector<bool> mapped(component_formals.size());
