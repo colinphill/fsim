@@ -10529,7 +10529,9 @@ private:
             owner.parameters.size());
         if (selection != nullptr) {
             std::size_t position { };
-            for (const auto& actual : selection->interface_parameter_actuals) {
+            for (const auto& actual : semantic::sv::named_class_type(
+                     specialization_.design().systemverilog_hir, *selection)
+                     .interface_parameter_actuals) {
                 auto index = position++;
                 if (actual.formal) {
                     index = static_cast<std::size_t>(std::distance(

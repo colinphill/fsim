@@ -2732,16 +2732,13 @@ CompiledDesignResolver::resolve_systemverilog(
             for (std::size_t index { }; index < visited.size(); ++index) {
                 const auto* const current = visited[index];
                 bool found { };
-                for (const auto id : current->type_aliases) {
+                // The typedefs and type parameters of the class.
+                for (const auto id :
+                    declarations_in_scope(current->scope).candidates) {
                     const auto view = find_declaration(
                         *design_, effective_, id);
-                    if (view && view->systemverilog != nullptr
-                        && view->systemverilog->name == member
-                        && (!predicate || predicate(*view))) {
-                        if (std::ranges::find(class_candidates, id)
-                            == class_candidates.end()) {
-                            class_candidates.push_back(id);
-                        }
+                    if (sv::declares_type(view->systemverilog->form)) {
+                        class_candidates.push_back(id);
                         found = true;
                     }
                 }
@@ -3945,7 +3942,8 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
                 declaring->canonical_identity, input.target.source);
             if (owner) {
                 owner->interface_parameter_actuals
-                    = written.interface_parameter_actuals;
+                    = sv::named_class_type(design_->systemverilog_hir, written)
+                          .interface_parameter_actuals;
             }
         } else if (written.target.target.valid()) {
             const auto typedef_type
@@ -3981,9 +3979,7 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
                     effective_, candidate.scope, name,
                     [&](const CompiledDeclarationView& view) {
                         if (alias == nullptr
-                            && view.systemverilog->form
-                                == sv::DeclarationForm::typedef_declaration
-                            && view.systemverilog->type) {
+                            && sv::declares_type(view.systemverilog->form)) {
                             alias = view.systemverilog;
                         }
                     });
@@ -3996,11 +3992,11 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
         if (actuals.empty()) {
             return std::nullopt;
         }
-        // The selection denotes the typedef itself (8.25.1): resolved in
-        // the derived unit as any typedef is, a renaming typedef gives the
-        // type it renames there and an enumeration or structure keeps its
-        // own type.
-        auto denoted = *alias->type;
+        // The selection denotes the typedef or type parameter itself
+        // (8.25.1): resolved in the derived unit as any is, a renaming typedef
+        // gives the type it renames there, a type parameter the type bound to
+        // it, and an enumeration or structure keeps its own type.
+        auto denoted = alias->type.value_or(sv::TypeReference { });
         if (alias->declared_type) {
             denoted = sv::TypeReference { };
             denoted.target = { *alias->declared_type, input.target.source,
@@ -4118,7 +4114,9 @@ CompiledDesignResolver::systemverilog_class_chain_scope(
                 base_owner = systemverilog_class_handle_type(
                     base->canonical_identity, relation.source);
                 if (base_owner) {
-                    base_owner->interface_parameter_actuals = relation.actuals;
+                    base_owner->interface_parameter_actuals
+                        = sv::relation_class_actuals(
+                            design_->systemverilog_hir, relation);
                 }
             }
         }
@@ -4369,7 +4367,8 @@ CompiledDesignResolver::systemverilog_class_scope_actuals(
     const sv::TypeReference& owner) const
 {
     std::vector<SpecializedHirActualIdentity> result;
-    const auto& actuals = owner.interface_parameter_actuals;
+    const auto& actuals = sv::named_class_type(
+        design_->systemverilog_hir, owner).interface_parameter_actuals;
     for (std::size_t index { }; index < declaration.parameters.size();
          ++index) {
         const auto& parameter = declaration.parameters[index];

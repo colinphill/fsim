@@ -2318,14 +2318,9 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
     }
 }
 
-namespace {
-
-// The type the typedef `reference` names declares, when it is a typedef of
-// `reference`'s class with no actuals of its own written at `reference`
-// (6.18): followed through a typedef of a typedef to the last.
-const TypeReference& typedef_class_type(const Hir& hir, const TypeReference& reference)
+const TypeReference& named_class_type(const Hir& hir, const TypeReference& reference)
 {
-    if (reference.class_identity.empty() || !reference.interface_parameter_actuals.empty()
+    if (reference.class_identity.empty() || !reference.class_owner.empty()
         || !reference.class_specialization.empty() || !reference.target.target.valid()) {
         return reference;
     }
@@ -2335,18 +2330,37 @@ const TypeReference& typedef_class_type(const Hir& hir, const TypeReference& ref
     if (declaration == nullptr || declaration->form != DeclarationForm::typedef_declaration
         || !definition->members.empty()
         || definition->base.value_form != TypeForm::class_handle
-        || definition->base.class_identity != reference.class_identity) {
+        || definition->base.class_identity != reference.class_identity
+        || &definition->base == &reference) {
         return reference;
     }
-    return typedef_class_type(hir, definition->base);
+    return named_class_type(hir, definition->base);
 }
 
-} // namespace
+const std::vector<ActualAssociation>& relation_class_actuals(
+    const Hir& hir, const ClassRelation& relation)
+{
+    if (relation.named_type) {
+        const auto& named = named_class_type(hir, *relation.named_type);
+        if (&named != &*relation.named_type) {
+            return named.interface_parameter_actuals;
+        }
+    }
+    return relation.actuals;
+}
+
+TypeReference relation_class_type(const Hir& hir, const ClassRelation& relation)
+{
+    TypeReference named;
+    named.class_identity = relation.declaration_identity;
+    named.interface_parameter_actuals = relation_class_actuals(hir, relation);
+    return named;
+}
 
 const TypeReference& owner_class_type(const Hir& hir, const TypeReference& owner)
 {
     // Only an owner the selection wrote through a typedef names one.
-    return owner.through_typedef ? typedef_class_type(hir, owner) : owner;
+    return owner.through_typedef ? named_class_type(hir, owner) : owner;
 }
 
 const TypeReference* class_owner_type(const Hir& hir, const Expression& expression)

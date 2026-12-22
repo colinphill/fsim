@@ -1272,6 +1272,8 @@ private:
         const frontend::Expression& input,
         semantic::ScopeId scope,
         semantic::OriginId parent);
+    [[nodiscard]] semantic::ScopeId relation_name_scope(
+        const frontend::Expression& input, semantic::ScopeId scope) const;
     [[nodiscard]] static sv::ExpressionKind expression_kind(
         const frontend::Expression& expression) noexcept;
     [[nodiscard]] semantic::TypeId find_type(
@@ -1573,6 +1575,12 @@ private:
     // The scope of a class body -> the canonical identity of the class it
     // extends, when the parser resolved it (IEEE 1800-2023 8.13).
     std::unordered_map<std::uint32_t, std::string> class_base_identity_by_scope_;
+    // While the actuals of an extends or implements clause are projected:
+    // the class's scope and the one it is declared in. A name there is a
+    // parameter of the class or declared outside it, never a member of the
+    // body that follows (IEEE 1800-2023 6.21, 8.13; relation_name_scope).
+    std::optional<std::pair<semantic::ScopeId, semantic::ScopeId>>
+        relation_scope_;
     // The canonical identity of a class -> the scope of its one body (not a
     // forward declaration); nullopt when generate scopes repeat it.
     std::unordered_map<std::string, std::optional<semantic::ScopeId>>

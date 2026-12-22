@@ -3475,8 +3475,32 @@ void Resolver::resolve_class(
     for (auto lexical = declaration.identity_path; !lexical.empty();
          lexical = lexical.qualifier()) {
       if (class_aliases_.contains(lexical.joined(written))) return;
+      // A type parameter of an enclosing class hides an outer typedef.
+      const auto* const enclosing_class = find_class(lexical);
+      if (enclosing_class != nullptr
+          && std::ranges::any_of(enclosing_class->parameters,
+              [&](const ParameterDeclaration& parameter) {
+                return parameter.kind == ParameterKind::Type
+                    && parameter.name == written.last();
+              })) {
+        return;
+      }
     }
-    auto resolved = resolve_alias_type(type, declaration.identity_path);
+    auto origin = AliasOrigin::lexical;
+    auto resolved = resolve_alias_type(
+        type, declaration.identity_path, &origin);
+    // A class specialization's actuals are names of the scope that writes
+    // them, not of this class (6.18, 8.25): the type stays as written. A
+    // compilation unit's typedef of a class is named as a package's is
+    // (name_package_class_alias); an array typedef's elements, and what a
+    // base class declares or binds (8.13), are taken where they are declared.
+    if (origin != AliasOrigin::lexical && names_specialization(resolved)) {
+      if (origin == AliasOrigin::compilation_unit
+          && !resolved.systemverilog_container) {
+        name_class_typedef(type, resolved);
+      }
+      return;
+    }
     if (resolved.named_type != type.named_type
         || resolved.spelling != type.spelling) {
       type = std::move(resolved);
@@ -3497,7 +3521,8 @@ void Resolver::resolve_class(
     if (!type.systemverilog_container && !type.named_type.empty()
         && type.systemverilog_class_declaration.empty()) {
       if (const auto alias = container_alias(
-              declaration.identity_path, named_type_name(type))) {
+              declaration.identity_path, named_type_name(type));
+          alias != nullptr && !names_specialization(*alias)) {
         type = *alias;
       }
     }
@@ -3552,21 +3577,24 @@ void Resolver::resolve_class(
             *argument.default_value, method_scope, argument.type);
       }
     }
-    add_objects(method_scope, method.arguments);
-    // A formal typed by an array typedef of class handles keeps the array
-    // (`typedef C list_t[string]; function f(ref list_t l)`).
-    for (const auto& argument : method.arguments) {
-      if (!argument.type.named_type.empty()
-          && argument.type.named_type
-              != argument.type.systemverilog_class_name) {
+    // A formal or local typed by an array typedef of class handles is an
+    // array here (`typedef C list_t[string]; function f(ref list_t l)`).
+    const auto add_locals = [&](const auto& locals) {
+      add_objects(method_scope, locals);
+      for (const auto& local : locals) {
+        if (local.type.named_type.empty()
+            || local.type.named_type == local.type.systemverilog_class_name) {
+          continue;
+        }
         auto resolved = resolve_alias_type(
-            argument.type, declaration.identity_path);
+            local.type, declaration.identity_path);
         if (resolved.systemverilog_container) {
-          method_scope.objects.assign(argument.name, std::move(resolved));
+          method_scope.objects.assign(local.name, std::move(resolved));
         }
       }
-    }
-    add_objects(method_scope, method.variables);
+    };
+    add_locals(method.arguments);
+    add_locals(method.variables);
     if (method.kind == SystemVerilogClassMethodKind::Function) {
       method_scope.objects.assign(method.name, method.return_type);
     }

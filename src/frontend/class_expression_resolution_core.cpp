@@ -259,8 +259,7 @@ void Resolver::resolve_typedef_actuals(
   if (unit != nullptr) {
     for (auto& actual :
          selection.type.systemverilog_class_parameter_actuals) {
-      if (!actual.type_actual || class_identity(*actual.type_actual)
-          || actual.type_actual->named_type.empty()
+      if (!actual.type_actual || actual.type_actual->named_type.empty()
           || actual.type_actual->systemverilog_virtual_interface) {
         continue;
       }
@@ -1233,14 +1232,45 @@ bool Resolver::class_assignable(
   }
   return nullptr;
 }
-[[nodiscard]] Type Resolver::resolve_alias_type(
-    Type type, support::ScopedName lexical) const {
+bool Resolver::names_specialization(const Type& type) const {
+  const auto* const declaration = type.systemverilog_class_declaration.empty()
+      ? nullptr : find_class(class_declaration_path(type));
+  if (declaration != nullptr && !declaration->parameters.empty()) return true;
+  return type.systemverilog_container
+      && std::ranges::any_of(type.systemverilog_container->element_types,
+          [&](const Type& element) { return names_specialization(element); });
+}
+// Whether `written` is the class's own name (`C`, `p::C`), not a typedef's.
+bool Resolver::names_class_itself(const support::ScopedName& declaration,
+    const support::ScopedName& written) {
+  return declaration.ends_with(written);
+}
+std::vector<SystemVerilogClassParameterActual> Resolver::base_class_actuals(
+    const SystemVerilogClassDeclaration& declaration) const {
+  if (declaration.base->typedef_path.empty()) {
+    return declaration.base->parameter_actuals;
+  }
+  Type named;
+  set_named_type(named, declaration.base->typedef_path);
+  const auto alias =
+      resolve_alias_type(named, declaration.identity_path.qualifier());
+  std::vector<SystemVerilogClassParameterActual> actuals;
+  for (const auto& actual : alias.systemverilog_class_parameter_actuals) {
+    actuals.push_back({actual.name.value_or(std::string{}), actual.value,
+        actual.type_actual ? std::optional<Type>{*actual.type_actual}
+                           : std::nullopt,
+        actual.span});
+  }
+  return actuals;
+}
+[[nodiscard]] Type Resolver::resolve_alias_type(Type type,
+    support::ScopedName lexical, AliasOrigin* const origin) const {
   // The written name (`t`, `C::t`), looked up below each enclosing scope.
   const auto written = named_type_name(type);
   // A handle type named by its class needs no alias lookup; a typedef name
   // that also carries the class identity may denote an array of handles.
   const auto names_class = [&] {
-    return class_declaration_path(type).ends_with(written);
+    return names_class_itself(class_declaration_path(type), written);
   };
   if ((class_identity(type) && !type.systemverilog_container
           && names_class())
@@ -1280,7 +1310,7 @@ bool Resolver::class_assignable(
       if (formal->kind != ParameterKind::Type) return std::nullopt;
       const auto index = static_cast<std::size_t>(
           std::distance(base->parameters.begin(), formal));
-      const auto& actuals = current->base->parameter_actuals;
+      const auto actuals = base_class_actuals(*current);
       const SystemVerilogClassParameterActual* actual = nullptr;
       for (std::size_t position = 0; position < actuals.size(); ++position) {
         if (actuals[position].name.empty()
@@ -1333,6 +1363,7 @@ bool Resolver::class_assignable(
           }
           return type;
         }
+        if (origin != nullptr) *origin = AliasOrigin::base_class;
         return std::move(*inherited);
       }
       if (const auto* inherited = inherited_alias(lexical)) {
@@ -1345,6 +1376,7 @@ bool Resolver::class_assignable(
           }
           return type;
         }
+        if (origin != nullptr) *origin = AliasOrigin::base_class;
         return *inherited;
       }
     }
@@ -1384,6 +1416,7 @@ bool Resolver::class_assignable(
         }
         return type;
       }
+      if (origin != nullptr) *origin = AliasOrigin::compilation_unit;
       return *unique;
     }
     lexical = lexical.qualifier();
@@ -1430,7 +1463,6 @@ void Resolver::name_package_class_alias(
   }
   const auto written = named_type_name(type);
   const Type* alias = nullptr;
-  const DesignUnit* declaring = nullptr;
   if (!written.scoped()) {
     // A declaration of the scope hides the import.
     if (scope.aliases.contains(written.last())
@@ -1438,7 +1470,7 @@ void Resolver::name_package_class_alias(
             != type.named_type) {
       return;
     }
-    alias = imported_class_alias(written.last(), scope, &declaring);
+    alias = imported_class_alias(written.last(), scope);
   } else if (written.size() == 2U) {
     for (const auto& unit : design_.units) {
       if (unit.kind != UnitKind::SystemVerilogPackage
@@ -1450,20 +1482,18 @@ void Resolver::name_package_class_alias(
           {effective_library(unit.library), unit.name, written.last()}});
       if (found != class_aliases_.end() && class_identity(*found->second)) {
         alias = found->second;
-        declaring = &unit;
       }
       break;
     }
   }
   if (alias == nullptr || alias->systemverilog_container) return;
-  set_class_declaration(type, class_declaration_path(*alias));
-  type.systemverilog_class_name = alias->systemverilog_class_name;
-  type.systemverilog_class_parameter_actuals
-      = alias->systemverilog_class_parameter_actuals;
-  // The actuals' names are those of the package that declares the typedef.
-  anchor_alias_actuals(type.systemverilog_class_parameter_actuals,
-      support::ScopedName{{effective_library(declaring->library),
-          declaring->name}});
+  name_class_typedef(type, *alias);
+}
+void Resolver::name_class_typedef(Type& type, const Type& alias) {
+  set_class_declaration(type, class_declaration_path(alias));
+  type.systemverilog_class_name = alias.systemverilog_class_name;
+  type.systemverilog_class_parameter_actuals.clear();
+  type.systemverilog_through_typedef = true;
 }
 const ParameterDeclaration* Resolver::class_type_parameter_binding(
     const std::string_view name, const Scope& scope) const {
@@ -1519,21 +1549,32 @@ bool Resolver::specialization_type(
   if (scope.class_owner == nullptr) return false;
   const auto* current = &type;
   const auto* owner = scope.class_owner;
+  const auto type_parameter = [](const SystemVerilogClassDeclaration& of,
+                                 const std::string_view name) {
+    return std::ranges::any_of(of.parameters,
+        [&](const ParameterDeclaration& item) {
+          return item.kind == ParameterKind::Type && item.name == name;
+        });
+  };
   // A typedef names a type declared before it, so the chain ends (6.18).
   for (std::size_t depth = 0; depth < 64U; ++depth) {
-    if (class_identity(*current) || current->systemverilog_container
+    // A class an inherited typedef names is that of the base class's
+    // specialization (8.13, 8.25).
+    if (class_identity(*current)) return owner != scope.class_owner;
+    if (current->systemverilog_container
         || !current->packed_members.empty() || current->named_type.empty()) {
       return false;
     }
-    const auto name = named_type_name(*current);
+    auto name = named_type_name(*current);
     if (name.empty()) return false;
+    // `D::t` in class D: the type t it inherits (SourceEnvironment::
+    // qualify_inherited_type).
+    const bool inherited = owner == scope.class_owner && name.scoped()
+        && name.qualifier() == support::ScopedName{{owner->name}};
+    if (inherited) name = support::ScopedName{{name.last()}};
     if (owner == scope.class_owner
         ? class_type_parameter_binding(name.first(), scope) != nullptr
-        : std::ranges::any_of(owner->parameters,
-              [&](const ParameterDeclaration& item) {
-                return item.kind == ParameterKind::Type
-                    && item.name == name.first();
-              })) {
+        : type_parameter(*owner, name.first())) {
       return true;
     }
     if (name.scoped()) return false;
@@ -1542,21 +1583,24 @@ bool Resolver::specialization_type(
         owner == scope.class_owner && local != scope.aliases.end()) {
       next = local->second;
     } else {
-      // The class's typedef of that name, or the nearest one it inherits
-      // (8.13).
+      // The class's typedef of that name, or the nearest typedef or type
+      // parameter it inherits (8.13); a base class compiled earlier declares
+      // it where only analysis sees it.
       std::set<const SystemVerilogClassDeclaration*> visited;
-      for (; next == nullptr && owner != nullptr
-           && visited.insert(owner).second;
-           owner = next == nullptr ? find_base_class(*owner) : owner) {
+      while (visited.insert(owner).second) {
         const auto alias = std::ranges::find(
             owner->type_aliases, name.last(), &TypeAliasDeclaration::name);
         if (alias != owner->type_aliases.end()) {
           next = &alias->type;
           break;
         }
+        const auto* const base = find_base_class(*owner);
+        if (base == nullptr) return inherited && owner->base.has_value();
+        owner = base;
+        if (type_parameter(*owner, name.last())) return true;
       }
     }
-    if (next == nullptr || owner == nullptr) return false;
+    if (next == nullptr) return false;
     current = next;
   }
   return false;
@@ -1638,10 +1682,26 @@ std::optional<Type> Resolver::structure_value_member_type(
 [[nodiscard]] Type Resolver::named_type_actual(
     const support::ScopedName& name, const Scope& scope) const {
   const auto classes = resolve_class_name(name, scope);
-  if (classes.size() == 1U) return class_type(*classes.front());
+  if (classes.size() == 1U
+      && (classes.front()->parameters.empty()
+          || names_class_itself(classes.front()->identity_path, name))) {
+    return class_type(*classes.front());
+  }
   Type retained;
   set_systemverilog_type_name(retained, support::spelled(name));
   set_named_type(retained, name);
+  // A typedef of a parameterized class (`D #(u_t)`, u_t a `C #(W)`) denotes
+  // the specialization its declaration selects (IEEE 1800-2023 6.18, 8.25),
+  // never the class's default one: the actual keeps the typedef's name. One
+  // selected through a class (`K::k_t`) is the qualifier's to decide.
+  if (!name.scoped()) {
+    if (const auto alias = visible_class_typedef(name, scope);
+        alias && !alias->systemverilog_container) {
+      name_class_typedef(retained, *alias);
+    }
+  } else if (classes.size() == 1U) {
+    name_package_class_alias(retained, scope);
+  }
   return retained;
 }
 // A class constant named through the class scope operator (`C#(5)::b`,
@@ -3584,6 +3644,14 @@ Type Resolver::class_member_result_type(
       && scope.class_owner->base) {
     if (const auto base = find_base_class(*scope.class_owner)) {
       auto type = class_type(*base);
+      if (const auto& named = scope.class_owner->base->typedef_path;
+          !named.empty()) {
+        type.systemverilog_through_typedef = true;
+        set_named_type(type, named);
+        set_systemverilog_type_name(type, type.named_type);
+        expression.nominal_type = type.systemverilog_class_declaration;
+        return type;
+      }
       // `super` is the base specialization named in `extends B #(...)`
       // (IEEE 1800-2017 8.15, 8.25).
       for (const auto& actual : scope.class_owner->base->parameter_actuals) {

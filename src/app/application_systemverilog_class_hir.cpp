@@ -819,6 +819,17 @@ sv::ClassRelation SystemVerilogHirBuilder::class_relation(
     output.declaration_identity = input.declaration_identity;
     output.source = source(input.span);
     output.origin = origin(output.source, parent, input.name);
+    const auto outside = model_.scopes().at(scope.value()).parent.value_or(scope);
+    if (!input.typedef_path.empty()) {
+        auto& named = output.named_type.emplace();
+        named.target = { find_type(outside, input.typedef_path),
+            output.source, support::spelled(input.typedef_path) };
+        named.named = true;
+        named.value_form = sv::TypeForm::class_handle;
+        named.class_identity = input.declaration_identity;
+        named.through_typedef = true;
+    }
+    relation_scope_ = std::pair { scope, outside };
     for (const auto& input_actual : input.parameter_actuals) {
         sv::ActualAssociation actual;
         if (!input_actual.name.empty())
@@ -838,6 +849,7 @@ sv::ClassRelation SystemVerilogHirBuilder::class_relation(
         }
         output.actuals.push_back(std::move(actual));
     }
+    relation_scope_.reset();
     for (std::size_t index = 0U; index < input.constructor_arguments.size();
          ++index) {
         if (const auto id = expression(

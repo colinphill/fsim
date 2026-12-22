@@ -294,9 +294,9 @@ void resolve_type(
   }
   // A forward class declaration completed by a typedef of a class or of a
   // specialization (`typedef class event_pool; ... typedef pool#(e)
-  // event_pool;`, IEEE 1800-2023 6.18) names that class and its parameter
-  // values; the typedef is the one whose identity is the forward
-  // declaration's, resolved in its own scope.
+  // event_pool;`, IEEE 1800-2023 6.18) names that class; its parameter
+  // values are the typedef's (Type::systemverilog_through_typedef), the one
+  // whose identity is the forward declaration's.
   auto* const forward = candidates.front();
   if (forward->declaration->is_forward_declaration
       && resolving_design != nullptr) {
@@ -319,17 +319,11 @@ void resolve_type(
       auto completed = resolve_name(aliased_name, *forward, entries);
       if (completed.size() == 1U
           && !completed.front()->declaration->is_forward_declaration) {
-        set_named_type(type, aliased_name);
-        copy_systemverilog_type_spelling(type, *aliased);
-        type.systemverilog_class_parameter_actuals =
-            aliased->systemverilog_class_parameter_actuals;
-        for (auto& actual : type.systemverilog_class_parameter_actuals) {
-          if (actual.type_actual) {
-            resolve_type(*actual.type_actual, *forward, entries,
-                shadowed_types, diagnostics);
-          }
-        }
-        candidates = std::move(completed);
+        type.systemverilog_class_name = support::spelled(aliased_name);
+        set_class_declaration(
+            type, completed.front()->declaration->identity_path);
+        type.systemverilog_through_typedef = true;
+        return;
       }
     }
   }
@@ -477,20 +471,8 @@ void resolve_declaration_types(
         if (!aliased_name.empty() && aliased_name != base_name) {
           candidates = resolve_name(aliased_name, owner, entries);
           if (candidates.size() == 1U) {
+            declaration.base->typedef_path = base_name;
             set_class_base_name(*declaration.base, aliased_name);
-            if (declaration.base->parameter_actuals.empty()) {
-              for (const auto& actual :
-                   aliased->systemverilog_class_parameter_actuals) {
-                declaration.base->parameter_actuals.push_back(
-                    SystemVerilogClassParameterActual{
-                        actual.name.value_or(std::string{}),
-                        actual.value,
-                        actual.type_actual
-                            ? std::optional<Type>{*actual.type_actual}
-                            : std::nullopt,
-                        actual.span});
-              }
-            }
           }
         }
       }

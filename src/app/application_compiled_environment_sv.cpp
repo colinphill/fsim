@@ -1010,8 +1010,9 @@ private:
         return { nullptr, current, current->class_identity };
     }
 
-    // A typedef the enclosing class D inherits, written by its own name
-    // `t`, is the member `D::t` (IEEE 1800-2023 8.13, 8.23): the class scope
+    // A typedef or type parameter the enclosing class D inherits, written by
+    // its own name `t`, is the member `D::t` (IEEE 1800-2023 8.13, 8.23): the
+    // class scope
     // selects it through the base classes, with the specialization each
     // extends clause names (8.25).
     void qualify_inherited_type(frontend::Type& type, const SourceScope& scope) const
@@ -1060,7 +1061,8 @@ private:
         }
     }
 
-    // Enters the typedefs `declaration` inherits into its scope.
+    // Enters the typedefs and type parameters `declaration` inherits into its
+    // scope.
     void inherit_types(const frontend::SystemVerilogClassDeclaration& declaration,
         SourceScope& scope) const
     {
@@ -1071,6 +1073,14 @@ private:
                 scope.aliases.erase(name);
                 scope.inherited_types.insert_or_assign(name, declaration.name);
             };
+            for (const auto& parameter : owner.parameters) {
+                if constexpr (requires { parameter.type_parameter; }) {
+                    if (parameter.type_parameter)
+                        inherit(parameter.name);
+                } else if (parameter.kind == frontend::ParameterKind::Type) {
+                    inherit(parameter.name);
+                }
+            }
             for (const auto& alias : owner.type_aliases) {
                 if constexpr (requires { alias.name; }) {
                     inherit(alias.name);
@@ -1124,15 +1134,12 @@ private:
         if (const auto alias = written.scoped() ? scope.aliases.end()
                                                 : scope.aliases.find(written.last());
             alias != scope.aliases.end()) {
+            // The typedef's declaration holds the class's actuals (6.18).
             if (alias->second != &type) {
                 frontend::set_class_declaration(type,
                     frontend::class_declaration_path(*alias->second));
-                // A typedef of a class specialization names that
-                // specialization (IEEE 1800-2017 8.25, 6.18).
-                if (type.systemverilog_class_parameter_actuals.empty()) {
-                    type.systemverilog_class_parameter_actuals
-                        = alias->second->systemverilog_class_parameter_actuals;
-                }
+                type.systemverilog_through_typedef
+                    = !type.systemverilog_class_declaration.empty();
             }
         } else if (const auto* source_declaration = source_class(written, scope)) {
             type.systemverilog_class_name = type.named_type;
@@ -1151,14 +1158,8 @@ private:
                 if (definition && definition->systemverilog != nullptr) {
                     type.systemverilog_class_declaration
                         = compiled_type(definition->systemverilog->base).identity;
-                    // A typedef of a specialization names it (6.18, 8.25).
-                    if (type.systemverilog_class_parameter_actuals.empty()) {
-                        if (const auto selected = library_class_specialization(
-                                definition->systemverilog->base, scope, type.named_type_span))
-                            type.systemverilog_class_parameter_actuals
-                                = frontend::systemverilog_class_specialization_actuals(
-                                    *selected, type.named_type_span);
-                    }
+                    type.systemverilog_through_typedef
+                        = !type.systemverilog_class_declaration.empty();
                 }
             }
         }
@@ -1169,6 +1170,14 @@ private:
     void declarations(Declarations& input, SourceScope& scope)
     {
         for (auto& declaration : input) {
+            // A type parameter hides an outer type of its name from here on,
+            // its default excepted (IEEE 1800-2023 6.20.3, 23.9).
+            if constexpr (requires { declaration.default_type; }) {
+                if (declaration.default_type)
+                    source_type(*declaration.default_type, scope);
+                if (declaration.kind == frontend::ParameterKind::Type)
+                    scope.aliases.insert_or_assign(declaration.name, &declaration.type);
+            }
             const auto type = source_type(declaration.type, scope);
             scope.objects.insert_or_assign(declaration.name, type);
             if constexpr (requires { declaration.initializer; }) {
@@ -1182,12 +1191,6 @@ private:
                 } else {
                     expression(declaration.default_value, scope, type);
                 }
-            }
-            if constexpr (requires { declaration.default_type; }) {
-                if (declaration.default_type)
-                    source_type(*declaration.default_type, scope);
-                if (declaration.kind == frontend::ParameterKind::Type)
-                    scope.aliases.insert_or_assign(declaration.name, &declaration.type);
             }
         }
     }
@@ -2672,6 +2675,8 @@ public:
             for (auto& property : declaration.properties)
                 bind_type(property.type, declaration.scope);
             const auto relation = [&](sv::ClassRelation& base) {
+                if (base.named_type)
+                    bind_type(*base.named_type, declaration.scope);
                 for (auto& actual : base.actuals) {
                     if (actual.type)
                         bind_type(*actual.type, declaration.scope);
@@ -3324,6 +3329,23 @@ private:
         return parameter->name;
     }
 
+    // A class the front end named through a typedef takes the typedef's class
+    // and actuals; without the typedef it would take the class's default
+    // specialization, a wrong value.
+    void report_unfound_class_typedef(const sv::TypeReference& type)
+    {
+        if (type.through_typedef
+            && (!type.target.target.valid()
+                || design_.systemverilog_hir.find_type(type.target.target)
+                    == nullptr)) {
+            diagnostics_.error("FSIM-SV-CLASS-035", "class scope '"
+                    + support::spelled(sv::type_target_path(type))
+                    + "' names a typedef that analysis does not find here "
+                      "(IEEE 1800-2023 6.18, 8.25.1)",
+                source_span(type.target.source));
+        }
+    }
+
     // The qualifiers of a type reference analysis does not otherwise bind
     // (a `type(data_type)` operand, the class of a static selection
     // `C#(int)::f()`, a type actual of an instance): only what its scoped
@@ -3362,16 +3384,7 @@ private:
                                 == type.class_identity)))
                     type.target.target = *declaration->systemverilog->declared_type;
             }
-            // A class the front end selected through a typedef takes the
-            // typedef's class and actuals; without the typedef it would take
-            // the class's default specialization, a wrong value.
-            if (typedef_owner && !type.target.target.valid()) {
-                diagnostics_.error("FSIM-SV-CLASS-035", "class scope '"
-                        + support::spelled(sv::type_target_path(type))
-                        + "' names a typedef that analysis does not find here "
-                          "(IEEE 1800-2023 6.18, 8.25.1)",
-                    source_span(type.target.source));
-            }
+            report_unfound_class_typedef(type);
         }
         for (auto& nested : type.container_element_types)
             bind_qualifiers(nested, scope);
@@ -3703,6 +3716,7 @@ private:
                 + "(IEEE 1800-2023 7.4.1)", source_span(type.target.source));
             type.packed_over_named_type = false;
         }
+        report_unfound_class_typedef(type);
         for (auto& nested : type.container_element_types)
             bind_type(nested, scope);
         for (auto& actual : type.interface_parameter_actuals) {

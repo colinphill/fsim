@@ -681,14 +681,26 @@ namespace systemverilog_hir_detail {
         return result;
     }
 
+    // The scope a name in an expression written in `scope` is looked up from.
+    [[nodiscard]] semantic::ScopeId SystemVerilogHirBuilder::relation_name_scope(
+        const frontend::Expression& input, const semantic::ScopeId scope) const
+    {
+        return relation_scope_ && relation_scope_->first == scope
+                && input.kind == frontend::ExpressionKind::Identifier
+                && scope_symbols_.named(scope, support::systemverilog_symbol(input.text)).empty()
+            ? relation_scope_->second
+            : scope;
+    }
+
     [[nodiscard]] std::optional<semantic::ExpressionId> SystemVerilogHirBuilder::expression(
         const frontend::Expression& input,
-        const semantic::ScopeId scope,
+        const semantic::ScopeId written_scope,
         const semantic::OriginId parent)
     {
         if (input.kind == frontend::ExpressionKind::Invalid) {
             return std::nullopt;
         }
+        const auto scope = relation_name_scope(input, written_scope);
         const auto span = source(input.span);
         if (const auto found = expressions_.find(&input);
             found != expressions_.end()) {

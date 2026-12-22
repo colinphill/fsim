@@ -3908,10 +3908,17 @@ std::vector<CompiledReference> project_systemverilog_type_targets(
     const auto& model = design.semantics;
     std::vector<const sv::Declaration*> declarations(
         model.declarations().size());
+    // The type parameter declaring each type that has no definition.
+    std::unordered_map<std::uint32_t, DeclarationId> type_parameters;
     for (const auto& declaration : hir.declarations()) {
         if (declaration.id.valid()
             && declaration.id.value() < declarations.size()) {
             declarations[declaration.id.value()] = &declaration;
+        }
+        if (declaration.form == sv::DeclarationForm::type_parameter
+            && declaration.declared_type) {
+            type_parameters.emplace(
+                declaration.declared_type->value(), declaration.id);
         }
     }
     std::vector<const sv::Unit*> hir_units(model.units().size());
@@ -4005,8 +4012,12 @@ std::vector<CompiledReference> project_systemverilog_type_targets(
                     written_type = package.has_value();
                 }
             }
+            const auto parameter = type_parameters.find(target->value());
+            if (definition == nullptr && parameter != type_parameters.end()) {
+                package = typedef_target(parameter->second);
+            }
             const char* dropped { };
-            if (definition == nullptr) {
+            if (definition == nullptr && !package) {
                 dropped = "no type definition";
             } else if (!package) {
                 dropped = "no typedef of a package or compilation unit "
@@ -4678,12 +4689,8 @@ void restore_systemverilog_type_targets(CompiledDesign& design)
         }
         const auto* const record
             = hir.find_declaration(typedefs->second.front());
-        // A typedef, or a nettype (which declares a type name a net is
-        // declared with, IEEE 1800-2023 6.6.7), declares the type.
-        const auto type = record == nullptr
-                || (record->form != sv::DeclarationForm::typedef_declaration
-                    && record->form
-                        != sv::DeclarationForm::nettype_declaration)
+        const auto type
+            = record == nullptr || !sv::declares_type(record->form)
             ? std::optional<TypeId> { }
             : anchor->written_type
             ? (record->type && record->type->target.target.valid()

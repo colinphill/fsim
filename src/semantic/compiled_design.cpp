@@ -2676,8 +2676,8 @@ bool CompiledDesign::valid() const
         }
         if (reference.systemverilog_type_target) {
             // A dropped type slot's anchor (gate BD2 K3): a package
-            // reference, one holder, the identity of a typedef or of a
-            // nettype (which declares a type, IEEE 1800-2023 6.6.7).
+            // reference, one holder, the identity of a declaration of a
+            // type.
             const auto& anchor = *reference.systemverilog_type_target;
             const auto& identity = anchor.typedef_declaration;
             const auto holders = static_cast<int>(anchor.unit.has_value())
@@ -2690,9 +2690,7 @@ bool CompiledDesign::valid() const
                 + static_cast<int>(!anchor.class_identity.empty());
             if (reference.kind != CompiledReferenceKind::package
                 || reference.systemverilog_package_member || holders != 1
-                || (identity.form != sv::DeclarationForm::typedef_declaration
-                    && identity.form
-                        != sv::DeclarationForm::nettype_declaration)
+                || !sv::declares_type(identity.form)
                 || identity.library.empty() || identity.package.empty()
                 || identity.name.empty() || identity.source_digest.empty()
                 || identity.source_begin >= identity.source_end) {

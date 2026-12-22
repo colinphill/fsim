@@ -320,6 +320,12 @@ class Resolver final {
   // as `p::t` (IEEE 1800-2023 26.3), the class and specialization the typedef
   // names.
   void name_package_class_alias(Type& type, const Scope& scope) const;
+  // `type`, written with the name of the class typedef `alias`: its class,
+  // and no actuals (Type::systemverilog_through_typedef).
+  static void name_class_typedef(Type& type, const Type& alias);
+  [[nodiscard]] static bool names_class_itself(
+      const support::ScopedName& declaration,
+      const support::ScopedName& written);
   // Gives each class typedef of a package (`typedef C#(item) t;`) actuals
   // that mean the same wherever the typedef is used: the classes and types
   // its names denote in the package (6.18, 8.25, 26.3).
@@ -380,8 +386,19 @@ class Resolver final {
   [[nodiscard]] const Type* class_member_alias(
       const support::ScopedName& identity, const support::ScopedName& written,
       bool own) const;
-  [[nodiscard]] Type resolve_alias_type(
-      Type type, support::ScopedName lexical) const;
+  // Where the declaration a name denotes was found.
+  enum class AliasOrigin { lexical, base_class, compilation_unit };
+  // `origin` receives where the typedef or type parameter was found.
+  [[nodiscard]] Type resolve_alias_type(Type type,
+      support::ScopedName lexical, AliasOrigin* origin = nullptr) const;
+  // Whether `type` is a handle of a parameterized class or an array of them:
+  // its actuals are names of the scope that writes them, so the type is
+  // never moved to another scope.
+  [[nodiscard]] bool names_specialization(const Type& type) const;
+  // The actuals of the class's base: those written in its extends clause, or
+  // of the typedef named there (`extends u_t`, IEEE 1800-2023 6.18, 8.13).
+  [[nodiscard]] std::vector<SystemVerilogClassParameterActual>
+  base_class_actuals(const SystemVerilogClassDeclaration& declaration) const;
   // The class typedef a package import makes visible by its simple name
   // (IEEE 1800-2023 26.3, 6.18); null when no import, or more than one,
   // supplies it. `declaring` receives the package.

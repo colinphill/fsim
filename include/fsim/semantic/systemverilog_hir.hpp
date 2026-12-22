@@ -64,12 +64,21 @@ enum class DeclarationForm : std::uint8_t {
     nettype_declaration,
 };
 
+/// The declarations that declare a type: a typedef, a nettype (IEEE 1800-2023
+/// 6.6.7) and a type parameter (6.20.3).
+[[nodiscard]] constexpr bool declares_type(const DeclarationForm form) noexcept
+{
+    return form == DeclarationForm::typedef_declaration
+        || form == DeclarationForm::nettype_declaration
+        || form == DeclarationForm::type_parameter;
+}
+
 /// The declarations of a package (or compilation-unit scope) a use in
 /// another unit can lead to and the library objects keep by identity
 /// (IEEE 1800-2023 26.3, 3.12.1): callables, the variables, nets and
 /// parameters a name expression names, and a typedef or nettype a type name
-/// selects (`E #(pkg::t)`, a net `pkg::wt n;`, 6.6.7). The one table the
-/// linker and CompiledDesign::valid use.
+/// selects (`E #(pkg::t)`, a net `pkg::wt n;`, 6.6.7), and a class's type
+/// parameter a derived class names (8.13). The one table the linker and CompiledDesign::valid use.
 [[nodiscard]] constexpr bool package_member_kept_by_identity(
     const DeclarationForm form) noexcept
 {
@@ -82,8 +91,8 @@ enum class DeclarationForm : std::uint8_t {
     case DeclarationForm::net:
     case DeclarationForm::parameter:
     case DeclarationForm::local_parameter:
-        return true;
     case DeclarationForm::type_parameter:
+        return true;
     case DeclarationForm::port:
     case DeclarationForm::modport:
     case DeclarationForm::enumeration_literal:
@@ -1781,6 +1790,10 @@ struct ClassRelation {
     SourceSpanId source;
     OriginId origin;
     ResidualDependencies dependencies;
+    // The typedef the clause names the class through (`extends c_t`, IEEE
+    // 1800-2023 6.18, 8.13); its type gives the actuals
+    // (relation_class_actuals).
+    std::optional<TypeReference> named_type { };
 };
 
 struct ClassProperty {
@@ -3845,6 +3858,21 @@ struct TopLevelHirView {
     std::span<const Statement> statements,
     std::span<const ClassDeclaration> classes);
 
+/// The class type `reference` names (IEEE 1800-2023 6.18, 8.25): the type
+/// its typedef declares, followed through a typedef of a typedef, whose
+/// actuals are read where that typedef is declared; a reference that names
+/// no such typedef is its own. The actuals analysis copied beside a typedef's
+/// name were read where the name is used: every reader of the class or the
+/// actuals of a class type asks this. A typedef selected through a class
+/// (`C#(A)::t`) reads that class's parameters and is left to its owner.
+[[nodiscard]] const TypeReference& named_class_type(
+    const Hir& hir, const TypeReference& reference);
+/// The actuals of the class a class relation names: its typedef's (`extends
+/// c_t`, 8.13), else those written there; and the class type with them.
+[[nodiscard]] const std::vector<ActualAssociation>& relation_class_actuals(
+    const Hir& hir, const ClassRelation& relation);
+[[nodiscard]] TypeReference relation_class_type(
+    const Hir& hir, const ClassRelation& relation);
 /// The class type a static selection's class owner denotes (IEEE 1800-2023
 /// 6.18, 8.25.1): an owner named through a typedef of a class type, with no
 /// actuals of its own (`c_t::f()`, `p::c_t::f()`), denotes the typedef's

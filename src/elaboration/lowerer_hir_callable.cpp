@@ -3339,7 +3339,9 @@ std::optional<std::size_t> Lowerer::hir_class_property_specialized_width(
         || !receiver_declaration->systemverilog->type) {
         return std::nullopt;
     }
-    const auto& handle = *receiver_declaration->systemverilog->type;
+    const auto& handle = semantic::sv::named_class_type(
+        specialized_hir_unit_->design().systemverilog_hir,
+        *receiver_declaration->systemverilog->type);
     if (handle.class_identity.empty()
         || handle.interface_parameter_actuals.empty()
         // A property the handle's class itself declares (gate BE R5: its
@@ -5777,24 +5779,8 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
     if (specialized_hir_unit_ == nullptr || named.class_identity.empty()) {
         return std::nullopt;
     }
-    // A typedef of a typedef (`typedef u_t mu_t`, 6.18) denotes the type the
-    // named typedef declares: the actuals written there, bound in that
-    // declaration's scope (3.12.1, 26.3), not a copy read where it is used.
-    const auto& design = specialized_hir_unit_->design();
-    const auto* written = &named;
-    for (std::size_t depth { };
-         written->named && depth < design.systemverilog_hir.types().size();
-         ++depth) {
-        const auto declared = design.find_type(written->target.target);
-        if (!declared || declared->systemverilog == nullptr
-            || declared->systemverilog->base.class_identity
-                != named.class_identity
-            || &declared->systemverilog->base == written) {
-            break;
-        }
-        written = &declared->systemverilog->base;
-    }
-    const auto& type = *written;
+    const auto& type = semantic::sv::named_class_type(
+        specialized_hir_unit_->design().systemverilog_hir, named);
     const auto values = type.interface_parameter_actuals.empty()
         ? std::vector<semantic::sv::ClassInstanceActual> { }
         : semantic::sv::class_instance_actuals(*specialized_hir_unit_, type,
@@ -5806,7 +5792,7 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
     // A typedef's own type is specialized as written (a qualified
     // `p::k_t h` whose actuals read the package's names, 26.3).
     if (values.empty()) {
-        return or_running || written != &named
+        return or_running || &type != &named
             ? class_specializations().specialize(type, context, source)
             : std::nullopt;
     }
@@ -6213,16 +6199,20 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
                 || record->systemverilog->kind
                     == semantic::sv::ExpressionKind::class_static_property)) {
             // A property handle (`c1.get_p()`) has the type the running
-            // specialization gives the property (IEEE 1800-2017 8.25).
+            // specialization gives the property (IEEE 1800-2017 8.25), with
+            // the values of the design element instance its actuals read.
             if (const auto property = hir_class_property_profile(*receiver)) {
-                accessed = index.specialize(property->type,
-                    active_hir_callable_
-                            && *active_hir_callable_
-                                < hir_callable_frames_.size()
-                        ? hir_callable_frames_[*active_hir_callable_]
-                              .class_specialization
-                        : std::nullopt,
-                    record->systemverilog->source);
+                const auto declared = specialized_hir_unit_->find_declaration(
+                    property->declaration);
+                if (declared && declared->systemverilog != nullptr
+                    && declared->systemverilog->type) {
+                    accessed = hir_instance_class_specialization(
+                        *declared->systemverilog->type, record->systemverilog->source);
+                }
+                if (!accessed) {
+                    accessed = index.specialize(
+                        property->type, running, record->systemverilog->source);
+                }
             }
         }
         // Any other handle (an element, a structure's member, a call's
@@ -6254,9 +6244,8 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
                 index.at(*accessed).declaration_identity, false);
             if (declared != nullptr && declared->base
                 && semantic::sv::class_declaration_identity(*declared) != *owner) {
-                semantic::sv::TypeReference base;
-                base.class_identity = declared->base->declaration_identity;
-                base.interface_parameter_actuals = declared->base->actuals;
+                const auto base = semantic::sv::relation_class_type(
+                    specialized_hir_unit_->design().systemverilog_hir, *declared->base);
                 if (const auto bound = hir_instance_class_specialization(
                         base, declared->base->source)) {
                     accessed = bound;

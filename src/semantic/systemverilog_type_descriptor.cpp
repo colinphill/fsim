@@ -1248,6 +1248,9 @@ SystemVerilogExpressionTypeContext unit_type_context(
         if (auto scoped = class_scope_member(unit, resolver, record)) {
             return scoped;
         }
+        if (auto member = unparameterized_class_member(unit, resolver, record)) {
+            return member;
+        }
         return systemverilog_class_property_type(resolver, record);
     };
     context.class_member = [&unit, &resolver](

@@ -991,9 +991,10 @@ struct Type {
     // package, enclosing classes, class); set both through
     // set_class_declaration (gate BE R5).
     support::RareVector<std::string> systemverilog_class_declaration_path;
-    // The class owner of a static selection written through a typedef of
-    // another design unit (`c_t::f()`, `p::c_t::f()`; IEEE 1800-2023 6.18):
-    // the name is that typedef's (sv::TypeReference::through_typedef).
+    // A class written through a typedef (`c_t h;`, `D #(c_t)`, `c_t::f()`,
+    // `p::c_t::f()`; IEEE 1800-2023 6.18): the name is that typedef's
+    // (sv::TypeReference::through_typedef), whose declaration alone holds
+    // the class's actuals; the type carries none.
     bool systemverilog_through_typedef { };
     // A virtual-interface variable is a nullable handle to one interface
     // instance, optionally restricted to a named modport view.
@@ -1166,14 +1167,6 @@ inline void clear_systemverilog_net_type(Type& type)
         std::nullopt, false };
     type.systemverilog_net_kind = kind;
     return type;
-}
-
-// Copies the spelling of `source`, with the built-in kinds it names.
-inline void copy_systemverilog_type_spelling(Type& type, const Type& source)
-{
-    type.spelling = source.spelling;
-    type.systemverilog_builtin = source.systemverilog_builtin;
-    type.systemverilog_net_kind = source.systemverilog_net_kind;
 }
 
 /// Canonical representation defaults for a built-in SystemVerilog integral
@@ -2868,6 +2861,9 @@ struct SystemVerilogClassBase {
     // once resolved (gate BE R5).
     support::ScopedName name_path;
     support::ScopedName declaration_path;
+    // The typedef the clause was written with (`extends c_t`); name is then
+    // the class it names.
+    support::ScopedName typedef_path;
     std::vector<SystemVerilogClassParameterActual> parameter_actuals;
     // The arguments of `extends B(args)`, passed to the base constructor
     // (IEEE 1800-2023 8.17), in source order; the VPI extends object lists

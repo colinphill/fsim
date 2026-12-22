@@ -172,6 +172,65 @@ module cm_sub #(int A = 1);
   end
 endmodule
 
+// Classes of typedef_handles_elsewhere.
+localparam int ThW = 3;
+class ThC #(int N = 1);
+  int d = N;
+  static function int f(); return N; endfunction
+  function int w(); return N; endfunction
+endclass
+typedef ThC #(ThW) th_t;
+typedef ThC #(1) th_u;
+class ThK;
+  localparam int ThW = 30;
+  th_t h;
+  th_t a[2];
+endclass
+class ThB #(type X = int, type Y = X);
+  X x;
+endclass
+typedef ThB #(ThC #(ThW)) th_b;
+class ThTd extends th_b;
+  localparam int ThW = 30;
+  X g;
+endclass
+class ThOwn extends ThB #(ThC #(ThW));
+  localparam int ThW = 30;
+  X g;
+  function X same(X a);
+    X l;
+    l = a;
+    return l;
+  endfunction
+endclass
+class ThMid extends ThB #(.X(ThC #(ThW)));
+endclass
+class ThFar extends ThMid;
+  localparam int ThW = 30;
+  X g;
+  Y k;
+endclass
+class ThPass #(int K = 1) extends ThB #(ThC #(K));
+endclass
+class ThPar extends ThPass #(3);
+  X g;
+  function int made();
+    X l;
+    g = new;
+    l = g;
+    return l.d;
+  endfunction
+endclass
+class ThS #(type th_u = int);
+  th_u k;
+endclass
+class ThHide extends ThS #(ThC #(3));
+  th_u g;
+endclass
+class ThBox #(type E = int);
+  E e;
+endclass
+
 module top;
   import cm_k::*;
   localparam int CmA = 30;
@@ -294,6 +353,41 @@ module top;
     if (CmV#(8)::s != 2 || CmV#(8)::q.size() != 1 || CmV#()::s != 10 || CmV#()::q.size() != 0)
       $fatal(1, "a write through a handle reached another class: %0d %0d %0d %0d",
         CmV#(8)::s, CmV#(8)::q.size(), CmV#()::s, CmV#()::q.size());
+  end
+  // A typedef's actuals are read where the typedef is declared (6.18), an
+  // extends clause's where the clause is written; a type parameter a class
+  // inherits names the type bound there (8.13, 8.25), whatever the names in
+  // them denote where the type is used, and hides an outer typedef.
+  initial begin : typedef_handles_elsewhere
+    localparam int ThW = 30;
+    automatic th_t h = new;
+    automatic ThK k = new;
+    automatic ThTd td = new;
+    automatic ThOwn own = new;
+    automatic ThFar far = new;
+    automatic ThPar par = new;
+    automatic ThHide hide = new;
+    automatic ThBox #(th_t) box = new;
+    if (h.f() != 3 || h.w() != 3 || k.h.f() != 3 || k.a[1].f() != 3 || box.e.f() != 3)
+      $fatal(1, "a typedef's actual took a name at its use: %0d %0d %0d %0d %0d",
+        h.f(), h.w(), k.h.f(), k.a[1].f(), box.e.f());
+    own.g = new;
+    own.x = own.same(own.g);
+    if (own.x.w() != 3 || own.g.d != 3 || own.g.f() != 3)
+      $fatal(1, "an inherited type parameter names another class: %0d %0d %0d", own.x.w(), own.g.d, own.g.f());
+    td.g = new;
+    if (td.g.w() != 3)
+      $fatal(1, "a type parameter inherited through a typedef names another class: %0d", td.g.w());
+    far.g = new;
+    far.k = far.g;
+    if (far.k.w() != 3 || far.g.d != 3)
+      $fatal(1, "a type parameter inherited through a class in between names another class: %0d %0d", far.k.w(), far.g.d);
+    if (par.made() != 3 || par.g.w() != 3)
+      $fatal(1, "a type parameter bound by its class's own parameter names another class: %0d", par.g.w());
+    hide.g = new;
+    hide.k = hide.g;
+    if (hide.k.w() != 3 || hide.g.d != 3)
+      $fatal(1, "an inherited type parameter did not hide an outer typedef: %0d %0d", hide.k.w(), hide.g.d);
   end
   initial begin
     Square sq;

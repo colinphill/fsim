@@ -628,7 +628,8 @@ fsim_vpi_handle_v1 VpiClassModel::item_typespec(
             return 0U;
         }
         return make(Kind::typespec, *base, no_index,
-            use_of(property.type.interface_parameter_actuals));
+            use_of(sv::named_class_type(hir_, property.type)
+                       .interface_parameter_actuals));
     }
     return 0U;
 }
@@ -1208,7 +1209,7 @@ fsim_vpi_handle_v1 VpiClassModel::relation(
                 if (const auto owner
                     = find_declaration(source.base->declaration_identity)) {
                     return make(Kind::typespec, *owner, no_index,
-                        use_of(source.base->actuals));
+                        use_of(sv::relation_class_actuals(hir_, *source.base)));
                 }
             }
             return 0U;
@@ -1424,7 +1425,8 @@ std::optional<std::vector<fsim_vpi_handle_v1>> VpiClassModel::iterate(
             : find_declaration(reference->class_identity);
         if (type == vpiParamAssign && base) {
             assignments = lexical_param_assigns(
-                use_of(reference->interface_parameter_actuals), *base);
+                use_of(sv::named_class_type(hir_, *reference)
+                           .interface_parameter_actuals), *base);
         }
         return assignments;
     }

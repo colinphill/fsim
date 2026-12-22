@@ -1727,7 +1727,8 @@ public:
                     return denoted->type.class_specialization;
                 }
             }
-            const auto& selected = denoted ? denoted->type : written;
+            const auto& selected = denoted ? denoted->type
+                                           : named_class_type(hir_, written);
             if (selected.class_identity.empty()
                 || selected.interface_parameter_actuals.empty()) {
                 return std::nullopt;
@@ -3969,19 +3970,17 @@ private:
             }
     }
 
-    // The specialization of `target` that a class-handle type's actuals
-    // select in `environment`. A specialization still being materialized
-    // (a class naming itself, `typedef C#(T) this_type`) is returned as is.
-    std::optional<std::string> nested_specialization(
-        const ClassDeclaration& target, const TypeReference& input,
-        const Environment& environment, const std::string_view owner,
-        const SourceSpanId source)
+    // The actuals of the class type `named` (named_class_type), resolved in
+    // `environment`; none when one does not resolve there.
+    std::optional<std::vector<ResolvedActual>> resolved_actuals(
+        const ClassDeclaration& target, const TypeReference& named,
+        const Environment& environment, const std::string_view owner)
     {
         std::vector<ResolvedActual> actuals;
-        actuals.reserve(input.interface_parameter_actuals.size());
+        actuals.reserve(named.interface_parameter_actuals.size());
         for (std::size_t index = 0;
-            index < input.interface_parameter_actuals.size(); ++index) {
-            const auto& actual = input.interface_parameter_actuals[index];
+            index < named.interface_parameter_actuals.size(); ++index) {
+            const auto& actual = named.interface_parameter_actuals[index];
             ResolvedActual retained { actual.formal, actual.kind,
                 actual.expression, actual.type, std::nullopt,
                 std::nullopt, actual.source };
@@ -4014,6 +4013,23 @@ private:
             }
             actuals.push_back(std::move(retained));
         }
+        return actuals;
+    }
+
+    // The specialization of `target` that a class-handle type's actuals
+    // select in `environment`. A specialization still being materialized
+    // (a class naming itself, `typedef C#(T) this_type`) is returned as is.
+    std::optional<std::string> nested_specialization(
+        const ClassDeclaration& target, const TypeReference& input,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        auto resolved = resolved_actuals(
+            target, named_class_type(hir_, input), environment, owner);
+        if (!resolved) {
+            return std::nullopt;
+        }
+        auto& actuals = *resolved;
         // A class nested in the specialization being built (`SubCls sc;`
         // in `Cls#(int)`) takes that specialization's bindings of the
         // enclosing parameters (IEEE 1800-2017 8.23).
@@ -4112,34 +4128,13 @@ private:
             }
             return specialize(*target, { }, relation.source);
         }
-        std::vector<ResolvedActual> actuals;
-        actuals.reserve(relation.actuals.size());
-        for (std::size_t index = 0; index < relation.actuals.size(); ++index) {
-            const auto& actual = relation.actuals[index];
-            ResolvedActual retained { actual.formal, actual.kind,
-                actual.expression, actual.type, std::nullopt,
-                std::nullopt, actual.source };
-            normalize_type_actual(retained, *target, index,
-                class_declaration_identity(owner));
-            if (actual.kind == ActualKind::expression
-                && retained.kind == ActualKind::expression
-                && retained.expression) {
-                retained.resolved_value = value(*retained.expression,
-                    environment, class_declaration_identity(owner),
-                    actual.source);
-                if (!retained.resolved_value) {
-                    return std::nullopt;
-                }
-            } else if (retained.kind == ActualKind::type && retained.type) {
-                retained.resolved_type = type(*retained.type, environment,
-                    class_declaration_identity(owner), actual.source);
-                if (!retained.resolved_type) {
-                    return std::nullopt;
-                }
-            }
-            actuals.push_back(std::move(retained));
+        const auto actuals = resolved_actuals(*target,
+            relation_class_type(hir_, relation), environment,
+            class_declaration_identity(owner));
+        if (!actuals) {
+            return std::nullopt;
         }
-        return specialize(*target, actuals, relation.source);
+        return specialize(*target, *actuals, relation.source);
     }
 
     bool expression_references_resolve(const ExpressionId id) const
@@ -5807,7 +5802,8 @@ std::vector<ClassInstanceActual> class_instance_actuals(
     };
     std::function<void(const TypeReference&)> walk_type;
     walk_type = [&](const TypeReference& reference) {
-        for (const auto& actual : reference.interface_parameter_actuals) {
+        for (const auto& actual : named_class_type(
+                 design.systemverilog_hir, reference).interface_parameter_actuals) {
             if (actual.type) {
                 walk_type(*actual.type);
             }

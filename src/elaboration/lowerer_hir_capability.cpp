@@ -18315,8 +18315,15 @@ Lowerer::hir_systemverilog_container_query(
                 = named && named->systemverilog != nullptr
                 ? semantic::sv::named_type_reference(*named->systemverilog)
                 : semantic::sv::TypeReference { };
-            semantic::sv::set_type_target_path(nominal,
-                semantic::sv::expression_path(*receiver_expression->systemverilog));
+            // A type parameter (`W::T` in W, 8.25.1) is itself the type
+            // named: with the written path it would name a member of its
+            // actual.
+            if (class_scope_owner != nullptr
+                || !nominal.qualifier.type_parameter) {
+                semantic::sv::set_type_target_path(nominal,
+                    semantic::sv::expression_path(
+                        *receiver_expression->systemverilog));
+            }
             nominal.target.source
                 = receiver_expression->systemverilog->source;
             if (class_scope_owner != nullptr) {
