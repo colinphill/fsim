@@ -67,4 +67,12 @@ private:
 /// without their terminating white space).
 [[nodiscard]] SymbolId systemverilog_symbol(std::string_view text);
 
+// Whether `name`, a simple identifier, is the reserved word `this` or
+// `super`, which name the running object (IEEE 1800-2023 8.11, 8.15).
+[[nodiscard]] constexpr bool systemverilog_running_object(
+    const std::string_view name) noexcept
+{
+    return name == "this" || name == "super";
+}
+
 } // namespace fsim::support

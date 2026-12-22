@@ -441,30 +441,31 @@ std::optional<std::string> Simulation::Impl::class_type_specialization(
     }
     auto key = std::pair { &type, std::string { context } };
     if (const auto cached = class_type_specializations.find(key);
-        cached != class_type_specializations.end()) {
-        return cached->second;
+        cached != class_type_specializations.end()
+        && cached->second.type == type) {
+        return cached->second.specialization;
     }
     auto answer = make_class_type_specialization(type, context);
-    class_type_specializations.emplace(std::move(key), answer);
+    class_type_specializations.insert_or_assign(
+        std::move(key), ClassTypeAnswer { type, answer });
     return answer;
 }
 
 std::optional<std::string> Simulation::Impl::make_class_type_specialization(
-    const semantic::sv::TypeReference& type,
+    const semantic::sv::TypeReference& written,
     const std::string_view context) const
 {
-    // A class name without actuals denotes the default specialization
-    // (IEEE 1800-2023 8.25), which the design always has.
+    const auto& type
+        = semantic::sv::named_class_type(built.systemverilog_hir, written);
+    // A class without parameters has its one specialization, which the
+    // design always has; which one a parameterized class's bare name
+    // denotes the specializer decides (IEEE 1800-2023 8.25, 8.25.1).
     if (type.interface_parameter_actuals.empty()) {
-        const auto& compiled
-            = built.compiled_systemverilog_class_specializations;
-        const auto found = std::ranges::find_if(compiled,
-            [&](const semantic::sv::ClassSpecialization& candidate) {
-                return candidate.declaration_identity == type.class_identity
-                    && candidate.default_specialization;
-            });
-        if (found != compiled.end()) {
-            return found->specialization_identity;
+        const auto& defaults
+            = run_lookup().default_specialization_by_declaration;
+        const auto found = defaults.find(type.class_identity);
+        if (found != defaults.end() && found->second->parameters.empty()) {
+            return found->second->specialization_identity;
         }
     }
     // Actuals that read the running class's parameters (`C#(T)` in a

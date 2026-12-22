@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/support/systemverilog_real_math.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
@@ -1469,43 +1470,6 @@ void append_packed(Value& destination, const Value& operand)
     return Scalar { static_cast<ScalarKind>(*kind), bits };
 }
 
-struct RealMathFunction {
-    std::size_t arguments { };
-    double (*evaluate)(double, double) { };
-};
-
-[[nodiscard]] std::optional<RealMathFunction> real_math_function(
-    const support::SystemTf routine)
-{
-    using Entry = std::pair<support::SystemTf, RealMathFunction>;
-    static const std::array functions {
-        Entry { support::SystemTf::ln, { 1U, [](double x, double) { return std::log(x); } } },
-        Entry { support::SystemTf::log10, { 1U, [](double x, double) { return std::log10(x); } } },
-        Entry { support::SystemTf::exp, { 1U, [](double x, double) { return std::exp(x); } } },
-        Entry { support::SystemTf::sqrt, { 1U, [](double x, double) { return std::sqrt(x); } } },
-        Entry { support::SystemTf::pow, { 2U, [](double x, double y) { return std::pow(x, y); } } },
-        Entry { support::SystemTf::floor, { 1U, [](double x, double) { return std::floor(x); } } },
-        Entry { support::SystemTf::ceil, { 1U, [](double x, double) { return std::ceil(x); } } },
-        Entry { support::SystemTf::sin, { 1U, [](double x, double) { return std::sin(x); } } },
-        Entry { support::SystemTf::cos, { 1U, [](double x, double) { return std::cos(x); } } },
-        Entry { support::SystemTf::tan, { 1U, [](double x, double) { return std::tan(x); } } },
-        Entry { support::SystemTf::asin, { 1U, [](double x, double) { return std::asin(x); } } },
-        Entry { support::SystemTf::acos, { 1U, [](double x, double) { return std::acos(x); } } },
-        Entry { support::SystemTf::atan, { 1U, [](double x, double) { return std::atan(x); } } },
-        Entry { support::SystemTf::atan2, { 2U, [](double y, double x) { return std::atan2(y, x); } } },
-        Entry { support::SystemTf::hypot, { 2U, [](double x, double y) { return std::hypot(x, y); } } },
-        Entry { support::SystemTf::sinh, { 1U, [](double x, double) { return std::sinh(x); } } },
-        Entry { support::SystemTf::cosh, { 1U, [](double x, double) { return std::cosh(x); } } },
-        Entry { support::SystemTf::tanh, { 1U, [](double x, double) { return std::tanh(x); } } },
-        Entry { support::SystemTf::asinh, { 1U, [](double x, double) { return std::asinh(x); } } },
-        Entry { support::SystemTf::acosh, { 1U, [](double x, double) { return std::acosh(x); } } },
-        Entry { support::SystemTf::atanh, { 1U, [](double x, double) { return std::atanh(x); } } },
-    };
-    const auto found = std::ranges::find(functions, routine, &Entry::first);
-    return found == functions.end() ? std::nullopt
-                                    : std::optional { found->second };
-}
-
 [[nodiscard]] bool real_family(const ScalarKind kind) noexcept
 {
     return kind == ScalarKind::Real || kind == ScalarKind::ShortReal
@@ -2372,6 +2336,16 @@ private:
                     return finish(static_cast<std::uint32_t>(*width));
                 }
             }
+        }
+        if (const auto dependent = semantic::systemverilog_dependent_type(
+                specialization_, expression)) {
+            std::unordered_set<std::uint32_t> type_visiting;
+            const auto width = resolved_type_width(
+                *dependent, &specialization_, type_visiting);
+            return finish(width && *width != 0U
+                        && *width <= maximum_constant_width
+                    ? std::optional { static_cast<std::uint32_t>(*width) }
+                    : std::nullopt);
         }
         if (const auto selected
             = systemverilog_constant_name_declaration(
@@ -4229,6 +4203,10 @@ private:
             || view->systemverilog->kind != ExpressionKind::name) {
             return std::nullopt;
         }
+        if (const auto dependent = semantic::systemverilog_dependent_type(
+                specialization_, operand)) {
+            return type_query_dimensions(*dependent);
+        }
         auto declaration = systemverilog_constant_name_declaration(
             specialization_, *view->systemverilog);
         if (!declaration) {
@@ -4302,6 +4280,13 @@ private:
                     != semantic::sv::TypeForm::static_array)) {
             return std::nullopt;
         }
+        return type_query_dimensions(*type);
+    }
+
+    /// The dimensions an array query of a value of `type` counts (20.7).
+    [[nodiscard]] std::optional<ArrayQueryDimensions> type_query_dimensions(
+        const semantic::sv::TypeReference& type)
+    {
         const auto bound = [&](const std::optional<std::int64_t> value,
                                const std::optional<semantic::ExpressionId>
                                    expression) -> std::optional<std::int64_t> {
@@ -4321,13 +4306,13 @@ private:
             result.ranges.emplace_back(*left, *right);
             return true;
         };
-        for (const auto& range : type->unpacked_dimensions) {
+        for (const auto& range : type.unpacked_dimensions) {
             if (!append(range)) {
                 return std::nullopt;
             }
         }
         result.unpacked = result.ranges.size();
-        auto element = *type;
+        auto element = type;
         element.unpacked_dimensions.clear();
         element.container_form.reset();
         if (!element.packed_dimensions.empty()) {
@@ -5016,7 +5001,7 @@ private:
         }
         // The real math functions are constant system functions (IEEE
         // 1800-2017 11.2.1, 20.8.2); their results follow IEEE 754.
-        if (const auto function = real_math_function(record.system_tf);
+        if (const auto function = support::systemverilog_real_math_function(record.system_tf);
             function && record.operands.size() == function->arguments) {
             std::array<double, 2U> arguments { };
             for (std::size_t index { }; index < function->arguments;
@@ -10295,7 +10280,7 @@ private:
                            == support::SystemVerilogCastTarget::builtin
                        && support::systemverilog_real_family(
                            record.cast_builtin))
-                || real_math_function(record.system_tf).has_value()
+                || support::systemverilog_real_math_function(record.system_tf).has_value()
                 || record.system_tf == support::SystemTf::itor || record.system_tf == support::SystemTf::bitstoreal
                 || record.system_tf == support::SystemTf::bitstoshortreal
                 || user_function_returns_real(record);
@@ -10932,7 +10917,7 @@ private:
                         == support::SystemVerilogBuiltinType::time
                     || record.cast_builtin
                         == support::SystemVerilogBuiltinType::chandle))
-            || real_math_function(record.system_tf))) {
+            || support::systemverilog_real_math_function(record.system_tf))) {
         return true;
     }
     if (record.kind == ExpressionKind::name) {

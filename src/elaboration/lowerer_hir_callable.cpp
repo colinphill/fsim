@@ -5513,30 +5513,10 @@ Lowerer::hir_running_class_scope_unit() const
     if (!running || specialized_hir_unit_ == nullptr) {
         return nullptr;
     }
-    const auto& specialization = class_specializations().at(*running);
-    std::vector<semantic::SpecializedHirActualIdentity> actuals;
-    for (const auto& parameter : specialization.parameters) {
-        semantic::SpecializedHirActualIdentity actual;
-        actual.declaration = parameter.declaration;
-        actual.source = parameter.source;
-        if (parameter.type_parameter && parameter.type) {
-            actual.identity = "class-scope-type";
-            actual.systemverilog_type = *parameter.type;
-        } else if (!parameter.type_parameter && parameter.expression) {
-            actual.identity = parameter.constant_text.empty()
-                ? std::string { "class-scope-expression" }
-                : parameter.constant_text;
-            actual.actual_expression = *parameter.expression;
-        } else {
-            continue;
-        }
-        actuals.push_back(std::move(actual));
-    }
-    if (actuals.empty()) {
-        return nullptr;
-    }
-    // The unit keeps its derived class-scope units (shared by its copies).
-    return specialized_hir_unit_->with_class_scope_actuals(actuals).get();
+    // The unit the class's bodies are lowered in, which binds its values.
+    return class_specializations().parameterized(*running)
+        ? hir_class_specialization_unit(*running)
+        : nullptr;
 }
 
 std::optional<semantic::ExpressionId> Lowerer::hir_first_dependent_member(
@@ -5780,30 +5760,14 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
     const semantic::sv::TypeReference& named,
     const semantic::SourceSpanId source, const bool or_running) const
 {
-    const bool from_class = semantic::sv::selected_from_class(named);
-    if (specialized_hir_unit_ == nullptr
-        || (named.class_identity.empty() && !from_class)) {
+    if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    const auto& type = semantic::sv::named_class_type(
-        specialized_hir_unit_->design().systemverilog_hir, named);
-    const auto values = type.interface_parameter_actuals.empty() && !from_class
-        ? std::vector<semantic::sv::ClassInstanceActual> { }
-        : semantic::sv::class_instance_actuals(*specialized_hir_unit_, type,
-              [&](const semantic::ExpressionId id) {
-                  return evaluate_hir_systemverilog_real(
-                      *specialized_hir_unit_, id);
-              });
-    const auto context = hir_running_class_specialization();
-    // A typedef's own type is specialized as written (a qualified
-    // `p::k_t h` whose actuals read the package's names, 26.3).
-    if (values.empty()) {
-        return or_running || &type != &named
-            ? class_specializations().specialize(type, context, source)
-            : std::nullopt;
-    }
-    return class_specializations().specialize(
-        type, context, source, values);
+    return semantic::sv::specialize_in_instance(class_specializations(),
+        *specialized_hir_unit_, named, hir_running_class_specialization(),
+        source, or_running, [&](const semantic::ExpressionId id) {
+            return evaluate_hir_systemverilog_real(*specialized_hir_unit_, id);
+        });
 }
 
 std::optional<std::uint32_t> Lowerer::hir_declaration_class_specialization(
@@ -6800,8 +6764,10 @@ Lowerer::hir_class_method_profile(
         result.virtual_dispatch = false;
         if (identity.starts_with("@uvm-registry-create:")
             || identity.starts_with("@uvm-registry-get:")) {
-            if (const auto denoted
-                = class_specializations().for_expression(expression_id)) {
+            if (const auto denoted = call.class_owner.empty()
+                    ? std::nullopt
+                    : hir_instance_class_specialization(
+                          call.class_owner.front(), call.source, true)) {
                 result.registry_specialization = class_specializations()
                     .at(*denoted).specialization_identity;
             }
@@ -14646,6 +14612,10 @@ Lowerer::lower_hir_class_callable_invocation(
         if (actual.defaulted && receiver) {
             hir_class_receiver_register_ = *receiver;
         }
+        const HirUnitSwap default_unit { *this,
+            actual.defaulted && profile.specialization
+                ? hir_class_specialization_unit(*profile.specialization)
+                : nullptr };
         if (actual.container) {
             const auto formal_type
                 = runtime::simir::process_layout_detail::ProcessLayoutAccess::copy_at(

@@ -20,14 +20,6 @@ namespace fsim::frontend {
     ParsedDesign& design,
     std::vector<Diagnostic>& diagnostics);
 
-// Whether `name`, a simple identifier, is the reserved word `this` or
-// `super`, which name the running object (IEEE 1800-2023 8.11, 8.15).
-[[nodiscard]] constexpr bool systemverilog_running_object(
-    const std::string_view name) noexcept
-{
-    return name == "this" || name == "super";
-}
-
 // Keeps operand 0 of `selection`, a marked static member selection, as the
 // handle the member is selected through (IEEE 1800-2023 8.9, 8.10, 8.25;
 // Expression::systemverilog_static_receiver). `this` and `super` are

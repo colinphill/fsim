@@ -1477,16 +1477,14 @@ HierarchyBuilder::specialized_class_typespec(
     }
     // Actuals that read the instance's parameters select the instance's
     // specialization (IEEE 1800-2023 8.25, 23.2.2).
-    const auto instance_values
-        = semantic::sv::class_instance_actuals(instance, *declaration.type,
-              [&](const semantic::ExpressionId id) {
-                  return evaluate_hir_systemverilog_real(instance, id);
-              });
-    const auto selected = instance_values.empty()
-        ? classes->for_declaration(declaration.id)
-        : classes->specialize(
-              *declaration.type, std::nullopt, declaration.source,
-              instance_values);
+    auto selected = semantic::sv::specialize_in_instance(*classes, instance,
+        *declaration.type, std::nullopt, declaration.source, false,
+        [&](const semantic::ExpressionId id) {
+            return evaluate_hir_systemverilog_real(instance, id);
+        });
+    if (!selected) {
+        selected = classes->for_declaration(declaration.id);
+    }
     if (!selected) {
         return typespec;
     }

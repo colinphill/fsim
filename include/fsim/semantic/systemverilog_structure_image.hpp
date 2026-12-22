@@ -17,10 +17,20 @@ namespace fsim::semantic::sv {
     std::string_view text);
 
 /// An enumeration's literal values in declaration order; an implicit value
-/// follows the previous one (IEEE 1800-2017 6.19). Empty when `definition`
-/// is not an enumeration or a value is not a literal.
+/// follows the previous one (IEEE 1800-2017 6.19), each a 64-bit two's
+/// complement pattern. Empty when `definition` is not an enumeration or a
+/// value does not fold from literals and the enumeration's earlier ones.
 [[nodiscard]] std::vector<std::uint64_t> systemverilog_enumeration_values(
     const Hir& hir, const TypeDefinition& definition);
+
+/// An enumeration literal (IEEE 1800-2023 6.19): its record in its type, null
+/// when `literal` is none, and its value when the type's values fold.
+struct SystemVerilogEnumerationMember {
+    const EnumerationLiteral* record { };
+    std::optional<std::int64_t> value;
+};
+[[nodiscard]] SystemVerilogEnumerationMember systemverilog_enumeration_member(
+    const Hir& hir, const Declaration& literal);
 
 /// The type definition `type` names: its typedef, followed through aliases
 /// to the structure, union or enumeration it defines. A type of another unit

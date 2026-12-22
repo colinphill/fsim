@@ -307,6 +307,12 @@ struct ClassInstanceActual {
     TypeId scoped_typedef { };
 };
 
+/// The value the name or constant expression `expression` of a design element
+/// has in the instance `unit`; none where it does not fold there.
+[[nodiscard]] std::optional<ClassInstanceActual> class_instance_value(
+    const SpecializedHirUnit& unit, ExpressionId expression,
+    const std::function<std::optional<double>(ExpressionId)>& real_value);
+
 /// The actuals of the class-handle type `type` (nested class-type actuals
 /// included) that read parameters of the design element instance `unit`,
 /// folded in that instance, and its type actuals named through a type
@@ -329,6 +335,18 @@ struct ClassInstanceActual {
 void reintern_class_constants(
     std::span<ClassSpecialization> specializations, const Hir& hir);
 
+class ClassSpecializationIndex;
+
+/// The specialization class type `named` names in the design element instance
+/// `unit` (IEEE 1800-2023 6.18, 8.25, 23.10), its names read in running
+/// specialization `context`. Without `or_running`, none for a type that
+/// depends neither on the instance nor on a class it is selected from.
+[[nodiscard]] std::optional<ClassSpecializationId> specialize_in_instance(
+    ClassSpecializationIndex& index, const SpecializedHirUnit& unit,
+    const TypeReference& named, std::optional<ClassSpecializationId> context,
+    SourceSpanId source, bool or_running,
+    const std::function<std::optional<double>(ExpressionId)>& real_value);
+
 /// Where a write on an analysis imp of the governed UVM library goes: its
 /// write calls `m_imp.write(t)` (IEEE 1800.2-2020 12.2.10.2.2), with m_imp
 /// of the imp's IMP type, so the method is the one that member selection
@@ -346,6 +364,11 @@ struct AnalysisImpDelivery {
     ClassSpecializationId implementing { };
     bool virtual_method { };
 };
+
+/// The value a name of a design element has in the instance whose code is
+/// elaborated (class_instance_value there).
+using ClassInstanceValue
+    = std::function<std::optional<ClassInstanceActual>(ExpressionId)>;
 
 /// One design's class specializations, computed once, with the lookups
 /// lowering needs: by identity, by declaration or static selection, the
@@ -377,12 +400,15 @@ public:
     /// in the parameter environment of specialization `context` (none:
     /// constant actuals only); materialized when new.
     /// `instance_actuals` give the values of the actuals that read the
-    /// parameters of the instantiating design element, in that instance.
+    /// parameters of the instantiating design element, in that instance;
+    /// `instance_value` the value there of any name of that design element
+    /// the class's own declarations read.
     [[nodiscard]] std::optional<ClassSpecializationId> specialize(
         const TypeReference& type,
         std::optional<ClassSpecializationId> context,
         SourceSpanId source = { },
-        std::span<const ClassInstanceActual> instance_actuals = { });
+        std::span<const ClassInstanceActual> instance_actuals = { },
+        const ClassInstanceValue& instance_value = { });
     [[nodiscard]] std::optional<ClassSpecializationId> find(
         std::string_view specialization_identity) const;
     /// The specialization a bare class name denotes.
@@ -417,6 +443,10 @@ public:
     /// rebuilt from the identity alone (a loaded design names it).
     [[nodiscard]] std::optional<ClassSpecializationId>
     specialize_generated_identity(std::string_view specialization_identity);
+    /// Whether a saved design carries `id`: the values an instance gives its
+    /// parameters are not the analysed design's, so the run cannot make it,
+    /// nor the class of an instance or generated scope made from it, again.
+    [[nodiscard]] bool made_in_elaboration(ClassSpecializationId id) const;
     /// Every iteration-specific specialization of a declaration.
     [[nodiscard]] std::vector<ClassSpecializationId> generated_specializations(
         std::string_view declaration_identity) const;
@@ -477,6 +507,8 @@ private:
     void verify_built();
 
     std::unique_ptr<Live> live_;
+    // How many specializations the analysed design alone makes.
+    std::size_t analysed_ { };
     ClassSpecializationResult frozen_;
     std::map<std::string, ClassSpecializationId, std::less<>> by_identity_;
     std::map<std::string, ClassSpecializationId, std::less<>> defaults_;

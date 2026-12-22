@@ -6451,7 +6451,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             target_signed, true);
     }
     if (value->kind == ExpressionKind::name) {
-        if (frontend::systemverilog_running_object(value->text)) {
+        if (support::systemverilog_running_object(value->text)) {
             return apply_context(
                 runtime::PackedLogic4::from_aval_bval(64U, handle, 0U),
                 false);

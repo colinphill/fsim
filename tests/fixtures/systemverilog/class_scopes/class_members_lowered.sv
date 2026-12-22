@@ -349,6 +349,93 @@ class OwH #(type T = OwE);
   localparam int W = 30;
   static function int r(); return T::c_t::f(); endfunction
 endclass
+// Classes of class_selections: which specialization a selection names.
+class SpC #(int N = 1);
+  static int s = N;
+  int v = N;
+  static function int f(); return N; endfunction
+  function int g(); return v; endfunction
+endclass
+class SpInit #(int N = 1);
+  static int s = made();
+  static function int made();
+    if (N == 1)
+      $fatal(1, "a default specialization the design never names ran its initializer");
+    return N;
+  endfunction
+endclass
+class SpNoDefault #(int N);
+  static function int f(); return N; endfunction
+endclass
+typedef SpNoDefault #(4) sp_nd;
+class I;
+  int v = 1000;
+endclass
+class SpO #(int W = 3);
+  typedef logic [W-1:0] w_t;
+  class I;
+    typedef logic [W-1:0] w_t;
+    typedef SpC #(W) c_t;
+    static int cnt = W;
+    int v = W;
+    static function int f(); return W; endfunction
+  endclass
+  class S #(int W = 7);
+    static function int f(); return W; endfunction
+  endclass
+  static function int five(); return SpO#(5)::I::f(); endfunction
+endclass
+class SpE extends SpO #(5);
+  function int made(); I i = new; return i.v; endfunction
+endclass
+class SpH #(int K = 2);
+  SpC #(K) h = new;
+  static SpC #(K) one = new;
+  function SpC #(K) get(); return h; endfunction
+  static function SpC #(K) single(); return one; endfunction
+  function int a(); return get().f(); endfunction
+  function int b(); return this.get().f(); endfunction
+  function int c(); return single().f(); endfunction
+  function int d(); return get().s; endfunction
+  static function int preset(int x = SpC#(K)::f(), int y = SpH::one.v);
+    return x * 10 + y;
+  endfunction
+endclass
+class SpG extends SpH #(6);
+  localparam int K = 70;
+  function int e(); return super.get().f(); endfunction
+endclass
+typedef enum { SpAA, SpBB, SpCC } sp_en;
+class SpDefault #(int B = 6, string N = "d", string M = {N, "x"}, sp_en E = SpBB,
+                  type T = logic [B-1:0], int Z = $bits(T));
+  static function int e(); return E; endfunction
+  static function int z(); return Z; endfunction
+  static function string m(); return M; endfunction
+endclass
+typedef SpDefault sp_default;
+class SpRandom #(type T = int);
+  rand T x;
+endclass
+class SpK #(type T = int);
+  static function int k(); return T::f(); endfunction
+endclass
+module sp_sub #(int A = 1);
+  typedef SpC #(A + 1) c_t;
+  class L #(int W = A);
+    class I;
+      static int cnt = W;
+      static function int f(); return W * 100 + A; endfunction
+    endclass
+  endclass
+  int direct, through, nested, counted;
+  initial begin
+    direct = c_t::f();
+    through = SpK#(c_t)::k();
+    nested = L#(7)::I::f();
+    L#(7)::I::cnt += A;
+    counted = L#(7)::I::cnt;
+  end
+endmodule
 
 module top;
   import cm_k::*;
@@ -357,6 +444,8 @@ module top;
   typedef cm_u_t cm_mu_t;
   cm_sub #(5) u5();
   cm_sub #(6) u6();
+  sp_sub #(4) sp4();
+  sp_sub #(6) sp6();
   Shape s[2];
   Limit l;
   Box q;
@@ -547,6 +636,50 @@ module top;
     OwE::c_t::t(o);
     if (h.g() != 5 || o != 5)
       $fatal(1, "a constructor or task selected through a typedef is another class's: %0d %0d", h.g(), o);
+  end
+  // Which specialization a class selection names (IEEE 1800-2023 6.18, 8.13,
+  // 8.23, 8.25, 8.25.1, 13.5.3, 20.6.2, 23.9).
+  initial begin : class_selections
+    automatic SpE e = new;
+    automatic SpH #(5) h5 = new;
+    automatic SpG g = new;
+    automatic SpRandom #(sp_en) r = new;
+    automatic int outside = 0;
+    if (sp_nd::f() !== 4)
+      $fatal(1, "a typedef of a class without defaults read %0d", sp_nd::f());
+    if (SpInit#(5)::s !== 5)
+      $fatal(1, "a static initialized by its class's function read %0d", SpInit#(5)::s);
+    if ($bits(SpO#(5)::I::w_t) !== 5 || $bits(SpE::I::w_t) !== 5)
+      $fatal(1, "a nested class's typedef has %0d %0d bits", $bits(SpO#(5)::I::w_t), $bits(SpE::I::w_t));
+    if (SpO#(5)::I::c_t::f() !== 5 || SpE::I::c_t::f() !== 5)
+      $fatal(1, "a typedef of a nested class selected %0d %0d", SpO#(5)::I::c_t::f(), SpE::I::c_t::f());
+    if (SpO#(2)::five() !== 5)
+      $fatal(1, "O#(5)::I in the body of O#(2) selected %0d", SpO#(2)::five());
+    if (SpO#(4)::S#(8)::f() !== 8 || SpO#(4)::S#()::f() !== 7)
+      $fatal(1, "a nested parameter of the outer one's name read %0d %0d", SpO#(4)::S#(8)::f(), SpO#(4)::S#()::f());
+    if (e.made() !== 5)
+      $fatal(1, "an inherited nested class lost to one of the compilation unit: %0d", e.made());
+    if (h5.a() !== 5 || h5.b() !== 5 || h5.c() !== 5 || h5.d() !== 5 || g.a() !== 6 || g.e() !== 6)
+      $fatal(1, "a static through a method's result read %0d %0d %0d %0d %0d %0d", h5.a(), h5.b(), h5.c(), h5.d(), g.a(), g.e());
+    if (SpH#(5)::preset() !== 55 || SpG::preset() !== 66 || SpG::preset(1) !== 16)
+      $fatal(1, "a default argument read %0d %0d %0d", SpH#(5)::preset(), SpG::preset(), SpG::preset(1));
+    if (SpDefault#()::e() !== 1 || SpDefault#()::z() !== 6 || SpDefault#(5)::z() !== 5 || sp_default::z() !== 6)
+      $fatal(1, "a parameter default read %0d %0d %0d %0d", SpDefault#()::e(), SpDefault#()::z(), SpDefault#(5)::z(), sp_default::z());
+    if (SpDefault#()::m() != "dx" || SpDefault#(6, "k")::m() != "kx")
+      $fatal(1, "a string parameter default read %s %s", SpDefault#()::m(), SpDefault#(6, "k")::m());
+    repeat (20) begin
+      void'(r.randomize());
+      if (!(int'(r.x) inside {0, 1, 2})) outside++;
+    end
+    if (outside != 0)
+      $fatal(1, "a random property of an enumeration type actual left it %0d times", outside);
+    #1;
+    if (sp4.direct !== 5 || sp6.direct !== 7)
+      $fatal(1, "a class actual of an instance parameter read %0d %0d", sp4.direct, sp6.direct);
+    if (sp4.through !== 5 || sp6.through !== 7)
+      $fatal(1, "a type actual of an instance parameter read %0d %0d", sp4.through, sp6.through);
+    if (sp4.nested !== 704 || sp6.nested !== 706 || sp4.counted !== 11 || sp6.counted !== 13)
+      $fatal(1, "a class nested in an instance's class read %0d %0d %0d %0d", sp4.nested, sp6.nested, sp4.counted, sp6.counted);
   end
   initial begin
     Square sq;

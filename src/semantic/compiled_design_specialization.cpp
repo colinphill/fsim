@@ -10274,6 +10274,10 @@ private:
             || view->systemverilog->text.find('.') != std::string::npos) {
             return std::nullopt;
         }
+        if (const auto dependent
+            = systemverilog_dependent_type(unit_, operand)) {
+            return systemverilog_specialized_type_bit_width(*dependent, 0U);
+        }
         const CompiledDesignResolver resolver { unit_ };
         auto declaration_id = expression_declaration(operand);
         if (!declaration_id) {

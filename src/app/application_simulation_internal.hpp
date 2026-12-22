@@ -1206,9 +1206,14 @@ struct Simulation::Impl {
     // has taken in; the ones after it were made at run time.
     mutable std::size_t generated_class_index_published { };
     // class_type_specialization answers by class type and running
-    // specialization; the HIR they come from lives as long as the run.
+    // specialization. A type is found by its address and compared, as a
+    // caller may pass a type of its own that another one replaces there.
+    struct ClassTypeAnswer {
+        semantic::sv::TypeReference type;
+        std::optional<std::string> specialization;
+    };
     mutable std::map<std::pair<const semantic::sv::TypeReference*, std::string>,
-        std::optional<std::string>>
+        ClassTypeAnswer>
         class_type_specializations;
     // The class types and running specializations the run made new
     // specializations from, in order: a restored run makes them again before

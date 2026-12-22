@@ -63,7 +63,7 @@ namespace {
             return std::string { running };
         const auto* object = source.expression(access.operands.front());
         if (object != nullptr && object->kind == ExpressionKind::name
-            && frontend::systemverilog_running_object(object->text)) {
+            && support::systemverilog_running_object(object->text)) {
             return std::string { running };
         }
         const auto declared = class_declared_type(

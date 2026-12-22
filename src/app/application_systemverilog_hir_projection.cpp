@@ -246,6 +246,13 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
         output.value_form = sv::TypeForm::class_handle;
         output.class_identity = input.systemverilog_class_declaration;
     }
+    // A nested class keeps the class it is selected from (8.23), and a type
+    // selected from the nested class passes it on (bind_qualifier).
+    if (input.systemverilog_class_enclosing_selection) {
+        output.class_owner.push_back(type_reference(
+            *input.systemverilog_class_enclosing_selection, fallback,
+            scope, parent));
+    }
     output.virtual_interface = input.systemverilog_virtual_interface;
     output.interface_type = input.systemverilog_interface_type;
     output.interface_modport = input.systemverilog_interface_modport;

@@ -2224,7 +2224,7 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
         }
         // `this.m` and `super.m` select class members (8.11, 8.15).
         if (const auto& first = name.components.front().name.spelling;
-            first == "this" || first == "super") {
+            support::systemverilog_running_object(first)) {
             expression.item_member = std::move(*expression.hierarchical);
             expression.item_member->declaration = DeclarationId { };
             expression.hierarchical.reset();

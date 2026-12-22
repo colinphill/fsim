@@ -15,7 +15,7 @@ void keep_systemverilog_static_receiver(Expression& selection)
 {
     const auto& receiver = selection.operands.front();
     if (receiver.kind != ExpressionKind::Identifier
-        || !systemverilog_running_object(receiver.text)) {
+        || !support::systemverilog_running_object(receiver.text)) {
         selection.systemverilog_static_receiver = true;
         return;
     }

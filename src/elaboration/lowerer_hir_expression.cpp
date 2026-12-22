@@ -23112,10 +23112,13 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         } else {
             // A typed constructor call `C#(...)::new` constructs the
             // specialization it names, whatever the target's type (IEEE
-            // 1800-2023 8.8, 8.25); the specializer stored it for the
-            // allocation.
+            // 1800-2023 8.8, 8.25), in this instance.
             auto& index = class_specializations();
-            if (const auto typed = index.for_expression(expression_id);
+            if (const auto typed = allocation.class_owner.empty()
+                    ? std::nullopt
+                    : hir_instance_class_specialization(
+                          allocation.class_owner.front(), allocation.source,
+                          true);
                 typed && index.at(*typed).declaration_identity
                         == class_identity
                 && !index.at(*typed).parameters.empty()) {

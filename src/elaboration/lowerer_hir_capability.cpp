@@ -18119,6 +18119,10 @@ Lowerer::hir_systemverilog_array_query_shape(
             return shape_for_reference(*member, source.scope);
         }
     }
+    if (const auto dependent = semantic::systemverilog_dependent_type(
+            *specialized_hir_unit_, expression_id)) {
+        return shape_for_reference(*dependent, source.scope);
+    }
     const auto named_type = property_receiver ? std::nullopt
         : hir_systemverilog_named_type_declaration(
               semantic::sv::expression_path(source), source.scope);
@@ -18303,6 +18307,10 @@ Lowerer::hir_systemverilog_container_query(
     // this lowering path cannot diverge from the rest of compiled-HIR lookup.
     const auto declared_type
         = [&]() -> std::optional<semantic::sv::TypeReference> {
+        if (auto dependent = semantic::systemverilog_dependent_type(
+                *specialized_hir_unit_, receiver)) {
+            return dependent;
+        }
         if (type_designator && receiver_expression
             && receiver_expression->systemverilog != nullptr) {
             // The declaration the operand names, carried as analysis
@@ -18329,23 +18337,21 @@ Lowerer::hir_systemverilog_container_query(
             if (class_scope_owner != nullptr) {
                 // Selected from that specialization: the class the owner
                 // names, with its actuals (8.25.1).
-                const auto& design = specialized_hir_unit_->design();
-                auto positions = design.systemverilog_classes_with_identity(
-                    class_scope_owner->class_identity);
-                if (positions.empty()) {
-                    positions
-                        = design.systemverilog_classes_with_declaration_identity(
-                            class_scope_owner->class_identity);
-                }
-                if (positions.size() != 1U) {
+                const auto selected = semantic::systemverilog_selected_class(
+                    *specialized_hir_unit_, *receiver_expression->systemverilog);
+                const auto* const owner = selected
+                    ? specialized_hir_unit_->design()
+                          .systemverilog_class_with_declaration_identity(
+                              selected->class_identity)
+                    : nullptr;
+                if (owner == nullptr) {
                     return std::nullopt;
                 }
                 nominal.named = true;
                 nominal.qualifier = { };
                 nominal.qualifier.analyzed = true;
                 nominal.qualifier.class_identity
-                    = semantic::sv::class_declaration_identity(
-                        design.systemverilog_hir.classes()[positions.front()]);
+                    = semantic::sv::class_declaration_identity(*owner);
                 nominal.class_owner = { *class_scope_owner };
             }
             const auto resolved = hir_resolver().effective_systemverilog_type(

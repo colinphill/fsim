@@ -41076,15 +41076,13 @@ HierarchyBuilder::take_instance_class_specializations()
         return nullptr;
     }
     // A specialization of a generate scope or instance class is rebuilt from
-    // its identity at run time; one whose value actuals an instance chose
-    // has no such identity, so it is carried.
+    // its identity at run time, unless an instance chose its value actuals.
     auto result = std::make_shared<
         std::vector<semantic::sv::ClassSpecialization>>();
-    for (const auto& specialization :
-        design_.class_specializations_->result().specializations) {
-        if (specialization.generate_environment.empty()
-            && !specialization.parameters.empty()) {
-            result->push_back(specialization);
+    const auto& index = *design_.class_specializations_;
+    for (semantic::sv::ClassSpecializationId id { }; id < index.size(); ++id) {
+        if (index.made_in_elaboration(id)) {
+            result->push_back(index.at(id));
         }
     }
     return result;

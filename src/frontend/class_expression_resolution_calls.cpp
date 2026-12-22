@@ -1614,15 +1614,8 @@ void Resolver::retain_task_profile(
         const auto intrinsic = selected_uvm_intrinsic(*owner, name);
         // The unadorned name of a parameterized class selects the method
         // in the specialization the caller runs in (8.25.1).
-        const bool specialized = std::ranges::any_of(
-                owner->declaration->parameters,
-                [](const ParameterDeclaration& parameter) {
-                  return !parameter.local;
-                })
-            ? selects_specialization(
-                  written.qualifier(),
-                  *owner)
-            : true;
+        const bool specialized
+            = selects_specialization(written.qualifier(), *owner);
         mark_expression(expression,
             support::ExpressionMarker::sv_static_method,
             intrinsic.empty() ? match->method->canonical_identity
@@ -2864,13 +2857,12 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
             statement.span);
         // In a class, a call through a specialization keeps the
         // specialization only in the expression form (IEEE 1800-2023
-        // 8.25.1).
+        // 8.25.1); a method of a class with one specialization runs there.
         if (match && match->method && match->method->is_static
             && kind == SystemVerilogClassMethodKind::Function
             && (scope.class_owner == nullptr
-                || selects_specialization(
-                    written.qualifier(),
-                    *owner))
+                || (selects_specialization(written.qualifier(), *owner)
+                    && specialized_scope(match->owner->identity_path)))
             && selected_uvm_intrinsic(*owner, name).empty()
             && !support::uvm_library(match->method->uvm_role)) {
           // A static function called as a statement discards its result

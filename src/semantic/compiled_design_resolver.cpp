@@ -16,6 +16,7 @@
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 #include "fsim/support/vhdl_operator.hpp"
 #include "fsim/support/vhdl_time.hpp"
+#include "compiled_design_class_scope_ranges.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
 #include "resolution_memo.hpp"
 
@@ -758,6 +759,11 @@ sv::TypeReference retain_systemverilog_declarator(
     sv::TypeReference replacement, const sv::TypeReference& use,
     const bool packed_element = false)
 {
+    // A class type that names its specialization already (a type actual, 8.25)
+    // keeps it: a typedef's declaration has only the written actuals.
+    if (!use.container_form && !use.class_specialization.empty()) {
+        replacement.class_specialization = use.class_specialization;
+    }
     // `T [1:0]` with T a packed type bound to a type parameter is a packed
     // array of T: the use's dimensions come first (IEEE 1800-2017 7.4.1).
     const auto dimensions_of = [](const sv::TypeReference& type) {
@@ -3365,132 +3371,6 @@ CompiledDesignResolver::stored_vhdl_type_identity(
 
 namespace {
 
-// The bounds of a type a class scope selects (`T::word_t`, IEEE 1800-2023
-// 8.25.1) read the class's parameters: they are folded in the unit the
-// class's actuals derive, so a reader in the selecting unit sees the
-// specialization's bounds, never the class's defaults. A bound that does
-// not fold stays as written.
-void fold_class_scope_ranges(
-    sv::TypeReference& type, const SpecializedHirUnit& unit)
-{
-    // The extent of a range from its integer bounds, if both are known.
-    const auto extent = [](const sv::PackedRange& range)
-        -> std::optional<std::uint64_t> {
-        if (!range.left || !range.right) {
-            return std::nullopt;
-        }
-        const auto difference = *range.left >= *range.right
-            ? static_cast<std::uint64_t>(*range.left)
-                - static_cast<std::uint64_t>(*range.right)
-            : static_cast<std::uint64_t>(*range.right)
-                - static_cast<std::uint64_t>(*range.left);
-        return difference + 1U;
-    };
-    // The product of the packed extents (7.4.1), as the width counts them.
-    const auto packed_extents = [&]() -> std::optional<std::uint64_t> {
-        std::uint64_t product { 1U };
-        const auto include = [&](const sv::PackedRange& range) {
-            const auto value = extent(range);
-            if (!value || *value == 0U
-                || *value > std::numeric_limits<std::uint32_t>::max()
-                || product > std::numeric_limits<std::uint32_t>::max()
-                        / *value) {
-                return false;
-            }
-            product *= *value;
-            return true;
-        };
-        if (!type.packed_dimensions.empty()) {
-            for (const auto& dimension : type.packed_dimensions) {
-                if (!include(dimension)) {
-                    return std::nullopt;
-                }
-            }
-        } else if (type.packed_range && !include(*type.packed_range)) {
-            return std::nullopt;
-        }
-        return product;
-    };
-    const auto written_extents = packed_extents();
-    bool folded_packed { };
-    const auto fold = [&](sv::PackedRange& range) {
-        if (!range.left_expression && !range.right_expression) {
-            return false;
-        }
-        const auto left = range.left_expression
-            ? unit.evaluate_integral_expression(*range.left_expression)
-            : range.left;
-        const auto right = range.right_expression
-            ? unit.evaluate_integral_expression(*range.right_expression)
-            : range.right;
-        if (!left || !right) {
-            return false;
-        }
-        const bool changed = range.left != left || range.right != right;
-        range.left = left;
-        range.right = right;
-        range.left_expression.reset();
-        range.right_expression.reset();
-        range.descending = *left >= *right;
-        return changed;
-    };
-    if (type.packed_range && fold(*type.packed_range)) {
-        folded_packed = true;
-    }
-    for (auto& dimension : type.packed_dimensions) {
-        folded_packed = fold(dimension) || folded_packed;
-    }
-    for (auto& dimension : type.unpacked_dimensions) {
-        static_cast<void>(fold(dimension));
-    }
-    // The range of a packed array of several dimensions spans them all
-    // (7.4.1), whatever expression it was written as over a named type.
-    const auto extents = packed_extents();
-    if (!type.packed_dimensions.empty() && extents && *extents != 0U) {
-        const auto source = type.packed_range ? type.packed_range->source
-                                              : type.packed_dimensions.front().source;
-        const auto flattened = sv::PackedRange { static_cast<std::int64_t>(*extents) - 1,
-            0, std::nullopt, std::nullopt, true, source };
-        if (type.packed_range != flattened) {
-            type.packed_range = flattened;
-            folded_packed = true;
-        }
-    }
-    // The width is the element's width times the packed extents (7.4.1):
-    // the extents written as the class's defaults give way to this
-    // specialization's.
-    if (!folded_packed) {
-        return;
-    }
-    // A vector of a single-bit type (`logic [W-1:0]`) has one-bit elements
-    // whatever its written bounds were.
-    using Builtin = support::SystemVerilogBuiltinType;
-    const bool bit_vector = !type.target.target.valid()
-        && !type.packed_over_named_type
-        && (type.builtin == Builtin::none || type.builtin == Builtin::bit
-            || type.builtin == Builtin::logic || type.builtin == Builtin::reg);
-    if (bit_vector && extents) {
-        type.executable_width = *extents;
-        return;
-    }
-    if (!type.executable_width) {
-        return;
-    }
-    if (!bit_vector
-        && (!written_extents
-            || *type.executable_width % *written_extents != 0U)) {
-        return;
-    }
-    const auto element = bit_vector
-        ? std::uint64_t { 1U }
-        : *type.executable_width / *written_extents;
-    if (!extents || element == 0U
-        || *extents > std::numeric_limits<std::uint64_t>::max() / element) {
-        return;
-    }
-    type.executable_width = element * *extents;
-}
-
 // Carries the class unit a type was resolved in (sv::ClassScopeUnit) on it
 // and on its element types, where no deeper class scope's unit is carried.
 void carry_class_scope_unit(
@@ -3776,16 +3656,8 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                     });
             if (bound_here) {
                 derived = class_unit_;
-            } else if (!scoped->actuals.empty()) {
-                if (effective_ != nullptr) {
-                    derived = effective_->with_class_scope_actuals(
-                        scoped->actuals);
-                } else if (auto base = make_specialized_hir_unit(*design_,
-                               selected_unit_,
-                               std::span<const SpecializedHirActualIdentity> {
-                               })) {
-                    derived = base->with_class_scope_actuals(scoped->actuals);
-                }
+            } else {
+                derived = derive_class_scope_unit(scoped->actuals);
             }
             CompiledDesignResolver nested { *design_, selected_unit_,
                 derived != nullptr ? derived.get() : effective_ };
@@ -3961,9 +3833,11 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
             owner = systemverilog_class_handle_type(
                 declaring->canonical_identity, input.target.source);
             if (owner) {
+                const auto& named
+                    = sv::named_class_type(design_->systemverilog_hir, written);
                 owner->interface_parameter_actuals
-                    = sv::named_class_type(design_->systemverilog_hir, written)
-                          .interface_parameter_actuals;
+                    = named.interface_parameter_actuals;
+                owner->class_owner = named.class_owner;
             }
         } else if (written.target.target.valid()) {
             const auto typedef_type
@@ -4372,8 +4246,26 @@ CompiledDesignResolver::systemverilog_class_scope_actuals(
     const sv::TypeReference& owner) const
 {
     std::vector<SpecializedHirActualIdentity> result;
-    const auto& actuals = sv::named_class_type(
-        design_->systemverilog_hir, owner).interface_parameter_actuals;
+    const auto& written
+        = sv::named_class_type(design_->systemverilog_hir, owner);
+    // A nested class reads the parameters around it as the class it is
+    // selected from binds them (`O#(5)::I`, `E::I`; 8.23).
+    if (!written.class_owner.empty()) {
+        const auto& outer = sv::owner_class_type(
+            design_->systemverilog_hir, written.class_owner.front());
+        if (const auto* const selected
+            = design_->systemverilog_class_with_declaration_identity(
+                outer.class_identity)) {
+            if (auto chain = systemverilog_class_chain_scope(*selected, outer,
+                    [&](const sv::ClassDeclaration& candidate) {
+                        return sv::class_declaration_identity(candidate)
+                            == declaration.enclosing_identity;
+                    })) {
+                result = std::move(chain->actuals);
+            }
+        }
+    }
+    const auto& actuals = written.interface_parameter_actuals;
     for (std::size_t index { }; index < declaration.parameters.size();
          ++index) {
         const auto& parameter = declaration.parameters[index];

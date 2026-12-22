@@ -44,11 +44,11 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSemanticStateSchema == 10);
     static_assert(app::kDesignIrStateSchema == 31);
     static_assert(app::kCompiledHirBundleSchema == 16);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 64);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 65);
     static_assert(app::kSystemVerilogCoverageStateSchema == 11);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
     static_assert(app::kVhdlHirStateSchema == 43);
-    static_assert(app::kSystemVerilogClassSpecializationStateSchema == 12);
+    static_assert(app::kSystemVerilogClassSpecializationStateSchema == 13);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {

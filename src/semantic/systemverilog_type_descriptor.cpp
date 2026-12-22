@@ -879,6 +879,27 @@ namespace {
         return result;
     }
 
+    // Whether `record` accesses a member of the running object or class:
+    // it names no receiver, or `this` or `super` (lexical keywords, 5.6.2).
+    [[nodiscard]] bool own_member(
+        const SystemVerilogExpressionTypeContext& context,
+        const sv::Expression& record)
+    {
+        const auto receiver = record.class_receiver ? record.class_receiver
+            : record.operands.empty()
+                || (record.kind != sv::ExpressionKind::class_property
+                    && record.kind != sv::ExpressionKind::class_method_call)
+            ? std::optional<ExpressionId> { }
+            : std::optional { record.operands.front() };
+        if (!receiver) {
+            return record.class_owner.empty();
+        }
+        const auto* const object = context.expression(*receiver);
+        return object != nullptr && object->kind == sv::ExpressionKind::name
+            && support::systemverilog_running_object(object->text)
+            && !(object->referenced_name && object->referenced_name->selected);
+    }
+
     // The type of the class member `record` accesses as its receiver sees
     // it (context.class_member): the receiver is the selected class of a
     // static access (`C#(A)::p`, 8.25.1) or the handle it is selected
@@ -901,6 +922,11 @@ namespace {
             && !record.operands.empty()) {
             receiver = systemverilog_expression_type(
                 context, record.operands.front());
+        }
+        // `get()`, `this.get()`, `super.get()` in a class body: the running
+        // object's member (8.11, 8.15), which has no receiver type of its own.
+        if (!receiver && own_member(context, record)) {
+            receiver.emplace();
         }
         if (!receiver) {
             return std::nullopt;
@@ -1320,6 +1346,20 @@ std::optional<sv::TypeReference> systemverilog_expression_type_reference(
     const CompiledDesignResolver resolver { unit };
     const auto context = unit_type_context(unit, resolver);
     return systemverilog_expression_type(context, expression);
+}
+
+std::optional<sv::TypeReference> systemverilog_dependent_type(
+    const SpecializedHirUnit& unit, const ExpressionId expression)
+{
+    const auto view = unit.find_expression(expression);
+    if (!view || view->systemverilog == nullptr
+        || view->systemverilog->kind != sv::ExpressionKind::name
+        || !view->systemverilog->referenced_name
+        || !view->systemverilog->referenced_name->qualifier.type_parameter) {
+        return std::nullopt;
+    }
+    return CompiledDesignResolver { unit }.systemverilog_dependent_type(
+        *view->systemverilog->referenced_name, view->systemverilog->scope);
 }
 
 std::optional<sv::TypeReference> systemverilog_selected_class(

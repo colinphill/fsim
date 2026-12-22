@@ -1784,13 +1784,11 @@ Resolver::ClassConstantMark Resolver::mark_class_constant(
       // named through a typedef, or a class without parameters of its own
       // (`B::LW` with `class B extends C #(4)` is C#(4)'s, 8.25). A
       // parameterized class's bare name in its body is the running one.
-      if (specialized || owner.parameters.empty()) {
+      if (specialized) {
         expression.systemverilog_class_owner =
             std::make_shared<const Type>(selection_owner_type(
                 *selection, expression.systemverilog_source_order,
                 expression.span));
-      }
-      if (specialized) {
         resolve_class_owner_constants(expression, scope, depth);
       }
       retain_result_type(expression, type);
@@ -2052,14 +2050,22 @@ std::optional<Type> Resolver::package_class_object(
 void Resolver::resolve_class_owner_constants(
     Expression& expression, const Scope& scope, const std::size_t depth) {
   if (!expression.systemverilog_class_owner) return;
-  auto owner = *expression.systemverilog_class_owner;
-  for (auto& actual : owner.systemverilog_class_parameter_actuals) {
-    if (actual.value.valid()) {
-      resolve_class_scope_constants(actual.value, scope, depth + 1U);
+  // The class's own actuals, then those of the classes it is nested in.
+  const auto resolved = [&](const auto& self, Type owner)
+      -> std::shared_ptr<const Type> {
+    for (auto& actual : owner.systemverilog_class_parameter_actuals) {
+      if (actual.value.valid()) {
+        resolve_class_scope_constants(actual.value, scope, depth + 1U);
+      }
     }
-  }
+    if (owner.systemverilog_class_enclosing_selection) {
+      owner.systemverilog_class_enclosing_selection
+          = self(self, *owner.systemverilog_class_enclosing_selection);
+    }
+    return std::make_shared<const Type>(std::move(owner));
+  };
   expression.systemverilog_class_owner
-      = std::make_shared<const Type>(std::move(owner));
+      = resolved(resolved, *expression.systemverilog_class_owner);
 }
 void Resolver::resolve_module_constant(
     Expression& expression, const Scope& scope) {
@@ -2589,40 +2595,25 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
     const support::ScopedName& name, const Scope& scope,
     const Type* parsed) const {
   auto selection = resolve_own_class_selection(name, scope, parsed);
-  if (!selection) return selection;
-  // A class nested in a parameterized class is selected through a
-  // specialization of the enclosing class (`baz#(bar_e)::Inner1`, IEEE
-  // 1800-2017 8.23, 8.25.1); its actuals bind the enclosing formals, by
-  // name.
-  if (!name.scoped()) return selection;
-  const auto prefix = name.qualifier();
-  // The prefix's own specialization, as the parser read it.
-  const Type* prefix_parsed =
-      parsed_selection_link(parsed, prefix.size());
-  if (prefix_parsed == nullptr) return selection;
-  const auto owner = resolve_class_selection(prefix, scope, prefix_parsed);
-  if (!owner
-      || owner->declaration->identity_path.child(selection->declaration->name)
-          != selection->declaration->identity_path) {
+  if (!selection || !name.scoped() || selection->named_through_typedef
+      || find_class(selection->declaration->identity_path.qualifier())
+          == nullptr) {
     return selection;
   }
-  // A parameter that `#(...)` does not give has its default (8.25).
-  selection->type.systemverilog_default_specialization = true;
-  auto& actuals = selection->type.systemverilog_class_parameter_actuals;
-  std::size_t next_positional{};
-  for (const auto& actual :
-       owner->type.systemverilog_class_parameter_actuals) {
-    auto named = actual;
-    if (!named.name) {
-      if (next_positional >= owner->declaration->parameters.size()) break;
-      named.name = owner->declaration->parameters[next_positional++].name;
+  // A class nested in another is selected from that class or one extending
+  // it (`baz#(bar_e)::Inner1`, `E::I`, IEEE 1800-2023 8.13, 8.23, 8.25.1):
+  // it keeps the class before its `::`, whose specialization gives the
+  // enclosing parameters.
+  const auto prefix = name.qualifier();
+  if (const auto owner = resolve_class_selection(
+          prefix, scope, parsed_selection_link(parsed, prefix.size()))) {
+    // (Its position is the member selection's, set there.)
+    auto enclosing = selection_owner_type(*owner, 0U, {});
+    if (owner->written_specialization) {
+      enclosing.systemverilog_default_specialization = true;
     }
-    if (std::ranges::any_of(actuals, [&](const auto& existing) {
-          return existing.name == named.name;
-        })) {
-      continue;
-    }
-    actuals.push_back(std::move(named));
+    selection->type.systemverilog_class_enclosing_selection
+        = std::make_shared<const Type>(std::move(enclosing));
   }
   return selection;
 }
@@ -2632,10 +2623,22 @@ bool Resolver::selects_specialization(
       || selection.written_specialization) {
     return true;
   }
+  // Nested in a class written with `#(...)` or through a typedef.
+  const auto& enclosing
+      = selection.type.systemverilog_class_enclosing_selection;
+  if (enclosing != nullptr
+      && (enclosing->systemverilog_default_specialization
+          || enclosing->systemverilog_through_typedef)) {
+    return true;
+  }
   // `typedef C T; T::m` names the default specialization (8.25.1); the
-  // class's own name names no specialization.
+  // class's own name names no specialization. A class without parameters of
+  // its own leaves none open: nested in a parameterized class it is the
+  // selected or the running specialization's (`I::cnt` in O#(5), 8.23).
   return selection.declaration == nullptr || name.empty()
-      || selection.named_through_typedef;
+      || selection.named_through_typedef
+      || std::ranges::all_of(selection.declaration->parameters,
+             &ParameterDeclaration::local);
 }
 [[nodiscard]] std::optional<ClassSelection>
 Resolver::resolve_own_class_selection(
@@ -2696,14 +2699,23 @@ Resolver::resolve_own_class_selection(
             || scoped.systemverilog_class_parameter_actuals.empty();
         in_specialization = true;
       }
-    } else if (!in_specialization && owners.size() == 1U && !specialized
-        && !owners.front()->parameters.empty()) {
+    } else if (member != nullptr && !in_specialization && owners.size() == 1U
+        && !specialized && !owners.front()->parameters.empty()) {
       const auto typedef_type = visible_class_typedef(owner, scope);
       in_specialization = typedef_type
           && class_identity(*typedef_type)
               == owners.front()->canonical_identity;
     }
     if (in_specialization) {
+      // `O#(5)::I::c_t`: the class it is selected from keeps the one it is
+      // nested in.
+      if (owner.scoped()) {
+        if (const auto nested = resolve_class_selection(
+                owner, scope, parsed_selection_link(parsed, owner.size()))) {
+          scoped.systemverilog_class_enclosing_selection
+              = nested->type.systemverilog_class_enclosing_selection;
+        }
+      }
       set_named_type(scoped, written);
       set_systemverilog_type_name(scoped, scoped.named_type);
       selection.through_typedef = std::move(scoped);
@@ -3050,6 +3062,11 @@ void Resolver::normalize_selection_actuals(
     if (nested.size() != 1U) return std::nullopt;
     auto resolved = class_type(*nested.front());
     resolved.systemverilog_container = type.systemverilog_container;
+    // `E::I`: the specialization of the class I is nested in is E's.
+    if (find_class(nested.front()->identity_path.qualifier()) != nullptr) {
+      resolved.systemverilog_class_enclosing_selection
+          = std::make_shared<const Type>(class_type(*owners.front()));
+    }
     return resolved;
   }
   auto resolved = class_alias_type(type, *alias->second);
@@ -3265,21 +3282,17 @@ Resolver::resolve_class_name(
     if (const auto direct = find_class(lexical.joined(name))) {
       return {direct};
     }
-  }
-  // A nested class inherited from a base class (IEEE 1800-2017 8.13, 8.23).
-  if (!name.scoped()) {
-    for (auto lexical = scope.lexical_path; !lexical.empty();
-         lexical = lexical.qualifier()) {
-      if (const auto* owner = find_class(lexical)) {
-        std::set<support::ScopedName> visited;
-        for (auto base = find_base_class(*owner);
-             base != nullptr
-             && visited.insert(base->identity_path).second;
-             base = find_base_class(*base)) {
-          if (const auto nested =
-                  find_class(base->identity_path.joined(name))) {
-            return {nested};
-          }
+    // A nested class this scope's class inherits hides one of a scope
+    // around it (IEEE 1800-2023 8.13, 8.23, 23.9).
+    if (const auto* owner = name.scoped() ? nullptr : find_class(lexical)) {
+      std::set<support::ScopedName> visited;
+      for (auto base = find_base_class(*owner);
+           base != nullptr
+           && visited.insert(base->identity_path).second;
+           base = find_base_class(*base)) {
+        if (const auto nested =
+                find_class(base->identity_path.joined(name))) {
+          return {nested};
         }
       }
     }
@@ -4275,8 +4288,10 @@ Type Resolver::class_member_result_type(
     // parameter's class): a member that is neither a property nor a method
     // names a type of the written specialization, which its readers
     // resolve with these actuals (IEEE 1800-2023 8.13, 8.23, 8.25.1; gate
-    // BE R5 F-BE-06).
-    if (owners.size() == 1U && !expression.systemverilog_class_owner
+    // BE R5 F-BE-06). With a class or typedef in between (`C#(8)::I::t`),
+    // the binding stage knew only the first class: the whole prefix owns it.
+    if (owners.size() == 1U
+        && (!expression.systemverilog_class_owner || owner_name.scoped())
         && written.size() == expression.name_components.size()) {
       const auto& owner = *owners.front();
       if (!find_property(owner.canonical_identity, member).property

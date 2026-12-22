@@ -2,6 +2,7 @@
 #include "fsim/semantic/systemverilog_structure_image.hpp"
 
 #include "fsim/support/index_distance.hpp"
+#include "systemverilog_class_constant_arithmetic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -118,35 +119,84 @@ std::vector<std::uint64_t> systemverilog_enumeration_values(
     if (definition.form != TypeForm::enumeration) {
         return result;
     }
-    std::uint64_t next { };
-    for (const auto& literal : definition.enumeration_literals) {
-        std::optional<std::uint64_t> value = next;
-        if (literal.value) {
-            const auto* expression
-                = hir.find_expression(*literal.value);
-            value = std::nullopt;
-            if (expression != nullptr
-                && expression->kind == ExpressionKind::logic_literal) {
-                value = systemverilog_based_literal_bits(expression->text);
-            } else if (expression != nullptr
-                && expression->kind == ExpressionKind::integer_literal) {
-                std::uint64_t decimal { };
-                const auto& text = expression->text;
-                const auto [end, error] = std::from_chars(
-                    text.data(), text.data() + text.size(), decimal, 10);
-                if (error == std::errc { }
-                    && end == text.data() + text.size()) {
-                    value = decimal;
+    // The value of a literal's expression over literals and the enumeration's
+    // earlier ones; analysis stores a literal with no written value as the
+    // previous one plus one (6.19).
+    const auto folded = [&](const auto& self, const ExpressionId id)
+        -> std::optional<std::int64_t> {
+        const auto* const expression = hir.find_expression(id);
+        if (expression == nullptr) {
+            return std::nullopt;
+        }
+        std::optional<std::uint64_t> bits;
+        if (expression->kind == ExpressionKind::logic_literal) {
+            bits = systemverilog_based_literal_bits(expression->text);
+        } else if (expression->kind == ExpressionKind::integer_literal) {
+            std::uint64_t decimal { };
+            const auto& text = expression->text;
+            const auto [end, error] = std::from_chars(
+                text.data(), text.data() + text.size(), decimal, 10);
+            if (error == std::errc { } && end == text.data() + text.size()) {
+                bits = decimal;
+            }
+        } else if (expression->kind == ExpressionKind::name
+            && expression->referenced_name) {
+            const auto& literals = definition.enumeration_literals;
+            for (std::size_t position { }; position < result.size(); ++position) {
+                if (expression->referenced_name->selected
+                    == literals[position].declaration) {
+                    return static_cast<std::int64_t>(result[position]);
                 }
             }
+        } else if (expression->kind == ExpressionKind::unary
+            && expression->operands.size() == 1U) {
+            const auto computed = class_constant_unary(expression->text,
+                { self(self, expression->operands.front()), std::nullopt });
+            return computed ? computed->integer : std::nullopt;
+        } else if (expression->kind == ExpressionKind::binary
+            && expression->operands.size() == 2U) {
+            const auto computed = class_constant_binary(expression->text,
+                { self(self, expression->operands.front()), std::nullopt },
+                { self(self, expression->operands.back()), std::nullopt });
+            return computed ? computed->integer : std::nullopt;
         }
-        if (!value) {
+        return bits && *bits <= static_cast<std::uint64_t>(
+                           std::numeric_limits<std::int64_t>::max())
+            ? std::optional { static_cast<std::int64_t>(*bits) }
+            : std::nullopt;
+    };
+    std::int64_t next { };
+    for (const auto& literal : definition.enumeration_literals) {
+        const auto value = literal.value
+            ? folded(folded, *literal.value) : std::optional { next };
+        if (!value || *value == std::numeric_limits<std::int64_t>::max()) {
             return { };
         }
-        result.push_back(*value);
-        next = *value + 1U;
+        result.push_back(static_cast<std::uint64_t>(*value));
+        next = *value + 1;
     }
     return result;
+}
+
+SystemVerilogEnumerationMember systemverilog_enumeration_member(
+    const Hir& hir, const Declaration& literal)
+{
+    const auto* const enumeration = literal.type
+        ? hir.find_type(literal.type->target.target) : nullptr;
+    if (enumeration == nullptr) {
+        return { };
+    }
+    const auto& literals = enumeration->enumeration_literals;
+    const auto found = std::ranges::find(
+        literals, literal.id, &EnumerationLiteral::declaration);
+    if (found == literals.end()) {
+        return { };
+    }
+    const auto values = systemverilog_enumeration_values(hir, *enumeration);
+    const auto position = static_cast<std::size_t>(found - literals.begin());
+    return { &*found, position < values.size()
+            ? std::optional { static_cast<std::int64_t>(values[position]) }
+            : std::nullopt };
 }
 
 const TypeDefinition* systemverilog_type_definition(

@@ -664,6 +664,7 @@ add_library(
   src/support/stack_growth.cpp
   src/support/interned_text.cpp
   src/support/symbol.cpp
+  src/support/systemverilog_real_math.cpp
   src/support/teardown.cpp
   src/support/trace.cpp
   src/support/zero_pages.cpp
@@ -753,6 +754,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/compiled_design_linker.cpp
   src/semantic/compiled_design_linker_classes.cpp
   src/semantic/compiled_design_normalization.cpp
+  src/semantic/compiled_design_class_scope_ranges.cpp
   src/semantic/compiled_design_resolver.cpp
   src/semantic/compiled_design_vhdl_analysis.cpp
   src/semantic/compiled_design_vhdl_analysis_lookup.cpp
@@ -772,7 +774,10 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/design_ir.cpp
   src/semantic/hierarchy_path.cpp
   src/semantic/model.cpp
+  src/semantic/systemverilog_class_constant_arithmetic.cpp
   src/semantic/systemverilog_class_instance_actuals.cpp
+  src/semantic/systemverilog_generated_class_identity.cpp
+  src/semantic/systemverilog_saved_class_specializations.cpp
   src/semantic/systemverilog_class_specialization.cpp
   src/semantic/systemverilog_structure_image.cpp
   src/semantic/systemverilog_type_descriptor.cpp

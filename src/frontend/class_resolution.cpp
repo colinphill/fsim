@@ -144,7 +144,38 @@ void assign_class_identities(
   }
   const auto& spelling = name.last();
 
-  // The enclosing scopes from the innermost outward.
+  // A nested class `derived` inherits from a base class (IEEE 1800-2023
+  // 8.13, 8.23).
+  const auto inherited_by = [&](const ClassEntry& derived)
+      -> std::vector<ClassEntry*> {
+    std::set<support::ScopedName> visited;
+    for (const ClassEntry* current = &derived;
+         current->declaration->base
+         && visited.insert(current->declaration->identity_path).second;) {
+      const auto& base = *current->declaration->base;
+      const auto bases = base.declaration_path.empty()
+          ? resolve_name(class_base_name(base), *current, entries, false)
+          : matching([&](const ClassEntry& entry) {
+              return entry.declaration->identity_path == base.declaration_path;
+            });
+      if (bases.size() != 1U) {
+        break;
+      }
+      const auto selected =
+          bases.front()->declaration->identity_path.child(spelling);
+      auto inherited = matching([&](const ClassEntry& entry) {
+        return entry.declaration->identity_path == selected;
+      });
+      if (!inherited.empty()) {
+        return inherited;
+      }
+      current = bases.front();
+    }
+    return {};
+  };
+
+  // The enclosing scopes from the innermost outward: what each declares,
+  // then what the class of that scope inherits (23.9).
   for (auto lexical = owner.declaration->identity_path; !lexical.empty();
        lexical = lexical.qualifier()) {
     const auto selected = lexical.child(spelling);
@@ -154,34 +185,20 @@ void assign_class_identities(
     if (!direct.empty()) {
       return direct;
     }
+    if (through_bases) {
+      const auto body = matching([&](const ClassEntry& entry) {
+        return entry.declaration->identity_path == lexical;
+      });
+      if (body.size() == 1U) {
+        if (auto inherited = inherited_by(*body.front());
+            !inherited.empty()) {
+          return inherited;
+        }
+      }
+    }
     if (!lexical.scoped()) {
       break;
     }
-  }
-
-  // A nested class inherited from a base class (IEEE 1800-2017 8.13, 8.23).
-  std::set<support::ScopedName> visited;
-  for (const ClassEntry* current = &owner;
-       through_bases && current->declaration->base
-       && visited.insert(current->declaration->identity_path).second;) {
-    const auto& base = *current->declaration->base;
-    const auto bases = base.declaration_path.empty()
-        ? resolve_name(class_base_name(base), *current, entries, false)
-        : matching([&](const ClassEntry& entry) {
-            return entry.declaration->identity_path == base.declaration_path;
-          });
-    if (bases.size() != 1U) {
-      break;
-    }
-    const auto selected =
-        bases.front()->declaration->identity_path.child(spelling);
-    auto inherited = matching([&](const ClassEntry& entry) {
-      return entry.declaration->identity_path == selected;
-    });
-    if (!inherited.empty()) {
-      return inherited;
-    }
-    current = bases.front();
   }
 
   if (owner.declaration->identity_path.scoped()) {

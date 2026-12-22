@@ -155,6 +155,14 @@ struct SystemVerilogExpressionTypeContext {
 [[nodiscard]] std::optional<sv::TypeReference> systemverilog_expression_type(
     const SystemVerilogExpressionTypeContext& context, ExpressionId expression);
 
+/// The type a name selected from a type parameter denotes in `unit`
+/// (`T::t`; IEEE 1800-2023 6.20.3, 8.25.1), for the readers of an
+/// expression that may name a type (`$bits(T::t)`, 20.6.2):
+/// CompiledDesignResolver::systemverilog_dependent_type of its name. None
+/// for any other expression, and when the member is not a type.
+[[nodiscard]] std::optional<sv::TypeReference> systemverilog_dependent_type(
+    const SpecializedHirUnit& unit, ExpressionId expression);
+
 /// The class type whose static member `record` selects (IEEE 1800-2023
 /// 8.9, 8.10, 8.25, 8.25.1), typed in `unit`: the class its scope names
 /// (sv::class_owner_type), or the declared type of the handle it is

@@ -1353,9 +1353,9 @@ struct TypeReference {
     // 26.3), so the target spelling is a name a later scope can resolve;
     // a keyword or inline type (`void`, `logic [3:0]`) is not named.
     bool named { };
-    // A class owner written through a typedef of another design unit
-    // (`c_t::f()`, `p::c_t::f()`; IEEE 1800-2023 6.18): the target is that
-    // typedef, whose type gives the class and actuals (owner_class_type).
+    // A class written through a typedef (`c_t::f()`, `p::c_t h`; IEEE
+    // 1800-2023 6.18): the target is that typedef, whose type gives the
+    // class and actuals (named_class_type, owner_class_type).
     bool through_typedef { };
     // A type selected from a class written with an empty actual list
     // (`C#()::t`), or that class as its owner: C's default specialization,

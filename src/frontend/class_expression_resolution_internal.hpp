@@ -202,8 +202,23 @@ struct ClassSelection {
     owner.systemverilog_through_typedef = true;
     return owner;
   }
-  return selection.through_typedef ? *selection.through_typedef
-                                   : selection.type;
+  auto owner = selection.through_typedef ? *selection.through_typedef
+                                         : selection.type;
+  // The typedef a nested class's enclosing class is named through (`T::I`)
+  // is the one visible at this selection.
+  const auto place = [&](const auto& self, Type& type) -> void {
+    if (!type.systemverilog_class_enclosing_selection) return;
+    auto enclosing = *type.systemverilog_class_enclosing_selection;
+    if (enclosing.systemverilog_through_typedef) {
+      enclosing.systemverilog_source_order = order;
+      enclosing.named_type_span = span;
+    }
+    self(self, enclosing);
+    type.systemverilog_class_enclosing_selection
+        = std::make_shared<const Type>(std::move(enclosing));
+  };
+  place(place, owner);
+  return owner;
 }
 
 struct ConstraintMatch {
@@ -684,13 +699,9 @@ class Resolver final {
   // The classes of a compilation-unit scope ($unit, IEEE 1800-2023
   // 3.12.1) and the classes nested in them.
   std::set<const SystemVerilogClassDeclaration*> compilation_unit_classes_;
-  // Each package (`library::name`): its name and its value parameters'
-  // names, which a package typedef's actuals may name (26.3).
   // The typedefs of the compilation-unit packages by library and name.
   std::map<std::pair<std::string, std::string>, std::vector<const Type*>>
       compilation_unit_aliases_;
-  // The array typedef `named_type` names from `lexical`, walking outward,
-  // then the unique compilation-unit typedef of that name.
   [[nodiscard]] static const std::vector<SystemVerilogClassTypeActual>*
   class_specialization_actuals(const Type& type);
   [[nodiscard]] std::optional<Expression> class_scoped_parameter_value(
@@ -698,6 +709,8 @@ class Resolver final {
   // Records the typedef `path` in class_aliases_ (and, with unpacked
   // dimensions, in container_aliases_by_name_).
   void add_class_alias(support::ScopedName path, const Type& type);
+  // The array typedef `named_type` names from `lexical`, walking outward,
+  // then the unique compilation-unit typedef of that name.
   [[nodiscard]] const Type* container_alias(
       support::ScopedName lexical, const support::ScopedName& named_type) const;
   std::map<std::string, SystemVerilogClassMethod*, std::less<>> methods_;

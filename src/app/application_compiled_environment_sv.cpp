@@ -2962,7 +2962,7 @@ private:
         if (call_kind == sv::CallKind::system) {
             return system_tf_identifier(spelling);
         }
-        if (frontend::systemverilog_running_object(spelling)) {
+        if (support::systemverilog_running_object(spelling)) {
             return true;
         }
         const char first = spelling.front();
@@ -3187,6 +3187,14 @@ private:
             return;
         }
         type.qualifier.analyzed = true;
+        // The class the qualifier, itself a nested class, is selected from
+        // (`O#(5)::I::t`, 8.23).
+        std::vector<sv::TypeReference> enclosing;
+        if (type.class_identity.empty()) {
+            enclosing.assign(std::make_move_iterator(type.class_owner.begin()),
+                std::make_move_iterator(type.class_owner.end()));
+            type.class_owner.clear();
+        }
         type.qualifier.type_parameter = qualifier_type_parameter(
             path, scope, type.source_order, resolver);
         // Through a type parameter, the class is the one its actual binds
@@ -3210,6 +3218,8 @@ private:
                 written.target_components = prefix.components;
             written.named = true;
             written.source_order = type.source_order;
+            for (auto& outer : enclosing)
+                written.class_owner.push_back(std::move(outer));
             written.interface_parameter_actuals
                 = std::move(type.interface_parameter_actuals);
             type.interface_parameter_actuals.clear();
@@ -4005,7 +4015,7 @@ private:
         // neither; any other first segment (an instance, a generate block,
         // a class handle, `this`) makes a hierarchical reference or a
         // reference into a dynamic object.
-        if (frontend::systemverilog_running_object(segments.front()))
+        if (support::systemverilog_running_object(segments.front()))
             return "a reference to a property of a class object";
         const auto* unit = scope_unit(node.scope);
         if (unit == nullptr)

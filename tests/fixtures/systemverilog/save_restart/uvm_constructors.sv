@@ -97,6 +97,33 @@ class mytest extends uvm_test;
   endfunction
 endclass
 
+// Class scopes of a design that uses the library (IEEE 1800-2023 8.23, 8.25.1):
+// a class nested in a specialization keeps that specialization's parameters,
+// and an inherited nested class hides one of the compilation unit.
+class Inner;
+  static function int width(); return 1000; endfunction
+endclass
+class Outer #(int W = 3);
+  class Inner;
+    typedef logic [W-1:0] w_t;
+    static int count = W;
+    static function int width(); return $bits(w_t); endfunction
+  endclass
+  static function int read(); return Inner::count; endfunction
+endclass
+class Extended extends Outer #(5);
+  static function int width(); return Inner::width(); endfunction
+endclass
+
 module top;
-  initial run_test("mytest");
+  initial begin
+    if (Outer#(5)::read() !== 5 || Outer#()::read() !== 3)
+      $fatal(1, "a nested class's static read %0d %0d", Outer#(5)::read(), Outer#()::read());
+    if (Extended::width() !== 5)
+      $fatal(1, "an inherited nested class's function gave %0d", Extended::width());
+    if ($bits(Outer#(5)::Inner::w_t) !== 5 || Outer#(5)::Inner::width() !== 5)
+      $fatal(1, "a nested class's typedef has %0d and %0d bits",
+        $bits(Outer#(5)::Inner::w_t), Outer#(5)::Inner::width());
+    run_test("mytest");
+  end
 endmodule
