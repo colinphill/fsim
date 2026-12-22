@@ -2805,14 +2805,18 @@ std::optional<std::string> hir_method_owner_identity(
     return result;
 }
 
-// Whether the handle `through` a static member is selected through leaves
-// open which class specialization's member it is (IEEE 1800-2023 8.25): no
-// specialization was found, and the class declaring `member` has several.
+// Whether the handle, or the class type, that `access` selects a static
+// member through leaves open which class specialization's member it is
+// (IEEE 1800-2023 8.25, 8.25.1): no specialization was found, and the class
+// declaring `member` has several.
 bool static_member_undecided(semantic::sv::ClassSpecializationIndex& index,
     const semantic::CompiledDesign& design, const semantic::DeclarationId member,
-    const std::optional<semantic::ExpressionId> through,
+    const std::optional<semantic::ExpressionId> receiver,
+    const semantic::sv::Expression* const access,
     const std::optional<std::uint32_t> specialization)
 {
+    const bool through = receiver
+        || (access != nullptr && !access->class_owner.empty());
     if (!through || specialization) {
         return false;
     }
@@ -3101,7 +3105,7 @@ Lowerer::hir_class_property_profile(
             }
         } else if (static_member_undecided(class_specializations(),
                        specialized_hir_unit_->design(), selected->declaration,
-                       access.class_receiver, std::nullopt)) {
+                       access.class_receiver, &access, std::nullopt)) {
             return std::nullopt;
         }
         const auto owner_identity = hir_method_owner_identity(
@@ -5776,12 +5780,14 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
     const semantic::sv::TypeReference& named,
     const semantic::SourceSpanId source, const bool or_running) const
 {
-    if (specialized_hir_unit_ == nullptr || named.class_identity.empty()) {
+    const bool from_class = semantic::sv::selected_from_class(named);
+    if (specialized_hir_unit_ == nullptr
+        || (named.class_identity.empty() && !from_class)) {
         return std::nullopt;
     }
     const auto& type = semantic::sv::named_class_type(
         specialized_hir_unit_->design().systemverilog_hir, named);
-    const auto values = type.interface_parameter_actuals.empty()
+    const auto values = type.interface_parameter_actuals.empty() && !from_class
         ? std::vector<semantic::sv::ClassInstanceActual> { }
         : semantic::sv::class_instance_actuals(*specialized_hir_unit_, type,
               [&](const semantic::ExpressionId id) {
@@ -6452,9 +6458,14 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
             }
         }
         if (!next && !declared) {
-            const auto nested = support::member_identity(
-                owner->canonical_identity, segments[position]);
-            next = index.default_for(nested);
+            // A class nested in this specialization (8.23).
+            if (const auto* const nested = design.systemverilog_nested_class(
+                    *owner, segments[position])) {
+                semantic::sv::TypeReference type;
+                type.class_identity = semantic::sv::class_declaration_identity(*nested);
+                type.value_form = semantic::sv::TypeForm::class_handle;
+                next = index.specialize(type, current, source);
+            }
         }
         if (!next) {
             current = declared ? std::nullopt : index.base(*current);
@@ -6896,7 +6907,7 @@ Lowerer::hir_class_method_profile(
                   : call.class_receiver);
     if (static_member_undecided(class_specializations(),
             specialized_hir_unit_->design(), selected->declaration,
-            call.class_receiver, specialization)) {
+            call.class_receiver, &call, specialization)) {
         return std::nullopt;
     }
     // The callee's result and formal types are read in its class unit; the
@@ -7542,9 +7553,12 @@ Lowerer::hir_class_task_profile(
                                       : semantic::ExpressionId { },
             selected->declaration,
             static_call ? call.class_receiver : result.receiver);
+        const auto selection = static_call && call.value
+            ? specialized_hir_unit_->find_expression(*call.value) : std::nullopt;
         if (static_member_undecided(class_specializations(),
                 specialized_hir_unit_->design(), selected->declaration,
-                call.class_receiver, result.specialization)) {
+                call.class_receiver, selection ? selection->systemverilog : nullptr,
+                result.specialization)) {
             return std::nullopt;
         }
     }
@@ -10528,7 +10542,7 @@ Lowerer::hir_class_static_container_binding(
         access_id, property->declaration, access.class_receiver);
     if (static_member_undecided(class_specializations(),
             specialized_hir_unit_->design(), property->declaration,
-            access.class_receiver, specialization)) {
+            access.class_receiver, &access, specialization)) {
         return std::nullopt;
     }
     if (specialization) {

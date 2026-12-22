@@ -265,7 +265,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "include/fsim/app/built_project.hpp": {"string_keyed": 3},
     "src/frontend/class_expression_resolution_calls.cpp": {"split": 24, "prefix": 9, "literal_eq": 49},
     "src/frontend/class_expression_resolution_core.cpp": {"split": 14, "string_keyed": 18, "prefix": 7, "literal_eq": 14},
-    "src/frontend/class_expression_resolution_internal.hpp": {"string_keyed": 19},
+    "src/frontend/class_expression_resolution_internal.hpp": {"string_keyed": 18},
     "src/frontend/class_inheritance.cpp": {"string_keyed": 24, "prefix": 1, "literal_eq": 1},
     "src/frontend/class_resolution.cpp": {"string_keyed": 12, "prefix": 4},
     "src/frontend/common.cpp": {"split": 2, "string_keyed": 1, "literal_eq": 16},

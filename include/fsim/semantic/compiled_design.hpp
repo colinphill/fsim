@@ -525,6 +525,11 @@ public:
     [[nodiscard]] std::span<const std::uint32_t>
     systemverilog_classes_named_in_scope(
         ScopeId scope, std::string_view name) const noexcept;
+    /// The class `name` selects in class `outer` (`outer::name`, IEEE
+    /// 1800-2023 8.23): declared in its body, else in the nearest class it
+    /// extends (8.13); null when there is none or it is ambiguous.
+    [[nodiscard]] const sv::ClassDeclaration* systemverilog_nested_class(
+        const sv::ClassDeclaration& outer, std::string_view name) const;
     [[nodiscard]] std::span<const std::uint32_t>
     systemverilog_classes_derived_from(
         std::string_view base_canonical_identity) const noexcept;

@@ -1611,13 +1611,7 @@ void Resolver::retain_task_profile(
       if (match && match->method && match->method->is_static) {
         const auto method = canonical_selected_method(
             *match->method, *match->owner, scope);
-        // A typedef's actuals (`uvm_config_int` names
-        // `uvm_config_db#(uvm_bitstream_t)`) select the type they denote.
-        auto normalized_owner = *owner;
-        if (!owner->typedef_owner) {
-          normalize_selection_actuals(normalized_owner, scope);
-        }
-        const auto intrinsic = selected_uvm_intrinsic(normalized_owner, name);
+        const auto intrinsic = selected_uvm_intrinsic(*owner, name);
         // The unadorned name of a parameterized class selects the method
         // in the specialization the caller runs in (8.25.1).
         const bool specialized = std::ranges::any_of(
@@ -2849,15 +2843,6 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         statement.systemverilog_task_class_selection.get());
     if (owner) {
       const auto& name = written.last();
-      // A typedef's actuals (`uvm_config_int` names
-      // `uvm_config_db#(uvm_bitstream_t)`) select the type they denote.
-      const auto normalized_owner = [&] {
-        auto normalized = *owner;
-        if (!owner->typedef_owner) {
-          normalize_selection_actuals(normalized, scope);
-        }
-        return normalized;
-      };
       auto kind = SystemVerilogClassMethodKind::Task;
       auto matches = find_methods(
           owner->declaration->canonical_identity,
@@ -2886,7 +2871,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
                 || selects_specialization(
                     written.qualifier(),
                     *owner))
-            && selected_uvm_intrinsic(normalized_owner(), name).empty()
+            && selected_uvm_intrinsic(*owner, name).empty()
             && !support::uvm_library(match->method->uvm_role)) {
           // A static function called as a statement discards its result
           // (IEEE 1800-2017 13.4.1) and lowers as an expression statement;
@@ -2911,7 +2896,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           return;
         }
         if (match && match->method && match->method->is_static) {
-          const auto intrinsic = selected_uvm_intrinsic(normalized_owner(), name);
+          const auto intrinsic = selected_uvm_intrinsic(*owner, name);
           // The UVM library's own methods run on its native services.
           const bool specialized = intrinsic.empty()
               && !support::uvm_library(match->method->uvm_role)
@@ -2927,7 +2912,8 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
               statement,
               method,
               owner->declaration,
-              &owner->type);
+              intrinsic.empty() ? &owner->type
+                                : &library_selection_type(*owner));
           // `C#(4)::t();` or `typedef C#(4) T; T::t();` runs the method in
           // that specialization, on its static properties (IEEE 1800-2023
           // 8.25.1, 8.10): the statement keeps the selection as its value,

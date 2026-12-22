@@ -1086,6 +1086,35 @@ std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_named_in_sc
         scope_name_key(scope, name));
 }
 
+const sv::ClassDeclaration* CompiledDesign::systemverilog_nested_class(
+    const sv::ClassDeclaration& outer, const std::string_view name) const
+{
+    const auto& classes = systemverilog_hir.classes();
+    std::vector<const sv::ClassDeclaration*> visited;
+    for (const auto* scope = &outer; scope != nullptr
+         && std::ranges::find(visited, scope) == visited.end();) {
+        visited.push_back(scope);
+        const sv::ClassDeclaration* nested { };
+        for (const auto position :
+            systemverilog_classes_named_in_scope(scope->scope, name)) {
+            if (classes[position].forward_declaration) {
+                continue;
+            }
+            if (nested != nullptr) {
+                return nullptr;
+            }
+            nested = &classes[position];
+        }
+        if (nested != nullptr) {
+            return nested;
+        }
+        const auto bases = systemverilog_classes_with_identity(
+            scope->base_declaration_identity);
+        scope = bases.empty() ? nullptr : &classes[bases.front()];
+    }
+    return nullptr;
+}
+
 std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_derived_from(
     const std::string_view base_canonical_identity) const noexcept
 {

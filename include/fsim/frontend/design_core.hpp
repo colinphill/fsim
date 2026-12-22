@@ -996,6 +996,10 @@ struct Type {
     // (sv::TypeReference::through_typedef), whose declaration alone holds
     // the class's actuals; the type carries none.
     bool systemverilog_through_typedef { };
+    // A type selected from a class written with an empty actual list
+    // (`C#()::t`, IEEE 1800-2023 8.25.1:
+    // sv::TypeReference::default_specialization).
+    bool systemverilog_default_specialization { };
     // A virtual-interface variable is a nullable handle to one interface
     // instance, optionally restricted to a named modport view.
     bool systemverilog_virtual_interface { };

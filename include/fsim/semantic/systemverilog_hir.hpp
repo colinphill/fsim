@@ -1357,6 +1357,10 @@ struct TypeReference {
     // (`c_t::f()`, `p::c_t::f()`; IEEE 1800-2023 6.18): the target is that
     // typedef, whose type gives the class and actuals (owner_class_type).
     bool through_typedef { };
+    // A type selected from a class written with an empty actual list
+    // (`C#()::t`), or that class as its owner: C's default specialization,
+    // where `C::t` in C names the running one (IEEE 1800-2023 8.25.1).
+    bool default_specialization { };
     std::optional<TypeForm> value_form;
     std::string class_identity;
     bool virtual_interface { };
@@ -3880,6 +3884,15 @@ struct TopLevelHirView {
 /// owner denotes itself. Every reader of a class owner asks this.
 [[nodiscard]] const TypeReference& owner_class_type(
     const Hir& hir, const TypeReference& owner);
+/// Whether an owner is a type a class declares (`E::c_t::f()`,
+/// `C#(A)::t::f()`, `C::t::f()` in C, 8.23, 8.25.1): the class it denotes
+/// depends on the specialization it is selected from or runs in, which the
+/// class specializer (ClassSpecializationIndex::specialize) and the resolver
+/// decide.
+[[nodiscard]] bool selected_from_class(const TypeReference& owner);
+/// Whether `qualifier` is a class's bare name (`C::t`, not `C#()::t`): in C
+/// the running specialization, never C's default one (8.25.1).
+[[nodiscard]] bool bare_class_name(const TypeReference& qualifier);
 /// The class type `expression`'s class owner denotes (owner_class_type);
 /// none when it has no class owner.
 [[nodiscard]] const TypeReference* class_owner_type(

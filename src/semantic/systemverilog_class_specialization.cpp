@@ -256,8 +256,9 @@ public:
         for (const auto& expression : hir_.expressions()) {
             expressions_.emplace(expression.id, &expression);
             if (!expression.class_owner.empty()
-                && !owner_class_type(hir_, expression.class_owner.front())
-                        .interface_parameter_actuals.empty()) {
+                && (selected_from_class(expression.class_owner.front())
+                    || !owner_class_type(hir_, expression.class_owner.front())
+                            .interface_parameter_actuals.empty())) {
                 // Listed under every enclosing scope, so a method finds
                 // the selections in its body without a scope walk each.
                 const auto& scopes = semantics_.scopes();
@@ -1338,6 +1339,13 @@ private:
 
 public:
 
+    // As below, for the class `written` names.
+    bool enclosing_open(const TypeReference& written) const
+    {
+        const auto* const declaration = class_for(written.class_identity);
+        return declaration != nullptr && enclosing_open(*declaration, written);
+    }
+
     // The specialization a class-handle type names when its actuals are
     // evaluated in specialization `context`'s parameter environment (none:
     // constant actuals only), materialized when new.
@@ -1349,7 +1357,7 @@ public:
             return type.class_specialization;
         }
         const auto* target = class_for(type.class_identity);
-        if (target == nullptr) {
+        if (target == nullptr && !selected_from_class(type)) {
             return std::nullopt;
         }
         static const Environment empty;
@@ -1417,10 +1425,16 @@ public:
                     actual.expression, std::move(bound));
             }
         }
-        auto identity = nested_specialization(*target, type,
-            !instance_actuals.empty() ? instance
-            : environment == environments_.end() ? empty : environment->second,
-            owner_identity, source);
+        const auto bindings = !instance_actuals.empty() ? instance
+            : environment == environments_.end() ? empty : environment->second;
+        std::optional<std::string> identity;
+        if (target != nullptr) {
+            identity = nested_specialization(
+                *target, type, bindings, owner_identity, source);
+        } else if (auto denoted = selected_class(
+                       type, bindings, owner_identity, source)) {
+            identity = std::move(denoted->class_specialization);
+        }
         discard_errors(errors);
         return identity;
     }
@@ -1647,6 +1661,7 @@ public:
             }
             const auto found = classes_.find(type.class_identity);
             if (found == classes_.end() || !parameterized(*found->second)
+                || enclosing_open(*found->second, type)
                 || (scope.valid() && found->second->scope.valid()
                     && scope_within(
                         semantics_, scope, found->second->scope))) {
@@ -1702,40 +1717,21 @@ public:
             // A class named through a typedef of a class specialization
             // (`C#(A)::t`, IEEE 1800-2023 6.18, 8.25.1) is the class that
             // typedef denotes in C#(A).
-            std::optional<TypeBinding> denoted;
-            if (written.class_identity.empty()
-                && !written.qualifier.class_identity.empty()
-                && written.target.target.valid()) {
-                const auto errors = result_.errors.size();
-                denoted = type(written, Environment { }, context, source);
-                if (!denoted
-                    || denoted->type.value_form != TypeForm::class_handle) {
-                    discard_errors(errors);
-                    return std::nullopt;
-                }
-                // type() specialized the class the typedef denotes, in
-                // C#(A)'s environment.
-                if (support::trace_enabled(support::TraceChannel::sv_class_spec)) {
-                    support::trace(support::TraceChannel::sv_class_spec,
-                        "class-scope owner '" + written.target.spelling
-                            + "' denotes "
-                            + (denoted->type.class_specialization.empty()
-                                    ? std::string { "-" }
-                                    : denoted->type.class_specialization));
-                }
-                if (!denoted->type.class_specialization.empty()) {
-                    return denoted->type.class_specialization;
-                }
+            if (selected_from_class(written)) {
+                auto denoted = selected_class(
+                    written, Environment { }, context, source);
+                return denoted ? std::optional { denoted->class_specialization }
+                               : std::nullopt;
             }
-            const auto& selected = denoted ? denoted->type
-                                           : named_class_type(hir_, written);
+            const auto& selected = named_class_type(hir_, written);
             if (selected.class_identity.empty()
                 || selected.interface_parameter_actuals.empty()) {
                 return std::nullopt;
             }
             const auto found = classes_.find(selected.class_identity);
             if (found == classes_.end()
-                || !parameterized(*found->second)) {
+                || !parameterized(*found->second)
+                || enclosing_open(*found->second, selected)) {
                 return std::nullopt;
             }
             std::vector<ResolvedActual> actuals;
@@ -1777,6 +1773,7 @@ public:
             if (const auto found = classes_.find(owner.class_identity);
                 !identity && owner.interface_parameter_actuals.empty()
                 && found != classes_.end()
+                && !enclosing_open(*found->second, owner)
                 && (!parameterized(*found->second)
                     || referenced_defaults.contains(owner.class_identity))) {
                 const auto errors = result_.errors.size();
@@ -1820,6 +1817,7 @@ public:
             (void)specialize(*found->second, actuals, request.source);
         }
 
+        specialize_unnamed_nested_classes(defaults);
         for (auto& specialization : result_.specializations) {
             specialization.default_specialization
                 = default_identities.contains(
@@ -1847,6 +1845,51 @@ public:
     }
 
 private:
+    // A class nested in a parameterized class exists in each of that class's
+    // specializations (IEEE 1800-2023 8.23, 8.25). One that no type or
+    // selection above names has one here, in its enclosing class's first, so
+    // that its members are checked; elaboration demands any other.
+    void specialize_unnamed_nested_classes(
+        const std::span<const ClassDeclaration* const> declarations)
+    {
+        std::unordered_map<std::string, std::string> first;
+        for (const auto& specialization : result_.specializations) {
+            first.try_emplace(specialization.declaration_identity,
+                specialization.specialization_identity);
+        }
+        const auto in = [&](const auto& self, const ClassDeclaration& declaration)
+            -> std::optional<std::string> {
+            const auto identity = class_declaration_identity(declaration);
+            if (const auto found = first.find(identity); found != first.end()) {
+                return found->second;
+            }
+            const auto* const enclosing = declaration.parameters.empty()
+                ? class_for(declaration.enclosing_identity) : nullptr;
+            const auto outer = enclosing != nullptr
+                ? self(self, *enclosing) : std::nullopt;
+            const auto environment = outer
+                ? environments_.find(*outer) : environments_.end();
+            if (environment == environments_.end()) {
+                return std::nullopt;
+            }
+            TypeReference written;
+            written.class_identity = identity;
+            written.value_form = TypeForm::class_handle;
+            const auto bindings = environment->second;
+            auto nested = nested_specialization(declaration, written, bindings,
+                declaration.enclosing_identity, declaration.source);
+            if (nested) {
+                first.emplace(identity, *nested);
+            }
+            return nested;
+        };
+        for (const auto* const declaration : declarations) {
+            if (parameterized(*declaration)) {
+                static_cast<void>(in(in, *declaration));
+            }
+        }
+    }
+
     // Drops the errors of a speculative specialization.
     // An error of an actual that holds whatever context specializes the
     // class (an unknown, duplicate, mixed, missing or wrong-kind actual, or
@@ -1952,6 +1995,27 @@ private:
             result.push_back(&parameter);
         }
         return result;
+    }
+
+    // Whether `written`, naming `declaration`, leaves open which
+    // specialization of an enclosing class it is nested in (`I`, `E::I` for
+    // `O #(int W); class I;`, IEEE 1800-2023 8.23, 8.25.1): no `#(...)`
+    // written on that class gives its parameters or their defaults.
+    bool enclosing_open(const ClassDeclaration& declaration,
+        const TypeReference& written) const
+    {
+        const auto formals = class_formals(declaration);
+        return !written.default_specialization
+            && std::ranges::any_of(
+                formals | std::views::take(
+                    formals.size() - declaration.parameters.size()),
+                [&](const ClassParameter* const formal) {
+                    return std::ranges::none_of(
+                        written.interface_parameter_actuals,
+                        [&](const auto& actual) {
+                            return actual.formal == formal->name;
+                        });
+                });
     }
 
     bool parameterized(const ClassDeclaration& declaration) const
@@ -2557,7 +2621,8 @@ private:
             ? systemverilog_expression_type(
                   expression_type_context(environment, owner, expression.source),
                   *expression.class_receiver)
-            : std::optional { owner_class_type(hir_, expression.class_owner.front()) };
+            : selected_class(expression.class_owner.front(), environment,
+                  owner, expression.source);
         if (!selected_type) {
             return std::nullopt;
         }
@@ -3087,6 +3152,62 @@ private:
             bound.class_identity, source);
     }
 
+    // Whether code of class `owner` runs in `declaration`'s specialization:
+    // its own body or a class nested in it (IEEE 1800-2023 8.23, 8.25.1).
+    bool runs_in(const std::string_view owner, const ClassDeclaration& declaration) const
+    {
+        const auto* const running = class_for(owner);
+        return running != nullptr && class_declaration_path(*running)
+            .starts_with(class_declaration_path(declaration));
+    }
+
+    // The class type a static selection's owner denotes in `environment`
+    // (owner_class_type), a type selected from a class (selected_from_class)
+    // with its specialization; none where that is not decided.
+    std::optional<TypeReference> selected_class(const TypeReference& written,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        if (!selected_from_class(written)) {
+            return owner_class_type(hir_, written);
+        }
+        const auto errors = result_.errors.size();
+        const auto* const scope = !written.class_owner.empty()
+                && bare_class_name(written.class_owner.front())
+            ? class_for(written.class_owner.front().class_identity) : nullptr;
+        auto denoted = scope != nullptr && !scope->parameters.empty()
+                && !runs_in(owner, *scope)
+            ? std::nullopt
+            : type(written, environment, owner, source);
+        if (denoted) {
+            name_specialization(denoted->type, environment, owner, source);
+        }
+        if (support::trace_enabled(support::TraceChannel::sv_class_spec)) {
+            support::trace(support::TraceChannel::sv_class_spec,
+                "class-scope owner '" + written.target.spelling + "' denotes "
+                    + (denoted ? denoted->type.class_specialization : "-"));
+        }
+        if (!denoted || denoted->type.class_specialization.empty()) {
+            discard_errors(errors);
+            return std::nullopt;
+        }
+        return std::move(denoted->type);
+    }
+
+    // Sets the one specialization of a class without parameters on its type:
+    // the bindings its base's actuals give (`class E extends C #(5)`, 8.25).
+    void name_specialization(TypeReference& input,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        const auto* const target = class_for(input.class_identity);
+        if (target != nullptr && input.class_specialization.empty()
+            && input.value_form == TypeForm::class_handle) {
+            input.class_specialization = nested_specialization(
+                *target, input, environment, owner, source).value_or("");
+        }
+    }
+
     // A type actual named through a type parameter of the instance being
     // lowered (ClassInstanceActual::type, `E #(V::t)`, 8.25.1): the typedef
     // of the specialization the parameter's class names there. A typedef
@@ -3214,9 +3335,22 @@ private:
             && input.qualifier.analyzed && !input.qualifier.type_parameter
             && !input.class_owner.empty()
             && !input.container_form && input.unpacked_dimensions.empty()) {
-            const auto bound = type(input.class_owner.front(), environment,
-                owner, source);
+            const auto& qualifier = input.class_owner.front();
             const auto* definition = record_for(types_, input.target.target);
+            const auto* const scope = class_for(qualifier.class_identity);
+            // `C::t` in C: this environment binds C's parameters.
+            if (scope != nullptr && bare_class_name(qualifier)
+                && runs_in(owner, *scope) && definition != nullptr
+                && definition->members.empty() && !input.packed_range
+                && input.packed_dimensions.empty()) {
+                auto aliased = definition->base;
+                aliased.target.source = input.target.source;
+                return type(std::move(aliased), environment, owner, source);
+            }
+            auto bound = type(qualifier, environment, owner, source);
+            if (bound) {
+                name_specialization(bound->type, environment, owner, source);
+            }
             if (bound && definition != nullptr
                 && class_scope_renames(bound->type, *definition, input)) {
                 return class_scope_alias(
@@ -4024,6 +4158,9 @@ private:
         const Environment& environment, const std::string_view owner,
         const SourceSpanId source)
     {
+        if (!input.class_specialization.empty()) {
+            return input.class_specialization;
+        }
         auto resolved = resolved_actuals(
             target, named_class_type(hir_, input), environment, owner);
         if (!resolved) {
@@ -4032,9 +4169,12 @@ private:
         auto& actuals = *resolved;
         // A class nested in the specialization being built (`SubCls sc;`
         // in `Cls#(int)`) takes that specialization's bindings of the
-        // enclosing parameters (IEEE 1800-2017 8.23).
+        // enclosing parameters (IEEE 1800-2017 8.23). Where nothing binds
+        // them, the enclosing specialization is not known (8.25.1): it is
+        // not the default one.
         const auto formals = class_formals(target);
         const auto inherited = formals.size() - target.parameters.size();
+        const bool open = enclosing_open(target, input);
         for (std::size_t index = 0; index < inherited; ++index) {
             const auto& formal = *formals[index];
             if (std::ranges::any_of(actuals, [&](const ResolvedActual& actual) {
@@ -4052,6 +4192,9 @@ private:
                     ? environment.types.find(*member->declared_type)
                     : environment.types.end();
                 if (bound == environment.types.end()) {
+                    if (open) {
+                        return std::nullopt;
+                    }
                     continue;
                 }
                 retained.kind = ActualKind::type;
@@ -4059,6 +4202,9 @@ private:
             } else {
                 const auto bound = environment.values.find(formal.declaration);
                 if (bound == environment.values.end()) {
+                    if (open) {
+                        return std::nullopt;
+                    }
                     continue;
                 }
                 retained.kind = ActualKind::expression;
@@ -4956,13 +5102,15 @@ private:
                 continue;
             }
             for (const auto* selection : selections->second) {
-                const auto& owner = owner_class_type(hir_, selection->class_owner.front());
-                const auto* target = class_for(owner.class_identity);
+                const auto errors = result_.errors.size();
+                const auto owner = selected_class(selection->class_owner.front(),
+                    bound->environment, identity, selection->source);
+                const auto* target
+                    = owner ? class_for(owner->class_identity) : nullptr;
                 if (target == nullptr || !parameterized(*target)) {
                     continue;
                 }
-                const auto errors = result_.errors.size();
-                (void)nested_specialization(*target, owner,
+                (void)nested_specialization(*target, *owner,
                     bound->environment, identity, selection->source);
                 discard_errors(errors);
             }
@@ -5238,10 +5386,12 @@ std::optional<ClassSpecializationId> ClassSpecializationIndex::specialize(
     if (!type.class_specialization.empty()) {
         return find(type.class_specialization);
     }
-    if (type.class_identity.empty()) {
+    if (type.class_identity.empty() && !selected_from_class(type)) {
         return std::nullopt;
     }
-    if (type.interface_parameter_actuals.empty()) {
+    // (A nested class with no actuals is `context`'s, not the default one.)
+    if (type.interface_parameter_actuals.empty()
+        && !(live_ && live_->specializer.enclosing_open(type))) {
         if (const auto found = default_for(type.class_identity)) {
             return found;
         }
@@ -5644,208 +5794,6 @@ ClassSpecializationIndex::analysis_imp_delivery(const ClassSpecializationId id)
     auto delivery = resolve();
     analysis_imp_deliveries_.emplace(id, delivery);
     return delivery;
-}
-
-std::vector<ClassInstanceActual> class_instance_actuals(
-    const SpecializedHirUnit& unit, const TypeReference& type,
-    const std::function<std::optional<double>(ExpressionId)>& real_value)
-{
-    std::vector<ClassInstanceActual> values;
-    if (type.class_identity.empty()
-        || type.interface_parameter_actuals.empty()) {
-        return values;
-    }
-    const auto& design = unit.design();
-    // Any class of the design declaring the parameter (BD2 E1 R1b: the
-    // hub's class-parameter index, exactly the old any-class walk).
-    const auto class_parameter = [&](const DeclarationId id) {
-        const bool result
-            = design.systemverilog_class_parameter(id).has_value();
-        return result;
-    };
-    // Whether the expression reads a parameter of the instance. Each
-    // expression is visited once, so the walk ends on any finite graph.
-    std::set<ExpressionId> visited;
-    std::function<bool(ExpressionId)> reads_instance_parameter;
-    reads_instance_parameter = [&](const ExpressionId id) {
-        if (!visited.insert(id).second) {
-            return false;
-        }
-        const auto record = unit.find_expression(id);
-        if (!record || record->systemverilog == nullptr) {
-            return false;
-        }
-        const auto& expression = *record->systemverilog;
-        // An actual written outside the instance's unit (a typedef of the
-        // compilation unit or of a package, `typedef C #(A) u_t`) binds its
-        // names where it is written (IEEE 1800-2023 3.12.1, 26.3): it reads
-        // no parameter of the instance, wherever the typedef is used.
-        if (const auto* const scope = design.find_scope(expression.scope);
-            scope != nullptr && scope->unit != unit.unit()) {
-            return false;
-        }
-        // A name linking left unbound (a constant of the compilation unit,
-        // declared by another object) is looked up where it is used.
-        std::optional<DeclarationId> selected = expression.referenced_name
-            ? expression.referenced_name->selected
-            : std::nullopt;
-        if (!selected && expression.kind == ExpressionKind::name
-            && expression.referenced_name) {
-            selected = CompiledDesignResolver { unit }
-                           .resolve_systemverilog_expression(id)
-                           .unique();
-        }
-        if (selected) {
-            const auto declaration = *selected;
-            const auto view = unit.find_declaration(declaration);
-            if (view && view->systemverilog != nullptr
-                && (view->systemverilog->form == DeclarationForm::parameter
-                    || view->systemverilog->form
-                        == DeclarationForm::local_parameter)
-                && !class_parameter(declaration)) {
-                return true;
-            }
-        }
-        // A call of a user constant function (IEEE 1800-2023 13.4.3) folds
-        // in the instance, where the function's body is available.
-        if (expression.kind == ExpressionKind::call
-            && !expression.text.empty() && expression.call_kind != semantic::sv::CallKind::system
-            && expression.marker == support::ExpressionMarker::none
-            && expression.text.front() != '.') {
-            return true;
-        }
-        return std::ranges::any_of(expression.operands,
-            [&](const ExpressionId operand) {
-                return reads_instance_parameter(operand);
-            });
-    };
-    // A type actual written as a dependent name `V::t` (analysis marks it
-    // class-scoped), V a type parameter of the instance rather than of a
-    // class (whose specialization binds it): the type it denotes in the
-    // instance, resolved in the unit V's class actuals derive (IEEE
-    // 1800-2023 8.25.1, 6.20.3).
-    const auto dependent_type = [&](const ExpressionId id)
-        -> std::optional<ClassInstanceActual> {
-        const auto record = unit.find_expression(id);
-        if (!record || record->systemverilog == nullptr
-            || !record->systemverilog->referenced_name) {
-            return std::nullopt;
-        }
-        const auto& expression = *record->systemverilog;
-        const auto& name = *expression.referenced_name;
-        if (name.selected || !name.class_scoped) {
-            return std::nullopt;
-        }
-        const CompiledDesignResolver resolver { unit };
-        TypeReference reference;
-        sv::set_type_target_path(reference, sv::name_path(name));
-        reference.target.source = name.source;
-        reference.named = true;
-        reference.source_order = name.source_order;
-        // What analysis stored for the dependent name's qualifier (gate BD2
-        // K3): the type parameter V the typedef is selected through.
-        reference.qualifier = name.qualifier;
-        const auto scoped = resolver.systemverilog_class_scoped_typedef(
-            reference, expression.scope);
-        if (!scoped || !scoped->declared_type
-            || class_parameter(scoped->formal)) {
-            return std::nullopt;
-        }
-        auto type = resolver.systemverilog_dependent_type(
-            name, expression.scope);
-        if (!type) {
-            return std::nullopt;
-        }
-        ClassInstanceActual actual;
-        actual.expression = id;
-        actual.type = std::move(*type);
-        actual.scope_class = scoped->owner;
-        actual.scoped_typedef = *scoped->declared_type;
-        return actual;
-    };
-    // A type actual that names a type parameter of the instance rather
-    // than of a class (`C #(U)` in `module m #(type U)`): the type U is
-    // bound to in this instance (IEEE 1800-2023 8.25, 23.2.2, 6.20.3),
-    // from the declaration analysis stored for the name.
-    const auto instance_type_parameter = [&](const ExpressionId id)
-        -> std::optional<ClassInstanceActual> {
-        const auto record = unit.find_expression(id);
-        if (!record || record->systemverilog == nullptr
-            || record->systemverilog->kind != ExpressionKind::name
-            || !record->systemverilog->referenced_name) {
-            return std::nullopt;
-        }
-        const auto& expression = *record->systemverilog;
-        const CompiledDesignResolver resolver { unit };
-        const auto selected = expression.referenced_name->selected
-            ? expression.referenced_name->selected
-            : resolver.resolve_systemverilog_expression(id).unique();
-        if (!selected || class_parameter(*selected)) {
-            return std::nullopt;
-        }
-        const auto view = unit.find_declaration(*selected);
-        if (!view || view->systemverilog == nullptr
-            || view->systemverilog->form != DeclarationForm::type_parameter) {
-            return std::nullopt;
-        }
-        auto reference = named_type_reference(*view->systemverilog);
-        reference.target.source = expression.source;
-        auto type = resolver.effective_systemverilog_type(
-            reference, expression.scope);
-        if (!type) {
-            return std::nullopt;
-        }
-        ClassInstanceActual actual;
-        actual.expression = id;
-        actual.type = std::move(*type);
-        return actual;
-    };
-    std::function<void(const TypeReference&)> walk_type;
-    walk_type = [&](const TypeReference& reference) {
-        for (const auto& actual : named_class_type(
-                 design.systemverilog_hir, reference).interface_parameter_actuals) {
-            if (actual.type) {
-                walk_type(*actual.type);
-            }
-            if (!actual.expression) {
-                continue;
-            }
-            if (auto type = instance_type_parameter(*actual.expression)) {
-                values.push_back(std::move(*type));
-                continue;
-            }
-            if (auto type = dependent_type(*actual.expression)) {
-                values.push_back(std::move(*type));
-                continue;
-            }
-            visited.clear();
-            if (!reads_instance_parameter(*actual.expression)) {
-                continue;
-            }
-            // The whole actual folds in this instance: a real value, an
-            // integral value, a string, else a four-state one.
-            if (const auto real = real_value
-                    ? real_value(*actual.expression)
-                    : std::nullopt) {
-                values.push_back({ *actual.expression, false, false, true,
-                    support::systemverilog_real_text(*real) });
-            } else if (const auto value
-                = unit.evaluate_integral_expression(*actual.expression)) {
-                values.push_back({ *actual.expression, false, false, false,
-                    std::to_string(*value) });
-            } else if (const auto text
-                = unit.evaluate_string_expression(*actual.expression)) {
-                values.push_back({ *actual.expression, false, true, false, *text });
-            } else if (const auto bits
-                = unit.evaluate_systemverilog_bits_expression(
-                    *actual.expression)) {
-                values.push_back({ *actual.expression, true, false, false,
-                    std::to_string(bits->size()) + "'b" + *bits });
-            }
-        }
-    };
-    walk_type(type);
-    return values;
 }
 
 std::vector<ClassSpecialization> portable_class_specializations(

@@ -439,9 +439,6 @@ std::optional<std::string> Simulation::Impl::class_type_specialization(
     if (!type.class_specialization.empty()) {
         return type.class_specialization;
     }
-    if (type.class_identity.empty()) {
-        return std::nullopt;
-    }
     auto key = std::pair { &type, std::string { context } };
     if (const auto cached = class_type_specializations.find(key);
         cached != class_type_specializations.end()) {

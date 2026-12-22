@@ -772,6 +772,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/design_ir.cpp
   src/semantic/hierarchy_path.cpp
   src/semantic/model.cpp
+  src/semantic/systemverilog_class_instance_actuals.cpp
   src/semantic/systemverilog_class_specialization.cpp
   src/semantic/systemverilog_structure_image.cpp
   src/semantic/systemverilog_type_descriptor.cpp

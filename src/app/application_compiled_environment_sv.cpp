@@ -3213,6 +3213,8 @@ private:
             written.interface_parameter_actuals
                 = std::move(type.interface_parameter_actuals);
             type.interface_parameter_actuals.clear();
+            written.default_specialization
+                = std::exchange(type.default_specialization, false);
             return written;
         };
         if (const auto* selected = resolver

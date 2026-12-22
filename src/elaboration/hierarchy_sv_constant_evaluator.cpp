@@ -10574,9 +10574,15 @@ private:
                     bound_items[index] = std::move(items);
                     continue;
                 }
+                // Actuals of a type selected from a class (`E::c_t::N`) are
+                // read in the unit of that class (8.25.1).
+                const auto* const scope = selection->class_scope_unit.unit();
+                HirConstantEvaluator nested {
+                    scope != nullptr ? *scope : specialization_, error_ };
+                auto& reader = scope != nullptr ? nested : *this;
                 bound[index] = parameter.type
-                    ? evaluate_for_type(*actual.expression, *parameter.type)
-                    : evaluate(*actual.expression);
+                    ? reader.evaluate_for_type(*actual.expression, *parameter.type)
+                    : reader.evaluate(*actual.expression);
                 if (!bound[index]) return false;
             }
         }
@@ -10655,9 +10661,12 @@ private:
     {
         const auto selection = semantic::systemverilog_selected_class(
             specialization_, record);
-        if (!selection && record.class_receiver) {
-            error_ = "the handle a class member is selected through has no "
-                     "class type";
+        if (!selection && (record.class_receiver || !record.class_owner.empty())) {
+            error_ = record.class_receiver
+                ? "the handle a class member is selected through has no "
+                  "class type"
+                : "the type a class member is selected through names no class "
+                  "here";
             return false;
         }
         return push_class_frame(owner, selection ? &*selection : nullptr);

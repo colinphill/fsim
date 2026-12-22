@@ -958,6 +958,19 @@ namespace {
         const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
         const sv::TypeReference& receiver, const sv::Expression& record)
     {
+        if (sv::selected_from_class(receiver)) {
+            // Its actuals are read in the unit of the class it is selected
+            // from (IEEE 1800-2023 8.25.1).
+            const auto denoted
+                = resolver.effective_systemverilog_type(receiver, record.scope);
+            if (!denoted || denoted->class_identity.empty()) {
+                return std::nullopt;
+            }
+            const auto* const scope = denoted->class_scope_unit.unit();
+            const auto& selected = scope != nullptr ? *scope : unit;
+            return receiver_member_type(selected,
+                CompiledDesignResolver { selected }, *denoted, record);
+        }
         if (receiver.class_identity.empty()) {
             return std::nullopt;
         }
@@ -1314,7 +1327,12 @@ std::optional<sv::TypeReference> systemverilog_selected_class(
 {
     if (const auto* const owner = sv::class_owner_type(
             unit.design().systemverilog_hir, record)) {
-        return *owner;
+        if (!sv::selected_from_class(*owner)) {
+            return *owner;
+        }
+        auto denoted = CompiledDesignResolver { unit }
+            .effective_systemverilog_type(*owner, record.scope);
+        return denoted && !denoted->class_identity.empty() ? denoted : std::nullopt;
     }
     auto type = record.class_receiver
         ? systemverilog_expression_type_reference(unit, *record.class_receiver)

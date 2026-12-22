@@ -1482,6 +1482,7 @@ src/semantic/integral_identity_memo.hpp
 src/semantic/model.cpp
 src/semantic/resolution_memo.hpp
 src/semantic/sva_plan.cpp
+src/semantic/systemverilog_class_instance_actuals.cpp
 src/semantic/systemverilog_class_specialization.cpp
 src/semantic/systemverilog_hir.cpp
 src/semantic/systemverilog_structure_image.cpp

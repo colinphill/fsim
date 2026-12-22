@@ -1777,6 +1777,7 @@ namespace {
             // `C::t` in C names t as though written inside C (8.25.1).
             const auto class_scoped_member = !input.named_type.empty()
                     && input.systemverilog_class_parameter_actuals.empty()
+                    && !input.systemverilog_default_specialization
                 ? systemverilog_hir_detail::
                       find_enclosing_systemverilog_class_type(model_, hir_,
                           model_symbols_, scope, frontend::named_type_name(input))
@@ -1800,6 +1801,8 @@ namespace {
             }
             output.named = !input.named_type.empty();
             output.through_typedef = input.systemverilog_through_typedef;
+            output.default_specialization
+                = input.systemverilog_default_specialization;
             // A std package class is a named type (IEEE 1800-2023 9.7, 15.3,
             // 15.4, 8.30); its kind travels whether or not the name is kept. A
             // type or class of that name visible here hides the std package's

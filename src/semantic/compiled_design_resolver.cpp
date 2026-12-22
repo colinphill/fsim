@@ -1879,6 +1879,15 @@ CompiledDesignResolver::resolve_systemverilog_class(
                 candidates.push_back(
                     &design_->systemverilog_hir.classes()[position]);
             }
+            // One the class of this scope inherits (8.13, 23.9).
+            if (candidates.empty()) {
+                const auto* const body = design_->systemverilog_class_of_body_scope(scope);
+                const auto* const inherited = body != nullptr
+                    ? design_->systemverilog_nested_class(*body, member) : nullptr;
+                if (inherited != nullptr) {
+                    candidates.push_back(inherited);
+                }
+            }
             auto result = make_result(std::move(candidates));
             if (result.status != CompiledResolutionStatus::not_found) {
                 return result;
@@ -1987,7 +1996,18 @@ CompiledDesignResolver::resolve_systemverilog_class(
             owner->systemverilog->library, requested, member);
     };
     if (!package_name.empty()) {
-        return package_tier(package_name);
+        auto result = package_tier(package_name);
+        if (result.status != CompiledResolutionStatus::not_found) {
+            return result;
+        }
+        // A class nested in a class (`O::I`, `p::O::I`, IEEE 1800-2023 8.23).
+        const auto* const outer = resolve_systemverilog_class(
+            package_name, use_scope, source_order).unique();
+        const auto* const nested = outer != nullptr
+            ? design_->systemverilog_nested_class(*outer, member) : nullptr;
+        return nested != nullptr
+            ? make_result(std::vector<const sv::ClassDeclaration*> { nested })
+            : result;
     }
     // A package the unit does not import is visible only through `p::`
     // (IEEE 1800-2023 26.3).
@@ -4258,7 +4278,6 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
         }
         return std::nullopt;
     }
-    const auto& classes = design_->systemverilog_hir.classes();
     const auto* selected_class
         = design_->systemverilog_class_with_declaration_identity(
             owner->class_identity);
@@ -4267,24 +4286,10 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
     }
     // `T::nested::name` selects through the class's nested classes (IEEE
     // 1800-2023 8.23): every segment before the last names a nested class.
-    // Each segment is a selected name looked up in one known class scope,
-    // the class body (8.23); a nested class is declared in its outer
-    // class's body (the classes-in-scope index), a typedef there too (the
-    // declarations-in-scope index).
     const sv::ClassDeclaration* scope_class = selected_class;
     for (std::size_t segment = 1U; segment + 1U < path.size(); ++segment) {
-        const std::string_view nested_name { path.components[segment] };
-        const sv::ClassDeclaration* nested { };
-        for (const auto position : design_->systemverilog_classes_named_in_scope(
-                 scope_class->scope, nested_name)) {
-            if (classes[position].forward_declaration) {
-                continue;
-            }
-            if (nested != nullptr) {
-                return std::nullopt;
-            }
-            nested = &classes[position];
-        }
+        const auto* const nested = design_->systemverilog_nested_class(
+            *scope_class, path.components[segment]);
         if (nested == nullptr) {
             return std::nullopt;
         }

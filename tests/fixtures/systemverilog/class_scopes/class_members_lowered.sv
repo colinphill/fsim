@@ -231,6 +231,125 @@ class ThBox #(type E = int);
   E e;
 endclass
 
+// Classes of typedef_owners_elsewhere.
+class OwC #(int N = 1);
+  static int s = N;
+  static function int f(); return N; endfunction
+  function int g(); return N; endfunction
+  static task t(output int o); o = N; endtask
+endclass
+class OwD #(int W = 3);
+  typedef OwC #(W) c_t;
+endclass
+typedef OwD #(5) ow_d;
+class OwE extends OwD #(5);
+  localparam int W = 30;
+  static function int r(); return c_t::f(); endfunction
+endclass
+class OwP extends OwD;
+  localparam int W = 30;
+  static function int plain(); return c_t::f(); endfunction
+  static function int scoped(); return OwP::c_t::f(); endfunction
+endclass
+class OwK #(int K = 2) extends OwD #(K + 1);
+  localparam int W = 30;
+  static function int plain(); return c_t::f(); endfunction
+  static function int scoped(); return OwK::c_t::f(); endfunction
+endclass
+class OwKK extends OwK #(5);
+  localparam int K = 9;
+endclass
+class OwF;
+  localparam int W = 3;
+  typedef OwC #(W) c_t;
+endclass
+class OwG #(int K = 1) extends OwF;
+  localparam int W = 9;
+endclass
+class OwT #(int W = 3);
+  typedef OwC #(W) c_t;
+  static function int plain();
+    localparam int W = 30;
+    return c_t::f();
+  endfunction
+  static function int scoped();
+    localparam int W = 30;
+    return OwT::c_t::f();
+  endfunction
+  static function int empty();
+    localparam int W = 30;
+    return OwT#()::c_t::f();
+  endfunction
+  static function int handle();
+    localparam int W = 30;
+    OwT::c_t h = new;
+    return h.g();
+  endfunction
+  static function int member();
+    localparam int W = 30;
+    return OwT::c_t::s;
+  endfunction
+  static function int constant();
+    localparam int W = 30;
+    return OwT::c_t::N;
+  endfunction
+endclass
+class OwO #(int W = 3);
+  class I;
+    typedef OwC #(W) c_t;
+    static function int f(); return W; endfunction
+  endclass
+  static function int r();
+    localparam int W = 30;
+    return I::c_t::f();
+  endfunction
+endclass
+class OwQ #(int W = 3);
+  class I;
+    class J;
+      static function int f(); return W; endfunction
+    endclass
+  endclass
+endclass
+class OwR #(int W = 3, type T = int);
+  class I;
+    int v = W;
+    T x;
+    class J;
+      int v = W + 2;
+    endclass
+    J j = new;
+    typedef OwC #(W) c_t;
+    static function int f(); return W; endfunction
+    function int b(); return $bits(x); endfunction
+  endclass
+  function int made(); I i = new; return i.v; endfunction
+  function int inner(); I i = new; return i.j.v; endfunction
+  function int bits(); I i = new; return i.b(); endfunction
+endclass
+class OwS extends OwR #(5, logic [6:0]);
+  function int own(); I i = new; return i.v; endfunction
+  static function int f(); return I::f(); endfunction
+  static function int g(); return I::c_t::f(); endfunction
+endclass
+class OwA;
+  localparam int W = 3;
+  class I;
+    typedef OwC #(W) c_t;
+  endclass
+endclass
+class OwB extends OwA;
+  localparam int W = 9;
+endclass
+class OwN #(type T = OwA);
+  static function int f(); return T::I::f(); endfunction
+  static function int g(); return T::I::c_t::f(); endfunction
+endclass
+class OwH #(type T = OwE);
+  localparam int W = 30;
+  static function int r(); return T::c_t::f(); endfunction
+endclass
+
 module top;
   import cm_k::*;
   localparam int CmA = 30;
@@ -388,6 +507,46 @@ module top;
     hide.k = hide.g;
     if (hide.k.w() != 3 || hide.g.d != 3)
       $fatal(1, "an inherited type parameter did not hide an outer typedef: %0d %0d", hide.k.w(), hide.g.d);
+  end
+  localparam int OwW = 40;
+  // A static member selected through a typedef that a class declares or
+  // inherits (`E::c_t::f()`, `D#(5)::c_t::f()`, 8.23, 8.25.1) is that of the
+  // class the typedef names in the specialization it is selected from,
+  // whatever its actuals' names denote where the selection is written.
+  initial begin : typedef_owners_elsewhere
+    localparam int W = 41;
+    localparam int N = OwE::c_t::N;
+    automatic OwC #(5) h;
+    automatic int o;
+    automatic OwR #(5, logic [6:0]) r = new;
+    automatic OwR rd = new;
+    automatic OwS sr = new;
+    if (OwD#(5)::c_t::f() != 5 || OwD#(5)::c_t::s != 5 || OwD#(OwW)::c_t::f() != 40 || OwD#()::c_t::f() != 3 || ow_d::c_t::f() != 5)
+      $fatal(1, "a typedef selected from a specialization names another class: %0d %0d %0d %0d %0d", OwD#(5)::c_t::f(), OwD#(5)::c_t::s, OwD#(OwW)::c_t::f(), OwD#()::c_t::f(), ow_d::c_t::f());
+    if (OwE::c_t::f() != 5 || OwE::c_t::s != 5 || N != 5 || OwE::r() != 5 || OwG#(2)::c_t::f() != 3)
+      $fatal(1, "a typedef a class inherits names another class: %0d %0d %0d %0d %0d", OwE::c_t::f(), OwE::c_t::s, N, OwE::r(), OwG#(2)::c_t::f());
+    if (OwP::c_t::f() != 3 || OwP::plain() != 3 || OwP::scoped() != 3)
+      $fatal(1, "a typedef inherited from the default specialization names another class: %0d %0d %0d", OwP::c_t::f(), OwP::plain(), OwP::scoped());
+    if (OwK#(5)::plain() != 6 || OwK#(5)::scoped() != 6 || OwK#(5)::c_t::f() != 6 || OwKK::c_t::f() != 6)
+      $fatal(1, "a typedef inherited through the class's own parameter names another class: %0d %0d %0d %0d", OwK#(5)::plain(), OwK#(5)::scoped(), OwK#(5)::c_t::f(), OwKK::c_t::f());
+    if (OwT#(5)::plain() != 5 || OwT#(5)::scoped() != 5 || OwT#()::scoped() != 3 || OwT#(5)::empty() != 3 || OwT#(5)::handle() != 5 || OwT#(5)::member() != 5 || OwT#(5)::constant() != 5)
+      $fatal(1, "a class's own typedef took a name of the method: %0d %0d %0d %0d %0d %0d %0d", OwT#(5)::plain(), OwT#(5)::scoped(), OwT#()::scoped(), OwT#(5)::empty(), OwT#(5)::handle(), OwT#(5)::member(), OwT#(5)::constant());
+    if (OwO#(5)::I::f() != 5 || OwQ#(5)::I::J::f() != 5 || OwO#(5)::I::c_t::f() != 5 || OwO#(5)::r() != 5)
+      $fatal(1, "a nested class lost the specialization it is selected from: %0d %0d %0d %0d", OwO#(5)::I::f(), OwQ#(5)::I::J::f(), OwO#(5)::I::c_t::f(), OwO#(5)::r());
+    if (OwO#()::I::f() != 3 || OwN#(OwO#(5))::f() != 5 || OwN#(OwO#(5))::g() != 5)
+      $fatal(1, "a nested class is another enclosing specialization's: %0d %0d %0d", OwO#()::I::f(), OwN#(OwO#(5))::f(), OwN#(OwO#(5))::g());
+    if (OwA::I::c_t::f() != 3 || OwB::I::c_t::f() != 3)
+      $fatal(1, "a typedef of a nested class names another class: %0d %0d", OwA::I::c_t::f(), OwB::I::c_t::f());
+    if (r.made() != 5 || r.inner() != 7 || r.bits() != 7 || rd.made() != 3 || rd.bits() != 32)
+      $fatal(1, "a handle of a nested class is another enclosing specialization's: %0d %0d %0d %0d %0d", r.made(), r.inner(), r.bits(), rd.made(), rd.bits());
+    if (sr.own() != 5 || OwS::f() != 5 || OwS::g() != 5)
+      $fatal(1, "an inherited nested class is another enclosing specialization's: %0d %0d %0d", sr.own(), OwS::f(), OwS::g());
+    if (OwH#()::r() != 5)
+      $fatal(1, "a typedef selected from a type parameter names another class: %0d", OwH#()::r());
+    h = OwE::c_t::new;
+    OwE::c_t::t(o);
+    if (h.g() != 5 || o != 5)
+      $fatal(1, "a constructor or task selected through a typedef is another class's: %0d %0d", h.g(), o);
   end
   initial begin
     Square sq;

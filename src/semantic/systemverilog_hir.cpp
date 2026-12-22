@@ -2363,6 +2363,18 @@ const TypeReference& owner_class_type(const Hir& hir, const TypeReference& owner
     return owner.through_typedef ? named_class_type(hir, owner) : owner;
 }
 
+bool selected_from_class(const TypeReference& owner)
+{
+    return owner.class_identity.empty() && owner.target.target.valid();
+}
+
+bool bare_class_name(const TypeReference& qualifier)
+{
+    return !qualifier.class_identity.empty() && !qualifier.target.target.valid()
+        && qualifier.interface_parameter_actuals.empty()
+        && qualifier.class_specialization.empty() && !qualifier.default_specialization;
+}
+
 const TypeReference* class_owner_type(const Hir& hir, const Expression& expression)
 {
     return expression.class_owner.empty()

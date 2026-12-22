@@ -1674,6 +1674,8 @@ Type VerilogParser::parse_named_type() {
     type.named_type_span = cover(type.named_type_span, previous().span);
     // `C #(...)::t`: a type declared in a class specialization (8.25.1);
     // the actuals stay with the selected name.
+    type.systemverilog_default_specialization
+        = at(TokenKind::Scope) && actual_owner.parameter_overrides.empty();
     while (at(TokenKind::Scope) && at(TokenKind::Identifier, 1)) {
       (void)advance();
       const auto member = advance();

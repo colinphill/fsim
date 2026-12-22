@@ -178,7 +178,18 @@ struct ClassSelection {
   // name (8.25.1: `T::m` with `typedef C T;` names C's default
   // specialization; `C::m` names none).
   bool named_through_typedef{};
+  // The type the typedef the selection names declares, for the library
+  // services a selection names (library_selection_type) only: its actuals
+  // are names of the typedef's scope, never stored with a selection.
+  std::optional<Type> typedef_type{};
 };
+
+// The type whose actuals tell which native library service a selection
+// names (`uvm_config_int`, a typedef of `uvm_config_db#(uvm_bitstream_t)`).
+[[nodiscard]] inline const Type& library_selection_type(
+    const ClassSelection& selection) {
+  return selection.typedef_type ? *selection.typedef_type : selection.type;
+}
 
 // The class owner a static member selection written at source position
 // `order` and `span` keeps for `selection`.
@@ -385,7 +396,12 @@ class Resolver final {
       Expression receiver, const Scope& scope);
   [[nodiscard]] const Type* class_member_alias(
       const support::ScopedName& identity, const support::ScopedName& written,
-      bool own) const;
+      bool own, const SystemVerilogClassDeclaration** declaring = nullptr)
+      const;
+  // Whether the class `identity` is parameterized or nested in one that is:
+  // what it declares depends on the specialization selected (IEEE 1800-2023
+  // 8.23, 8.25).
+  [[nodiscard]] bool specialized_scope(support::ScopedName identity) const;
   // Where the declaration a name denotes was found.
   enum class AliasOrigin { lexical, base_class, compilation_unit };
   // `origin` receives where the typedef or type parameter was found.
@@ -401,13 +417,8 @@ class Resolver final {
   base_class_actuals(const SystemVerilogClassDeclaration& declaration) const;
   // The class typedef a package import makes visible by its simple name
   // (IEEE 1800-2023 26.3, 6.18); null when no import, or more than one,
-  // supplies it. `declaring` receives the package.
+  // supplies it.
   [[nodiscard]] const Type* imported_class_alias(
-      std::string_view name, const Scope& scope,
-      const DesignUnit** declaring = nullptr) const;
-  // That typedef's type, its actuals' names anchored to the package that
-  // declares it (6.18, 26.3: they mean what they name there, not here).
-  [[nodiscard]] std::optional<Type> imported_class_alias_anchored(
       std::string_view name, const Scope& scope) const;
   // The member of a packed structure type selected by name, following a
   // typedef visible from the compilation unit.
@@ -507,11 +518,6 @@ class Resolver final {
   // keywords still need their predefined types.
   void normalize_selection_actuals(ClassSelection& selection,
       const Scope& scope, bool parsed = false) const;
-  // A package typedef's actuals, the package's parameters they name
-  // qualified by the package (`P` -> `pkg::P`, 26.3).
-  void anchor_alias_actuals(
-      std::vector<SystemVerilogClassTypeActual>& actuals,
-      const support::ScopedName& declaring) const;
   void resolve_instance_overrides(
       std::vector<Instance>& instances, const Scope& scope);
   [[nodiscard]] bool parameterized_class_member_type(
@@ -680,11 +686,6 @@ class Resolver final {
   std::set<const SystemVerilogClassDeclaration*> compilation_unit_classes_;
   // Each package (`library::name`): its name and its value parameters'
   // names, which a package typedef's actuals may name (26.3).
-  struct PackageParameters {
-    std::string name;
-    std::set<std::string, std::less<>> values;
-  };
-  std::map<support::ScopedName, PackageParameters> package_parameters_;
   // The typedefs of the compilation-unit packages by library and name.
   std::map<std::pair<std::string, std::string>, std::vector<const Type*>>
       compilation_unit_aliases_;
