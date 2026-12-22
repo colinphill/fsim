@@ -3136,108 +3136,16 @@ void Interpreter::Impl::refresh_direct_single_driver_route(
             return runtime::resolve(
                 std::span<const PackedLogic4> { drivers });
         }
-        const auto& cold = get_signal_cold(signal_id);
-        auto result = PackedLogic4 {
-            signal.initial_value.width(), Logic4::z
-        };
-        for (std::size_t bit = 0; bit < result.width(); ++bit) {
-            // Known-valued and unknown contributions are kept apart: an
-            // unknown value of unequal strengths stays unknown unless a
-            // known value is stronger than all of it (IEEE 1800-2017 28.12).
-            SwitchBitStrength solved {
-                DriveStrength { StrengthRank::highz, StrengthRank::highz },
-                DriveStrength { StrengthRank::highz, StrengthRank::highz },
-                false,
-            };
-            const auto include = [&](const Logic4 logic,
-                                     const StrengthRank zero,
-                                     const StrengthRank one) {
-                if (logic == Logic4::zero || logic == Logic4::x) {
-                    solved.total.zero = std::max(solved.total.zero, zero);
-                }
-                if (logic == Logic4::one || logic == Logic4::x) {
-                    solved.total.one = std::max(solved.total.one, one);
-                }
-                if (logic == Logic4::zero) {
-                    solved.definite.zero
-                        = std::max(solved.definite.zero, zero);
-                } else if (logic == Logic4::one) {
-                    solved.definite.one = std::max(solved.definite.one, one);
-                } else if (logic == Logic4::x) {
-                    solved.ambiguous = true;
-                }
-            };
-            if (cold.implicit_driver) {
-                include(*cold.implicit_driver,
-                    cold.implicit_drive_strength.zero,
-                    cold.implicit_drive_strength.one);
-            }
-            if (cold.charge_strength
-                && charge_values.at(signal_id)) {
-                include(charge_values.at(signal_id)->get(bit),
-                    *cold.charge_strength, *cold.charge_strength);
-            }
-            for (const auto& driver : strength_drivers) {
-                // A VHDL driver's 'L', 'H' and 'W' are weak on the net, so a
-                // pull-up resolves as it does in std_logic whichever language
-                // declares the net (the fsim logic mapping in
-                // docs/cross-language-semantics.md).
-                if (driver.value->is_logic9()) {
-                    const auto logic9 = driver.value->get_logic9(bit);
-                    if (logic9 == Logic9::l || logic9 == Logic9::h
-                        || logic9 == Logic9::w) {
-                        include(logic9 == Logic9::l ? Logic4::zero
-                                : logic9 == Logic9::h ? Logic4::one
-                                                      : Logic4::x,
-                            StrengthRank::weak, StrengthRank::weak);
-                        continue;
-                    }
-                }
-                include(driver.value->get(bit),
-                    driver.strength.zero, driver.strength.one);
-            }
-            result.set(bit, solved.value());
-        }
-        return result;
     }
-    if (resolution == ResolutionKind::sv_wand
+    if (resolution == ResolutionKind::sv_wire
+        || resolution == ResolutionKind::sv_wand
         || resolution == ResolutionKind::sv_wor) {
-        const bool bitwise_and = resolution == ResolutionKind::sv_wand;
+        const auto strengths = net_strengths(signal_id, override_maps);
         auto result = PackedLogic4 {
             signal.initial_value.width(), Logic4::z
         };
         for (std::size_t bit = 0; bit < result.width(); ++bit) {
-            auto value = bitwise_and ? Logic4::one : Logic4::zero;
-            bool driven = false;
-            for (const auto& driver : strength_drivers) {
-                auto candidate = driver.value->get(bit);
-                if (candidate == Logic4::zero
-                    && driver.strength.zero == StrengthRank::highz) {
-                    candidate = Logic4::z;
-                } else if (candidate == Logic4::one
-                    && driver.strength.one == StrengthRank::highz) {
-                    candidate = Logic4::z;
-                } else if (candidate == Logic4::x) {
-                    const auto zero = static_cast<
-                        std::underlying_type_t<StrengthRank>>(
-                        driver.strength.zero);
-                    const auto one = static_cast<
-                        std::underlying_type_t<StrengthRank>>(
-                        driver.strength.one);
-                    candidate = zero > one
-                        ? Logic4::zero
-                        : one > zero ? Logic4::one
-                                     : Logic4::x;
-                }
-                if (candidate == Logic4::z) {
-                    continue;
-                }
-                driven = true;
-                value = bitwise_and
-                    ? runtime::logic_and(value, candidate)
-                    : runtime::logic_or(value, candidate);
-            }
-            result.set(bit, driven ? value : Logic4::z);
+            result.set(bit, strengths[bit].value());
         }
         return result;
     }
@@ -3279,6 +3187,68 @@ void Interpreter::Impl::refresh_direct_single_driver_route(
     return result;
 }
 
+template<typename Visit>
+void Interpreter::Impl::for_each_net_source(const SignalId signal_id,
+    const ForcedDriverMapView* const override_maps, const Visit& visit) const
+{
+    const auto& cold = get_signal_cold(signal_id);
+    if (cold.implicit_driver) {
+        visit(PackedLogic4 { get_signal(signal_id).initial_value.width(),
+                  *cold.implicit_driver },
+            cold.implicit_drive_strength);
+    }
+    if (cold.charge_strength && charge_values.at(signal_id)) {
+        visit(*charge_values.at(signal_id),
+            DriveStrength { *cold.charge_strength, *cold.charge_strength });
+    }
+    driver_values.at(signal_id).for_each_in_process_order(
+        [&](const DriverRecord& record) {
+            visit(apply_driver_force(signal_id, record.process, record.value,
+                      override_maps),
+                record.strength);
+        });
+    if (external_driver_values.at(signal_id)) {
+        visit(*external_driver_values.at(signal_id), DriveStrength { });
+    }
+}
+
+std::vector<StrengthRange> Interpreter::Impl::net_strengths(
+    const SignalId signal_id,
+    const ForcedDriverMapView* const override_maps) const
+{
+    const auto kind = get_signal(signal_id).resolution;
+    std::vector<StrengthRange> result(
+        get_signal(signal_id).initial_value.width());
+    const auto include = [&](const PackedLogic4& source,
+                             const DriveStrength strength) {
+        const auto width = std::min(result.size(), source.width());
+        for (std::size_t bit = 0U; bit < width; ++bit) {
+            // A VHDL driver's 'L', 'H' and 'W' are weak on the net, so a
+            // pull-up resolves as it does in std_logic whichever language
+            // declares the net (the fsim logic mapping in
+            // docs/cross-language-semantics.md).
+            const auto logic9 = source.is_logic9() ? source.get_logic9(bit)
+                                                   : Logic9::u;
+            const auto contribution
+                = logic9 == Logic9::l || logic9 == Logic9::h
+                    || logic9 == Logic9::w
+                ? strength_range(logic9 == Logic9::l ? Logic4::zero
+                          : logic9 == Logic9::h      ? Logic4::one
+                                                     : Logic4::x,
+                      { StrengthRank::weak, StrengthRank::weak })
+                : strength_range(source.get(bit), strength);
+            result[bit] = resolve_strengths(result[bit], contribution, kind);
+        }
+    };
+    if (kind == ResolutionKind::sv_wire || kind == ResolutionKind::sv_wand
+        || kind == ResolutionKind::sv_wor) {
+        for_each_net_source(signal_id, override_maps, include);
+    } else {
+        include(resolved_local_driver_value(signal_id, override_maps), { });
+    }
+    return result;
+}
+
 bool Interpreter::Impl::switch_network_member(
     const SignalId signal_id) const
 {
@@ -3310,8 +3280,7 @@ PackedLogic4 Interpreter::Impl::resolved_driver_value(
     return result;
 }
 
-Interpreter::Impl::SwitchBitStrength
-Interpreter::Impl::switch_network_bit_strength(
+StrengthRange Interpreter::Impl::switch_network_bit_strength(
     const SignalId signal_id, const std::size_t target_bit) const
 {
     const auto reduce = [](StrengthRank rank, std::uint8_t count) {
@@ -3349,11 +3318,7 @@ Interpreter::Impl::switch_network_bit_strength(
         std::deque<Node> pending {
             { signal_id, target_bit, 0, false, false } };
         std::map<std::tuple<SignalId, std::size_t, bool>, std::uint8_t> visited;
-        auto zero = StrengthRank::highz;
-        auto one = StrengthRank::highz;
-        auto definite_zero = StrengthRank::highz;
-        auto definite_one = StrengthRank::highz;
-        bool ambiguous { };
+        StrengthRange result;
         while (!pending.empty()) {
             const auto node = pending.front();
             pending.pop_front();
@@ -3363,60 +3328,50 @@ Interpreter::Impl::switch_network_bit_strength(
                 continue;
             }
             visited.insert_or_assign(key, node.resistance);
-            const auto local = resolved_local_driver_value(node.signal);
-            auto logic = local.get(node.bit);
-            auto strength = resolved_signal_strength(node.signal);
+            auto strength = net_strengths(node.signal).at(node.bit);
+            const auto node_width
+                = get_signal(node.signal).initial_value.width();
             // A forced bit drives the network with its forced value in
             // place of its own drivers, and so does a forced driving value.
             if (const auto& masks = forced_driver_masks[node.signal]; masks) {
                 if (const auto mask = masks->find(signal_driving_force);
                     mask != masks->end() && node.bit < mask->second.width()
                     && mask->second.get(node.bit) == Logic4::one) {
-                    logic = driver_force_logic4_at(node.signal,
-                        signal_driving_force, local, node.bit);
-                    strength = DriveStrength {
-                        StrengthRank::strong, StrengthRank::strong };
+                    strength = strength_range(
+                        driver_force_logic4_at(node.signal,
+                            signal_driving_force,
+                            resolved_local_driver_value(node.signal),
+                            node.bit),
+                        { });
                 }
             }
             if (forced_values[node.signal]
                 && node.bit < forced_masks[node.signal]->width()
                 && forced_masks[node.signal]->get(node.bit) == Logic4::one) {
-                logic = forced_values[node.signal]->get(node.bit);
-                strength = DriveStrength {
-                    StrengthRank::strong, StrengthRank::strong };
+                strength = strength_range(
+                    forced_values[node.signal]->get(node.bit), { });
             }
-            strength.zero = reduce(strength.zero, node.resistance);
-            strength.one = reduce(strength.one, node.resistance);
             // A tran passes strength unchanged except that supply becomes
             // strong (IEEE 1800-2017 28.13).
-            if (node.crossed) {
-                strength.zero = std::min(strength.zero, StrengthRank::strong);
-                strength.one = std::min(strength.one, StrengthRank::strong);
-            }
+            const auto passed = [&](const int end) {
+                auto rank = reduce(static_cast<StrengthRank>(std::abs(end)),
+                    node.resistance);
+                if (node.crossed) {
+                    rank = std::min(rank, StrengthRank::strong);
+                }
+                return end < 0 ? -static_cast<int>(rank)
+                               : static_cast<int>(rank);
+            };
+            strength = { passed(strength.low), passed(strength.high) };
             // Through a switch whose control is unknown, a value may or may
             // not arrive: a 0 becomes L and a 1 becomes H, ranges that reach
             // down to high impedance (IEEE 1800-2017 28.12.2).
-            if (node.uncertain && logic != Logic4::z) {
-                if (logic == Logic4::zero) {
-                    strength.one = StrengthRank::highz;
-                } else if (logic == Logic4::one) {
-                    strength.zero = StrengthRank::highz;
-                }
-                logic = Logic4::x;
+            if (node.uncertain) {
+                strength = { std::min(strength.low, 0),
+                    std::max(strength.high, 0) };
             }
-            if (logic == Logic4::zero || logic == Logic4::x) {
-                zero = std::max(zero, strength.zero);
-            }
-            if (logic == Logic4::one || logic == Logic4::x) {
-                one = std::max(one, strength.one);
-            }
-            if (logic == Logic4::zero) {
-                definite_zero = std::max(definite_zero, strength.zero);
-            } else if (logic == Logic4::one) {
-                definite_one = std::max(definite_one, strength.one);
-            } else if (logic == Logic4::x) {
-                ambiguous = true;
-            }
+            result = resolve_strengths(
+                result, strength, ResolutionKind::sv_wire);
             for (const auto connection_index
                 : switch_endpoint_adjacency[node.signal]) {
                 const auto& edge = switch_connections[connection_index];
@@ -3489,7 +3444,7 @@ Interpreter::Impl::switch_network_bit_strength(
                     for (const auto& [other_bit, lane] : selected_bits) {
                         enqueue(other_bit, lane);
                     }
-                } else if (local.width() == 1 && other_width > 1) {
+                } else if (node_width == 1 && other_width > 1) {
                     for (std::size_t bit = 0; bit < other_width; ++bit) {
                         enqueue(bit, bit);
                     }
@@ -3500,11 +3455,7 @@ Interpreter::Impl::switch_network_bit_strength(
                 }
             }
         }
-        return SwitchBitStrength {
-            DriveStrength { zero, one },
-            DriveStrength { definite_zero, definite_one },
-            ambiguous,
-        };
+        return result;
     }
 }
 
@@ -3520,55 +3471,11 @@ std::string Interpreter::Impl::signal_strength_text(
     const auto width = value.width();
     const bool network = switch_network_member(signal_id);
     const bool driven = signal.resolution != ResolutionKind::none;
-    const auto empty = DriveStrength { StrengthRank::highz, StrengthRank::highz };
-    std::vector<SwitchBitStrength> solved(width,
-        SwitchBitStrength { empty, empty, false });
-    const auto include = [&](const PackedLogic4& contribution,
-                             const DriveStrength strength) {
-        for (std::size_t bit = 0;
-            bit < width && bit < contribution.width(); ++bit) {
-            const auto logic = contribution.get(bit);
-            auto& total = solved[bit];
-            if (logic == Logic4::zero || logic == Logic4::x) {
-                total.total.zero = std::max(total.total.zero, strength.zero);
-            }
-            if (logic == Logic4::one || logic == Logic4::x) {
-                total.total.one = std::max(total.total.one, strength.one);
-            }
-            if (logic == Logic4::zero) {
-                total.definite.zero
-                    = std::max(total.definite.zero, strength.zero);
-            } else if (logic == Logic4::one) {
-                total.definite.one
-                    = std::max(total.definite.one, strength.one);
-            } else if (logic == Logic4::x) {
-                total.ambiguous = true;
-            }
-        }
-    };
+    auto solved = network || !driven ? std::vector<StrengthRange>(width)
+                                     : net_strengths(signal_id);
     if (network) {
         for (std::size_t bit = 0; bit < width; ++bit) {
             solved[bit] = switch_network_bit_strength(signal_id, bit);
-        }
-    } else if (driven) {
-        const auto& cold = get_signal_cold(signal_id);
-        if (cold.implicit_driver) {
-            include(PackedLogic4 { width, *cold.implicit_driver },
-                cold.implicit_drive_strength);
-        }
-        if (cold.charge_strength && charge_values.at(signal_id)) {
-            include(*charge_values.at(signal_id),
-                DriveStrength { *cold.charge_strength,
-                    *cold.charge_strength });
-        }
-        driver_values.at(signal_id).for_each_in_process_order(
-            [&](const DriverRecord& record) {
-                include(apply_driver_force(
-                            signal_id, record.process, record.value),
-                    record.strength);
-            });
-        if (external_driver_values.at(signal_id)) {
-            include(*external_driver_values.at(signal_id), DriveStrength { });
         }
     }
     const auto name = [&](const StrengthRank rank) {
@@ -3593,41 +3500,35 @@ std::string Interpreter::Impl::signal_strength_text(
         auto bit = solved[index];
         // A variable, or a net whose value no driver explains (a force),
         // holds its value at strong strength.
-        if (logic == Logic4::zero && bit.definite.zero == StrengthRank::highz) {
-            bit.total.zero = bit.definite.zero = StrengthRank::strong;
-        } else if (logic == Logic4::one
-            && bit.definite.one == StrengthRank::highz) {
-            bit.total.one = bit.definite.one = StrengthRank::strong;
-        } else if (logic == Logic4::x && bit.total.zero == StrengthRank::highz
-            && bit.total.one == StrengthRank::highz) {
-            bit.total.zero = bit.total.one = StrengthRank::strong;
+        if (logic != Logic4::z && bit.value() != logic) {
+            bit = strength_range(logic, { });
         }
-        const auto known = [&](const StrengthRank total,
-                               const StrengthRank definite,
+        const auto known = [&](const int strongest, const int weakest,
                                const char value_char) {
-            if (total == definite) {
+            const auto total = static_cast<StrengthRank>(std::abs(strongest));
+            if (strongest == weakest) {
                 text += name(total);
             } else {
                 text += digit(total);
-                text += digit(definite);
+                text += digit(static_cast<StrengthRank>(std::abs(weakest)));
             }
             text += value_char;
         };
         if (logic == Logic4::z) {
             text += "HiZ";
         } else if (logic == Logic4::zero) {
-            known(bit.total.zero, bit.definite.zero, '0');
+            known(bit.low, bit.high, '0');
         } else if (logic == Logic4::one) {
-            known(bit.total.one, bit.definite.one, '1');
-        } else if (bit.total.zero == bit.total.one) {
-            text += name(bit.total.zero) + "X";
-        } else if (bit.total.one == StrengthRank::highz) {
-            text += name(bit.total.zero) + "L";
-        } else if (bit.total.zero == StrengthRank::highz) {
-            text += name(bit.total.one) + "H";
+            known(bit.high, bit.low, '1');
+        } else if (bit.zero() == bit.one()) {
+            text += name(bit.zero()) + "X";
+        } else if (bit.one() == StrengthRank::highz) {
+            text += name(bit.zero()) + "L";
+        } else if (bit.zero() == StrengthRank::highz) {
+            text += name(bit.one()) + "H";
         } else {
-            text += digit(bit.total.zero);
-            text += digit(bit.total.one);
+            text += digit(bit.zero());
+            text += digit(bit.one());
             text += 'X';
         }
     }
@@ -3666,33 +3567,12 @@ DriveStrength Interpreter::Impl::resolved_signal_strength(
         }
         return result;
     }
-    const auto& cold = get_signal_cold(signal_id);
-    if (cold.implicit_driver) {
-        include(*cold.implicit_driver, cold.implicit_drive_strength);
-    }
-    if (cold.charge_strength && charge_values.at(signal_id)) {
-        const auto strength = DriveStrength {
-            *cold.charge_strength, *cold.charge_strength
-        };
-        const auto& value = *charge_values.at(signal_id);
-        for (std::size_t bit = 0; bit < value.width(); ++bit) {
-            include(value.get(bit), strength);
-        }
-    }
-    driver_values.at(signal_id).for_each_in_process_order(
-        [&](const DriverRecord& record) {
-            const auto effective = apply_driver_force(
-                signal_id, record.process, record.value);
-            for (std::size_t bit = 0; bit < effective.width(); ++bit) {
-                include(effective.get(bit), record.strength);
+    for_each_net_source(signal_id, nullptr,
+        [&](const PackedLogic4& source, const DriveStrength strength) {
+            for (std::size_t bit = 0; bit < source.width(); ++bit) {
+                include(source.get(bit), strength);
             }
         });
-    if (external_driver_values.at(signal_id)) {
-        const auto& value = *external_driver_values.at(signal_id);
-        for (std::size_t bit = 0; bit < value.width(); ++bit) {
-            include(value.get(bit), { });
-        }
-    }
     return result;
 }
 

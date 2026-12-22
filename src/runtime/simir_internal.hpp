@@ -3,6 +3,7 @@
 
 #include "fsim/runtime/simir.hpp"
 #include "fsim/runtime/simir_coverage.hpp"
+#include "net_strength.hpp"
 #include "simir_cohort_snapshot_pool.hpp"
 #include "simir_driver_table.hpp"
 #include "simir_signal_storage.hpp"
@@ -4706,32 +4707,16 @@ struct Interpreter::Impl : SchedulerBatchTask {
         const SignalId signal_id) const;
     // Whether a net's value is resolved over a bidirectional switch network.
     [[nodiscard]] bool switch_network_member(SignalId signal_id) const;
-    // The strengths reaching one bit of a switch network: the strongest 0
-    // and 1 components of all contributions and of the known-valued ones,
-    // and whether an unknown value contributes (IEEE 1800-2017 28.12).
-    struct SwitchBitStrength {
-        DriveStrength total;
-        DriveStrength definite;
-        bool ambiguous { };
-
-        [[nodiscard]] Logic4 value() const noexcept
-        {
-            if (total.zero == StrengthRank::highz
-                && total.one == StrengthRank::highz) {
-                return Logic4::z;
-            }
-            // A known value wins when it is stronger than every opposing
-            // contribution, including the opposing part of unknown ones.
-            if (definite.zero > total.one) {
-                return Logic4::zero;
-            }
-            if (definite.one > total.zero) {
-                return Logic4::one;
-            }
-            return Logic4::x;
-        }
-    };
-    [[nodiscard]] SwitchBitStrength switch_network_bit_strength(
+    // Calls `visit(value, strength)` for every source of a net: its implicit
+    // driver, stored charge, processes and external driver.
+    template<typename Visit>
+    void for_each_net_source(SignalId signal_id,
+        const ForcedDriverMapView* override_maps, const Visit& visit) const;
+    // The strengths each bit of a net has from its own sources.
+    [[nodiscard]] std::vector<StrengthRange> net_strengths(SignalId signal_id,
+        const ForcedDriverMapView* override_maps = nullptr) const;
+    // The strengths reaching one bit of a switch network (28.13).
+    [[nodiscard]] StrengthRange switch_network_bit_strength(
         SignalId signal_id, std::size_t target_bit) const;
     // `%v` text of a net: each bit's strength and value, most significant
     // bit first (IEEE 1800-2017 21.2.1.5).

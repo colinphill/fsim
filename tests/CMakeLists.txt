@@ -1861,7 +1861,7 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
   endif()
   foreach(oracle_set "systemverilog-class_parameters;12;29"
       "systemverilog-constants;24;5" "systemverilog-constraints;12;1"
-      "systemverilog-delays;24;1"
+      "systemverilog-delays;24;1" "systemverilog-nets;12;1"
       "systemverilog-strings;24;1")
     list(GET oracle_set 0 oracle_name)
     string(REPLACE "-" "_" oracle_script "check_${oracle_name}.py")

@@ -1251,6 +1251,7 @@ src/runtime/fst_reader.cpp
 src/runtime/fst_value_encoder.cpp
 src/runtime/fst_writer.cpp
 src/runtime/native_plugin.cpp
+src/runtime/net_strength.hpp
 src/runtime/packed_value.cpp
 src/runtime/run_state_archive.cpp
 src/runtime/run_state_archive.hpp
@@ -4487,6 +4488,7 @@ tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py
 tests/oracle/check_systemverilog_delays.py
+tests/oracle/check_systemverilog_nets.py
 tests/oracle/check_systemverilog_strings.py
 tests/oracle/generated_designs.py
 tests/oracle/systemverilog_constant_model.py
