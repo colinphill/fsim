@@ -26,8 +26,10 @@
 // fsim-expect-text: are not a whole number of its 4-bit elements
 // fsim-expect: FSIM-ELAB-ROOT-001 top=top_c14
 // fsim-expect-text: cannot be referenced hierarchically (IEEE 1800-2023 6.21, 9.3.5)
+// fsim-expect: FSIM-ELAB-PARAM-005 top=top_c15
+// fsim-expect-text: the first index of a part-select shall address a more significant bit than the second (IEEE 1800-2023 11.5.1)
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 14 elaboration error designs, each its own case (run_elaboration_error.cmake).
+// Topic file: 15 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
 // ==== be1_sv_real_array_reduction ====
 // IEEE 1800-2023 7.12.3: the array reduction methods apply to unpacked
@@ -224,4 +226,13 @@ module top_c14;
     end
   end
   initial #1 $display("y=%b", top_c14.step.y);
+endmodule
+
+// ==== constant part-select in reversed order ====
+// IEEE 1800-2023 11.5.1: the first index of a part-select addresses a more
+// significant bit than the second.
+module top_c15;
+  parameter logic [7:0] D = 8'b10010110;
+  parameter logic [3:0] X = D[0:3];
+  initial $display("%b", X);
 endmodule

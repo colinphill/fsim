@@ -3116,29 +3116,25 @@ private:
         auto packed = PackedLogic4 { result_width,
             base->domain == frontend::ValueDomain::Bit2
                 ? Logic4::zero : Logic4::x };
-        // An ascending base (`[0:15]`) takes `p[b +: w]` as `p[b : b+w-1]`
-        // and `p[b -: w]` as `p[b-w+1 : b]`, both with the MSB on the left
-        // (IEEE 1800-2017 11.5.1).
         const bool ascending = base->packed_range && base->packed_range->left
             && base->packed_range->right
             && *base->packed_range->left < *base->packed_range->right;
+        // The index of the least significant bit. An ascending base (`[0:15]`)
+        // takes `p[b +: w]` as `p[b : b+w-1]` and `p[b -: w]` as `p[b-w+1 : b]`,
+        // both with the MSB on the left (IEEE 1800-2023 11.5.1).
+        const auto extent = static_cast<std::int64_t>(result_width - 1U);
+        auto least = *second_index;
+        if (record.text == "+:") {
+            least = ascending ? *first_index + extent : *first_index;
+        } else if (record.text == "-:") {
+            least = ascending ? *first_index : *first_index - extent;
+        } else if (ascending ? *first_index > least : *first_index < least) {
+            error_ = "the first index of a part-select shall address a more "
+                     "significant bit than the second (IEEE 1800-2023 11.5.1)";
+            return std::nullopt;
+        }
         for (std::uint32_t bit = 0U; bit < result_width; ++bit) {
-            std::int64_t source_index { };
-            if (record.text == "+:") {
-                source_index = ascending
-                    ? *first_index
-                        + static_cast<std::int64_t>(result_width - bit - 1U)
-                    : *first_index + bit;
-            } else if (record.text == "-:") {
-                source_index = ascending
-                    ? *first_index - bit
-                    : *first_index
-                        - static_cast<std::int64_t>(result_width - bit - 1U);
-            } else if (*first_index >= *second_index) {
-                source_index = *second_index + bit;
-            } else {
-                source_index = *second_index - bit;
-            }
+            const auto source_index = ascending ? least - bit : least + bit;
             if (const auto offset = normalized_index(*base, source_index)) {
                 packed.set(bit, runtime::to_logic4(
                     base->packed.get_logic9(*offset)));
