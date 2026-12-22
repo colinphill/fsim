@@ -942,6 +942,16 @@ public:
     [[nodiscard]] std::span<const DeclarationId>
     unselected_generates() const noexcept;
     [[nodiscard]] bool select_generate(DeclarationId declaration);
+    /// Whether `scope` is in no VHDL generate arm this specialization leaves
+    /// out (IEEE 1076-2008 14.5.3).
+    [[nodiscard]] bool vhdl_scope_elaborated(ScopeId scope) const noexcept;
+    /// The conditions, selectors and choices that decided VHDL generate
+    /// statements: evaluated even where their arm is left out.
+    [[nodiscard]] std::span<const ExpressionId>
+    vhdl_generate_expressions() const noexcept;
+    /// The truth of a VHDL condition (IEEE 1076-2008 9.2.9).
+    [[nodiscard]] std::optional<std::int64_t> evaluate_vhdl_condition(
+        ExpressionId expression) const;
 
     [[nodiscard]] bool replace(sv::Declaration replacement);
     [[nodiscard]] bool replace(vhdl::Declaration replacement);
@@ -1096,6 +1106,8 @@ private:
     std::vector<UnitId> replacement_units_;
     std::vector<DeclarationId> selected_generates_;
     std::vector<DeclarationId> unselected_generates_;
+    std::unordered_map<std::uint32_t, bool> vhdl_generate_scopes_;
+    std::vector<ExpressionId> vhdl_generate_decided_;
     std::vector<InstanceId> instance_ids_;
     std::vector<InstanceId> active_instance_ids_;
     std::vector<GenerateInstances> generate_instances_;

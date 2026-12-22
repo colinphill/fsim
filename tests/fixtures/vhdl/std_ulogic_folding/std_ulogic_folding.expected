@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+r3fold c1 written condition operator H
+r3fold c2 selected alternative
+r3fold c3 selected branch
 r3fold g1 to_x01 H
 r3fold g2 to_x01 Z
 r3fold g3 to_01 L
@@ -31,13 +34,21 @@ r3fold g29 null to_01 bounds -1 downto 0
 r3fold g30 is_x of a null vector
 r3fold g31 constant of a qualified literal
 r3fold leaf 'H' folds H
+r3fold leaf 'H' condition true
 r3fold leaf 'Z' folds Z
+r3fold leaf 'Z' condition false
 r3fold leaf 'H' folds H
+r3fold leaf 'H' condition true
 r3fold leaf '1' folds 1
+r3fold leaf '1' condition true
 r3fold leaf 'W' folds W
+r3fold leaf 'W' condition false
 r3fold leaf '1' folds 1
+r3fold leaf '1' condition true
 r3fold leaf 'L' folds L
+r3fold leaf 'L' condition false
 r3fold leaf 'X' folds X
+r3fold leaf 'X' condition false
 r3fold run to_x01 bit '1'
 r3fold run to_01 bit '1'
 r3fold run to_x01z bit_vector 101

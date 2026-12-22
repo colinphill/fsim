@@ -23,6 +23,7 @@
 #include "resolution_memo.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
 #include "vhdl_range_rules.hpp"
+#include "vhdl_generate_selection.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "integral_identity_memo.hpp"
 
@@ -3872,23 +3873,26 @@ private:
         const ExpressionId expression)
     {
         const auto value = evaluate_vhdl_value(expression);
-        if (!value) {
+        // The integral fold knows values the value fold does not (`g = 'U'`
+        // or a call, of a generic); its STD_ULOGIC values are positions.
+        const auto folded = value ? std::nullopt : evaluate(expression);
+        if (!value && !folded) {
             return std::nullopt;
         }
-        const auto single_bit = value->kind == VhdlConstantValue::Kind::packed
+        const auto single_bit = value && value->kind == VhdlConstantValue::Kind::packed
             && value->packed.bits.size() == 1U;
         // A frame keeps a STD_ULOGIC object's value as its position.
-        if ((single_bit || value->kind == VhdlConstantValue::Kind::integer)
+        if ((!value || single_bit || value->kind == VhdlConstantValue::Kind::integer)
             && vhdl_std_ulogic_expression(expression)) {
             const auto position = single_bit
                 ? vhdl_std_ulogic_position(*value)
-                : std::optional { value->integer };
+                : value ? std::optional { value->integer } : folded;
             if (!position) {
                 return std::nullopt;
             }
             return *position == 3 || *position == 7 ? 1 : 0;
         }
-        return vhdl_integer(*value);
+        return value ? vhdl_integer(*value) : folded;
     }
 
     [[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>>
@@ -7375,6 +7379,12 @@ private:
             return evaluate_vhdl_overloaded_operator(source);
         }
         if (source.kind == Kind::unary && source.operands.size() == 1U) {
+            // The predefined "??" is the truth of a condition (9.2.9).
+            if (source.operator_symbol == support::VhdlOperator::condition) {
+                const auto truth = vhdl_condition_expression(source.operands[0]);
+                return truth ? std::optional { vhdl_integer_value(*truth) }
+                             : std::nullopt;
+            }
             const auto folded = vhdl_folded_operation(source);
             if (folded.operation == vhdl::PredefinedOperation::none) {
                 return std::nullopt;
@@ -9896,6 +9906,12 @@ public:
     [[nodiscard]] bool std_ulogic_expression(const ExpressionId id) const
     {
         return vhdl_std_ulogic_expression(id);
+    }
+
+    [[nodiscard]] std::optional<std::int64_t> evaluate_vhdl_condition(
+        const ExpressionId expression)
+    {
+        return vhdl_condition_expression(expression);
     }
 
     [[nodiscard]] std::optional<std::int64_t> evaluate_declaration(
@@ -17591,6 +17607,10 @@ struct GenerateSelection {
     // 27.5): the arm of a conditional generate it does not take, the
     // alternatives of a case generate it does not select.
     std::vector<DeclarationId> unselected;
+    // The VHDL regions an if or case generate elaborates (true) and leaves
+    // out (false), by scope, and the expressions that decided them.
+    std::unordered_map<std::uint32_t, bool> vhdl_scopes;
+    std::vector<ExpressionId> vhdl_decided;
     std::vector<InstanceId> fallback_instances;
     // Genvars of enclosing loop generates that the specialization leaves
     // unbound.
@@ -17864,35 +17884,24 @@ void select_systemverilog_generate(const sv::GenerateRegion& generate,
     select_systemverilog_generate(*nested, evaluator, output);
 }
 
-const vhdl::GenerateRegion* vhdl_else_generate(
-    const vhdl::GenerateRegion& generate)
+// Marks the scopes of a region and of everything in it as left out.
+void leave_out_vhdl_region(
+    const vhdl::GenerateRegion& region, GenerateSelection& output)
 {
-    const auto found = std::ranges::find(
-        generate.nested, true, &vhdl::GenerateRegion::else_branch);
-    return found == generate.nested.end() ? nullptr : &*found;
-}
-
-// The body of an alternative of a case-generate (IEEE 1076-2008 11.8): the
-// HIR keeps one nested region per alternative, in the alternatives' order,
-// after any other nested region; the alternative's position selects it
-// (never its label's spelling).
-const vhdl::GenerateRegion* vhdl_alternative_generate(
-    const vhdl::GenerateRegion& generate,
-    const vhdl::GenerateRegion::Alternative& alternative)
-{
-    const auto position = static_cast<std::size_t>(
-        &alternative - generate.alternatives.data());
-    if (position >= generate.alternatives.size()
-        || generate.nested.size() < generate.alternatives.size()) {
-        return nullptr;
+    if (region.scope.valid()) {
+        output.vhdl_scopes[region.scope.value()] = false;
     }
-    return &generate.nested[generate.nested.size()
-        - generate.alternatives.size() + position];
+    for (const auto& nested : region.nested) {
+        leave_out_vhdl_region(nested, output);
+    }
 }
 
 void select_vhdl_generate(const vhdl::GenerateRegion& generate,
     HirIntegralEvaluator& evaluator, GenerateSelection& output)
 {
+    if (generate.scope.valid()) {
+        output.vhdl_scopes[generate.scope.value()] = true;
+    }
     if (generate.kind == vhdl::GenerateKind::block) {
         output.selected.push_back(generate.declaration);
         for (const auto& nested : generate.nested) {
@@ -17900,68 +17909,52 @@ void select_vhdl_generate(const vhdl::GenerateRegion& generate,
         }
         return;
     }
-    if (generate.kind == vhdl::GenerateKind::iterative) {
+    const auto arm = generate.kind == vhdl::GenerateKind::iterative
+        ? std::optional<VhdlGenerateArm> { }
+        : std::optional { select_vhdl_generate_arm(evaluator.unit(), generate) };
+    if (!arm || !arm->code.empty()) {
         preserve_generate_subtree(generate, output);
-        return;
-    }
-    if (!generate.condition) {
-        preserve_generate_subtree(generate, output);
-        return;
-    }
-    const auto selector = evaluator.evaluate(*generate.condition);
-    if (!selector) {
-        preserve_generate_subtree(generate, output);
-        return;
-    }
-    if (generate.kind == vhdl::GenerateKind::conditional) {
-        const auto* alternative = vhdl_else_generate(generate);
-        if (*selector != 0) {
-            output.selected.push_back(generate.declaration);
-            for (const auto& nested : generate.nested) {
-                if (&nested != alternative) {
-                    select_vhdl_generate(nested, evaluator, output);
-                }
-            }
-        } else if (alternative != nullptr) {
-            select_vhdl_generate(*alternative, evaluator, output);
+        // A statement nested in one left undecided still decides for itself.
+        GenerateSelection decided;
+        for (const auto& nested : generate.nested) {
+            select_vhdl_generate(nested, evaluator, decided);
         }
+        output.vhdl_scopes.insert(
+            decided.vhdl_scopes.begin(), decided.vhdl_scopes.end());
+        output.vhdl_decided.insert(output.vhdl_decided.end(),
+            decided.vhdl_decided.begin(), decided.vhdl_decided.end());
         return;
     }
-
-    const vhdl::GenerateRegion::Alternative* selected = nullptr;
-    const vhdl::GenerateRegion::Alternative* fallback = nullptr;
+    output.vhdl_decided.push_back(*generate.condition);
     for (const auto& alternative : generate.alternatives) {
-        if (alternative.is_default) {
-            fallback = &alternative;
-            continue;
-        }
         for (const auto& choice : alternative.choices) {
-            const auto matches = choice_matches(
-                choice, *selector, evaluator);
-            if (!matches) {
-                preserve_generate_subtree(generate, output);
-                return;
-            }
-            if (*matches) {
-                selected = &alternative;
-                break;
+            output.vhdl_decided.push_back(choice.left);
+            if (choice.right) {
+                output.vhdl_decided.push_back(*choice.right);
             }
         }
-        if (selected != nullptr) {
-            break;
+    }
+    if (arm->body != &generate) {
+        leave_out_vhdl_region(generate, output);
+        if (generate.kind == vhdl::GenerateKind::selection
+            && generate.scope.valid()) {
+            // Only its alternatives are regions of their own.
+            output.vhdl_scopes[generate.scope.value()] = true;
+        }
+        if (arm->body != nullptr) {
+            select_vhdl_generate(*arm->body, evaluator, output);
+        }
+        return;
+    }
+    output.selected.push_back(generate.declaration);
+    const auto* const other = vhdl_else_generate(generate);
+    for (const auto& nested : generate.nested) {
+        if (&nested == other) {
+            leave_out_vhdl_region(nested, output);
+        } else {
+            select_vhdl_generate(nested, evaluator, output);
         }
     }
-    selected = selected != nullptr ? selected : fallback;
-    if (selected == nullptr) {
-        return;
-    }
-    const auto* nested = vhdl_alternative_generate(
-        generate, *selected);
-    if (nested == nullptr) {
-        preserve_generate_subtree(generate, output);
-        return;
-    }
-    select_vhdl_generate(*nested, evaluator, output);
 }
 
 GenerateSelection select_generates(SpecializedHirUnit& specialization,
@@ -21612,6 +21605,8 @@ SpecializedHirUnit::SpecializedHirUnit(const CompiledDesign& design,
     }
     unselected_generates_ = std::move(generate_selection.unselected);
     canonicalize(unselected_generates_);
+    vhdl_generate_scopes_ = std::move(generate_selection.vhdl_scopes);
+    vhdl_generate_decided_ = std::move(generate_selection.vhdl_decided);
     active_instance_ids_.insert(active_instance_ids_.end(),
         generate_selection.fallback_instances.begin(),
         generate_selection.fallback_instances.end());
@@ -21830,6 +21825,19 @@ bool SpecializedHirUnit::vhdl_std_ulogic_expression(
         nullptr, initializer_memo_context_
     };
     return evaluator.std_ulogic_expression(expression);
+}
+
+std::optional<std::int64_t> SpecializedHirUnit::evaluate_vhdl_condition(
+    const ExpressionId expression) const
+{
+    if (language() != Language::vhdl) {
+        return std::nullopt;
+    }
+    HirIntegralEvaluator evaluator {
+        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
+        nullptr, initializer_memo_context_
+    };
+    return evaluator.evaluate_vhdl_condition(expression);
 }
 
 std::optional<SpecializedHirVhdlRecordValue>

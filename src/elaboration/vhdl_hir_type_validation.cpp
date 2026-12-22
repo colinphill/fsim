@@ -14169,18 +14169,6 @@ private:
                 validate_type_bounds(*type->vhdl);
             }
         }
-        // The generate branches that are not elaborated (14.5.3), indexed
-        // by scope: a scope is inactive when the count of inactive branch
-        // bodies on its ancestor chain (itself included) exceeds the count
-        // of the retained else arms of those branches on it. Each scope's
-        // count is the sum of its own entries and its parent's, memoized
-        // once the branches are all collected: O(1) per scope after one
-        // walk of its chain, never a scan of the branches.
-        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_bodies;
-        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_else_arms;
-        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_counts;
-        std::vector<std::uint32_t> inactive_branch_chain;
-        bool inactive_branches_collected = false;
         std::unordered_set<std::uint32_t> generate_condition_expressions;
         // A generate condition can share its branch scope, but remains active
         // because it decides whether that branch exists.
@@ -14204,123 +14192,12 @@ private:
                 self(self, association.value);
             }
         };
-        const auto is_within_scope = [&](semantic::ScopeId scope,
-                                         const semantic::ScopeId ancestor) {
-            const auto& scopes
-                = specialization_.design().semantics.scopes();
-            std::size_t remaining = scopes.size();
-            while (scope.valid() && scope.value() < scopes.size()
-                && remaining > 0U) {
-                --remaining;
-                if (scope == ancestor) {
-                    return true;
-                }
-                const auto& parent = scopes[scope.value()].parent;
-                if (!parent) {
-                    return false;
-                }
-                scope = *parent;
-            }
-            return false;
-        };
-        const auto inactive_branch_count = [&](const semantic::ScopeId scope) {
-            const auto& scopes
-                = specialization_.design().semantics.scopes();
-            const auto own = [&](const std::uint32_t at) {
-                std::int64_t count { };
-                if (const auto body = inactive_branch_bodies.find(at);
-                    body != inactive_branch_bodies.end()) {
-                    count += body->second;
-                }
-                if (const auto arm = inactive_branch_else_arms.find(at);
-                    arm != inactive_branch_else_arms.end()) {
-                    count -= arm->second;
-                }
-                return count;
-            };
-            // The chain from `scope` up to the first scope whose count is
-            // known (memoized), or to the root.
-            std::int64_t count { };
-            inactive_branch_chain.clear();
-            auto current = scope;
-            std::size_t remaining = scopes.size();
-            while (current.valid() && current.value() < scopes.size()
-                && remaining > 0U) {
-                --remaining;
-                if (inactive_branches_collected) {
-                    if (const auto known
-                        = inactive_branch_counts.find(current.value());
-                        known != inactive_branch_counts.end()) {
-                        count = known->second;
-                        break;
-                    }
-                }
-                inactive_branch_chain.push_back(current.value());
-                const auto& parent = scopes[current.value()].parent;
-                if (!parent) {
-                    break;
-                }
-                current = *parent;
-            }
-            for (auto at = inactive_branch_chain.rbegin();
-                at != inactive_branch_chain.rend(); ++at) {
-                count += own(*at);
-                if (inactive_branches_collected) {
-                    inactive_branch_counts.emplace(*at, count);
-                }
-            }
-            return count;
-        };
         const auto inactive_generate_scope = [&](const semantic::ScopeId scope) {
-            return inactive_branch_count(scope) > 0;
+            return !specialization_.vhdl_scope_elaborated(scope);
         };
-        const auto collect_inactive_generate_branches =
-            [&](const auto& self,
-                const std::span<const semantic::vhdl::GenerateRegion> regions)
-                -> void {
-            for (const auto& region : regions) {
-                if (region.kind == semantic::vhdl::GenerateKind::conditional
-                    && region.condition) {
-                    const auto condition
-                        = evaluate_integral(
-                            *region.condition);
-                    if (condition && *condition == 0) {
-                        if (!inactive_generate_scope(region.scope)) {
-                            collect_expression_tree(
-                                collect_expression_tree, *region.condition);
-                        }
-                        auto else_scope = semantic::ScopeId { };
-                        const auto alternative = std::ranges::find(
-                            region.nested, true,
-                            &semantic::vhdl::GenerateRegion::else_branch);
-                        if (alternative != region.nested.end()) {
-                            else_scope = alternative->scope;
-                        }
-                        if (region.scope.valid()) {
-                            // The retained else arm is represented as a nested
-                            // scope under the then arm in VHDL HIR: a scope
-                            // within it is not within this inactive branch.
-                            // An else arm enclosing the body leaves no scope
-                            // of the branch inactive; one outside it changes
-                            // nothing.
-                            const bool else_encloses_body = else_scope.valid()
-                                && is_within_scope(region.scope, else_scope);
-                            if (!else_encloses_body) {
-                                ++inactive_branch_bodies[region.scope.value()];
-                                if (else_scope.valid()
-                                    && is_within_scope(else_scope, region.scope)) {
-                                    ++inactive_branch_else_arms[else_scope.value()];
-                                }
-                            }
-                        }
-                    }
-                }
-                self(self, region.nested);
-            }
-        };
-        collect_inactive_generate_branches(
-            collect_inactive_generate_branches, architecture_.generates);
-        inactive_branches_collected = true;
+        for (const auto expression : specialization_.vhdl_generate_expressions()) {
+            collect_expression_tree(collect_expression_tree, expression);
+        }
         // The objects of the blocks, generate statements, processes and
         // subprograms of the unit (validate_unit_objects checks those the
         // entity and architecture declare themselves); a generate branch

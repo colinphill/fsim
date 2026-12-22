@@ -37,6 +37,13 @@ begin
   l6 : if g = '1' generate
     process begin report "r3fold leaf " & std_ulogic'image(g) & " folds 1"; wait; end process;
   end generate;
+  -- The value itself as the condition is its implicit "??" (9.2.9): true for
+  -- '1' and 'H' only.
+  l7 : if g generate
+    process begin report "r3fold leaf " & std_ulogic'image(g) & " condition true"; wait; end process;
+  else generate
+    process begin report "r3fold leaf " & std_ulogic'image(g) & " condition false"; wait; end process;
+  end generate;
 end architecture;
 
 library ieee;
@@ -74,7 +81,28 @@ architecture a of top is
   constant fv : std_logic_vector(3 downto 0) := to_x01z(std_ulogic_vector'("1ZHL"));
   signal sb : bit := '1';
   signal sbv : bit_vector(2 downto 0) := "101";
+  signal ob : bit_vector(0 to 7);
+  signal o1, o2 : bit;
 begin
+  -- A written "??" (9.2.9).
+  c1 : if ?? h generate
+    process begin report "r3fold c1 written condition operator H"; wait; end process;
+  else generate
+    process begin report "r3fold c1 wrong"; wait; end process;
+  end generate;
+  -- An alternative and an else arm that are not selected are not elaborated:
+  -- the index outside the range in them is no error.
+  c2 : case h generate
+    when 'H' =>
+      process begin report "r3fold c2 selected alternative"; wait; end process;
+    when others =>
+      o1 <= ob(12);
+  end generate;
+  c3 : if h = 'H' generate
+    process begin report "r3fold c3 selected branch"; wait; end process;
+  else generate
+    o2 <= ob(12);
+  end generate;
   g1 : if to_x01('H') = '1' generate
     process begin report "r3fold g1 to_x01 H"; wait; end process;
   end generate;

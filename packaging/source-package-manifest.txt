@@ -1507,6 +1507,7 @@ src/semantic/systemverilog_saved_class_specializations.cpp
 src/semantic/systemverilog_structure_image.cpp
 src/semantic/systemverilog_type_descriptor.cpp
 src/semantic/systemverilog_type_sign.cpp
+src/semantic/vhdl_generate_selection.hpp
 src/semantic/vhdl_hir.cpp
 src/semantic/vhdl_interface_package_map.cpp
 src/semantic/vhdl_native_identity.cpp
