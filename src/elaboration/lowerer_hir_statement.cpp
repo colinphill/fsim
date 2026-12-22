@@ -12241,7 +12241,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // is evaluated once the queue is read.
                 const bool from_last = type.queue
                     && hir_index_mentions_last(access.operands[1]);
-                const auto last_index = [&]() -> std::optional<RegisterId> {
+                const auto lower_index = [&]() -> std::optional<RegisterId> {
                     HirContainerElementBinding level;
                     level.declaration = held->declaration;
                     level.local = held->container.value;
@@ -12251,14 +12251,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     level.width = type.element_width;
                     return lower_hir_container_element_index(level);
                 };
-                // A string-keyed associative array is indexed by the
-                // string register (IEEE 1800-2017 7.8.1).
                 auto index = from_last
-                    ? std::optional<RegisterId> { }
-                    : type.string_indices
-                    ? lower_hir_string_expression(access.operands[1])
-                    : lower_hir_expression(access.operands[1],
-                          type.associative ? type.index_width : 32U);
+                    ? std::optional<RegisterId> { } : lower_index();
                 if (type.element_kind == ContainerElementKind::String) {
                     // A string element of a container property written
                     // through a handle (IEEE 1800-2023 7.4, 7.8, 8.4;
@@ -12270,7 +12264,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     load_hir_class_value_container(*held);
                     if (from_last) {
-                        index = last_index();
+                        index = lower_index();
                     }
                     if (!index) {
                         return assignment_rejected(__LINE__);
@@ -12295,7 +12289,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 element = container_element_value(*element, type);
                 load_hir_class_value_container(*held);
                 if (from_last) {
-                    index = last_index();
+                    index = lower_index();
                 }
                 if (!index) {
                     return assignment_rejected(__LINE__);

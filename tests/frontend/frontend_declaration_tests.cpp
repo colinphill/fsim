@@ -7,6 +7,7 @@
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/token.hpp"
 
+#include <bit>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -709,67 +710,10 @@ endclass
           && fractional.span.end.offset - fractional.span.begin.offset == 5,
       "time literals retain canonical magnitude, unit, and complete span");
 
-  auto arithmetic = Expression{
-      ExpressionKind::Binary, "+", {exact, exponent}, exact.span};
   std::string scalar_error;
-  require(
-      propagate_systemverilog_scalar_types(arithmetic, {}, scalar_error)
-          && arithmetic.systemverilog_scalar_kind
-              == SystemVerilogScalarKind::Real,
-      "mixed real expression propagation retains the dominant exact kind");
-  const auto arithmetic_value = evaluate_systemverilog_scalar_constant(
-      arithmetic, {}, {}, scalar_error);
-  require(
-      arithmetic_value && arithmetic_value->real()
-          && *arithmetic_value->real() == 603.25,
-      "real constant arithmetic folds to deterministic IEEE-754 bits");
-
-  auto condition = Expression{
-      ExpressionKind::Binary, "<", {exact, exponent}, exact.span};
-  auto conditional = Expression{
-      ExpressionKind::Call, "?:", {condition, exact, exponent}, exact.span};
-  require(
-      propagate_systemverilog_scalar_types(conditional, {}, scalar_error)
-          && conditional.systemverilog_scalar_kind
-              == SystemVerilogScalarKind::Real,
-      "conditional expressions merge real-family branch types");
-  const auto conditional_value = evaluate_systemverilog_scalar_constant(
-      conditional, {}, {}, scalar_error);
-  require(
-      conditional_value && conditional_value->real()
-          && *conditional_value->real() == 1.25,
-      "real comparisons and conditional truth fold deterministically");
-
-  auto cast = systemverilog_builtin_cast(
-      fsim::support::SystemVerilogBuiltinType::shortreal, exact, exact.span);
-  require(
-      propagate_systemverilog_scalar_types(cast, {}, scalar_error)
-          && cast.systemverilog_scalar_kind
-              == SystemVerilogScalarKind::ShortReal,
-      "explicit real-family casts propagate their exact result kind");
-  const auto cast_value = evaluate_systemverilog_scalar_constant(
-      cast, {}, {}, scalar_error);
-  require(
-      cast_value && cast_value->kind == SystemVerilogScalarKind::ShortReal
-          && cast_value->real() && *cast_value->real() == 1.25,
-      "real-to-shortreal constant conversion uses binary32 rounding");
-
-  auto time_expression = physical;
-  require(
-      propagate_systemverilog_scalar_types(time_expression, {}, scalar_error)
-          && time_expression.systemverilog_scalar_kind
-              == SystemVerilogScalarKind::Realtime,
-      "time literals propagate as realtime expressions before integral casts");
-  const auto time_value = evaluate_systemverilog_scalar_constant(
-      time_expression,
-      {},
-      SystemVerilogScalarEvaluationContext{1'000, 1'000},
-      scalar_error);
-  require(
-      time_value && time_value->real() && *time_value->real() == 250.0,
-      "time literal folding applies the exact evaluation time unit");
   const auto rounded_time = convert_systemverilog_scalar_constant(
-      *evaluate_systemverilog_scalar_constant(exact, {}, {}, scalar_error),
+      SystemVerilogScalarConstant { SystemVerilogScalarKind::Real,
+          std::bit_cast<std::uint64_t>(1.25) },
       SystemVerilogScalarKind::Time,
       scalar_error);
   require(
@@ -777,24 +721,18 @@ endclass
           && *rounded_time->integral() == 1,
       "real-to-time conversion uses deterministic nearest rounding");
 
-  const auto integer_zero = evaluate_systemverilog_scalar_constant(
-      Expression { ExpressionKind::IntegerLiteral, "0", { }, { } },
-      {}, {}, scalar_error);
-  require(integer_zero.has_value(), "the integral zero literal folds");
   const auto null_chandle = convert_systemverilog_scalar_constant(
-      *integer_zero, SystemVerilogScalarKind::Chandle, scalar_error);
+      SystemVerilogScalarConstant { SystemVerilogScalarKind::None, 0U },
+      SystemVerilogScalarKind::Chandle, scalar_error);
   require(
       null_chandle
           && null_chandle->kind == SystemVerilogScalarKind::Chandle
           && null_chandle->bits == 0U,
       "the integral zero literal converts to the null chandle value");
-  const auto integer_one = evaluate_systemverilog_scalar_constant(
-      Expression { ExpressionKind::IntegerLiteral, "1", { }, { } },
-      {}, {}, scalar_error);
-  require(integer_one.has_value(), "the integral one literal folds");
   require(
       !convert_systemverilog_scalar_constant(
-          *integer_one, SystemVerilogScalarKind::Chandle, scalar_error)
+          SystemVerilogScalarConstant { SystemVerilogScalarKind::None, 1U },
+          SystemVerilogScalarKind::Chandle, scalar_error)
           && scalar_error
               == "chandle casts require a chandle or null operand",
       "nonzero integral values do not convert to chandle values");

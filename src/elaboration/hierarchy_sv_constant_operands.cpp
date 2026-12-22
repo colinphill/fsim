@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_sv_constant_operands.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
+#include "hierarchy_sv_constant_values.hpp"
 
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/systemverilog_real_math.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
+#include <unordered_set>
 
 namespace fsim::elaboration {
 
 using semantic::sv::ExpressionKind;
+using sv_constant_values::scalar_kind;
+using sv_constant_values::ScalarKind;
 
 namespace {
 
@@ -28,7 +35,9 @@ bool string_operand(const semantic::SpecializedHirUnit& specialization,
             return string_operand(specialization, operand);
         });
     }
-    const auto* type = constant_call_type(specialization, record);
+    const auto* const function = constant_call_function(specialization, record);
+    const auto* type
+        = function != nullptr ? &function->callable->return_type : nullptr;
     if (type == nullptr && record.kind == ExpressionKind::name) {
         const auto selected = systemverilog_constant_name_declaration(
             specialization, record);
@@ -42,6 +51,71 @@ bool string_operand(const semantic::SpecializedHirUnit& specialization,
     return type != nullptr && !type->container_form
         && (type->value_form == semantic::sv::TypeForm::string
             || type->builtin == support::SystemVerilogBuiltinType::string);
+}
+
+bool scalar_expression_applicable(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression,
+    std::unordered_set<std::uint32_t>& expressions,
+    std::unordered_set<std::uint32_t>& declarations)
+{
+    if (!expressions.insert(expression.value()).second) {
+        return false;
+    }
+    const auto view = specialization.find_expression(expression);
+    if (!view || view->systemverilog == nullptr) {
+        return false;
+    }
+    const auto& record = *view->systemverilog;
+    if (semantic::sv::is_expression_size_cast(record)) {
+        // The packed constant evaluator validates the operand and applies
+        // the expression-sized cast's target width.
+        return false;
+    }
+    if (record.decimal_literal
+        || scalar_kind(record.scalar_kind) != ScalarKind::None
+        || record.kind == ExpressionKind::class_null
+        || record.marker == support::ExpressionMarker::sv_null) {
+        return true;
+    }
+    if (record.kind == ExpressionKind::call
+        && ((record.marker == support::ExpressionMarker::sv_cast
+                && record.cast_target
+                    == support::SystemVerilogCastTarget::builtin
+                && (support::systemverilog_real_family(record.cast_builtin)
+                    || record.cast_builtin
+                        == support::SystemVerilogBuiltinType::time
+                    || record.cast_builtin
+                        == support::SystemVerilogBuiltinType::chandle))
+            || support::systemverilog_real_math_function(record.system_tf))) {
+        return true;
+    }
+    if (record.kind == ExpressionKind::name) {
+        const auto declaration = systemverilog_constant_name_declaration(
+            specialization, record);
+        if (declaration && declarations.insert(declaration->value()).second) {
+            const auto value = specialization.find_declaration(*declaration);
+            if (value && value->systemverilog != nullptr) {
+                const auto& candidate = *value->systemverilog;
+                if ((candidate.type
+                        && hir_systemverilog_declared_scalar_kind(
+                               specialization, *candidate.type,
+                               candidate.scope)
+                            != ScalarKind::None)
+                    || (candidate.initializer
+                        && scalar_expression_applicable(specialization,
+                            *candidate.initializer, expressions,
+                            declarations))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return std::ranges::any_of(record.operands,
+        [&](const auto operand) {
+            return scalar_expression_applicable(
+                specialization, operand, expressions, declarations);
+        });
 }
 
 } // namespace
@@ -97,7 +171,7 @@ constant_static_method(const semantic::SpecializedHirUnit& specialization,
         });
 }
 
-const semantic::sv::TypeReference* constant_call_type(
+const semantic::sv::Declaration* constant_call_function(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& record)
 {
@@ -121,7 +195,7 @@ const semantic::sv::TypeReference* constant_call_type(
         && (!type.packed_range
             || (!type.packed_range->left_expression
                 && !type.packed_range->right_expression));
-    return !method || fixed ? &type : nullptr;
+    return !method || fixed ? declaration->systemverilog : nullptr;
 }
 
 std::optional<bool> compare_constant_strings(
@@ -147,6 +221,16 @@ std::optional<bool> compare_constant_strings(
         : op == "<="                 ? order <= 0
         : op == ">"                  ? order > 0
                                      : order >= 0;
+}
+
+bool hir_systemverilog_scalar_expression_applicable(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression)
+{
+    std::unordered_set<std::uint32_t> expressions;
+    std::unordered_set<std::uint32_t> declarations;
+    return scalar_expression_applicable(
+        specialization, expression, expressions, declarations);
 }
 
 } // namespace fsim::elaboration

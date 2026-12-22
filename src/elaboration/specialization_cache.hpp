@@ -80,9 +80,9 @@ struct SpecializationConstants {
     /// answer reads no constant-function frame.
     std::unordered_map<const void*, bool> record_unpacked_aggregates;
     /// Parsed integer and logic literals and their errors, by expression
-    /// record; index 1 holds parses as integer literals.
-    std::array<std::unordered_map<const void*,
-        std::pair<std::optional<HirSystemVerilogConstant>, std::string>>, 2>
+    /// record.
+    std::unordered_map<const void*,
+        std::pair<std::optional<HirSystemVerilogConstant>, std::string>>
         literals;
     /// HirConstantEvaluator::declaration_type results, by declaration.
     std::unordered_map<std::uint32_t,
@@ -90,10 +90,14 @@ struct SpecializationConstants {
     /// Whether a named packed array base can hold packed structures, by
     /// name expression record.
     std::unordered_map<const void*, bool> structure_array_names;
-    /// Self-determined widths of expressions (HirConstantEvaluator), by
-    /// expression.
-    std::unordered_map<std::uint32_t, std::optional<std::uint32_t>>
-        expression_widths;
+    /// The width and sign of an integral expression.
+    struct ExpressionType {
+        std::uint32_t width { };
+        bool signed_value { };
+    };
+    /// HirConstantEvaluator::expression_type results, by expression.
+    std::unordered_map<std::uint32_t, std::optional<ExpressionType>>
+        expression_types;
     /// Whether expressions are real-valued (HirConstantEvaluator), by
     /// expression.
     std::unordered_map<std::uint32_t, bool> real_valued;
@@ -105,13 +109,8 @@ struct SpecializationConstants {
         bool arithmetic_context { };
         bool relational_context { };
         bool left_context { };
-        bool contextual { };
         bool real_operand { };
         bool chandle_operand { };
-        bool left_context_determined { };
-        bool right_context_determined { };
-        std::optional<std::uint32_t> left_width;
-        std::optional<std::uint32_t> right_width;
     };
     /// By expression.
     std::unordered_map<std::uint32_t, BinaryPlan> binary_plans;

@@ -27,7 +27,7 @@ or suppression path.
 The exact SHA-256 identities are:
 
 - clause inventory: `5adb0985ec9bd567439e51b00ac20c38e69feed9fe7d06ff30115a44c1d8f05b`;
-- literal-width inventory: `27e27740c9f08d972cd21887749029591ba4ebe3543393ff4df30c8852f8fc62`;
+- literal-width inventory: `67342213b4951b46d2ca5297f788fc996f66a07509f640c51a301a38dbedb844`;
 - release closure: `d274a32194f10bd96a6ac50eb9397ca2bc7743982f0bb2ee3423a148a363009d`.
 
 ## Runtime and resource evidence

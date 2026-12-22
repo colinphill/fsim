@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "hierarchy_sv_constant_operands.hpp"
+
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/systemverilog_scalar_folding.hpp"
 #include "fsim/runtime/packed_value.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,6 +45,11 @@ struct HirSystemVerilogConstant {
     [[nodiscard]] std::string canonical() const;
 };
 
+/// The states the bits of an integral type hold: `integer` (Integer) and the
+/// other four-state types, or two states (IEEE 1800-2023 6.11).
+[[nodiscard]] frontend::ValueDomain hir_systemverilog_type_domain(
+    const semantic::sv::TypeReference& type) noexcept;
+
 [[nodiscard]] bool hir_systemverilog_explicit_integral_type(
     const semantic::sv::TypeReference& type) noexcept;
 
@@ -69,6 +77,30 @@ evaluate_hir_systemverilog_constant(
     const semantic::SpecializedHirUnit& specialization,
     semantic::ExpressionId expression,
     std::string& error);
+
+/// The value of an expression only the caller can give: a name bound while a
+/// callable, a loop or a let expression is expanded, or a query of a run-time
+/// object. None leaves the expression to the evaluator.
+using HirSystemVerilogOperandValue
+    = std::function<std::optional<HirSystemVerilogConstant>(
+        semantic::ExpressionId)>;
+
+/// evaluate_hir_systemverilog_constant with `operand` asked first for the
+/// expression and each operand outside a constant function's body. The value
+/// is not kept: it holds for the caller's bindings only.
+[[nodiscard]] std::optional<HirSystemVerilogConstant>
+evaluate_hir_systemverilog_constant(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression, std::string& error,
+    const HirSystemVerilogOperandValue& operand);
+
+/// The integral value of an expression assigned to `width` bits: its operands
+/// take that width where it is the wider one (IEEE 1800-2023 10.7, 11.6.1).
+/// The value keeps its own width where that is wider.
+[[nodiscard]] std::optional<HirSystemVerilogConstant>
+evaluate_hir_systemverilog_assigned_constant(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression, std::size_t width, std::string& error);
 
 /// Evaluate a constant expression of any value kind: packed, real-family
 /// or chandle (IEEE 1800-2017 11.2.1). evaluate_hir_systemverilog_constant
@@ -106,6 +138,34 @@ evaluate_hir_systemverilog_typed_constant(
     const semantic::sv::TypeReference& type,
     std::string& error);
 
+/// The value a parameter takes from `expression`, an expression of
+/// `specialization`: its initializer, or the actual of an instance. `type` is
+/// the parameter's declared type (null when it is written without one), read
+/// in `scope` of `declaring`, the unit that declares the parameter. A
+/// parameter without a type takes the value's type; any other converts the
+/// value, evaluated in the context of the type (IEEE 1800-2023 6.20.2, 10.8).
+/// Every value of a parameter comes from here.
+[[nodiscard]] std::optional<HirSystemVerilogConstant>
+evaluate_hir_systemverilog_parameter(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression,
+    const semantic::sv::TypeReference* type,
+    const semantic::SpecializedHirUnit& declaring, semantic::ScopeId scope,
+    std::string& error);
+
+/// Whether an integral constant condition holds: x and z are false (IEEE
+/// 1800-2023 12.4, 27.5).
+[[nodiscard]] std::optional<bool> evaluate_hir_systemverilog_condition(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId condition);
+
+/// The values of a case expression and its items in the type they are
+/// compared in: the widest width, signed when all are (12.5).
+[[nodiscard]] std::optional<std::vector<HirSystemVerilogConstant>>
+evaluate_hir_systemverilog_case_values(
+    const semantic::SpecializedHirUnit& specialization,
+    std::span<const semantic::ExpressionId> expressions);
+
 /// Evaluate one element of a container of type `container`, so an assignment
 /// pattern takes the element type's layout (IEEE 1800-2023 10.9).
 [[nodiscard]] std::optional<HirSystemVerilogConstant>
@@ -139,6 +199,7 @@ struct HirSystemVerilogAggregateSlice {
     std::uint64_t width { };
     std::uint64_t whole_width { };
     bool signed_value { };
+    bool four_state { };
 };
 
 /// The slice `path` (`.m`, `[n]`, ...) selects in a value of `type`, laid
@@ -160,12 +221,6 @@ hir_systemverilog_aggregate_slice(
 [[nodiscard]] std::optional<std::uint64_t> hir_systemverilog_type_bits(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::TypeReference& type);
-
-/// Return true when an expression contains real-family, time, or chandle HIR
-/// that requires the scalar evaluator instead of the packed evaluator.
-[[nodiscard]] bool hir_systemverilog_scalar_expression_applicable(
-    const semantic::SpecializedHirUnit& specialization,
-    semantic::ExpressionId expression);
 
 /// Evaluate a real-family, time, chandle, or scalar-dependent expression
 /// exclusively from compiled HIR.

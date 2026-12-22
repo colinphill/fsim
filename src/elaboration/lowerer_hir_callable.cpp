@@ -10607,15 +10607,6 @@ Lowerer::hir_class_static_container_binding(
         std::nullopt, &design_.container_object_info_.back().type, false };
 }
 
-void Lowerer::load_hir_class_value_container(
-    const HirClassContainerAccess& access)
-{
-    if (access.receiver) {
-        process_.operations.emplace_back(ClassPropertyContainerRead {
-            access.container.value, *access.receiver, access.identity });
-    }
-}
-
 void Lowerer::store_hir_class_value_container(
     const HirClassContainerAccess& access)
 {

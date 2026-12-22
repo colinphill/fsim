@@ -3418,4 +3418,33 @@ Lowerer::lower_hir_systemverilog_enumeration_name(
     return destination;
 }
 
+std::optional<RegisterId> Lowerer::load_hir_class_value_container(
+    const HirClassContainerAccess& access,
+    const std::optional<semantic::ExpressionId> index)
+{
+    const auto load = [&] {
+        if (access.receiver) {
+            process_.operations.emplace_back(ClassPropertyContainerRead {
+                access.container.value, *access.receiver, access.identity });
+        }
+    };
+    std::optional<RegisterId> result;
+    if (index) {
+        const auto& type = access.container.type;
+        if (type.queue && hir_index_mentions_last(*index)) {
+            load();
+        }
+        HirContainerElementBinding level;
+        level.declaration = access.declaration;
+        level.local = access.container.value;
+        level.type = &type;
+        level.selected_type = &type;
+        level.indices = { *index };
+        level.width = type.element_width;
+        result = lower_hir_container_element_index(level);
+    }
+    load();
+    return result;
+}
+
 } // namespace fsim::elaboration

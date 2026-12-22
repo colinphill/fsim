@@ -98,16 +98,7 @@ std::string compiled_systemverilog_integral_identity(
             ? '1'
             : '0';
     }
-    const auto integer_domain
-        = declaration.type->builtin
-            == support::SystemVerilogBuiltinType::int_type
-        || declaration.type->builtin
-            == support::SystemVerilogBuiltinType::integer;
-    const auto domain = integer_domain
-        ? frontend::ValueDomain::Integer
-        : declaration.type->four_state
-        ? frontend::ValueDomain::Logic4
-        : frontend::ValueDomain::Bit2;
+    const auto domain = hir_systemverilog_type_domain(*declaration.type);
     const auto& nominal_type = declaration.type->target.spelling;
     form = semantic::SpecializedHirActualForm::value;
     return "svconst-v3:b=0:w=" + std::to_string(width)
@@ -651,97 +642,56 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
         if (formal && formal->systemverilog != nullptr
             && binding.expression && !formal_is_type_parameter
             && !formal->systemverilog->array_parameter) {
-            const auto target_scalar = formal->systemverilog->type
-                ? hir_systemverilog_declared_scalar_kind(
-                      working_specialization,
-                      *formal->systemverilog->type,
-                      formal->systemverilog->scope)
-                : frontend::SystemVerilogScalarKind::None;
-            const auto scalar_applicable = target_scalar
-                    != frontend::SystemVerilogScalarKind::None
-                || hir_systemverilog_scalar_expression_applicable(
-                    value_scope, *binding.expression);
-            if (scalar_applicable) {
-                std::string scalar_error;
-                auto scalar = evaluate_hir_systemverilog_value(
-                    value_scope, *binding.expression,
-                    scalar_error);
-                if (scalar
-                    && target_scalar
-                        != frontend::SystemVerilogScalarKind::None) {
-                    scalar = convert_hir_systemverilog_value_kind(
-                        std::move(*scalar), target_scalar, scalar_error);
-                }
-                if (!scalar) {
+            const auto& record_type = formal->systemverilog->type;
+            const auto* const declared = record_type ? &*record_type : nullptr;
+            // The formal's type is read in the child, with the actuals bound
+            // so far (`parameter W = 4, logic [W-1:0] V = 0`, 6.20.2); one of
+            // a fixed width reads the same anywhere.
+            const auto declaring = declared != nullptr
+                    && !declared->type_of_value() && !declared->executable_width
+                ? semantic::make_specialized_hir_unit(validated_compiled_,
+                      child.identity->id, result.actuals)
+                : std::nullopt;
+            const auto& type_unit = declaring ? *declaring : value_scope;
+            // A string formal keeps the string identity of its actual
+            // (IEEE 1800-2017 6.16).
+            if (!hierarchy_sv_parameters_detail::
+                    compiled_systemverilog_string_declaration(
+                        type_unit, *formal->systemverilog)) {
+                // An assignment pattern takes the formal's layout (10.9),
+                // whose expressions are read beside the pattern's items,
+                // unless the instance is of the parent's own unit, whose
+                // formals the actual's expressions read.
+                const auto typing = declaring && !result.actuals.empty()
+                        && child.identity->id != value_scope.unit()
+                    ? std::optional { value_scope.with_local_actual_identities(
+                          result.actuals) }
+                    : std::nullopt;
+                std::string constant_error;
+                if (const auto constant = evaluate_hir_systemverilog_parameter(
+                        typing ? *typing : value_scope, *binding.expression,
+                        declared, type_unit, formal->systemverilog->scope,
+                        constant_error)) {
+                    identity_value = constant->canonical();
+                    identity_form = semantic::SpecializedHirActualForm::value;
+                } else if (hir_systemverilog_scalar_expression_applicable(
+                               value_scope, *binding.expression)
+                    || (declared != nullptr
+                        && hir_systemverilog_declared_scalar_kind(type_unit,
+                               *declared, formal->systemverilog->scope)
+                            != frontend::SystemVerilogScalarKind::None)) {
                     add_diagnostic(
                         "FSIM-ELAB-PARAM-004",
                         "cannot evaluate parameter actual for '"
                             + formal->systemverilog->name + "': "
-                            + scalar_error,
+                            + constant_error,
                         binding.source);
                     continue;
-                }
-                identity_value = scalar->canonical();
-                identity_form = semantic::SpecializedHirActualForm::value;
-            } else if (!formal->systemverilog->type
-                || formal->systemverilog->type->builtin
-                    != support::SystemVerilogBuiltinType::string) {
-                // A string formal keeps the string identity of its actual
-                // (IEEE 1800-2017 6.16).
-                std::string constant_error;
-                // An assignment pattern or unpacked aggregate takes the
-                // formal's layout (IEEE 1800-2017 10.9, 6.24.3).
-                const auto actual_view = value_scope.find_expression(
-                    *binding.expression);
-                const bool typed_actual = formal->systemverilog->type
-                    && ((actual_view && actual_view->systemverilog != nullptr
-                            && actual_view->systemverilog->kind
-                                == semantic::sv::ExpressionKind::
-                                    assignment_pattern)
-                        || hir_systemverilog_unpacked_aggregate_type(
-                            working_specialization,
-                            *formal->systemverilog->type));
-                // The formal's type is laid out with the instance's other
-                // actuals (`typedef struct packed {logic [W-1:0] a;} s_t`,
-                // 6.20.2), unless the instance is of the parent's own unit,
-                // whose formals the actual's expressions read.
-                const auto typing = typed_actual && !result.actuals.empty()
-                        && child.identity->id != value_scope.unit()
-                    ? std::optional {
-                          value_scope.with_local_actual_identities(
-                              result.actuals) }
-                    : std::nullopt;
-                auto constant = typed_actual
-                    ? evaluate_hir_systemverilog_typed_constant(
-                          typing ? *typing : value_scope,
-                          *binding.expression, *formal->systemverilog->type,
-                          constant_error)
-                    : std::nullopt;
-                if (!constant) {
-                    constant_error.clear();
-                    constant = evaluate_hir_systemverilog_constant(
-                        value_scope, *binding.expression,
-                        constant_error);
-                }
-                if (!constant
-                    && support::trace_enabled(
-                        support::TraceChannel::elab_parameters)) {
+                } else if (support::trace_enabled(
+                               support::TraceChannel::elab_parameters)) {
                     support::trace(support::TraceChannel::elab_parameters,
                         record.name + "." + formal->systemverilog->name
                             + ": " + constant_error);
-                }
-                if (constant) {
-                    identity_value = constant->canonical();
-                    identity_form = semantic::SpecializedHirActualForm::value;
-                } else if (const auto value
-                    = value_scope.evaluate_integral_expression(
-                        *binding.expression)) {
-                    identity_form = semantic::SpecializedHirActualForm::other;
-                    identity_value
-                        = hierarchy_sv_parameters_detail::
-                            compiled_systemverilog_integral_identity(
-                                *formal->systemverilog,
-                                std::to_string(*value), identity_form);
                 }
             }
         }

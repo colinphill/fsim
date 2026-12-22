@@ -1146,6 +1146,28 @@ CompiledDesign::systemverilog_class_member(const DeclarationId declaration) cons
         lookup_section(LookupSection::systemverilog_classes).systemverilog_class_members, declaration.value());
 }
 
+bool CompiledDesign::systemverilog_constant_declaration(
+    const DeclarationId declaration) const noexcept
+{
+    const auto* const record = systemverilog_hir.find_declaration(declaration);
+    if (record == nullptr) {
+        return false;
+    }
+    using Form = sv::DeclarationForm;
+    if (record->form == Form::parameter || record->form == Form::local_parameter
+        || record->form == Form::enumeration_literal) {
+        return true;
+    }
+    // A constant of a class body is declared as one of its properties.
+    const auto member = systemverilog_class_member(declaration);
+    if (!member || member->method) {
+        return false;
+    }
+    const auto& property = systemverilog_hir.classes()[member->class_position]
+                               .properties[member->member_position];
+    return property.parameter && property.initializer;
+}
+
 std::span<const std::uint32_t> CompiledDesign::systemverilog_units_named(
     const std::string_view name) const noexcept
 {

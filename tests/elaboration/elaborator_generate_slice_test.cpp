@@ -499,9 +499,15 @@ endmodule
         compile_and_elaborate(
             overlapping_case_design,
             "sv:work.generated_sv_case_selected");
-    assert(!overlapping_case.ok());
-    assert(has_diagnostic(
+    // Two items may match: the first one's block is generated (IEEE
+    // 1800-2023 27.5), here `zero` of the choices 2 and 1, 2.
+    assert(overlapping_case.ok());
+    assert(!has_diagnostic(
         overlapping_case, "FSIM-ELAB-GEN-010"));
+    assert(overlapping_case.design->find_signal(
+        "generated_sv_case_selected.zero.child.q"));
+    assert(!overlapping_case.design->find_signal(
+        "generated_sv_case_selected.selected.child.q"));
 
     auto unmatched_case_design = generated_design;
     const auto unmatched_case_unit = std::find_if(

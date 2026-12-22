@@ -544,7 +544,7 @@ include/fsim/semantic/model.hpp
 include/fsim/semantic/shared_cache_lock.hpp
 include/fsim/semantic/sva_plan.hpp
 include/fsim/semantic/systemverilog_class_specialization.hpp
-include/fsim/semantic/systemverilog_constant_array.hpp
+include/fsim/semantic/systemverilog_enumeration_methods.hpp
 include/fsim/semantic/systemverilog_hir.hpp
 include/fsim/semantic/systemverilog_structure_image.hpp
 include/fsim/semantic/systemverilog_type_descriptor.hpp
@@ -1007,6 +1007,8 @@ src/elaboration/hierarchy_sv_constant_operands.cpp
 src/elaboration/hierarchy_sv_constant_operands.hpp
 src/elaboration/hierarchy_sv_constant_program.cpp
 src/elaboration/hierarchy_sv_constant_program.hpp
+src/elaboration/hierarchy_sv_constant_values.cpp
+src/elaboration/hierarchy_sv_constant_values.hpp
 src/elaboration/hierarchy_sv_declarations.cpp
 src/elaboration/hierarchy_sv_generate.cpp
 src/elaboration/hierarchy_sv_generate_internal.hpp
@@ -1497,6 +1499,7 @@ src/semantic/systemverilog_class_constant_evaluator.cpp
 src/semantic/systemverilog_class_constant_evaluator.hpp
 src/semantic/systemverilog_class_instance_actuals.cpp
 src/semantic/systemverilog_class_specialization.cpp
+src/semantic/systemverilog_enumeration_methods.cpp
 src/semantic/systemverilog_generated_class_identity.cpp
 src/semantic/systemverilog_generated_class_identity.hpp
 src/semantic/systemverilog_hir.cpp
@@ -4471,6 +4474,10 @@ tests/fuzz/corpus/frontend/minimal_vhdl
 tests/fuzz/corpus/frontend/vhdl_adjacent_context_identifiers
 tests/fuzz/frontend_fuzz.cpp
 tests/library/library_artifact_test.cpp
+tests/oracle/check_systemverilog_constants.py
+tests/oracle/check_systemverilog_constraints.py
+tests/oracle/generated_designs.py
+tests/oracle/systemverilog_constant_model.py
 tests/project/project_config_test.cpp
 tests/runtime/CMakeLists.txt
 tests/runtime/acc_callback_test.cpp

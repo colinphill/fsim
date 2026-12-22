@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 namespace fsim::frontend {
 
@@ -25,28 +24,6 @@ struct SystemVerilogScalarConstant {
   [[nodiscard]] std::string canonical() const;
   [[nodiscard]] Expression expression(const SourceSpan& use_span) const;
 };
-
-using SystemVerilogScalarTypeEnvironment =
-    std::unordered_map<std::string, SystemVerilogScalarKind>;
-using SystemVerilogScalarConstantEnvironment =
-    std::unordered_map<std::string, SystemVerilogScalarConstant>;
-
-struct SystemVerilogScalarEvaluationContext {
-  std::uint64_t time_unit_femtoseconds{1};
-  std::uint64_t time_precision_femtoseconds{1};
-};
-
-[[nodiscard]] bool propagate_systemverilog_scalar_types(
-    Expression& expression,
-    const SystemVerilogScalarTypeEnvironment& environment,
-    std::string& error);
-
-[[nodiscard]] std::optional<SystemVerilogScalarConstant>
-evaluate_systemverilog_scalar_constant(
-    const Expression& expression,
-    const SystemVerilogScalarConstantEnvironment& environment,
-    const SystemVerilogScalarEvaluationContext& context,
-    std::string& error);
 
 [[nodiscard]] std::optional<SystemVerilogScalarConstant>
 convert_systemverilog_scalar_constant(

@@ -908,15 +908,6 @@ public:
     {
         return hierarchical_reference_used_;
     }
-    // A signal found through a hierarchical name (23.6-23.8) since the last
-    // reset: a process template takes it only as a role its instances bind
-    // (their own declarations, or members of the interfaces their interface
-    // ports connect: REPLAN R5 S7); hierarchical_reference_used() counts
-    // every other kind of hierarchical reference.
-    [[nodiscard]] bool hierarchical_signal_reference_used() const noexcept
-    {
-        return hierarchical_signal_reference_used_;
-    }
     // The source of the first component of an interface instance a
     // continuous assignment reaches through a virtual interface (`vif.d`,
     // `vifs[0].d`, `obj.vif.d`, `vif.f()`): IEEE 1800-2023 25.9 allows such
@@ -7781,8 +7772,12 @@ private:
         bool load = true);
     // Read the property into the access's register: for an access lowered
     // with `load` false, once the operands used with it are evaluated (a
-    // function they call may change the property).
-    void load_hir_class_value_container(const HirClassContainerAccess& access);
+    // function they call may change the property). The result is the register
+    // of `index`, which is evaluated before that read (one that names `$`
+    // reads the queue first).
+    std::optional<RegisterId> load_hir_class_value_container(
+        const HirClassContainerAccess& access,
+        std::optional<semantic::ExpressionId> index = std::nullopt);
     // `pop_front()` or `pop_back()` of a queue of strings (IEEE 1800-2023
     // 7.10.2.4, 7.10.2.5): the queue is an object or variable, a property
     // of an object, or an element or member of another value.
@@ -11538,6 +11533,11 @@ private:
         const std::string& identity,
         std::optional<semantic::DeclarationId> variable) const;
     mutable bool hierarchical_reference_used_ { };
+    // A signal found through a hierarchical name (23.6-23.8) since the last
+    // reset: a process template takes it only as a role its instances bind
+    // (their own declarations, or members of the interfaces their interface
+    // ports connect: REPLAN R5 S7); hierarchical_reference_used() counts
+    // every other kind of hierarchical reference.
     mutable bool hierarchical_signal_reference_used_ { };
     // The state a template store decides by (hierarchical references used
     // or missed, instance paths written): a verify oracle's text route
@@ -11580,7 +11580,7 @@ private:
     // Records the use of a signal a hierarchical name `name` found: a name
     // whose analysis record starts at an interface port of the unit or is
     // a data object's member select names, in every instance, the object
-    // a template role binds (hierarchical_signal_reference_used); any other
+    // a template role binds (hierarchical_signal_reference_used_); any other
     // start (upward, $root, an instance, a generate block, ...) names one
     // instance's object (hierarchical_reference_used).
     void mark_hierarchical_signal(

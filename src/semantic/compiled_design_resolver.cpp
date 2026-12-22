@@ -3055,12 +3055,9 @@ CompiledDesignResolver::resolve_systemverilog_constant(
     const support::ScopedName& name, const ScopeId use_scope,
     const std::uint64_t source_order) const
 {
-    using Form = sv::DeclarationForm;
-    const CompiledDeclarationPredicate constant = [](const auto& view) {
+    const CompiledDeclarationPredicate constant = [this](const auto& view) {
         return view.systemverilog != nullptr
-            && (view.systemverilog->form == Form::parameter
-                || view.systemverilog->form == Form::local_parameter
-                || view.systemverilog->form == Form::enumeration_literal);
+            && design_->systemverilog_constant_declaration(view.systemverilog->id);
     };
     auto result = resolve_systemverilog(
         name, use_scope, constant,

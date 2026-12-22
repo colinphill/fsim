@@ -1,6 +1,6 @@
 #c top.u_ord param assigns:
 #c vpiParamAssign lhs=top.u_ord.W parent=top.u_ord rhs=vpiConstant:4 named=0
-#c vpiParamAssign lhs=top.u_ord.D parent=top.u_ord rhs=vpiConstant:7 named=0
+#c vpiParamAssign lhs=top.u_ord.D parent=top.u_ord rhs=vpiOperation:7 named=0
 #c top.u_named param assigns:
 #c vpiParamAssign lhs=top.u_named.D parent=top.u_named rhs=vpiConstant:9 named=1
 #c vpiParamAssign lhs=top.u_named.T parent=top.u_named rhs=vpiLogicTypespec named=1

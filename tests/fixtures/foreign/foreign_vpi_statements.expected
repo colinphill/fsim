@@ -198,7 +198,8 @@
 #c       vpiCaseItem line=172
 #c         vpiAssignment line=172 blocking=1
 #c           lhs: vpiIntegerVar line=49 top.n
-#c           rhs: vpiConstant line=172 -1 const=7 size=32 bin=11111111111111111111111111111111
+#c           rhs: vpiOperation line=172 op=1
+#c             vpiConstant line=172 1 const=7 size=32 bin=00000000000000000000000000000001
 #c     vpiIfElse line=174
 #c       cond: vpiOperation line=174 op=66
 #c         vpiBitVar line=167 top.ov

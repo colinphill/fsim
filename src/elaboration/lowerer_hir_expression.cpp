@@ -20767,33 +20767,23 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         }
         const auto record = specialized_hir_unit_->find_expression(
             candidate);
-        if (!record) {
+        if (!record || record->systemverilog == nullptr) {
             return false;
         }
-        if (record->systemverilog != nullptr
-            && record->systemverilog->kind
-                == semantic::sv::ExpressionKind::call) {
-            if (record->systemverilog->system_tf == support::SystemTf::isunbounded
-                && specialized_hir_unit_->evaluate_integral_expression(
-                    candidate)) {
-                return false;
-            }
-            // A call of a user function runs when the expression does:
-            // procedural code is no constant expression context (IEEE
-            // 1800-2023 13.4.3), and the call's frame and statements are
-            // visible to VPI (37.43, 38.36.1).
+        // A call of a function runs when the expression does: procedural
+        // code is no constant expression context (IEEE 1800-2023 13.4.3),
+        // and the call's frame and statements are visible to VPI (37.43,
+        // 38.36.1). A cast is an operator, not a call, and
+        // $isunbounded asks for the parameter itself (20.6.3).
+        if (record->systemverilog->kind
+                == semantic::sv::ExpressionKind::call
+            && record->systemverilog->system_tf
+                != support::SystemTf::isunbounded
+            && !semantic::sv::systemverilog_cast_value_operand(
+                *record->systemverilog)) {
             return true;
         }
-        const auto operands = record->systemverilog != nullptr
-            ? std::span<const semantic::ExpressionId> {
-                  record->systemverilog->operands
-              }
-            : record->vhdl != nullptr
-            ? std::span<const semantic::ExpressionId> {
-                  record->vhdl->operands
-              }
-            : std::span<const semantic::ExpressionId> { };
-        return std::ranges::any_of(operands,
+        return std::ranges::any_of(record->systemverilog->operands,
             [&](const semantic::ExpressionId operand) {
                 return self(self, operand);
             });
@@ -20812,29 +20802,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         if (expression->systemverilog != nullptr && width
             && *width != 0U) {
             std::string error;
-            const auto value = evaluate_hir_systemverilog_constant(
-                *specialized_hir_unit_, expression_id, error);
-            // A context-determined operator evaluates at the context width
-            // (11.6.1): `1'b1 << 3` in an 8-bit context is 8, not 0.
-            const auto& folded = *expression->systemverilog;
-            const bool context_operator
-                = ((folded.kind == semantic::sv::ExpressionKind::binary
-                       || folded.kind == semantic::sv::ExpressionKind::unary)
-                      && (folded.text == "+" || folded.text == "-"
-                          || folded.text == "*" || folded.text == "/"
-                          || folded.text == "%" || folded.text == "&"
-                          || folded.text == "|" || folded.text == "^"
-                          || folded.text == "~" || folded.text == "^~"
-                          || folded.text == "~^" || folded.text == "<<"
-                          || folded.text == ">>" || folded.text == "<<<"
-                          || folded.text == ">>>" || folded.text == "**")
-                      && !(folded.kind == semantic::sv::ExpressionKind::unary
-                          && folded.text != "+" && folded.text != "-"
-                          && folded.text != "~"))
-                || (folded.kind == semantic::sv::ExpressionKind::call
-                    && folded.text == "?:");
-            if (value && !value->unbounded
-                && !(context_operator && value->width < *width)) {
+            const auto value = evaluate_hir_systemverilog_assigned_constant(
+                *specialized_hir_unit_, expression_id, *width, error);
+            if (value && !value->unbounded) {
                 const auto domain = hir_expression_domain(
                     expression_id, hir_process_scope_)
                                         .value_or(value->domain);
@@ -21111,24 +21081,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 }
             }
         }
-        // An expression with an increment or decrement keeps its side
-        // effect even when its value folds (IEEE 1800-2017 11.4.2).
-        const auto has_update = [&](const auto& self,
-                                    const semantic::ExpressionId id,
-                                    const std::size_t depth) -> bool {
-            const auto record = specialized_hir_unit_->find_expression(id);
-            if (!record || record->systemverilog == nullptr) {
-                return false;
-            }
-            if (record->systemverilog->kind
-                == semantic::sv::ExpressionKind::update) {
-                return true;
-            }
-            return std::ranges::any_of(record->systemverilog->operands,
-                [&](const semantic::ExpressionId operand) {
-                    return support::with_stack([&] { return self(self, operand, depth + 1U); });
-                });
-        };
         // A run-time value folds as the instance unit's evaluator folds it,
         // not with the formal values of a derived parameter unit
         // (hir_vhdl_parameter_root_unit): a formal is never static (IEEE
@@ -21138,9 +21090,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // (14.6) and seen by VHPI (foreign_vhpi_frame_locals).
         const auto& fold_unit = *hir_vhdl_parameter_root_unit();
         const auto value = [&]() -> std::optional<std::int64_t> {
-            if (has_update(has_update, expression_id, 0U)) {
-                return std::nullopt;
-            }
             if (expression->vhdl != nullptr
                 && expression->vhdl->kind
                     == semantic::vhdl::ExpressionKind::binary
@@ -21164,6 +21113,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             if (hir_class_unit_parameter_expression(expression_id)) {
                 return hir_constant_integer(expression_id);
             }
+            if (expression->vhdl == nullptr) {
+                return std::nullopt;
+            }
             if (const auto folded
                 = fold_unit.evaluate_integral_expression(expression_id)) {
                 return folded;
@@ -21172,7 +21124,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             // folds with only the subtype check the call makes of that
             // actual (IEEE 1076-2008 4.2.2.2, 14.6; Q-R36-1: `fc(n)`,
             // fc(x : NATURAL) return 3, ran the call for its check).
-            if (expression->vhdl == nullptr || !width || *width == 0U) {
+            if (!width || *width == 0U) {
                 return std::nullopt;
             }
             std::vector<semantic::SpecializedHirDeferredActualCheck> checks;
@@ -23622,16 +23574,11 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 return std::nullopt;
             }
             const auto& type = container->container.type;
-            // A string-keyed associative array is indexed by the string
-            // register (IEEE 1800-2017 7.8.1).
-            const auto index = type.string_indices
-                ? lower_hir_string_expression(access.operands[1])
-                : lower_hir_expression(access.operands[1],
-                      type.associative ? type.index_width : 32U);
+            const auto index = load_hir_class_value_container(
+                *container, access.operands[1]);
             if (!index) {
                 return std::nullopt;
             }
-            load_hir_class_value_container(*container);
             const auto selected = allocate_register(type.element_width,
                 type.two_state ? frontend::ValueDomain::Bit2
                                : frontend::ValueDomain::Logic4);
@@ -25789,7 +25736,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     return false;
                 }
                 const auto held = lower_hir_class_value_container(
-                    element_access.operands[0], identity, operand);
+                    element_access.operands[0], identity, operand, false);
                 if (!held
                     || (held->container.type.element_kind
                             != ContainerElementKind::Packed
@@ -25798,12 +25745,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     return false;
                 }
                 const auto& type = held->container.type;
-                // A string-keyed associative array is indexed by the
-                // string register (IEEE 1800-2017 7.8.1).
-                const auto index = type.string_indices
-                    ? lower_hir_string_expression(element_access.operands[1])
-                    : lower_hir_expression(element_access.operands[1],
-                          type.associative ? type.index_width : 32U);
+                const auto index = load_hir_class_value_container(
+                    *held, element_access.operands[1]);
                 if (!index) {
                     return false;
                 }
@@ -38637,15 +38580,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
             if (!container) {
                 return std::nullopt;
             }
-            const auto index = container->container.type.string_indices
-                ? lower_hir_string_expression(access.operands[1])
-                : lower_hir_expression(access.operands[1],
-                      container->container.type.associative
-                          ? container->container.type.index_width : 32U);
+            const auto index = load_hir_class_value_container(
+                *container, access.operands[1]);
             if (!index) {
                 return std::nullopt;
             }
-            load_hir_class_value_container(*container);
             const auto& element_type = container->container.type;
             const auto destination = allocate_string_register();
             process_.operations.emplace_back(ContainerStringRead {

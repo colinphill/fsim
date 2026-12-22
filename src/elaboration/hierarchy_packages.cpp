@@ -10593,101 +10593,16 @@ provided_type_of_stored_identity(
                       }
                       return;
                   }
-                  const auto target_scalar = declaration->systemverilog->type
-                      ? hir_systemverilog_declared_scalar_kind(*result,
-                            *declaration->systemverilog->type,
-                            declaration->systemverilog->scope)
-                      : frontend::SystemVerilogScalarKind::None;
                   const auto& declared_type = declaration->systemverilog->type;
-                  // An unpacked aggregate's value is its bit stream
-                  // (6.24.3); it has no integral conversion.
-                  const bool unpacked_aggregate = declared_type
-                      && hir_systemverilog_unpacked_aggregate_type(
-                          *result, *declared_type);
-                  const auto scalar_applicable = !unpacked_aggregate
-                      && (target_scalar != frontend::SystemVerilogScalarKind::None
-                          || hir_systemverilog_scalar_expression_applicable(
-                              *result, *declaration->systemverilog->initializer));
-                  if (scalar_applicable) {
-                      std::string scalar_error;
-                      auto scalar = evaluate_hir_systemverilog_declaration_value(
-                          *result, declaration_id, scalar_error);
-                      if (scalar) {
-                          actuals.push_back({ declaration_id, scalar->canonical(),
-                              std::nullopt,
-                              declaration->systemverilog->initializer });
-                          actuals.back().form = semantic::SpecializedHirActualForm::value;
-                          appended = true;
-                      } else if (failures != nullptr) {
-                          failures->push_back({ "FSIM-ELAB-PARAM-005",
-                              "cannot evaluate parameter default for '"
-                                  + declaration->systemverilog->name + "': "
-                                  + scalar_error,
-                              declaration->systemverilog->source });
-                      }
-                      return;
-                  }
                   std::string constant_error;
-                  // A pattern takes the layout of the parameter's structure
-                  // or array type (IEEE 1800-2017 10.9), not that of a
-                  // concatenation of its items.
-                  auto constant = !unpacked_aggregate
-                          && !compiled_systemverilog_integral_constant_type(
-                              *result, declared_type,
-                              declaration->systemverilog->scope)
-                      ? std::optional<HirSystemVerilogConstant> { }
-                      : declared_type
-                      ? evaluate_hir_systemverilog_typed_constant(*result,
-                            *declaration->systemverilog->initializer,
-                            *declared_type, constant_error)
-                      : evaluate_hir_systemverilog_constant(
-                            *result, *declaration->systemverilog->initializer,
-                            constant_error);
-                  if (constant && declared_type && !unpacked_aggregate
-                      && hir_systemverilog_explicit_integral_type(
-                          *declared_type)) {
-                      constant = convert_hir_systemverilog_constant(
-                          std::move(*constant), *declared_type,
-                          constant_error, &*result);
-                  }
-                  if (!constant && declared_type
-                      && (unpacked_aggregate
-                          || compiled_systemverilog_integral_constant_type(
-                              *result, declared_type,
-                              declaration->systemverilog->scope))) {
-                      std::string fallback_error;
-                      auto fallback = evaluate_hir_systemverilog_constant(
+                  if (const auto constant = evaluate_hir_systemverilog_parameter(
                           *result, *declaration->systemverilog->initializer,
-                          fallback_error);
-                      if (fallback && !unpacked_aggregate
-                          && hir_systemverilog_explicit_integral_type(
-                              *declared_type)) {
-                          fallback = convert_hir_systemverilog_constant(
-                              std::move(*fallback), *declared_type,
-                              fallback_error, &*result);
-                      }
-                      if (fallback) {
-                          constant = std::move(fallback);
-                          constant_error.clear();
-                      }
-                  }
-                  if (constant) {
+                          declared_type ? &*declared_type : nullptr, *result,
+                          declaration->systemverilog->scope, constant_error)) {
                       actuals.push_back({ declaration_id, constant->canonical(),
                           std::nullopt,
                           declaration->systemverilog->initializer });
                       actuals.back().form = semantic::SpecializedHirActualForm::value;
-                      appended = true;
-                  } else if (const auto value
-                      = result->evaluate_integral_expression(
-                          *declaration->systemverilog->initializer)) {
-                      auto identity_form = semantic::SpecializedHirActualForm::other;
-                      auto identity = compiled_systemverilog_integral_identity(
-                          *declaration->systemverilog,
-                          std::to_string(*value), identity_form);
-                      actuals.push_back({ declaration_id, std::move(identity),
-                          std::nullopt,
-                          declaration->systemverilog->initializer });
-                      actuals.back().form = identity_form;
                       appended = true;
                   } else if (!constant_error.empty()) {
                       if (failures != nullptr) {
@@ -20325,10 +20240,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
                     std::string constant_error;
                     std::optional<HirSystemVerilogConstant> constant;
                     if (declaration->systemverilog->initializer) {
-                        constant = evaluate_hir_systemverilog_constant(
-                            *specialized,
-                            *declaration->systemverilog->initializer,
-                            constant_error);
+                        constant = evaluate_hir_systemverilog_declaration_value(
+                            *specialized, declaration_id, constant_error);
                     }
                     if (!constant
                         && form
@@ -20348,14 +20261,6 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
                             ordinal.domain = frontend::ValueDomain::Integer;
                             constant = std::move(ordinal);
                         }
-                    }
-                    if (constant && declaration->systemverilog->type
-                        && hir_systemverilog_explicit_integral_type(
-                            *declaration->systemverilog->type)) {
-                        constant = convert_hir_systemverilog_constant(
-                            std::move(*constant),
-                            *declaration->systemverilog->type,
-                            constant_error, &*specialized);
                     }
                     if (!constant) {
                         continue;
@@ -21887,53 +21792,21 @@ void HierarchyBuilder::resolve_compiled_systemverilog_virtual_interface_initiali
                         *actual->systemverilog_type));
                 continue;
             }
-            const auto target_scalar
-                = declaration->systemverilog->type
-                ? hir_systemverilog_declared_scalar_kind(
-                      *specialized_interface,
-                      *declaration->systemverilog->type,
-                      declaration->systemverilog->scope)
-                : frontend::SystemVerilogScalarKind::None;
-            const bool scalar_applicable
-                = declaration->systemverilog->initializer
-                && (target_scalar
-                        != frontend::SystemVerilogScalarKind::None
-                    || hir_systemverilog_scalar_expression_applicable(
-                        *specialized_interface,
-                        *declaration->systemverilog->initializer));
-            std::string scalar_error;
-            if (scalar_applicable) {
-                const auto scalar
-                    = evaluate_hir_systemverilog_declaration_value(
-                        *specialized_interface, declaration_id,
-                        scalar_error);
-                if (!scalar) {
-                    return std::nullopt;
-                }
-                parameter_identity.emplace_back(
-                    declaration->systemverilog->name,
-                    scalar->canonical());
-                continue;
-            }
             if (actual != interface_actuals.end()
                 && (actual->identity.starts_with("svconst-v3:")
                     || actual->identity.starts_with("svscalar-v1:"))) {
                 parameter_identity.emplace_back(
-                    declaration->systemverilog->name,
-                    actual->identity);
+                    declaration->systemverilog->name, actual->identity);
                 continue;
             }
-            const auto value
-                = specialized_interface
-                      ->evaluate_integral_declaration(declaration_id);
+            std::string error;
+            const auto value = evaluate_hir_systemverilog_declaration_value(
+                *specialized_interface, declaration_id, error);
             if (!value) {
                 return std::nullopt;
             }
             parameter_identity.emplace_back(
-                declaration->systemverilog->name,
-                compiled_systemverilog_integral_identity(
-                    *declaration->systemverilog,
-                    std::to_string(*value)));
+                declaration->systemverilog->name, value->canonical());
         }
         return parameter_identity;
     };
@@ -22954,23 +22827,6 @@ bool HierarchyBuilder::append_compiled_systemverilog_parameter_metadata(
         &semantic::SpecializedHirActualIdentity::declaration);
     std::optional<std::string> display;
     std::optional<std::string> identity_value;
-    // A default unpacked aggregate value is its declared type's bit stream
-    // (IEEE 1800-2017 6.24.3, 10.9); an override's identity already is.
-    const bool default_aggregate = declaration->systemverilog->type
-        && declaration->systemverilog->initializer
-        && (actual == specialization_actuals.end()
-            || !actual->actual_expression)
-        && hir_systemverilog_unpacked_aggregate_type(
-            specialized, *declaration->systemverilog->type);
-    if (default_aggregate) {
-        std::string typed_error;
-        if (const auto typed = evaluate_hir_systemverilog_typed_constant(
-                specialized, *declaration->systemverilog->initializer,
-                *declaration->systemverilog->type, typed_error)) {
-            display = typed->display();
-            identity_value = typed->canonical();
-        }
-    }
     if (!display && actual != specialization_actuals.end()
         && (actual->identity.starts_with("svconst-v3:")
             || actual->identity.starts_with("svscalar-v1:"))) {
@@ -22978,134 +22834,20 @@ bool HierarchyBuilder::append_compiled_systemverilog_parameter_metadata(
             actual->identity);
         identity_value = actual->identity;
     }
-    if (!display) {
-        const auto target_scalar = declaration->systemverilog->type
-            ? hir_systemverilog_declared_scalar_kind(specialized,
-                  *declaration->systemverilog->type,
-                  declaration->systemverilog->scope)
-            : frontend::SystemVerilogScalarKind::None;
-        const auto scalar_applicable
-            = declaration->systemverilog->initializer
-            && (target_scalar
-                    != frontend::SystemVerilogScalarKind::None
-                || hir_systemverilog_scalar_expression_applicable(
-                    specialized,
-                    *declaration->systemverilog->initializer));
-        std::string scalar_error;
-        // A packed structure constant keeps its typed value (7.2.1), so a
-        // member of it can be read hierarchically.
-        const auto structure_type = [&] {
-            if (!declaration->systemverilog->type
-                || !declaration->systemverilog->initializer) {
-                return false;
+    if (!display && form != Form::type_parameter) {
+        std::string error;
+        if (compiled_systemverilog_string_declaration(
+                specialized, *declaration->systemverilog)) {
+            if (const auto text
+                = specialized.evaluate_string_declaration(declaration_id)) {
+                display = compiled_systemverilog_string_display(*text);
+                identity_value = semantic::systemverilog_string_identity(*text);
             }
-            const auto effective = semantic::CompiledDesignResolver {
-                specialized
-            }
-                .effective_systemverilog_type(
-                    *declaration->systemverilog->type,
-                    declaration->systemverilog->scope);
-            const auto definition = effective
-                    && effective->target.target.valid()
-                ? specialized.find_type(effective->target.target)
-                : std::nullopt;
-            // An unpacked structure or array constant is held as its bit
-            // stream (6.24.3), so a member or element of it can be read
-            // hierarchically too (7.2, 7.4, 23.6).
-            return (definition && definition->systemverilog != nullptr
-                       && (definition->systemverilog->form
-                               == semantic::sv::TypeForm::packed_structure
-                           || definition->systemverilog->form
-                               == semantic::sv::TypeForm::packed_union))
-                || hir_systemverilog_unpacked_aggregate_type(
-                    specialized, *declaration->systemverilog->type);
-        }();
-        if (structure_type) {
-            std::string typed_error;
-            if (const auto typed = evaluate_hir_systemverilog_typed_constant(
-                    specialized, *declaration->systemverilog->initializer,
-                    *declaration->systemverilog->type, typed_error)) {
-                display = typed->display();
-                identity_value = typed->canonical();
-            }
-        }
-        // A parameter of a named packed type has that type's width, sign
-        // and domain, which the declaration does not spell (6.20.2, 37.28).
-        if (!display && declaration->systemverilog->initializer
-            && declaration->systemverilog->type
-            && target_scalar == frontend::SystemVerilogScalarKind::None
-            && !declaration->systemverilog->type->implicit
-            && declaration->systemverilog->type->builtin
-                != support::SystemVerilogBuiltinType::string
-            && !declaration->systemverilog->type->executable_width) {
-            std::string typed_error;
-            if (const auto typed = evaluate_hir_systemverilog_typed_constant(
-                    specialized, *declaration->systemverilog->initializer,
-                    *declaration->systemverilog->type, typed_error);
-                typed && typed->canonical().starts_with("svconst-v3:")) {
-                display = typed->display();
-                identity_value = typed->canonical();
-            }
-        }
-        // A scalar value that does not evaluate leaves the integral,
-        // string and constant evaluations to try, unless the declared type
-        // is a real or other non-integral scalar type.
-        if (!display && scalar_applicable) {
-            if (const auto scalar
-                = evaluate_hir_systemverilog_declaration_value(
-                    specialized, declaration_id, scalar_error)) {
-                display = scalar->display();
-                identity_value = scalar->canonical();
-            }
-        }
-        if (display
-            || (scalar_applicable
-                && target_scalar != frontend::SystemVerilogScalarKind::None)) {
         } else if (const auto value
-            = specialized.evaluate_integral_declaration(
-                declaration_id)) {
-            display = std::to_string(*value);
-        } else if (const auto string_value
-            = specialized.evaluate_string_declaration(
-                declaration_id)) {
-            display = compiled_systemverilog_string_display(
-                *string_value);
-            identity_value
-                = semantic::systemverilog_string_identity(
-                    *string_value);
-        } else if (declaration->systemverilog->initializer) {
-            std::string constant_error;
-            // A structure parameter's pattern takes its declared type's
-            // layout (IEEE 1800-2017 10.9.2).
-            const auto& declared_type = declaration->systemverilog->type;
-            auto constant = declared_type
-                    && !hir_systemverilog_explicit_integral_type(
-                        *declared_type)
-                ? evaluate_hir_systemverilog_typed_constant(specialized,
-                      *declaration->systemverilog->initializer,
-                      *declared_type, constant_error)
-                : evaluate_hir_systemverilog_constant(
-                      specialized,
-                      *declaration->systemverilog->initializer,
-                      constant_error);
-            if (!constant && declared_type) {
-                constant_error.clear();
-                constant = evaluate_hir_systemverilog_constant(specialized,
-                    *declaration->systemverilog->initializer,
-                    constant_error);
-            }
-            if (constant && declaration->systemverilog->type
-                && hir_systemverilog_explicit_integral_type(
-                    *declaration->systemverilog->type)) {
-                constant = convert_hir_systemverilog_constant(
-                    std::move(*constant),
-                    *declaration->systemverilog->type,
-                    constant_error, &specialized);
-            }
-            if (constant) {
-                display = constant->display();
-                identity_value = constant->canonical();
-            }
+            = evaluate_hir_systemverilog_declaration_value(
+                specialized, declaration_id, error)) {
+            display = value->display();
+            identity_value = value->canonical();
         }
     }
     if (!display && actual != specialization_actuals.end()) {
@@ -35824,15 +35566,8 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
                         *string_value);
                 identity_form = semantic::SpecializedHirActualForm::value;
             } else {
-                std::string constant_error;
-                auto constant = evaluate_hir_systemverilog_constant(
-                    working_specialization,
-                    *association.expression,
-                    constant_error);
-                if (constant) {
-                    identity_value = constant->canonical();
-                    identity_form = semantic::SpecializedHirActualForm::value;
-                } else if (const auto value
+                // The parent is a VHDL unit, so the actual is VHDL.
+                if (const auto value
                     = working_specialization
                         .evaluate_integral_expression(
                             *association.expression)) {

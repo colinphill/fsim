@@ -519,16 +519,46 @@ using SpecializedHirVhdlConstantValue =
 
 class SpecializedHirUnit;
 
-/// The shared SystemVerilog constant evaluator, which elaboration provides:
-/// an integral value, or nullopt when the expression is not constant.
-using SystemVerilogConstantIntegral = std::optional<std::int64_t> (*)(
-    const SpecializedHirUnit& unit, ExpressionId expression);
-
-/// Register the shared constant evaluator, which integral evaluation and
-/// generate selection use where the integral fast path cannot evaluate
-/// (IEEE 1800-2017 11.2.1, 27.5).
-void set_systemverilog_constant_integral(
-    SystemVerilogConstantIntegral evaluator) noexcept;
+/// The shared SystemVerilog constant evaluator, which elaboration provides.
+/// Each function returns nothing for an expression that is not a constant of
+/// the kind asked for.
+struct SystemVerilogConstantEvaluator {
+    /// An integral value.
+    std::optional<std::int64_t> (*integral)(
+        const SpecializedHirUnit& unit, ExpressionId expression) { };
+    /// An integral value where `binding` names the actual of a parameter.
+    std::optional<std::int64_t> (*bound_integral)(
+        const SpecializedHirUnit& unit, ExpressionId expression,
+        const SpecializedHirIntegralBinding& binding) { };
+    /// The integral value of a parameter or enumeration literal in its
+    /// declared type (IEEE 1800-2023 6.20.2, 6.19).
+    std::optional<std::int64_t> (*declaration)(
+        const SpecializedHirUnit& unit, DeclarationId declaration) { };
+    /// The bits of an integral value, the most significant first.
+    std::optional<std::string> (*bits)(
+        const SpecializedHirUnit& unit, ExpressionId expression) { };
+    /// Whether a generate condition holds, x and z being false (27.5, 12.4).
+    std::optional<bool> (*holds)(
+        const SpecializedHirUnit& unit, ExpressionId condition) { };
+    /// The bits of a case expression and its items in the type they are
+    /// compared in (12.5).
+    std::optional<std::vector<std::string>> (*case_values)(
+        const SpecializedHirUnit& unit,
+        std::span<const ExpressionId> expressions) { };
+    /// The integral value of each element of an unpacked array from the left
+    /// bound, for an actual that is no pattern or name, such as a constant
+    /// function call (13.4.3, 23.10).
+    std::optional<std::vector<std::int64_t>> (*array)(
+        const SpecializedHirUnit& unit, ExpressionId expression) { };
+    /// The canonical identity of one element of an unpacked array actual in
+    /// the formal's element type, for elements that are not all 64-bit
+    /// integers (real, string, wide or structure elements, 6.20.2).
+    std::optional<std::string> (*element)(const SpecializedHirUnit& unit,
+        ExpressionId expression, const sv::TypeReference& element_type) { };
+};
+/// `evaluator` stays valid for the life of the program.
+void set_systemverilog_constant_evaluator(
+    const SystemVerilogConstantEvaluator* evaluator) noexcept;
 
 namespace detail {
 
@@ -768,16 +798,19 @@ public:
     evaluate_vhdl_packed_array_declaration(
         DeclarationId declaration) const;
 
-    /// Evaluate SystemVerilog constant truth using integral, four-state, and
-    /// string-comparison rules. A missing result means the expression still
-    /// depends on runtime state and cannot select a generate alternative.
+    /// Whether a SystemVerilog constant condition holds; an x or z value is
+    /// false (IEEE 1800-2017 12.4, 27.5). A missing result means the
+    /// expression depends on runtime state and cannot select a generate
+    /// alternative.
     [[nodiscard]] std::optional<bool>
     evaluate_systemverilog_truth_expression(
         ExpressionId expression) const;
-    /// A generate condition, where an x or z value is false (IEEE 1800-2017
-    /// 12.4, 27.5).
-    [[nodiscard]] std::optional<bool>
-    evaluate_systemverilog_condition_truth(ExpressionId expression) const;
+
+    /// What a case generate compares: a key for the case expression (the
+    /// first of `expressions`) and for each item, equal where the item
+    /// matches. The items are types, values or strings (27.5, 6.23).
+    [[nodiscard]] std::optional<std::vector<std::string>>
+    systemverilog_case_keys(std::span<const ExpressionId> expressions) const;
 
     /// Evaluate a SystemVerilog constant while preserving four-state bits.
     /// This is used by case-generate validation, where X and Z are legal

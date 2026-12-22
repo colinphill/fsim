@@ -11242,16 +11242,19 @@ void test_compiled_design_normalization()
         deterministic.vhdl_hir.expressions());
 
     const auto& normalized_sv = design.systemverilog_hir.expressions();
-    assert(normalized_sv[2].kind == sv::ExpressionKind::integer_literal);
-    assert(normalized_sv[2].text == "12");
+    // An operator keeps its operands, whose widths and signs decide its
+    // value (IEEE 1800-2023 11.6, 11.8).
+    assert(normalized_sv[2].kind == sv::ExpressionKind::binary);
+    assert(normalized_sv[2].text == "+");
     assert(normalized_sv[2].source == sv_add_source);
     assert(normalized_sv[2].origin == sv_add_origin);
-    assert(normalized_sv[2].operands.empty());
-    assert(normalized_sv[3].text == "-12");
-    assert(normalized_sv[6].kind == sv::ExpressionKind::boolean_literal);
-    assert(normalized_sv[6].text == "false");
-    assert(normalized_sv[7].text == "true");
-    assert(normalized_sv[8].text == "true");
+    assert(normalized_sv[2].operands.size() == 2U);
+    assert(!normalized_sv[2].folded);
+    assert(normalized_sv[3].text == "-");
+    assert(normalized_sv[6].kind == sv::ExpressionKind::binary);
+    assert(normalized_sv[6].text == "&&");
+    assert(normalized_sv[7].text == "!");
+    assert(normalized_sv[8].text == "<");
     assert(normalized_sv[10].kind == sv::ExpressionKind::binary);
     assert(!normalized_sv[10].folded);
     assert(normalized_sv[13].kind == sv::ExpressionKind::binary);
@@ -11261,12 +11264,12 @@ void test_compiled_design_normalization()
     assert(normalized_sv[15].kind == sv::ExpressionKind::binary);
     assert(!normalized_sv[15].folded);
     assert(normalized_sv[15].dependencies.hierarchy);
-    assert(normalized_sv[16].text == "35");
-    assert(normalized_sv[17].text == "2");
-    assert(normalized_sv[18].text == "2");
-    assert(normalized_sv[19].text == "true");
-    assert(normalized_sv[20].kind == sv::ExpressionKind::integer_literal);
-    assert(normalized_sv[20].text == "12");
+    assert(normalized_sv[16].text == "*");
+    assert(normalized_sv[17].text == "-");
+    assert(normalized_sv[18].text == "%");
+    assert(normalized_sv[19].text == ">=");
+    assert(normalized_sv[20].kind == sv::ExpressionKind::name);
+    assert(normalized_sv[20].text == "LOCAL_CONSTANT");
     assert(normalized_sv[20].source == sv_add_source);
     assert(normalized_sv[20].origin == sv_add_origin);
     assert(normalized_sv[20].dependencies == ResidualDependencies { });
@@ -11281,11 +11284,11 @@ void test_compiled_design_normalization()
         != design.systemverilog_hir.declarations().end());
     assert(normalized_sv_parameter->initializer
         == ExpressionId::from_index(2));
-    assert(normalized_sv[
+    assert(!normalized_sv[
         normalized_sv_parameter->initializer->value()].folded);
     assert(normalized_sv[23].kind
         == sv::ExpressionKind::assignment_pattern);
-    assert(normalized_sv[23].folded);
+    assert(!normalized_sv[23].folded);
     assert(!normalized_sv[25].folded);
     assert(normalized_sv[25].dependencies.hierarchy);
     assert(!normalized_sv[26].folded);

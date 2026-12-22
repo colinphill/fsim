@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What the operands of a constant expression are, from their declarations
-// alone: the function a call names, and strings.
+// alone: the function a call names, strings, and real, time and handle values.
 #pragma once
 
 #include "fsim/semantic/compiled_design_specialization.hpp"
@@ -19,10 +19,11 @@ namespace fsim::elaboration {
 constant_static_method(const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& call);
 
-/// The return type of the function `call` names (IEEE 1800-2023 13.4). Null
-/// for no call, and for a method whose return type may read parameters of its
-/// class, which `specialization` does not bind.
-[[nodiscard]] const semantic::sv::TypeReference* constant_call_type(
+/// The function `call` names, with its return type and the scope that type
+/// is named in (IEEE 1800-2023 13.4). Null for no call, and for a method whose
+/// return type may read parameters of its class, which `specialization` does
+/// not bind.
+[[nodiscard]] const semantic::sv::Declaration* constant_call_function(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& call);
 
@@ -32,5 +33,11 @@ constant_static_method(const semantic::SpecializedHirUnit& specialization,
 [[nodiscard]] std::optional<bool> compare_constant_strings(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& relation);
+
+/// Return true when an expression contains real-family, time, or chandle HIR
+/// that requires the scalar evaluator instead of the packed evaluator.
+[[nodiscard]] bool hir_systemverilog_scalar_expression_applicable(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::ExpressionId expression);
 
 } // namespace fsim::elaboration

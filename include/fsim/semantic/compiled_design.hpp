@@ -542,6 +542,10 @@ public:
     /// H3: the class method or property declared by `declaration`.
     [[nodiscard]] std::optional<CompiledSystemVerilogClassMember>
     systemverilog_class_member(DeclarationId declaration) const noexcept;
+    /// Whether `declaration` is a constant: a parameter, a local parameter
+    /// (also a class's, IEEE 1800-2023 6.20, 8.25) or an enumeration literal.
+    [[nodiscard]] bool systemverilog_constant_declaration(
+        DeclarationId declaration) const noexcept;
     /// H4: SystemVerilog units (positions in systemverilog_hir.units()) by
     /// exact name in any library, and by library (support::normalized_library:
     /// empty = work; exact otherwise) + compilation-unit identity; UDPs (positions in udps()) by

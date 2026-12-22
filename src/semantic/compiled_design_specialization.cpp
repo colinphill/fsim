@@ -5,7 +5,7 @@
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
-#include "fsim/semantic/systemverilog_constant_array.hpp"
+#include "fsim/semantic/systemverilog_enumeration_methods.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/active_set.hpp"
 #include "fsim/support/design_library.hpp"
@@ -2269,6 +2269,12 @@ bool vhdl_real_typed(
         && definition->vhdl->scalar_type && definition->vhdl->floating_type;
 }
 
+std::optional<std::int64_t> shared_constant_integral(
+    const SpecializedHirUnit& unit, ExpressionId expression,
+    bool* consulted = nullptr);
+std::optional<std::int64_t> shared_constant_declaration(
+    const SpecializedHirUnit& unit, DeclarationId declaration);
+
 class HirIntegralEvaluator {
     using VhdlConstantValue = detail::VhdlInitializerValue;
 
@@ -3106,7 +3112,11 @@ public:
         const auto view = unit_.find_expression(expression);
         std::optional<std::int64_t> result;
         if (view && view->systemverilog != nullptr) {
-            result = evaluate_expression(*view->systemverilog);
+            // Only a function run here for its string value or its messages
+            // has values of its own.
+            result = call_frames_.empty() && effects_ == nullptr
+                ? shared_constant_integral(unit_, expression)
+                : evaluate_expression(*view->systemverilog);
         } else if (view && view->vhdl != nullptr) {
             result = evaluate_vhdl_record_constant_element(*view->vhdl);
             // An element of a record-valued constant, generic or function
@@ -3386,46 +3396,6 @@ public:
         const ExpressionId expression)
     {
         return evaluate_nonzero(expression);
-    }
-
-    // A generate condition: x or z is false (IEEE 1800-2017 12.4, 27.5).
-    [[nodiscard]] std::optional<bool> evaluate_condition_truth(
-        const ExpressionId expression)
-    {
-        if (const auto known = evaluate_nonzero(expression)) {
-            return known;
-        }
-        // A condition that is x or z is false (IEEE 1800-2017 12.4): a
-        // value with a 1 bit is true, otherwise any x or z bit makes it
-        // false, as does an equality or relational operator with an x or z
-        // operand bit.
-        const auto unknown = [](const std::string& bits) {
-            return bits.find_first_of("xXzZ") != std::string::npos;
-        };
-        if (const auto bits = canonical_systemverilog_bits(expression)) {
-            if (bits->find('1') != std::string::npos) {
-                return true;
-            }
-            return unknown(*bits) ? std::optional { false } : std::nullopt;
-        }
-        const auto view = unit_.find_expression(expression);
-        if (!view || view->systemverilog == nullptr
-            || view->systemverilog->kind != sv::ExpressionKind::binary
-            || view->systemverilog->operands.size() != 2U) {
-            return std::nullopt;
-        }
-        const auto& operation = view->systemverilog->text;
-        if (operation != "==" && operation != "!=" && operation != "<"
-            && operation != "<=" && operation != ">" && operation != ">=") {
-            return std::nullopt;
-        }
-        for (const auto operand : view->systemverilog->operands) {
-            if (const auto bits = canonical_systemverilog_bits(operand);
-                bits && unknown(*bits)) {
-                return false;
-            }
-        }
-        return std::nullopt;
     }
 
     [[nodiscard]] std::optional<std::string>
@@ -9976,31 +9946,7 @@ public:
         const auto view = unit_.find_declaration(declaration);
         std::optional<std::int64_t> result;
         if (view && view->systemverilog != nullptr) {
-            const auto form = view->systemverilog->form;
-            const auto constant
-                = form == sv::DeclarationForm::parameter
-                || form == sv::DeclarationForm::local_parameter
-                || form == sv::DeclarationForm::enumeration_literal
-                || (form == sv::DeclarationForm::variable
-                    && view->systemverilog->array_local_parameter
-                    && view->systemverilog->initializer);
-            if (constant && view->systemverilog->initializer) {
-                result = evaluate(*view->systemverilog->initializer);
-                // The fill literal `'1` sets every bit of the declared type
-                // (IEEE 1800-2017 5.7.1); the coercion below sizes it.
-                const auto literal = unit_.find_expression(
-                    *view->systemverilog->initializer);
-                if (result && *result == 1 && literal
-                    && literal->systemverilog != nullptr
-                    && literal->systemverilog->unbased_unsized
-                        == support::UnbasedUnsizedLiteral::one) {
-                    result = -1;
-                }
-            } else if (constant) {
-                result = parse_integral_identity(
-                    view->systemverilog->name);
-            }
-            result = coerce_systemverilog_value(declaration, result);
+            result = shared_constant_declaration(unit_, declaration);
         } else if (view && view->vhdl != nullptr
             && view->vhdl->form == vhdl::DeclarationForm::generate_parameter) {
             // A generate parameter's value is the elaborated iteration's
@@ -12018,7 +11964,7 @@ private:
     /// variable or applies an enumeration method to one, in declaration
     /// order; null otherwise.
     [[nodiscard]] const std::vector<sv::EnumerationLiteral>*
-    systemverilog_enumeration_literals(const ExpressionId expression)
+    expression_enumeration_literals(const ExpressionId expression)
     {
         const auto view = unit_.find_expression(expression);
         if (!view || view->systemverilog == nullptr) {
@@ -12031,70 +11977,16 @@ private:
                 || source.builtin_method == support::BuiltinMethod::prev
                 || source.builtin_method == support::BuiltinMethod::first
                 || source.builtin_method == support::BuiltinMethod::last)) {
-            return systemverilog_enumeration_literals(
+            return expression_enumeration_literals(
                 source.operands.front());
         }
-        if (const auto dotted = systemverilog_dotted_enumeration_method(
-                source)) {
-            return systemverilog_declaration_enumeration_literals(
-                dotted->declaration);
+        if (const auto dotted = systemverilog_enumeration_methods(unit_, source)) {
+            return systemverilog_enumeration_literals(unit_, dotted->declaration);
         }
         const auto declaration = expression_declaration(expression);
         return declaration
-            ? systemverilog_declaration_enumeration_literals(*declaration)
+            ? systemverilog_enumeration_literals(unit_, *declaration)
             : nullptr;
-    }
-
-    /// The literals of a variable's enumerated type, or null.
-    [[nodiscard]] const std::vector<sv::EnumerationLiteral>*
-    systemverilog_declaration_enumeration_literals(
-        const DeclarationId declaration) const
-    {
-        const auto record = unit_.find_declaration(declaration);
-        if (!record || record->systemverilog == nullptr) {
-            return nullptr;
-        }
-        std::optional<TypeId> type;
-        if (record->systemverilog->type) {
-            // A typedef of the compilation unit or a package is resolved
-            // by name.
-            auto reference = *record->systemverilog->type;
-            if (!reference.target.target.valid()) {
-                if (const auto effective = CompiledDesignResolver { unit_ }
-                        .effective_systemverilog_type(
-                            reference, record->systemverilog->scope)) {
-                    reference = *effective;
-                }
-            }
-            if (reference.target.target.valid()) {
-                type = reference.target.target;
-            }
-        }
-        if (!type && record->systemverilog->declared_type) {
-            type = record->systemverilog->declared_type;
-        }
-        std::vector<std::uint32_t> visited_types;
-        while (type) {
-            if (std::ranges::find(visited_types, type->value())
-                != visited_types.end()) {
-                return nullptr;
-            }
-            visited_types.push_back(type->value());
-            const auto definition = unit_.find_type(*type);
-            if (!definition || definition->systemverilog == nullptr) {
-                return nullptr;
-            }
-            if (definition->systemverilog->form
-                == sv::TypeForm::enumeration) {
-                return &definition->systemverilog->enumeration_literals;
-            }
-            if (definition->systemverilog->form != sv::TypeForm::alias
-                || !definition->systemverilog->base.target.target.valid()) {
-                return nullptr;
-            }
-            type = definition->systemverilog->base.target.target;
-        }
-        return nullptr;
     }
 
     /// The position of an enumerated value among its type's literals.
@@ -12118,13 +12010,13 @@ private:
         if (call.operands.empty()) {
             return std::nullopt;
         }
-        const auto* literals = systemverilog_enumeration_literals(
+        const auto* literals = expression_enumeration_literals(
             call.operands.front());
         if (literals == nullptr) {
             return std::nullopt;
         }
         return systemverilog_enumeration_method_value(*literals,
-            std::string_view { call.text }.substr(1U),
+            call.builtin_method,
             [&] { return evaluate(call.operands.front()); },
             call.operands.size() > 1U
                 ? evaluate(call.operands[1])
@@ -12135,22 +12027,22 @@ private:
     [[nodiscard]] std::optional<std::int64_t>
     systemverilog_enumeration_method_value(
         const std::vector<sv::EnumerationLiteral>& literals,
-        const std::string_view method, const Receiver& receiver_value,
+        const support::BuiltinMethod method, const Receiver& receiver_value,
         const std::optional<std::int64_t> step)
     {
         if (literals.empty()) {
             return std::nullopt;
         }
-        if (method == "num") {
+        if (method == support::BuiltinMethod::num) {
             return static_cast<std::int64_t>(literals.size());
         }
-        if (method == "first") {
+        if (method == support::BuiltinMethod::first) {
             return evaluate_declaration(literals.front().declaration);
         }
-        if (method == "last") {
+        if (method == support::BuiltinMethod::last) {
             return evaluate_declaration(literals.back().declaration);
         }
-        if (method != "next" && method != "prev") {
+        if (method != support::BuiltinMethod::next && method != support::BuiltinMethod::prev) {
             return std::nullopt;
         }
         const auto receiver = receiver_value();
@@ -12164,85 +12056,20 @@ private:
         }
         const auto count = static_cast<std::int64_t>(literals.size());
         const auto offset = *step % count;
-        const auto position = method == "next"
+        const auto position = method == support::BuiltinMethod::next
             ? (static_cast<std::int64_t>(*index) + offset) % count
             : (static_cast<std::int64_t>(*index) - offset + count) % count;
         return evaluate_declaration(
             literals[static_cast<std::size_t>(position)].declaration);
     }
 
-    /// `variable.method` written without parentheses (13.4.5) for
-    /// enumeration methods, possibly chained (`e.next.next`).
-    struct DottedEnumerationMethods {
-        std::vector<std::string> methods;
-        DeclarationId declaration;
-    };
-
-    [[nodiscard]] std::optional<DottedEnumerationMethods>
-    systemverilog_dotted_enumeration_method(const sv::Expression& name)
-    {
-        if (name.kind != sv::ExpressionKind::name) {
-            return std::nullopt;
-        }
-        DottedEnumerationMethods result;
-        auto prefix = std::string_view { name.text };
-        for (auto separator = prefix.rfind('.');
-            separator != std::string_view::npos;
-            separator = prefix.rfind('.')) {
-            const auto method = prefix.substr(separator + 1U);
-            const bool final_only = method == "num" || method == "name";
-            if ((!final_only && method != "first" && method != "last"
-                    && method != "next" && method != "prev")
-                || (final_only && !result.methods.empty())) {
-                break;
-            }
-            result.methods.insert(result.methods.begin(), std::string { method });
-            prefix = prefix.substr(0U, separator);
-        }
-        if (result.methods.empty()) {
-            return std::nullopt;
-        }
-        // The variable's identifiers (`e`, `p::e`; gate BE R5) and its own
-        // identifier.
-        const auto root_name = sv::root_path(name, prefix);
-        if (root_name.empty()) {
-            return std::nullopt;
-        }
-        const std::string_view root { root_name.last() };
-        auto declaration = result.methods.size() == 1U
-            ? expression_declaration(name.id)
-            : std::nullopt;
-        if (!declaration) {
-            const CompiledDeclarationPredicate object
-                = [](const CompiledDeclarationView& candidate) {
-                      return candidate.systemverilog != nullptr
-                          && candidate.systemverilog->type.has_value();
-                  };
-            declaration = CompiledDesignResolver { unit_ }
-                              .resolve_systemverilog(
-                                  root_name, name.scope, object)
-                              .unique();
-        }
-        const auto view = declaration
-            ? unit_.find_declaration(*declaration) : std::nullopt;
-        if (!view || view->systemverilog == nullptr
-            || view->systemverilog->name != root
-            || systemverilog_declaration_enumeration_literals(*declaration)
-                == nullptr) {
-            return std::nullopt;
-        }
-        result.declaration = *declaration;
-        return result;
-    }
-
     /// The value of a chain of enumeration methods up to, not including,
     /// a final `name` or `num`.
     [[nodiscard]] std::optional<std::int64_t>
-    evaluate_dotted_enumeration_value(const DottedEnumerationMethods& dotted,
+    evaluate_dotted_enumeration_value(const SystemVerilogEnumerationMethods& dotted,
         const bool through_final)
     {
-        const auto& literals = *systemverilog_declaration_enumeration_literals(
-            dotted.declaration);
+        const auto& literals = *systemverilog_enumeration_literals(unit_, dotted.declaration);
         auto value = evaluate_declaration(dotted.declaration);
         const auto count = through_final
             ? dotted.methods.size()
@@ -15591,12 +15418,12 @@ private:
         }
         if constexpr (systemverilog) {
             if (const auto dotted
-                = systemverilog_dotted_enumeration_method(expression)) {
+                = systemverilog_enumeration_methods(unit_, expression)) {
                 // Folded only inside constant functions, as for the
                 // parenthesized methods.
-                return dotted->methods.back() == "name"
+                return dotted->methods.back() == support::BuiltinMethod::name
                         || (call_frames_.empty()
-                            && dotted->methods.back() != "num")
+                            && dotted->methods.back() != support::BuiltinMethod::num)
                     ? std::nullopt
                     : evaluate_dotted_enumeration_value(*dotted, true);
             }
@@ -16521,7 +16348,7 @@ private:
             // integral value, its unpadded decimal (IEEE 1800-2017 21.2.1.7).
             if (conversion == 'p') {
                 if (const auto* literals
-                    = systemverilog_enumeration_literals(operand)) {
+                    = expression_enumeration_literals(operand)) {
                     if (const auto literal_index
                         = systemverilog_enumeration_index(*literals, *value)) {
                         result += (*literals)[*literal_index].name;
@@ -16599,11 +16426,10 @@ private:
         }
         if constexpr (systemverilog) {
             if (const auto dotted
-                = systemverilog_dotted_enumeration_method(expression);
-                dotted && dotted->methods.back() == "name") {
+                = systemverilog_enumeration_methods(unit_, expression);
+                dotted && dotted->methods.back() == support::BuiltinMethod::name) {
                 const auto* literals
-                    = systemverilog_declaration_enumeration_literals(
-                        dotted->declaration);
+                    = systemverilog_enumeration_literals(unit_, dotted->declaration);
                 const auto value = evaluate_dotted_enumeration_value(
                     *dotted, false);
                 if (!value) {
@@ -16748,7 +16574,7 @@ private:
             if (expression.kind == Kind::call
                 && expression.builtin_method == support::BuiltinMethod::name
                 && expression.operands.size() == 1U) {
-                const auto* literals = systemverilog_enumeration_literals(
+                const auto* literals = expression_enumeration_literals(
                     expression.operands.front());
                 const auto value = literals == nullptr
                     ? std::nullopt
@@ -17793,60 +17619,70 @@ void preserve_generate_subtree(
     }
 }
 
-std::atomic<SystemVerilogConstantIntegral> shared_constant_integral_ {
-    nullptr
-};
+std::atomic<const SystemVerilogConstantEvaluator*> shared_constants_ { };
 
-std::atomic<SystemVerilogConstantArray> shared_constant_array_ { nullptr };
-
-/// The shared constant evaluator, not re-entered from inside itself: its
-/// own use of the integral fast path must not loop back. `consulted` is set
-/// when the evaluator ran, so that its answer is final.
-std::optional<std::int64_t> shared_constant_integral(
-    const SpecializedHirUnit& unit, const ExpressionId expression,
-    bool* const consulted = nullptr)
+/// Ask the shared constant evaluator, with `ask`, for what the element `id`
+/// of a unit's HIR holds. It asks for the constants its types name here
+/// again, so a constant that depends on its own value is refused: a question
+/// is not asked again while it is being answered.
+/// `consulted` is set when the evaluator ran, so that its answer is final.
+template <typename Id, typename Ask>
+auto ask_shared_constants(const SpecializedHirUnit& unit, const Id id,
+    const Ask& ask, bool* const consulted = nullptr)
+    -> decltype(ask(std::declval<const SystemVerilogConstantEvaluator&>()))
 {
-    thread_local bool active { };
-    const auto evaluator = shared_constant_integral_.load(
-        std::memory_order_acquire);
-    if (evaluator == nullptr || active) {
+    thread_local std::set<std::pair<const void*, std::uint32_t>> active;
+    const auto* const evaluator
+        = shared_constants_.load(std::memory_order_acquire);
+    if (evaluator == nullptr) {
+        return std::nullopt;
+    }
+    const auto [entered, inserted]
+        = active.emplace(&unit.resolution_memo(), id.value());
+    if (!inserted) {
         return std::nullopt;
     }
     if (consulted != nullptr) {
         *consulted = true;
     }
-    struct Reentry {
-        bool& flag;
-        explicit Reentry(bool& value) : flag { value } { flag = true; }
-        ~Reentry() { flag = false; }
-        Reentry(const Reentry&) = delete;
-        Reentry& operator=(const Reentry&) = delete;
-    } reentry { active };
-    return evaluator(unit, expression);
+    struct Leave {
+        decltype(active)& set;
+        decltype(entered) position;
+        ~Leave() { set.erase(position); }
+    } const leave { active, entered };
+    return ask(*evaluator);
 }
 
-/// A generate expression: the integral fast path, then the shared
-/// constant evaluator.
-std::optional<std::int64_t> generate_integral(
-    HirIntegralEvaluator& evaluator, const ExpressionId expression)
+std::optional<std::int64_t> shared_constant_integral(
+    const SpecializedHirUnit& unit, const ExpressionId expression,
+    bool* const consulted)
 {
-    if (const auto value = evaluator.evaluate(expression)) {
-        return value;
-    }
-    return shared_constant_integral(evaluator.unit(), expression);
+    return ask_shared_constants(unit, expression,
+        [&](const SystemVerilogConstantEvaluator& shared) {
+            return shared.integral(unit, expression);
+        }, consulted);
+}
+
+std::optional<std::int64_t> shared_constant_declaration(
+    const SpecializedHirUnit& unit, const DeclarationId declaration)
+{
+    return ask_shared_constants(unit, declaration,
+        [&](const SystemVerilogConstantEvaluator& shared) {
+            return shared.declaration(unit, declaration);
+        });
 }
 
 template <typename Choice>
 std::optional<bool> choice_matches(const Choice& choice,
     const std::int64_t selector, HirIntegralEvaluator& evaluator)
 {
-    const auto left = generate_integral(evaluator, choice.left);
+    const auto left = evaluator.evaluate(choice.left);
     if (!left) {
         return std::nullopt;
     }
     auto right = left;
     if (choice.right) {
-        right = generate_integral(evaluator, *choice.right);
+        right = evaluator.evaluate(*choice.right);
         if (!right) {
             return std::nullopt;
         }
@@ -17859,57 +17695,6 @@ std::optional<bool> choice_matches(const Choice& choice,
     }
     return std::min(*left, *right) <= selector
         && selector <= std::max(*left, *right);
-}
-
-std::optional<bool> systemverilog_string_choice_matches(
-    const sv::GenerateChoice& choice, const std::string_view selector,
-    HirIntegralEvaluator& evaluator)
-{
-    if (choice.right) {
-        return std::nullopt;
-    }
-    const auto value = evaluator.evaluate_string(choice.left);
-    return value ? std::optional<bool> { *value == selector }
-                 : std::nullopt;
-}
-
-std::optional<bool> systemverilog_bits_choice_matches(
-    const sv::GenerateChoice& choice, const std::string_view selector,
-    HirIntegralEvaluator& evaluator)
-{
-    const auto normalize = [](std::string_view bits) {
-        const auto first = bits.find('1');
-        return first == std::string_view::npos
-            ? bits.substr(bits.empty() ? 0U : bits.size() - 1U)
-            : bits.substr(first);
-    };
-    const auto left = evaluator.evaluate_systemverilog_bits(choice.left);
-    if (!left) {
-        return std::nullopt;
-    }
-    const auto normalized_selector = normalize(selector);
-    const auto normalized_left = normalize(*left);
-    if (!choice.right) {
-        return normalized_left == normalized_selector;
-    }
-    const auto right = evaluator.evaluate_systemverilog_bits(*choice.right);
-    if (!right) {
-        return std::nullopt;
-    }
-    const auto normalized_right = normalize(*right);
-    const auto compare = [](const std::string_view lhs,
-                            const std::string_view rhs) {
-        if (lhs.size() != rhs.size()) {
-            return lhs.size() < rhs.size() ? -1 : 1;
-        }
-        return lhs == rhs ? 0 : lhs < rhs ? -1 : 1;
-    };
-    const auto low = choice.descending
-        ? normalized_right : normalized_left;
-    const auto high = choice.descending
-        ? normalized_left : normalized_right;
-    return compare(low, normalized_selector) <= 0
-        && compare(normalized_selector, high) <= 0;
 }
 
 void select_systemverilog_generate(const sv::GenerateRegion& generate,
@@ -18010,61 +17795,10 @@ void select_systemverilog_generate(const sv::GenerateRegion& generate,
         preserve_generate_subtree(generate, output);
         return;
     }
-    // `case (type(x))` selects the alternative whose type matches (IEEE
-    // 1800-2017 6.23, 27.5).
-    if (generate.kind == sv::GenerateKind::selection) {
-        if (const auto type_selector
-            = evaluator.unit().systemverilog_type_identity(
-                *generate.condition)) {
-            const sv::GenerateAlternative* selected = nullptr;
-            const sv::GenerateAlternative* fallback = nullptr;
-            for (const auto& alternative : generate.alternatives) {
-                if (alternative.is_default) {
-                    fallback = &alternative;
-                    continue;
-                }
-                for (const auto& choice : alternative.choices) {
-                    const auto choice_type
-                        = evaluator.unit().systemverilog_type_identity(
-                            choice.left);
-                    if (!choice_type) {
-                        preserve_generate_subtree(generate, output);
-                        return;
-                    }
-                    if (*choice_type == *type_selector) {
-                        selected = &alternative;
-                        break;
-                    }
-                }
-                if (selected != nullptr) {
-                    break;
-                }
-            }
-            selected = selected != nullptr ? selected : fallback;
-            if (selected == nullptr) {
-                leave_out_alternatives(generate, nullptr, output);
-                return;
-            }
-            const auto nested = std::ranges::find(
-                generate.nested, selected->alternative_discriminator,
-                &sv::GenerateRegion::alternative_discriminator);
-            if (nested == generate.nested.end()) {
-                preserve_generate_subtree(generate, output);
-                return;
-            }
-            leave_out_alternatives(generate, &*nested, output);
-            select_systemverilog_generate(*nested, evaluator, output);
-            return;
-        }
-    }
-    const auto selector = generate_integral(evaluator, *generate.condition);
-    const auto bit_selector = selector
-        ? std::optional<std::string> { }
-        : evaluator.evaluate_systemverilog_bits(*generate.condition);
     if (generate.kind == sv::GenerateKind::conditional) {
-        const auto condition = selector
-            ? std::optional<bool> { *selector != 0 }
-            : evaluator.evaluate_condition_truth(*generate.condition);
+        const auto condition
+            = evaluator.unit().evaluate_systemverilog_truth_expression(
+                *generate.condition);
         if (!condition) {
             preserve_generate_subtree(generate, output);
             return;
@@ -18098,40 +17832,31 @@ void select_systemverilog_generate(const sv::GenerateRegion& generate,
         return;
     }
 
-    const auto string_selector = selector || bit_selector
-        ? std::optional<std::string> { }
-        : evaluator.evaluate_string(*generate.condition);
-    if (!selector && !bit_selector && !string_selector) {
+    // The first item that matches selects its alternative (IEEE 1800-2023
+    // 27.5).
+    std::vector<ExpressionId> expressions { *generate.condition };
+    for (const auto& alternative : generate.alternatives) {
+        for (const auto& choice : alternative.choices) {
+            expressions.push_back(choice.left);
+        }
+    }
+    const auto keys = evaluator.unit().systemverilog_case_keys(expressions);
+    if (!keys) {
         preserve_generate_subtree(generate, output);
         return;
     }
-
     const sv::GenerateAlternative* selected = nullptr;
     const sv::GenerateAlternative* fallback = nullptr;
+    std::size_t item { };
     for (const auto& alternative : generate.alternatives) {
         if (alternative.is_default) {
             fallback = &alternative;
-            continue;
         }
-        for (const auto& choice : alternative.choices) {
-            const auto matches = selector
-                ? choice_matches(choice, *selector, evaluator)
-                : bit_selector
-                ? systemverilog_bits_choice_matches(
-                    choice, *bit_selector, evaluator)
-                : systemverilog_string_choice_matches(
-                    choice, *string_selector, evaluator);
-            if (!matches) {
-                preserve_generate_subtree(generate, output);
-                return;
-            }
-            if (*matches) {
+        for (std::size_t choice { }; choice < alternative.choices.size();
+             ++choice) {
+            if ((*keys)[++item] == keys->front() && selected == nullptr) {
                 selected = &alternative;
-                break;
             }
-        }
-        if (selected != nullptr) {
-            break;
         }
     }
     selected = selected != nullptr ? selected : fallback;
@@ -18509,14 +18234,9 @@ std::optional<std::vector<std::size_t>> systemverilog_unpacked_extents(
             if (!expression) {
                 return std::nullopt;
             }
-            const auto evaluated = binding != nullptr
+            return binding != nullptr
                 ? context.evaluate_integral_expression(*expression, *binding)
                 : context.evaluate_integral_expression(*expression);
-            // An element of an array parameter (`A[B[0]]`, 6.20.2) reaches
-            // the shared constant evaluator.
-            return evaluated
-                ? evaluated
-                : shared_constant_integral(context, *expression);
         };
         const auto left = bound(dimension.left, dimension.left_expression);
         // `[n]` has only a size.
@@ -18538,18 +18258,6 @@ std::optional<std::vector<std::size_t>> systemverilog_unpacked_extents(
         extents.push_back(static_cast<std::size_t>(extent));
     }
     return extents;
-}
-
-/// An element of an unpacked array actual: the integral fast path, then
-/// the shared constant evaluator (a parameter-sized cast `W'(v)`, IEEE
-/// 1800-2023 6.24.1).
-std::optional<std::int64_t> systemverilog_array_element_value(
-    const SpecializedHirUnit& parent, const ExpressionId expression)
-{
-    if (const auto value = parent.evaluate_integral_expression(expression)) {
-        return value;
-    }
-    return shared_constant_integral(parent, expression);
 }
 
 /// The identity of one element of an unpacked array actual.
@@ -18690,14 +18398,14 @@ bool append_systemverilog_array_values(const CompiledDesign& design,
     // A constant function call, or another constant array expression, is
     // evaluated by elaboration's constant evaluator (13.4.3).
     if (source.kind == sv::ExpressionKind::call) {
-        const auto evaluator
-            = shared_constant_array_.load(std::memory_order_acquire);
+        const auto* const evaluator
+            = shared_constants_.load(std::memory_order_acquire);
         std::size_t count = 1U;
         for (const auto extent : extents) {
             count *= extent;
         }
         const auto elements = evaluator != nullptr
-            ? evaluator(parent, expression)
+            ? evaluator->array(parent, expression)
             : std::nullopt;
         if (!elements || elements->size() != count) {
             return false;
@@ -18737,10 +18445,6 @@ bool append_systemverilog_array_values(const CompiledDesign& design,
             depth + 1, leaf, typed); });
 }
 
-std::atomic<SystemVerilogConstantElement> shared_constant_element_ {
-    nullptr
-};
-
 /// The identity of an unpacked array parameter actual: its element values,
 /// as 64-bit integers where every element is one, else as the canonical
 /// constants of the formal's element type (6.20.2).
@@ -18769,7 +18473,7 @@ std::optional<std::string> systemverilog_array_identity(
                 == sv::ExpressionKind::assignment_pattern) {
             return std::nullopt;
         }
-        const auto value = systemverilog_array_element_value(parent, element);
+        const auto value = parent.evaluate_integral_expression(element);
         return value ? std::optional { std::to_string(*value) }
                      : std::nullopt;
     };
@@ -18784,8 +18488,8 @@ std::optional<std::string> systemverilog_array_identity(
         || !append_systemverilog_array_values(design, expression, parent,
             *extents, values, 0, integral, false)) {
         values.clear();
-        const auto evaluator
-            = shared_constant_element_.load(std::memory_order_acquire);
+        const auto* const evaluator
+            = shared_constants_.load(std::memory_order_acquire);
         if (evaluator == nullptr) {
             return std::nullopt;
         }
@@ -18803,7 +18507,7 @@ std::optional<std::string> systemverilog_array_identity(
         const auto& context = typing ? *typing : parent;
         const SystemVerilogArrayLeaf typed
             = [&](const ExpressionId element) {
-                  return evaluator(context, element, element_type);
+                  return evaluator->element(context, element, element_type);
               };
         if (!append_systemverilog_array_values(design, expression, parent,
                 *extents, values, 0, typed, true)) {
@@ -21923,6 +21627,10 @@ SpecializedHirUnit::SpecializedHirUnit(const CompiledDesign& design,
         generate_selection.fallback_instances.begin(),
         generate_selection.fallback_instances.end());
     canonicalize(active_instance_ids_);
+    // Units derived while the generates were being decided hold only the
+    // decisions made by then.
+    resolution_memo_.detach();
+    class_scope_units_.detach();
     if (support::trace_enabled(support::TraceChannel::specialization)) {
         std::string text = std::string { "created " }
             + (specialization_.language == Language::vhdl ? "VHDL" : "SystemVerilog")
@@ -22032,15 +21740,18 @@ SpecializedHirUnit::evaluate_integral_expression(
             *this, expression)) {
         return std::nullopt;
     }
-    HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
-    };
-    auto value = evaluator.runtime_integral(
-        evaluator.evaluate(expression), expression);
     bool consulted { };
-    if (!value) {
+    std::optional<std::int64_t> value;
+    if (const auto found = find_expression(expression);
+        found && found->systemverilog != nullptr) {
         value = shared_constant_integral(*this, expression, &consulted);
+    } else {
+        HirIntegralEvaluator evaluator {
+            *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
+            nullptr, initializer_memo_context_
+        };
+        value = evaluator.runtime_integral(
+            evaluator.evaluate(expression), expression);
     }
     if (value || consulted) {
         detail::SharedCacheLock lock { memo->mutex };
@@ -22057,6 +21768,13 @@ SpecializedHirUnit::evaluate_integral_expression(
     if (systemverilog_multiplication_exceeds_work_limit(
             *this, expression)) {
         return std::nullopt;
+    }
+    if (const auto found = find_expression(expression);
+        found && found->systemverilog != nullptr) {
+        return ask_shared_constants(*this, expression,
+            [&](const SystemVerilogConstantEvaluator& shared) {
+                return shared.bound_integral(*this, expression, binding);
+            });
     }
     HirIntegralEvaluator evaluator {
         *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
@@ -22433,55 +22151,68 @@ std::optional<bool>
 SpecializedHirUnit::evaluate_systemverilog_truth_expression(
     const ExpressionId expression) const
 {
-    HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
-    };
-    return evaluator.evaluate_truth(expression);
+    const auto* const shared
+        = shared_constants_.load(std::memory_order_acquire);
+    return shared != nullptr ? shared->holds(*this, expression) : std::nullopt;
 }
 
-std::optional<bool>
-SpecializedHirUnit::evaluate_systemverilog_condition_truth(
-    const ExpressionId expression) const
+std::optional<std::vector<std::string>>
+SpecializedHirUnit::systemverilog_case_keys(
+    const std::span<const ExpressionId> expressions) const
 {
-    HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
+    const auto keys = [&](const auto& key)
+        -> std::optional<std::vector<std::string>> {
+        std::vector<std::string> result;
+        result.reserve(expressions.size());
+        for (const auto expression : expressions) {
+            auto value = key(expression);
+            if (!value) {
+                return std::nullopt;
+            }
+            result.push_back(std::move(*value));
+        }
+        return result;
     };
-    if (const auto truth = evaluator.evaluate_condition_truth(expression)) {
-        return truth;
+    if (expressions.empty()) {
+        return std::nullopt;
     }
-    const auto value = shared_constant_integral(*this, expression);
-    return value ? std::optional<bool> { *value != 0 } : std::nullopt;
+    if (systemverilog_type_identity(expressions.front())) {
+        return keys([&](const ExpressionId expression) {
+            return systemverilog_type_identity(expression);
+        });
+    }
+    const auto* const shared
+        = shared_constants_.load(std::memory_order_acquire);
+    if (auto values = shared != nullptr
+            ? shared->case_values(*this, expressions) : std::nullopt) {
+        return values;
+    }
+    if (auto strings = keys([&](const ExpressionId expression) {
+            return evaluate_string_expression(expression);
+        })) {
+        return strings;
+    }
+    return keys([&](const ExpressionId expression)
+                    -> std::optional<std::string> {
+        const auto value = evaluate_integral_expression(expression);
+        return value ? std::optional { std::to_string(*value) } : std::nullopt;
+    });
 }
 
-void set_systemverilog_constant_integral(
-    const SystemVerilogConstantIntegral evaluator) noexcept
+void set_systemverilog_constant_evaluator(
+    const SystemVerilogConstantEvaluator* const evaluator) noexcept
 {
-    shared_constant_integral_.store(evaluator, std::memory_order_release);
-}
-
-void set_systemverilog_constant_array(
-    const SystemVerilogConstantArray evaluator) noexcept
-{
-    shared_constant_array_.store(evaluator, std::memory_order_release);
-}
-
-void set_systemverilog_constant_element(
-    const SystemVerilogConstantElement evaluator) noexcept
-{
-    shared_constant_element_.store(evaluator, std::memory_order_release);
+    shared_constants_.store(evaluator, std::memory_order_release);
 }
 
 std::optional<std::string>
 SpecializedHirUnit::evaluate_systemverilog_bits_expression(
     const ExpressionId expression) const
 {
-    HirIntegralEvaluator evaluator {
-        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
-        nullptr, initializer_memo_context_
-    };
-    return evaluator.evaluate_systemverilog_bits(expression);
+    return ask_shared_constants(*this, expression,
+        [&](const SystemVerilogConstantEvaluator& shared) {
+            return shared.bits(*this, expression);
+        });
 }
 
 std::optional<std::string>
@@ -22546,6 +22277,10 @@ std::optional<std::int64_t>
 SpecializedHirUnit::evaluate_integral_declaration(
     const DeclarationId declaration) const
 {
+    if (const auto view = find_declaration(declaration);
+        view && view->systemverilog != nullptr) {
+        return shared_constant_declaration(*this, declaration);
+    }
     HirIntegralEvaluator evaluator {
         *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
         nullptr, initializer_memo_context_
@@ -23042,8 +22777,20 @@ SpecializedHirUnit::with_class_scope_actuals(
             return unit;
         }
     }
-    auto derived = std::make_shared<const SpecializedHirUnit>(
-        with_local_actual_identities(actuals));
+    // Copy, do not reconstruct: no generate condition of the unit can name a
+    // class's parameter, and deciding the conditions again would come back
+    // here for one that reads a class constant (`if (G::c_t::L == 12)`).
+    auto copy = *this;
+    copy.client_cache_.detach();
+    copy.vhdl_operator_selections_.detach();
+    copy.resolution_memo_.detach();
+    copy.class_scope_units_.detach();
+    copy.iteration_family_memo_.reset();
+    for (const auto& actual : actuals) {
+        copy.specialization_.actual_identities.set(actual);
+    }
+    auto derived
+        = std::make_shared<const SpecializedHirUnit>(std::move(copy));
     detail::SharedCacheLock lock { memo->mutex };
     if (auto unit = find()) {
         return unit;

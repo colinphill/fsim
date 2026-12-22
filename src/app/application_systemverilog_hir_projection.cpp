@@ -606,7 +606,13 @@ void SystemVerilogHirBuilder::add_type_payload(
             literal.span,
             parent);
         auto& literal_declaration = declaration(literal_id);
+        // A literal has its enumeration's type (6.19.3), whose shape is that
+        // of its base type.
         sv::TypeReference literal_type;
+        literal_type.value_form = output.form;
+        literal_type.signed_value = output.base.signed_value;
+        literal_type.four_state = output.base.four_state;
+        literal_type.executable_width = output.base.executable_width;
         literal_type.target = {
             output.id, literal_declaration.source, output.name
         };

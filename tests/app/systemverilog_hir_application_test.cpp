@@ -427,11 +427,10 @@ endmodule
         &fsim::semantic::sv::Expression::id);
     assert(folded_choice
         != class_only->systemverilog_hir.expressions().end());
-    assert(folded_choice->kind
-        == fsim::semantic::sv::ExpressionKind::integer_literal);
-    assert(folded_choice->text == "1");
-    assert(folded_choice->folded);
-    assert(!folded_choice->referenced_name);
+    assert(folded_choice->kind == fsim::semantic::sv::ExpressionKind::name);
+    assert(folded_choice->text == "MATCH");
+    assert(!folded_choice->folded);
+    assert(folded_choice->referenced_name);
     assert(folded_choice->dependencies.parameters.empty());
     assert(folded_choice->dependencies.generics.empty());
     assert(folded_choice->dependencies.types.empty());

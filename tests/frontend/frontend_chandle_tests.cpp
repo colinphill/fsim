@@ -124,54 +124,6 @@ endclass
                  .declaration.type.systemverilog_scalar == chandle_kind,
       "class properties retain chandle identity");
 
-  std::string error;
-  auto equal = Expression{
-      ExpressionKind::Binary,
-      "==",
-      {
-          Expression{ExpressionKind::Identifier, "handle", {}, {}},
-          marked_expression(
-              fsim::support::ExpressionMarker::sv_null, {}, {}, {}),
-      },
-      {}};
-  const SystemVerilogScalarTypeEnvironment types{{"handle", chandle_kind}};
-  require(
-      propagate_systemverilog_scalar_types(equal, types, error)
-          && equal.systemverilog_scalar_kind
-              == SystemVerilogScalarKind::None,
-      "chandle equality with null resolves to an integral predicate");
-  const SystemVerilogScalarConstantEnvironment constants{
-      {"handle", {chandle_kind, 0}}};
-  const auto equal_value = evaluate_systemverilog_scalar_constant(
-      equal, constants, {}, error);
-  require(
-      equal_value && equal_value->integral()
-          && *equal_value->integral() == 1,
-      "null chandle equality folds without treating the handle as numeric");
-
-  auto cast = systemverilog_builtin_cast(
-      fsim::support::SystemVerilogBuiltinType::chandle,
-      marked_expression(fsim::support::ExpressionMarker::sv_null, {}, {}, {}),
-      {});
-  require(
-      propagate_systemverilog_scalar_types(cast, {}, error)
-          && cast.systemverilog_scalar_kind == chandle_kind
-          && evaluate_systemverilog_scalar_constant(cast, {}, {}, error),
-      "chandle casts preserve a chandle or null operand");
-
-  auto invalid = Expression{
-      ExpressionKind::Binary,
-      "+",
-      {
-          Expression{ExpressionKind::Identifier, "handle", {}, {}},
-          Expression{ExpressionKind::IntegerLiteral, "1", {}, {}},
-      },
-      {}};
-  require(
-      !propagate_systemverilog_scalar_types(invalid, types, error)
-          && error.find("chandle") != std::string::npos,
-      "chandle arithmetic is rejected before numeric scalar folding");
-
   require(
       resolve_systemverilog_classes(parsed.design, parsed.diagnostics),
       "valid chandle assignments, casts, comparisons, and returns resolve");

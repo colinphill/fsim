@@ -1850,6 +1850,33 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
       PROPERTIES LABELS "fast;runtime;scheduling;systemverilog;python"
       TIMEOUT 600)
   endforeach()
+  # Generated designs against a model written from the standard (IEEE
+  # 1800-2023 6.20, 6.24.1, 11.4 to 11.8, 13.4.3, 18.5, 18.7, 27.4, 27.5). The
+  # seed fixes the designs; other seeds still find faults that are tracked (a
+  # case item narrower than its selector, selects in inline constraints).
+  if(FSIM_WITH_LLVM)
+    set(oracle_engine v4)
+  else()
+    set(oracle_engine interpreter)
+  endif()
+  foreach(oracle_set "constants;24;5" "constraints;12;1")
+    list(GET oracle_set 0 oracle_name)
+    list(GET oracle_set 1 oracle_count)
+    list(GET oracle_set 2 oracle_seed)
+    add_test(
+      NAME fsim.oracle.systemverilog-${oracle_name}
+      COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/oracle/check_systemverilog_${oracle_name}.py"
+        --fsim "$<TARGET_FILE:fsim>"
+        --engine "${oracle_engine}"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/oracle-systemverilog-${oracle_name}"
+        --count ${oracle_count} --seed ${oracle_seed} --jobs 4
+    )
+    set_tests_properties(fsim.oracle.systemverilog-${oracle_name}
+      PROPERTIES LABELS "fast;elaboration;systemverilog;python"
+      PROCESSORS 4
+      TIMEOUT 600)
+  endforeach()
   # The persisted lowered-body cache (REPLAN R8): a second elaboration
   # replays every group the first lowered, to the same design.
   add_test(

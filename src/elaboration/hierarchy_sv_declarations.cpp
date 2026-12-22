@@ -3218,10 +3218,12 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 || scalar_kind == frontend::SystemVerilogScalarKind::Time;
             const auto integral_initializer
                 = [&](std::optional<HirSystemVerilogConstant> value) {
-                      if (value && value->scalar
-                          && (!integral_declaration
-                              || value->scalar->kind
-                                  == frontend::SystemVerilogScalarKind::Chandle)) {
+                      if (value
+                          && (value->packed.width() != width
+                              || (value->scalar
+                                  && (!integral_declaration
+                                      || value->scalar->kind
+                                          == frontend::SystemVerilogScalarKind::Chandle)))) {
                           value.reset();
                       }
                       return value;
@@ -3240,29 +3242,12 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     width, 0U, 0U);
             } else if (std::string constant_error; const auto constant
                 = !class_handle && width <= 64U
-                    ? integral_initializer(evaluate_hir_systemverilog_value(
+                    ? integral_initializer(evaluate_hir_systemverilog_parameter(
                           working_specialization, *declaration.initializer,
-                          constant_error))
+                          &*declaration.type, working_specialization,
+                          declaration.scope, constant_error))
                     : std::nullopt) {
-                // A four-state constant initializer (`= 1'bz`) keeps its
-                // unknown bits, sized to the declaration (IEEE 1800-2017
-                // 10.5, 6.8).
-                auto sized = PackedLogic4(width, Logic4::zero);
-                const auto extension = constant->signed_value
-                        && constant->packed.width() != 0U
-                    ? constant->packed.get(constant->packed.width() - 1U)
-                    : Logic4::zero;
-                for (std::size_t bit { }; bit < width; ++bit) {
-                    sized.set(bit, bit < constant->packed.width()
-                            ? constant->packed.get(bit)
-                            : extension == Logic4::one && constant->known()
-                            ? Logic4::one
-                            : extension == Logic4::x
-                                || extension == Logic4::z
-                            ? extension
-                            : Logic4::zero);
-                }
-                initial_value = std::move(sized);
+                initial_value = constant->packed;
             } else {
                 report(
                     "FSIM-ELAB-HIR-001",

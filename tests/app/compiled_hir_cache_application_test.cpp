@@ -2135,10 +2135,9 @@ void assert_systemverilog_feature_corpus(
         design.systemverilog_hir.expressions(), *rom_word->initializer,
         &fsim::semantic::sv::Expression::id);
     assert(initializer != design.systemverilog_hir.expressions().end());
-    assert(initializer->folded);
-    assert(initializer->kind
-        == fsim::semantic::sv::ExpressionKind::integer_literal);
-    assert(initializer->text == "5");
+    assert(!initializer->folded);
+    assert(initializer->kind == fsim::semantic::sv::ExpressionKind::binary);
+    assert(initializer->text == "+");
     const auto rom = std::ranges::find(
         design.systemverilog_hir.declarations(),
         std::string { "FEATURE_ROM" },

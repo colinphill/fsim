@@ -785,6 +785,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/systemverilog_class_bindings.cpp
   src/semantic/systemverilog_class_constant_evaluator.cpp
   src/semantic/systemverilog_class_instance_actuals.cpp
+  src/semantic/systemverilog_enumeration_methods.cpp
   src/semantic/systemverilog_generated_class_identity.cpp
   src/semantic/systemverilog_saved_class_specializations.cpp
   src/semantic/systemverilog_class_specialization.cpp
@@ -1152,6 +1153,7 @@ endif()
       src/elaboration/elaboration_constants.cpp
       src/elaboration/hierarchy_sv_constant_evaluator.cpp
       src/elaboration/hierarchy_sv_constant_operands.cpp
+      src/elaboration/hierarchy_sv_constant_values.cpp
       src/elaboration/hierarchy_sv_constant_program.cpp
       src/elaboration/hierarchy_sv_semantic_constants.cpp
       src/elaboration/lowerer_driver_regions.cpp

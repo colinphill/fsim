@@ -187,7 +187,7 @@ CollectionResult collect_occurrences(
         if (generate.kind == Kind::conditional) {
             const auto constant = generate.condition
                 ? parent_specialization
-                      .evaluate_systemverilog_condition_truth(
+                      .evaluate_systemverilog_truth_expression(
                           *generate.condition)
                 : std::nullopt;
             if (!constant) {
@@ -200,60 +200,13 @@ CollectionResult collect_occurrences(
             }
         }
 
-        // `case (type(x))`: every choice is a type operator, and choices may
-        // not repeat a type (IEEE 1800-2017 6.23, 27.5).
-        const auto type_selector = generate.kind == Kind::selection
-                && generate.condition
-            ? parent_specialization.systemverilog_type_identity(
-                  *generate.condition)
-            : std::nullopt;
-        if (type_selector) {
-            std::unordered_set<std::string> type_choices;
-            for (const auto& alternative : generate.alternatives) {
-                if (alternative.is_default) {
-                    continue;
-                }
-                for (const auto& choice : alternative.choices) {
-                    const auto type = choice.right
-                        ? std::optional<std::string> { }
-                        : parent_specialization.systemverilog_type_identity(
-                              choice.left);
-                    if (!type) {
-                        fail(
-                            "FSIM-ELAB-GEN-009",
-                            "cannot evaluate compiled case-generate "
-                            "choice as an elaboration-time constant",
-                            choice.source);
-                        return false;
-                    }
-                    if (!type_choices.insert(*type).second) {
-                        fail(
-                            "FSIM-ELAB-GEN-010",
-                            "compiled case-generate choices overlap",
-                            choice.source);
-                        return false;
-                    }
-                }
-            }
-        } else if (generate.kind == Kind::selection) {
-            const auto selector_integral = generate.condition
-                ? parent_specialization.evaluate_integral_expression(
-                      *generate.condition)
-                : std::nullopt;
-            const auto selector_bits
-                = generate.condition && !selector_integral
-                ? parent_specialization
-                      .evaluate_systemverilog_bits_expression(
-                          *generate.condition)
-                : std::nullopt;
-            const auto selector_string
-                = generate.condition && !selector_integral
-                    && !selector_bits
-                ? parent_specialization.evaluate_string_expression(
-                      *generate.condition)
-                : std::nullopt;
-            if (!selector_integral && !selector_bits
-                && !selector_string) {
+        if (generate.kind == Kind::selection) {
+            const auto keys = [&](const std::vector<semantic::ExpressionId>&
+                                      expressions) {
+                return parent_specialization.systemverilog_case_keys(
+                    expressions);
+            };
+            if (!generate.condition || !keys({ *generate.condition })) {
                 fail(
                     "FSIM-ELAB-GEN-008",
                     "cannot evaluate compiled case-generate selector as "
@@ -261,80 +214,13 @@ CollectionResult collect_occurrences(
                     generate.source);
                 return false;
             }
-
-            std::vector<std::pair<std::int64_t, std::int64_t>>
-                integral_choices;
-            std::unordered_set<std::string> bit_choices;
-            std::unordered_set<std::string> string_choices;
             for (const auto& alternative : generate.alternatives) {
-                if (alternative.is_default) {
-                    continue;
-                }
                 for (const auto& choice : alternative.choices) {
-                    const auto left_integral
-                        = parent_specialization
-                              .evaluate_integral_expression(choice.left);
-                    const auto left_bits = !left_integral
-                        ? parent_specialization
-                              .evaluate_systemverilog_bits_expression(
-                                  choice.left)
-                        : std::nullopt;
-                    const auto left_string = !left_integral && !left_bits
-                        ? parent_specialization
-                              .evaluate_string_expression(choice.left)
-                        : std::nullopt;
-                    const auto right_integral = choice.right
-                        ? parent_specialization
-                              .evaluate_integral_expression(*choice.right)
-                        : left_integral;
-                    const auto right_bits
-                        = choice.right && !right_integral
-                        ? parent_specialization
-                              .evaluate_systemverilog_bits_expression(
-                                  *choice.right)
-                        : left_bits;
-                    const auto right_string
-                        = choice.right && !right_integral && !right_bits
-                        ? parent_specialization
-                              .evaluate_string_expression(*choice.right)
-                        : left_string;
-                    const bool integral_range
-                        = left_integral && right_integral;
-                    const bool bit_value = !choice.right && left_bits;
-                    const bool string_value
-                        = !choice.right && left_string;
-                    if (!integral_range && !bit_value && !string_value) {
+                    if (!keys({ *generate.condition, choice.left })) {
                         fail(
                             "FSIM-ELAB-GEN-009",
                             "cannot evaluate compiled case-generate "
                             "choice as an elaboration-time constant",
-                            choice.source);
-                        return false;
-                    }
-                    bool overlaps { };
-                    if (integral_range) {
-                        const auto low = std::min(
-                            *left_integral, *right_integral);
-                        const auto high = std::max(
-                            *left_integral, *right_integral);
-                        overlaps = std::ranges::any_of(
-                            integral_choices,
-                            [&](const auto& previous) {
-                                return low <= previous.second
-                                    && previous.first <= high;
-                            });
-                        integral_choices.emplace_back(low, high);
-                    } else if (bit_value) {
-                        overlaps
-                            = !bit_choices.insert(*left_bits).second;
-                    } else {
-                        overlaps
-                            = !string_choices.insert(*left_string).second;
-                    }
-                    if (overlaps) {
-                        fail(
-                            "FSIM-ELAB-GEN-010",
-                            "compiled case-generate choices overlap",
                             choice.source);
                         return false;
                     }
@@ -482,41 +368,12 @@ ValidationResult validate_generated_constant(
         }
     }
 
-    const auto scalar_applicable
-        = (record.type
-              && hir_systemverilog_declared_scalar_kind(
-                      *occurrence.specialization, *record.type, record.scope)
-                  != frontend::SystemVerilogScalarKind::None)
-        || hir_systemverilog_scalar_expression_applicable(
-            *occurrence.specialization, *record.initializer);
     std::string error;
-    if (scalar_applicable) {
-        if (evaluate_hir_systemverilog_declaration_value(
-                *occurrence.specialization, declaration_id, error)) {
-            return { };
-        }
+    if (!evaluate_hir_systemverilog_declaration_value(
+            *occurrence.specialization, declaration_id, error)) {
         return fail(
             "FSIM-ELAB-GEN-011",
             "cannot evaluate " + description + ": " + error,
-            record.source);
-    }
-
-    auto constant = evaluate_hir_systemverilog_constant(
-        *occurrence.specialization, *record.initializer, error);
-    if (!constant) {
-        return fail(
-            "FSIM-ELAB-GEN-011",
-            "cannot evaluate " + description + ": " + error,
-            record.source);
-    }
-    if (record.type
-        && hir_systemverilog_explicit_integral_type(*record.type)
-        && !convert_hir_systemverilog_constant(
-            std::move(*constant), *record.type, error,
-            occurrence.specialization.get())) {
-        return fail(
-            "FSIM-ELAB-GEN-012",
-            description + " cannot be converted: " + error,
             record.source);
     }
 
