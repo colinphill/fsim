@@ -2143,6 +2143,19 @@ void test_type_target_anchor_validation()
     assert(!valid_with([](CompiledReference& changed) {
         changed.systemverilog_type_target->typedef_declaration.source_end = 1U;
     }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->typedef_declaration.library.clear();
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->typedef_declaration.package.clear();
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->typedef_declaration.source_digest
+            .clear();
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_package_member.emplace();
+    }));
 }
 
 void test_compiled_udp_validation()
@@ -3032,6 +3045,24 @@ void test_systemverilog_package_member_projection_identity()
                     == std::optional { projected->id };
             }));
     }
+
+    // A package member kept by identity has a form a use can select.
+    const auto kept = std::ranges::find_if(
+        consumer_object.design->mutable_references(),
+        [](const CompiledReference& reference) {
+            return reference.systemverilog_package_member
+                && reference.systemverilog_package_member->package_selected;
+        });
+    assert(kept != consumer_object.design->mutable_references().end());
+    assert(consumer_object.design->valid());
+    auto& kept_form = kept->systemverilog_package_member->package_selected->form;
+    const auto function_form = std::exchange(
+        kept_form, sv::DeclarationForm::enumeration_literal);
+    assert(!consumer_object.design->valid());
+    kept_form = sv::DeclarationForm::port;
+    assert(!consumer_object.design->valid());
+    kept_form = function_form;
+    assert(consumer_object.design->valid());
 
     const std::array package_b_selection { package_b };
     auto package_b_object = extract_compiled_units(

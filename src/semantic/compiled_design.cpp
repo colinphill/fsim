@@ -7,6 +7,7 @@
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <string>
@@ -2712,10 +2713,22 @@ bool CompiledDesign::valid() const
         if (use.expression.has_value() == use.statement.has_value()) {
             return false;
         }
-        const auto valid_identity = [](
+        // What a name, a call or a type of another unit can select in a
+        // package (IEEE 1800-2023 26.3); an enumeration literal is found
+        // through its value.
+        constexpr std::array selectable {
+            sv::DeclarationForm::function, sv::DeclarationForm::task,
+            sv::DeclarationForm::typedef_declaration,
+            sv::DeclarationForm::nettype_declaration,
+            sv::DeclarationForm::type_parameter,
+            sv::DeclarationForm::variable, sv::DeclarationForm::net,
+            sv::DeclarationForm::parameter,
+            sv::DeclarationForm::local_parameter };
+        const auto valid_identity = [&](
             const CompiledSystemVerilogPackageDeclarationIdentity& identity) {
             return !identity.library.empty() && !identity.package.empty()
-                && sv::package_member_kept_by_identity(identity.form)
+                && std::ranges::find(selectable, identity.form)
+                    != selectable.end()
                 && !identity.name.empty() && !identity.source_digest.empty()
                 && identity.source_begin < identity.source_end;
         };

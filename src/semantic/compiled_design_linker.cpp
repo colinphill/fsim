@@ -3763,8 +3763,8 @@ bool systemverilog_callable_form(const sv::DeclarationForm form)
 }
 
 // The declarations of a package a use can lead to and the library objects keep
-// by identity (IEEE 1800-2023 26.3): the one table shared with
-// CompiledDesign::valid.
+// by identity (IEEE 1800-2023 26.3). CompiledDesign::valid checks them with a
+// list of its own.
 bool systemverilog_package_member_form(const sv::DeclarationForm form)
 {
     return sv::package_member_kept_by_identity(form);

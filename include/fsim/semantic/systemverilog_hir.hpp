@@ -78,7 +78,8 @@ enum class DeclarationForm : std::uint8_t {
 /// (IEEE 1800-2023 26.3, 3.12.1): callables, the variables, nets and
 /// parameters a name expression names, and a typedef or nettype a type name
 /// selects (`E #(pkg::t)`, a net `pkg::wt n;`, 6.6.7), and a class's type
-/// parameter a derived class names (8.13). The one table the linker and CompiledDesign::valid use.
+/// parameter a derived class names (8.13). CompiledDesign::valid checks the
+/// linker's use of this table with a list of its own.
 [[nodiscard]] constexpr bool package_member_kept_by_identity(
     const DeclarationForm form) noexcept
 {
