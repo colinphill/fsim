@@ -16268,61 +16268,14 @@ private:
                 if (expression.operands.size() != 1U) {
                     return std::nullopt;
                 }
-                const auto operand_id = expression.operands.front();
-                const auto operand = evaluate(operand_id);
-                if (!operand) {
+                // The argument is an unsigned value of its own width (IEEE
+                // 1800-2023 20.8.1): a negative number needs that width,
+                // which only the typed evaluator has.
+                const auto operand = evaluate(expression.operands.front());
+                if (!operand || *operand < 0) {
                     return std::nullopt;
-                }
-                std::set<ExpressionId> active;
-                auto operand_width = systemverilog_expression_width(
-                    unit_, operand_id, active);
-                if (!operand_width && *operand < 0) {
-                    // An unsized decimal integer is at least 32 bits wide.
-                    // Keep this fallback limited to the direct unary form;
-                    // other expressions need an actual width to interpret a
-                    // negative scalar as a packed unsigned bit pattern.
-                    const auto unary = unit_.find_expression(operand_id);
-                    if (!unary || unary->systemverilog == nullptr
-                        || unary->systemverilog->kind != sv::ExpressionKind::unary
-                        || unary->systemverilog->text != "-"
-                        || unary->systemverilog->operands.size() != 1U) {
-                        return std::nullopt;
-                    }
-                    const auto literal = unit_.find_expression(
-                        unary->systemverilog->operands.front());
-                    const auto literal_value = literal
-                            && literal->systemverilog != nullptr
-                            && literal->systemverilog->kind
-                                == sv::ExpressionKind::integer_literal
-                        ? parse_integral_identity(
-                              literal->systemverilog->text)
-                        : std::nullopt;
-                    if (!literal_value || *literal_value < 0
-                        || *literal_value
-                            > std::numeric_limits<std::int32_t>::max()) {
-                        return std::nullopt;
-                    }
-                    operand_width = 32U;
-                }
-                if (operand_width
-                    && (*operand_width == 0U
-                        || *operand_width
-                        > static_cast<std::uint64_t>(
-                            std::numeric_limits<std::int64_t>::max()))) {
-                    return std::nullopt;
-                }
-                // This scalar evaluator cannot hold an arbitrary-width
-                // unsigned value. For a negative signed scalar at width>64,
-                // however, unsigned interpretation is greater than 2^63 and
-                // below 2^width; its $clog2 is exactly the operand width.
-                if (*operand < 0 && operand_width
-                    && *operand_width > 64U) {
-                    return static_cast<std::int64_t>(*operand_width);
                 }
                 auto magnitude = static_cast<std::uint64_t>(*operand);
-                if (operand_width && *operand_width < 64U) {
-                    magnitude &= (std::uint64_t { 1 } << *operand_width) - 1U;
-                }
                 std::int64_t result { };
                 if (magnitude > 1U) {
                     --magnitude;

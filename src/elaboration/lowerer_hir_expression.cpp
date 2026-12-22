@@ -5,6 +5,7 @@
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/support/systemverilog_real_text.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/support/active_set.hpp"
@@ -1318,8 +1319,7 @@ PackedLogic4 character_string_value(const std::string_view text)
                 literal_width = static_cast<std::size_t>(*parsed);
             }
             auto digits = text.substr(quote + 1U);
-            if (!digits.empty()
-                && (digits.front() == 's' || digits.front() == 'S')) {
+            if (support::systemverilog_based_literal_signed(text)) {
                 digits.remove_prefix(1U);
             }
             if (digits.empty()) {
@@ -1327,19 +1327,14 @@ PackedLogic4 character_string_value(const std::string_view text)
             }
             if (language == frontend::Language::SystemVerilog2017
                 && width_text.empty() && digits.size() == 1U) {
-                const auto fill = support::ascii_lower(digits.front());
-                const auto value = fill == '0'   ? Logic4::zero
-                    : fill == '1'                ? Logic4::one
-                    : fill == 'x'                ? Logic4::x
-                    : fill == 'z' || fill == '?' ? Logic4::z
-                                                 : Logic4::zero;
-                if (fill != '0' && fill != '1' && fill != 'x'
-                    && fill != 'z' && fill != '?') {
+                const auto value = runtime::parse_logic4(
+                    digits.front() == '?' ? 'z' : digits.front());
+                if (!value) {
                     return std::nullopt;
                 }
                 return LoweredLiteral {
-                    PackedLogic4(literal_width, value),
-                    fill == '0' || fill == '1'
+                    PackedLogic4(literal_width, *value),
+                    *value == Logic4::zero || *value == Logic4::one
                         ? frontend::ValueDomain::Bit2
                         : frontend::ValueDomain::Logic4,
                 };

@@ -70,9 +70,10 @@ struct ClassSpecializationRequest {
     SourceSpanId source;
 };
 
-/// A known integral value that 64 bits hold, with its width and signedness.
+/// The type of an integral value and its 64-bit pattern; no pattern for a
+/// value with x or z bits or one that needs more than 64 bits.
 struct ClassIntegralValue {
-    std::int64_t value { };
+    std::optional<std::int64_t> value;
     std::uint32_t width { };
     bool signed_value { };
 };

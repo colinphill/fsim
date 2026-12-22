@@ -6893,7 +6893,8 @@ Lowerer::hir_class_method_profile(
         // A result type named by a typedef has the type's signedness and
         // states (IEEE 1800-2023 6.18).
         result_signed = result_type && !class_result
-            && hir_systemverilog_type_signed(*result_type, callable.scope);
+            && semantic::systemverilog_type_signed(
+                *specialized_hir_unit_, *result_type, callable.scope);
         result_four_state = result_type
             && hir_systemverilog_type_four_state(*result_type);
         container_result = result_type && !class_result
@@ -14913,9 +14914,8 @@ Lowerer::lower_hir_class_callable_invocation(
                 frame.formals[index]);
             formal_signed[index] = formal && formal->systemverilog
                 && formal->systemverilog->type
-                && (formal->systemverilog->type->signed_value
-                    || hir_systemverilog_type_signed(
-                        *formal->systemverilog->type));
+                && semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *formal->systemverilog->type);
         }
     }
     const auto formal_type_signed = [&](const std::size_t index) {

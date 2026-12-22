@@ -70,9 +70,11 @@ struct SpecializationConstants {
         std::shared_ptr<const sv_constant_program::Program>>>
         unit_programs { std::make_shared<std::unordered_map<std::uint32_t,
             std::shared_ptr<const sv_constant_program::Program>>>() };
-    /// Resolved widths of declaration and callable types, by type record.
-    std::unordered_map<const void*, std::optional<std::uint64_t>>
-        record_type_widths;
+    /// Resolved widths and signs of declaration and callable types, by type
+    /// record.
+    std::unordered_map<const void*,
+        std::pair<std::optional<std::uint64_t>, bool>>
+        record_type_shapes;
     /// Whether declaration types without unpacked dimensions are unpacked
     /// aggregates, by type record; with no dimension bounds to evaluate the
     /// answer reads no constant-function frame.

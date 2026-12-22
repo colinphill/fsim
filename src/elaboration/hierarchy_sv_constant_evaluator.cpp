@@ -7,6 +7,7 @@
 #include "fsim/semantic/systemverilog_constant_array.hpp"
 #include "fsim/support/active_set.hpp"
 #include "fsim/support/index_distance.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "specialization_cache.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/frontend/design_core.hpp"
@@ -873,10 +874,9 @@ void convert_to_two_state(Value& value)
 
     auto width_text = spelling.substr(0U, quote);
     auto suffix = spelling.substr(quote + 1U);
-    bool signed_value { };
-    if (!suffix.empty()
-        && (suffix.front() == 's' || suffix.front() == 'S')) {
-        signed_value = true;
+    const bool signed_value
+        = support::systemverilog_based_literal_signed(spelling);
+    if (signed_value) {
         suffix.remove_prefix(1U);
     }
     if (width_text.empty() && suffix.size() == 1U) {
@@ -1281,43 +1281,6 @@ void append_packed(Value& destination, const Value& operand)
     destination.packed = std::move(packed);
 }
 
-/// convert_hir_systemverilog_constant with the type's resolved width.
-[[nodiscard]] std::optional<HirSystemVerilogConstant> convert_constant_to_width(
-    HirSystemVerilogConstant value,
-    const semantic::sv::TypeReference& type,
-    std::string& error,
-    const std::optional<std::uint64_t> width)
-{
-    // `$` may be the value of a parameter of an integer type (IEEE
-    // 1800-2017 6.20.2); it stays unbounded at the type's width.
-    const bool unbounded = value.unbounded;
-    if (unbounded && type.value_form
-        && *type.value_form != semantic::sv::TypeForm::packed_integral) {
-        error = "symbolic unbounded '$' requires a parameter of a simple bit vector type";
-        return std::nullopt;
-    }
-    if (!width || *width == 0U || *width > maximum_constant_width) {
-        error = "resolved SystemVerilog integral type has no supported width";
-        return std::nullopt;
-    }
-    value.scalar.reset();
-    value = resized(
-        std::move(value),
-        static_cast<std::uint32_t>(*width));
-    value.signed_value = type.signed_value;
-    value.unsized = false;
-    value.domain = type_domain(type);
-    value.nominal_type = type.target.target.valid()
-        ? type.target.spelling
-        : std::string { };
-    value.unbounded = unbounded;
-    value.packed_range = type.packed_range;
-    if (!type.four_state) {
-        convert_to_two_state(value);
-    }
-    return value;
-}
-
 [[nodiscard]] ScalarKind scalar_kind(
     const semantic::sv::ScalarKind kind) noexcept
 {
@@ -1594,6 +1557,50 @@ void append_packed(Value& destination, const Value& operand)
         : ScalarKind::None;
 }
 
+/// convert_hir_systemverilog_constant with the type's resolved width and
+/// sign.
+[[nodiscard]] std::optional<HirSystemVerilogConstant> convert_constant_to_type(
+    HirSystemVerilogConstant value,
+    const semantic::sv::TypeReference& type,
+    std::string& error,
+    const semantic::SpecializedHirUnit* const specialization,
+    const std::optional<std::uint64_t> width,
+    const bool signed_value)
+{
+    if (const auto kind = typedef_real_kind(type, specialization);
+        kind != ScalarKind::None) {
+        return convert_value_kind(std::move(value), kind, error);
+    }
+    // `$` may be the value of a parameter of an integer type (IEEE
+    // 1800-2017 6.20.2); it stays unbounded at the type's width.
+    const bool unbounded = value.unbounded;
+    if (unbounded && type.value_form
+        && *type.value_form != semantic::sv::TypeForm::packed_integral) {
+        error = "symbolic unbounded '$' requires a parameter of a simple bit vector type";
+        return std::nullopt;
+    }
+    if (!width || *width == 0U || *width > maximum_constant_width) {
+        error = "resolved SystemVerilog integral type has no supported width";
+        return std::nullopt;
+    }
+    value.scalar.reset();
+    value = resized(
+        std::move(value),
+        static_cast<std::uint32_t>(*width));
+    value.signed_value = signed_value;
+    value.unsized = false;
+    value.domain = type_domain(type);
+    value.nominal_type = type.target.target.valid()
+        ? type.target.spelling
+        : std::string { };
+    value.unbounded = unbounded;
+    value.packed_range = type.packed_range;
+    if (!type.four_state) {
+        convert_to_two_state(value);
+    }
+    return value;
+}
+
 [[nodiscard]] Value chandle_value(const std::uint64_t bits)
 {
     auto result = make_known(bits, 64U, false, false,
@@ -1681,7 +1688,9 @@ public:
         auto result = evaluate_typed(expression, type);
         contexts_.erase(expression.value());
         if (result && integral) {
-            result = convert_to_type(std::move(*result), type, width);
+            result = convert_constant_to_type(std::move(*result), type, error_,
+                &specialization_, width,
+                semantic::systemverilog_type_signed(specialization_, type));
         }
         return result;
     }
@@ -1813,35 +1822,23 @@ private:
         const semantic::sv::TypeReference& type)
     {
         auto& constants = *specialization_cache(specialization_).constants;
-        std::optional<std::optional<std::uint64_t>> width;
+        std::optional<std::pair<std::optional<std::uint64_t>, bool>> shape;
         {
             SharedCacheLock lock { constants.mutex };
-            if (const auto found = constants.record_type_widths.find(&type);
-                found != constants.record_type_widths.end()) {
-                width = found->second;
+            if (const auto found = constants.record_type_shapes.find(&type);
+                found != constants.record_type_shapes.end()) {
+                shape = found->second;
             }
         }
-        if (!width) {
+        if (!shape) {
             std::unordered_set<std::uint32_t> visiting;
-            width = resolved_type_width(type, &specialization_, visiting);
+            shape = { resolved_type_width(type, &specialization_, visiting),
+                semantic::systemverilog_type_signed(specialization_, type) };
             SharedCacheLock lock { constants.mutex };
-            constants.record_type_widths.emplace(&type, *width);
+            constants.record_type_shapes.emplace(&type, *shape);
         }
-        return convert_to_type(std::move(value), type, *width);
-    }
-
-    /// The value in `type`, whose width the caller resolved. `type` may be
-    /// a temporary: nothing is kept by its address.
-    [[nodiscard]] std::optional<Value> convert_to_type(Value value,
-        const semantic::sv::TypeReference& type,
-        const std::optional<std::uint64_t> width)
-    {
-        if (const auto kind = typedef_real_kind(type, &specialization_);
-            kind != ScalarKind::None) {
-            return convert_value_kind(std::move(value), kind, error_);
-        }
-        return convert_constant_to_width(
-            std::move(value), type, error_, width);
+        return convert_constant_to_type(std::move(value), type, error_,
+            &specialization_, shape->first, shape->second);
     }
 
     // Hierarchy identities read so far, including through cached values
@@ -4751,6 +4748,16 @@ private:
                 return std::nullopt;
             }
             std::optional<semantic::sv::TypeReference> type;
+            // A size cast keeps the expression's signedness (6.24.1).
+            const auto size_cast = [&](const std::uint64_t width,
+                                       const bool four_state) {
+                type.emplace();
+                type->executable_width = width;
+                type->four_state = four_state;
+                type->signed_value = result->signed_value;
+                semantic::sv::set_type_target_identifier(
+                    *type, std::to_string(width));
+            };
             const auto size_operand
                 = semantic::sv::systemverilog_cast_size_operand(record);
             std::string_view cast_name;
@@ -4785,16 +4792,12 @@ private:
                              "positive constant integral value";
                     return std::nullopt;
                 }
-                type.emplace();
-                type->executable_width = *width;
-                type->four_state
-                    = result->domain != frontend::ValueDomain::Bit2;
-                type->signed_value = result->signed_value;
+                size_cast(
+                    *width, result->domain != frontend::ValueDomain::Bit2);
                 if (result->domain == frontend::ValueDomain::Integer) {
+                    type->target = { };
                     semantic::sv::set_builtin_type(
                         *type, support::SystemVerilogBuiltinType::int_type);
-                } else {
-                    semantic::sv::set_type_target_identifier(*type, std::to_string(*width));
                 }
                 if (*width > 1U && result->unsized
                     && result->width == 1U) {
@@ -4828,12 +4831,7 @@ private:
                     = record.cast_target == CastTarget::size
                         ? parse_integer<std::uint32_t>(cast_name)
                         : std::nullopt) {
-                    // A size cast keeps the expression's signedness (6.24.1).
-                    type.emplace();
-                    type->executable_width = *width;
-                    type->four_state = true;
-                    type->signed_value = result->signed_value;
-                    semantic::sv::set_type_target_identifier(*type, std::string { cast_name });
+                    size_cast(*width, true);
                 } else if (support::systemverilog_integer_vector(cast_builtin)) {
                     type.emplace();
                     type->executable_width = 1U;
@@ -4892,12 +4890,7 @@ private:
                     if (width && *width > 0
                         && static_cast<std::uint64_t>(*width)
                             <= maximum_constant_width) {
-                        type.emplace();
-                        type->executable_width
-                            = static_cast<std::uint64_t>(*width);
-                        type->four_state = true;
-                        type->signed_value = result->signed_value;
-                        semantic::sv::set_type_target_identifier(*type, std::to_string(*width));
+                        size_cast(static_cast<std::uint64_t>(*width), true);
                     }
                 }
             }
@@ -6542,12 +6535,11 @@ private:
             return support::index_distance(left, right) + 1U;
         }
     };
-    [[nodiscard]] std::optional<PackedStructureArray> packed_structure_array(
-        const semantic::sv::TypeReference& type)
+    /// The element type of `type` where it can be a packed array of a named
+    /// type; the caller checks that the element is a structure.
+    [[nodiscard]] static std::optional<semantic::sv::TypeReference>
+    structure_array_element(const semantic::sv::TypeReference& type)
     {
-        // An inline structure's single range is its own width; with two
-        // dimensions (`s_t [1:0]` inlined as its structure) the outer one
-        // is the array's and the inner one the element's.
         const bool nested = type.packed_dimensions.size() == 2U;
         if (!type.packed_range || type.packed_dimensions.size() > 2U
             || !type.names_type()
@@ -6556,8 +6548,6 @@ private:
                     || type.target.spelling.starts_with("union")))) {
             return std::nullopt;
         }
-        const auto outer = nested ? type.packed_dimensions.front()
-                                  : *type.packed_range;
         auto element = type;
         element.packed_range.reset();
         if (nested) {
@@ -6565,6 +6555,23 @@ private:
         }
         element.packed_dimensions.clear();
         element.signed_value = false;
+        return element;
+    }
+
+    [[nodiscard]] std::optional<PackedStructureArray> packed_structure_array(
+        const semantic::sv::TypeReference& type)
+    {
+        // An inline structure's single range is its own width; with two
+        // dimensions (`s_t [1:0]` inlined as its structure) the outer one
+        // is the array's and the inner one the element's.
+        auto shape = structure_array_element(type);
+        if (!shape) {
+            return std::nullopt;
+        }
+        auto& element = *shape;
+        const bool nested = type.packed_dimensions.size() == 2U;
+        const auto outer = nested ? type.packed_dimensions.front()
+                                  : *type.packed_range;
         const auto range_bound = [&](const std::optional<std::int64_t> value,
                                      const std::optional<
                                          semantic::ExpressionId> bound) {
@@ -6622,22 +6629,8 @@ private:
                 return found->second;
             }
         }
-        const bool nested = type.packed_dimensions.size() == 2U;
-        bool result = type.packed_range && type.packed_dimensions.size() <= 2U
-            && type.names_type()
-            && (nested
-                || (!type.target.spelling.starts_with("struct")
-                    && !type.target.spelling.starts_with("union")));
-        if (result) {
-            auto element = type;
-            element.packed_range.reset();
-            if (nested) {
-                element.packed_range = type.packed_dimensions.back();
-            }
-            element.packed_dimensions.clear();
-            element.signed_value = false;
-            result = packed_members(element) != nullptr;
-        }
+        const auto element = structure_array_element(type);
+        const bool result = element && packed_members(*element) != nullptr;
         SharedCacheLock lock { constants.mutex };
         constants.structure_array_names.emplace(&name, result);
         return result;
@@ -7727,18 +7720,19 @@ private:
         const semantic::sv::TypeReference& type)
     {
         if (typedef_real_kind(type, &specialization_) != ScalarKind::None) {
-            return convert_to_type(
-                make_known(0U, 32U, true, false), type, std::nullopt);
+            return convert_constant_to_type(make_known(0U, 32U, true, false),
+                type, error_, &specialization_, std::nullopt, true);
         }
         std::unordered_set<std::uint32_t> visiting;
         const auto width = resolved_type_width(type, &specialization_, visiting);
         if (!width || *width == 0U || *width > maximum_constant_width) {
             return std::nullopt;
         }
-        return convert_to_type(make_value(
+        return convert_constant_to_type(make_value(
                 PackedLogic4 { static_cast<std::size_t>(*width),
-                    type.four_state ? Logic4::x : Logic4::zero },
-                type.signed_value, false, type_domain(type)), type, width);
+                    type.four_state ? Logic4::x : Logic4::zero }, false, false),
+            type, error_, &specialization_, width,
+            semantic::systemverilog_type_signed(specialization_, type));
     }
 
     [[nodiscard]] bool initialize_declarations(
@@ -11390,13 +11384,13 @@ convert_hir_systemverilog_constant(
     std::string& error,
     const semantic::SpecializedHirUnit* const specialization)
 {
-    if (const auto kind = typedef_real_kind(type, specialization);
-        kind != ScalarKind::None) {
-        return convert_value_kind(std::move(value), kind, error);
-    }
     std::unordered_set<std::uint32_t> visiting;
-    return convert_constant_to_width(std::move(value), type, error,
-        resolved_type_width(type, specialization, visiting));
+    return convert_constant_to_type(std::move(value), type, error,
+        specialization,
+        resolved_type_width(type, specialization, visiting),
+        specialization != nullptr
+            ? semantic::systemverilog_type_signed(*specialization, type)
+            : type.signed_value);
 }
 
 

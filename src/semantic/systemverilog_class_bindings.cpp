@@ -89,8 +89,8 @@ std::string constraint_constant_text(const std::int64_t value)
 
 ClassIntegralValue solver_constant(ClassIntegralValue value)
 {
-    if (value.value < 0 && value.width < 32U) {
-        value.value &= (std::int64_t { 1 } << value.width) - 1;
+    if (value.value && *value.value < 0 && value.width < 32U) {
+        *value.value &= (std::int64_t { 1 } << value.width) - 1;
     }
     value.width = std::clamp(value.width, 32U, 64U);
     return value;
@@ -109,7 +109,7 @@ std::optional<ClassIntegralValue> class_identity_integral(
     const auto* const last
         = canonical_identity.data() + canonical_identity.size();
     const auto value = std::from_chars(
-        canonical_identity.data() + prefix.size(), last, result.value, 10);
+        canonical_identity.data() + prefix.size(), last, *result.value, 10);
     if (value.ec != std::errc { } || value.ptr == last) {
         return std::nullopt;
     }
@@ -154,12 +154,20 @@ ValueBinding constant_binding(const Hir& hir, const ClassInstanceActual& actual)
     }
     if (actual.integral) {
         const auto& integral = *actual.integral;
-        bound.canonical = "integer:" + std::to_string(integral.value);
-        if (actual.untyped && (integral.width != 32U || !integral.signed_value)) {
-            bound.canonical += ':' + std::to_string(integral.width)
-                + (integral.signed_value ? 's' : 'u');
+        if (integral.value) {
+            bound.canonical = "integer:" + std::to_string(*integral.value);
+            if (actual.untyped
+                && (integral.width != 32U || !integral.signed_value)) {
+                bound.canonical += ':' + std::to_string(integral.width)
+                    + (integral.signed_value ? 's' : 'u');
+            }
         }
-        bound.integer = integral.value;
+        // An unsigned value of 64 bits above the largest signed one has a
+        // pattern and no signed 64-bit number.
+        bound.integer = integral.value
+                && (integral.signed_value || integral.width < 64U
+                    || *integral.value >= 0)
+            ? integral.value : std::nullopt;
         bound.integral = integral;
         bound.literal = actual.text;
     }
@@ -171,14 +179,6 @@ ValueBinding constant_binding(const Hir& hir, const std::int64_t value)
 {
     ClassInstanceActual actual;
     actual.text = std::to_string(value);
-    return constant_binding(hir, actual);
-}
-
-ValueBinding constant_binding(const Hir& hir, const double value)
-{
-    ClassInstanceActual actual;
-    actual.real = true;
-    actual.text = support::systemverilog_real_text(value);
     return constant_binding(hir, actual);
 }
 

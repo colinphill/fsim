@@ -783,7 +783,7 @@ private:
             return std::nullopt;
         }
         auto constant = parameter->integral;
-        if (!constant) {
+        if (!constant || !constant->value) {
             return std::nullopt;
         }
         ConstraintBinding binding;
@@ -805,7 +805,7 @@ private:
             binding.type.executable_width = constant->width;
             binding.type.signed_value = constant->signed_value;
         }
-        binding.constant_value = constraint_constant_text(constant->value);
+        binding.constant_value = constraint_constant_text(*constant->value);
         return binding;
     }
 
@@ -2246,6 +2246,18 @@ private:
                      : std::nullopt;
     }
 
+    // Whether `type` is an unpacked array or structure (7.2, 7.4.2): its
+    // value is its items, not one number.
+    bool unpacked(const TypeReference& type) const
+    {
+        const auto* const named = systemverilog_type_definition(hir_, type);
+        return !type.unpacked_dimensions.empty() || type.container_form
+            || (named != nullptr
+                && (named->form == TypeForm::unpacked_structure
+                    || named->container
+                    || !named->base.unpacked_dimensions.empty()));
+    }
+
     // The value of `id` in `environment`; as the value of a parameter of
     // type `declared` it is converted to that type, so values equal after
     // conversion name one specialization (IEEE 1800-2023 6.20.2, 6.12.2,
@@ -2341,10 +2353,15 @@ private:
                         return constant_binding(hir_, *given);
                     }
                 }
-                auto resolved = value(*declaration->initializer,
+                if (!declaration->type || !unpacked(*declaration->type)) {
+                    if (auto computed
+                        = computed_value(id, environment, nullptr)) {
+                        return computed;
+                    }
+                }
+                return value(*declaration->initializer,
                     environment, owner, declaration->source, active,
                     declaration->type ? &*declaration->type : nullptr);
-                return resolved;
             }
             // A class localparam names its initializer's value in the
             // specialization (IEEE 1800-2017 8.25).
@@ -2365,25 +2382,18 @@ private:
         }
 
         ValueBinding resolved;
-        const auto* const literal = referenced(id);
-        if (literal != nullptr
-            && literal->form == DeclarationForm::enumeration_literal) {
-            const auto member = systemverilog_enumeration_member(hir_, *literal);
-            if (member.value) {
-                resolved.integer = member.value;
-            } else if (member.record != nullptr && member.record->value) {
-                // `previous + 1`, or the written expression (6.19).
-                auto written = value(*member.record->value, environment,
-                    owner, literal->source, active);
-                return written;
-            }
-        } else if (expression->system_tf == support::SystemTf::bits) {
+        if (expression->system_tf == support::SystemTf::bits) {
             if (const auto width = packed_bits(*expression, environment, owner)) {
-                resolved.integer = static_cast<std::int64_t>(*width);
+                return constant_binding(hir_, static_cast<std::int64_t>(*width));
             }
         }
-        if (resolved.integer) {
-            return constant_binding(hir_, *resolved.integer);
+        const bool pattern
+            = expression->kind == ExpressionKind::assignment_pattern
+            && !expression->associations.empty();
+        if (expression->kind != ExpressionKind::string_literal && !pattern) {
+            if (auto computed = computed_value(id, environment, declared)) {
+                return computed;
+            }
         }
         // A concatenation of strings (11.4.12.2). An empty operand of no
         // string type is a byte of zeros (5.9), which this does not fold.
@@ -2413,59 +2423,14 @@ private:
         resolved.display = expression->decoded_string.value_or(
             expression->text);
         resolved.expression = id;
-        if (expression->kind == ExpressionKind::integer_literal
-            && expression->decimal_literal
-            && expression->decimal_literal->kind == DecimalLiteralKind::real) {
-            // A real literal: the double nearest its decimal digits.
-            const auto& decimal = *expression->decimal_literal;
-            resolved.real = std::strtod((decimal.digits + "e"
-                + std::to_string(decimal.decimal_exponent)).c_str(), nullptr);
-            resolved.display = support::systemverilog_real_text(*resolved.real);
-            resolved.canonical = real_canonical(*resolved.real);
-            return resolved;
-        }
-        if (expression->kind == ExpressionKind::integer_literal) {
-            resolved.integer = integer_literal(expression->text);
-            if (!resolved.integer) {
-                report(ClassSpecializationErrorKind::unresolved_constant,
-                    std::string { owner }, expression->source,
-                    "class integer actual '" + expression->text
-                        + "' is not a normalized plain literal");
-                return std::nullopt;
-            }
-            resolved.canonical = "integer:" + std::to_string(
-                *resolved.integer);
-            return resolved;
-        }
-        if (expression->kind == ExpressionKind::boolean_literal) {
-            if (expression->text == "true" || expression->text == "1") {
-                resolved.boolean = true;
-            } else if (expression->text == "false"
-                || expression->text == "0") {
-                resolved.boolean = false;
-            } else {
-                report(ClassSpecializationErrorKind::unresolved_constant,
-                    std::string { owner }, expression->source,
-                    "class boolean actual is not normalized");
-                return std::nullopt;
-            }
-            resolved.canonical = *resolved.boolean
-                ? "boolean:true" : "boolean:false";
-            return resolved;
-        }
         if (expression->kind == ExpressionKind::string_literal) {
             resolved.canonical = "string:" + encoded(resolved.display);
-            return resolved;
-        }
-        if (expression->kind == ExpressionKind::logic_literal) {
-            resolved.canonical = "logic:" + encoded(expression->text);
             return resolved;
         }
         // An unpacked array or structure pattern (`'{8'd3, 8'd200}`) is
         // the sequence of its folded items; the items' keys stay part of
         // its identity (IEEE 1800-2017 8.25, 10.9).
-        if (expression->kind == ExpressionKind::assignment_pattern
-            && !expression->associations.empty()) {
+        if (pattern) {
             std::string items;
             for (const auto& association : expression->associations) {
                 const auto item = value(association.value, environment,
@@ -2495,10 +2460,6 @@ private:
             }
             resolved.canonical = "pattern:{" + items + "}";
             return resolved;
-        }
-        auto computed = computed_value(id, environment, declared);
-        if (computed) {
-            return computed;
         }
         report(ClassSpecializationErrorKind::unresolved_constant,
             std::string { owner }, expression->source,

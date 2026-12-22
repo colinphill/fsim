@@ -1163,13 +1163,14 @@ Simulation::Impl::Impl(
                         &semantic::sv::SpecializedClassParameter::
                             declaration);
                     if (parameter != found->parameters.end()) {
-                        if (const auto& constant = parameter->integral) {
+                        if (const auto& constant = parameter->integral;
+                            constant && constant->value) {
                             result.context_available = true;
                             result.found = true;
                             result.value
                                 = runtime::PackedLogic4::from_aval_bval(
                                     constant->width,
-                                    static_cast<std::uint64_t>(constant->value),
+                                    static_cast<std::uint64_t>(*constant->value),
                                     0U);
                             result.signed_value = constant->signed_value;
                             return result;

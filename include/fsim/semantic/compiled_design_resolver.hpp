@@ -885,4 +885,11 @@ private:
     mutable std::vector<ExpressionId> resolving_expression_names_;
 };
 
+/// Whether a value of `type`, named in `use_scope` (the unit's scope when
+/// none), is signed: a typedef, enumeration or type parameter has the sign of
+/// the type it names (IEEE 1800-2023 6.18, 6.19, 6.20.3).
+[[nodiscard]] bool systemverilog_type_signed(const SpecializedHirUnit& unit,
+    const sv::TypeReference& type,
+    std::optional<ScopeId> use_scope = std::nullopt);
+
 } // namespace fsim::semantic

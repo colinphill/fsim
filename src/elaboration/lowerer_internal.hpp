@@ -5662,9 +5662,6 @@ private:
         semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<bool> hir_systemverilog_packed_element_signed(
         semantic::ExpressionId expression_id) const;
-    [[nodiscard]] bool hir_systemverilog_type_signed(
-        const semantic::sv::TypeReference& type,
-        std::optional<semantic::ScopeId> use_scope = std::nullopt) const;
     [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>>
     hir_systemverilog_parameter_member_slice(
         semantic::ExpressionId parameter, std::string_view path) const;

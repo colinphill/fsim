@@ -125,7 +125,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_vhdl_resolution.cpp": {"raw:verify-branch": 1},
     "src/elaboration/lowerer_body_cache.cpp": {"raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_callable.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 17, "raw:range-kind-read": 24, "raw:sv-resolver": 41, "raw:verify-branch": 31},
-    "src/elaboration/lowerer_hir_capability.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 6, "def:sv-layout": 9, "def:type-test": 1, "def:vhdl-range": 25, "raw:range-kind-read": 93, "raw:sv-resolver": 24, "raw:verify-branch": 55},
+    "src/elaboration/lowerer_hir_capability.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 6, "def:sv-layout": 8, "def:type-test": 1, "def:vhdl-range": 25, "raw:range-kind-read": 93, "raw:sv-resolver": 24, "raw:verify-branch": 55},
     "src/elaboration/lowerer_hir_container.cpp": {"raw:sv-resolver": 3, "raw:verify-branch": 2},
     "src/elaboration/lowerer_hir_expression.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 2, "def:sv-layout": 4, "def:vhdl-range": 14, "raw:range-kind-read": 39, "raw:sv-resolver": 3, "raw:verify-branch": 18},
     "src/elaboration/lowerer_hir_file.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 1, "raw:verify-branch": 2},
@@ -180,6 +180,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/semantic/compiled_design_vhdl_typing.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "raw:range-kind-read": 1},
     "src/semantic/compiled_design_vhdl_typing_operations.cpp": {"clause:9.2.5": 1},
     "src/semantic/systemverilog_type_descriptor.cpp": {"def:type-test": 1},
+    "src/semantic/systemverilog_type_sign.cpp": {"def:sv-layout": 1},
     "src/semantic/vhdl_hir.cpp": {"raw:range-kind-read": 1},
 }
 

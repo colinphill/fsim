@@ -8,6 +8,7 @@
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -59,10 +60,31 @@ typed_parameter_value(
 }
 
 // Whether a value is a known 32-bit signed one, as a plain decimal literal
-// is (IEEE 1800-2023 5.7.1).
+// is (IEEE 1800-2023 5.7.1). -2147483648 is none: its digits alone need 33
+// bits.
 bool plain_integer(const HirSystemVerilogConstant& value)
 {
-    return value.known() && value.signed_value && value.width == 32U;
+    return value.known() && value.signed_value && value.width == 32U
+        && value.integer_value() != std::numeric_limits<std::int32_t>::min();
+}
+
+// The 64-bit pattern of a known value that has one: every value of up to 64
+// bits, and a wider one that a signed 64-bit number holds.
+std::optional<std::int64_t> pattern_64(const HirSystemVerilogConstant& value)
+{
+    if (!value.known() || value.width > 64U) {
+        return value.integer_value();
+    }
+    std::uint64_t bits { };
+    for (std::uint32_t bit { }; bit < value.width; ++bit) {
+        if (value.packed.get(bit) == runtime::Logic4::one) {
+            bits |= std::uint64_t { 1 } << bit;
+        }
+    }
+    const auto unused = 64U - value.width;
+    return value.signed_value
+        ? static_cast<std::int64_t>(bits << unused) >> unused
+        : static_cast<std::int64_t>(bits);
 }
 
 // The literal of an integral value: its width, signedness and bits.
@@ -168,8 +190,9 @@ bool register_semantic_constant_evaluators()
             result.untyped = has_type_of_value(declared);
             result.logic = !value->unbounded && !plain_integer(*value);
             result.text = result.logic ? sized_literal(*value) : result.display;
-            if (const auto integer = value->integer_value()) {
-                result.integral = { *integer, value->width, value->signed_value };
+            if (!value->unbounded) {
+                result.integral = {
+                    pattern_64(*value), value->width, value->signed_value };
             }
             return result;
         });

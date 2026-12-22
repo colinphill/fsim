@@ -25,7 +25,6 @@ struct ValueBinding {
     std::optional<ClassIntegralValue> integral;
     // The literal of `integral`, with its width and sign.
     std::string literal;
-    std::optional<bool> boolean;
     // A real value (IEEE 1800-2023 6.12, 6.20.2).
     std::optional<double> real;
     std::optional<ExpressionId> expression;
@@ -77,6 +76,5 @@ struct Environment {
 [[nodiscard]] ValueBinding constant_binding(
     const Hir& hir, const ClassInstanceActual& actual);
 [[nodiscard]] ValueBinding constant_binding(const Hir& hir, std::int64_t value);
-[[nodiscard]] ValueBinding constant_binding(const Hir& hir, double value);
 
 } // namespace fsim::semantic::sv

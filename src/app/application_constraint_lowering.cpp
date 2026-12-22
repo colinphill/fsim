@@ -2307,7 +2307,7 @@ class Lowerer final {
           profile.signed_value = number->signed_value;
         }
         return builder_.constant(low_value(profile.width,
-            static_cast<std::uint64_t>(number->value)), profile);
+            static_cast<std::uint64_t>(*number->value)), profile);
       }
       at = value_colon + 1U + *value_length + 1U;
     }

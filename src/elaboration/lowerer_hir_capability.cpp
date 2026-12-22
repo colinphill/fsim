@@ -8342,7 +8342,7 @@ bool Lowerer::hir_expression_signed(
                 && port->systemverilog->form
                     == semantic::sv::DeclarationForm::port
                 && port->systemverilog->type) {
-                return hir_systemverilog_type_signed(
+                return semantic::systemverilog_type_signed(*specialized_hir_unit_,
                     *port->systemverilog->type, port->systemverilog->scope);
             }
         }
@@ -8410,8 +8410,8 @@ bool Lowerer::hir_expression_signed(
                                           *declaration_id)
                                           .value_or(*source.initializer));
                 }
-                return source.type && hir_systemverilog_type_signed(
-                    *source.type, source.scope);
+                return source.type && semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *source.type, source.scope);
             }
             // A STD_LOGIC_VECTOR object has no signedness of its own: the
             // STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED operators and
@@ -26017,7 +26017,8 @@ std::optional<bool> Lowerer::hir_systemverilog_packed_element_signed(
             element.packed_range.reset();
             element.unpacked_dimensions.clear();
             element.signed_value = false;
-            return hir_systemverilog_type_signed(element, scope);
+            return semantic::systemverilog_type_signed(
+                *specialized_hir_unit_, element, scope);
         }
         const auto definition = current.target.target.valid()
             ? specialized_hir_unit_->find_type(current.target.target)
@@ -40122,48 +40123,6 @@ std::optional<std::size_t> Lowerer::hir_vhdl_string_element_width(
         return std::nullopt;
     }
     return selection->width;
-}
-
-bool Lowerer::hir_systemverilog_type_signed(
-    const semantic::sv::TypeReference& type,
-    const std::optional<semantic::ScopeId> use_scope) const
-{
-    // A type parameter or typedef has the signedness of the type it names
-    // (IEEE 1800-2017 6.20.3).
-    if (type.signed_value) {
-        return true;
-    }
-    if (specialized_hir_unit_ == nullptr) {
-        return false;
-    }
-    auto current = type;
-    const auto resolver = hir_resolver();
-    const auto resolution_scope
-        = use_scope.value_or(specialized_hir_unit_->scope());
-    // A type parameter or typedef can name itself again: stop on a repeat.
-    std::vector<decltype(current)> visited;
-    for (;;) {
-        if (current.signed_value) {
-            return true;
-        }
-        if (std::ranges::find(visited, current) != visited.end()) {
-            return false;
-        }
-        visited.push_back(current);
-        if (current.target.target.valid()) {
-            if (const auto binding = hir_systemverilog_type_parameter_binding(
-                    current.target.target)) {
-                current = *binding;
-                continue;
-            }
-        }
-        const auto effective = resolver.effective_systemverilog_type(
-            current, resolution_scope);
-        if (!effective || *effective == current) {
-            return false;
-        }
-        current = *effective;
-    }
 }
 
 std::optional<Lowerer::HirVhdlRecordField> Lowerer::hir_vhdl_record_field(
