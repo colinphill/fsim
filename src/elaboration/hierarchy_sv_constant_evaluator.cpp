@@ -2401,16 +2401,16 @@ private:
                           || declaration_record.form
                               == semantic::sv::DeclarationForm::local_parameter)
                     && declaration_record.type
-                    && declaration_record.type->implicit
-                    && !declaration_record.type->packed_range;
+                    && declaration_record.type->type_of_value();
                 if (implicit_parameter) {
                     const auto& actuals
                         = specialization_.specialization().actual_identities;
                     const auto actual = std::ranges::find(actuals, *selected,
                         &semantic::SpecializedHirActualIdentity::declaration);
                     if (actual != actuals.end()) {
-                        if (const auto parsed
-                            = parse_canonical(actual->identity)) {
+                        std::string ignored;
+                        if (const auto parsed = parse_literal(
+                                actual->identity, true, ignored)) {
                             return finish(parsed->width);
                         }
                     } else if (declaration_record.initializer) {

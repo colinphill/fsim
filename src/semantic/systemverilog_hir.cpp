@@ -2,6 +2,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <cstdlib>
 #include <cstdio>
@@ -1606,6 +1607,8 @@ ExpressionId Hir::intern_constant(
         record.scalar_kind = ScalarKind::real;
         record.signed_value = true;
     }
+    record.signed_value |= kind == ExpressionKind::logic_literal
+        && support::systemverilog_based_literal_signed(record.text);
     record.folded = true;
     interned_->index.emplace(std::move(key), interned_->records.size());
     interned_->records.push_back(std::move(record));

@@ -7,6 +7,7 @@
 #include "fsim/frontend/token.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -758,8 +759,7 @@ namespace systemverilog_hir_detail {
         output.signed_value = input.kind
                 == frontend::ExpressionKind::IntegerLiteral
             || (input.kind == frontend::ExpressionKind::LogicLiteral
-                && (input.text.find("'s") != std::string::npos
-                    || input.text.find("'S") != std::string::npos))
+                && support::systemverilog_based_literal_signed(input.text))
             || (input.call_result_width != 0U
                 && input.call_result_signed);
         if (input.kind == frontend::ExpressionKind::Call

@@ -1016,6 +1016,9 @@ struct Type {
     // spelling "implicit" is then only a placeholder, since `implicit` is
     // not a keyword and can name a user type.
     bool implicit_type { };
+    // `signed` or `unsigned` was written without a type or range (6.20.2;
+    // sv::TypeReference::signing_written).
+    bool signing_written { };
 
     Type() = default;
     Type(ValueDomain domain_value, std::string spelling_value,

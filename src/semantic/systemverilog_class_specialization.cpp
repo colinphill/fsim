@@ -760,12 +760,6 @@ private:
         }
     }
 
-    // ConstraintBinding::constant_value: the 64-bit pattern of the value.
-    static std::string constraint_constant_text(const std::int64_t value)
-    {
-        return std::to_string(static_cast<std::uint64_t>(value));
-    }
-
     // A parameter of the class declaring the constraint, its value in the
     // specialization (IEEE 1800-2023 8.25).
     std::optional<ConstraintBinding> constraint_parameter_binding(
@@ -788,7 +782,7 @@ private:
         if (parameter == specialization.parameters.end()) {
             return std::nullopt;
         }
-        const auto& constant = parameter->integral;
+        auto constant = parameter->integral;
         if (!constant) {
             return std::nullopt;
         }
@@ -804,8 +798,10 @@ private:
         binding.type = constraint_binding_type(declared,
             specialization_environment(chain[*level]),
             specialization.declaration_identity, source);
-        if (!binding.type.executable_width) {
+        if (declared.type_of_value() || !binding.type.executable_width) {
             // The parameter has the type of its value (6.20.2).
+            binding.type.implicit = true;
+            constant = solver_constant(*constant);
             binding.type.executable_width = constant->width;
             binding.type.signed_value = constant->signed_value;
         }
@@ -4449,8 +4445,10 @@ private:
         context.declared_type = [&, owner, source](const DeclarationId id)
             -> std::optional<TypeReference> {
             const auto* named = record_for(declarations_, id);
-            if (named == nullptr || !named->type) {
-                return std::nullopt;
+            auto by_value = named != nullptr
+                ? environment.type_of_value(*named) : std::nullopt;
+            if (by_value || named == nullptr || !named->type) {
+                return by_value;
             }
             auto declared = type(*named->type, environment, owner, source);
             return declared ? std::optional<TypeReference> {

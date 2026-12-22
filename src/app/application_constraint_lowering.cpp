@@ -2297,11 +2297,17 @@ class Lowerer final {
       if (!value_length) return std::nullopt;
       const auto value = identity.substr(value_colon + 1U, *value_length);
       if (identity.substr(at, colon + 1U + *length + 1U - at) == key) {
-        const auto number = sv::class_identity_integer(value);
+        auto number = sv::class_identity_integral(value);
         if (!number) return std::nullopt;
-        const auto profile = systemverilog_constraint_profile(*parameter);
+        auto profile = systemverilog_constraint_profile(*parameter);
+        if (parameter->type.implicit) {
+          // It has the type of its value here (IEEE 1800-2023 6.20.2).
+          number = sv::solver_constant(*number);
+          profile.width = number->width;
+          profile.signed_value = number->signed_value;
+        }
         return builder_.constant(low_value(profile.width,
-            static_cast<std::uint64_t>(*number)), profile);
+            static_cast<std::uint64_t>(number->value)), profile);
       }
       at = value_colon + 1U + *value_length + 1U;
     }

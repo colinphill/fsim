@@ -24079,7 +24079,7 @@ HierarchyBuilder::compiled_systemverilog_root_parameter_actuals(
             ? frontend::SystemVerilogScalarKind::Realtime
             : frontend::SystemVerilogScalarKind::None;
         const bool untyped = !type
-            || (type->implicit && !type->packed_range
+            || (type->type_of_value()
                 && type->packed_dimensions.empty());
         const auto real = override_real_literal(value, false);
         const auto real_identity = [&](const double number) {

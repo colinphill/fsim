@@ -9608,7 +9608,7 @@ private:
         const auto& type = *view->systemverilog->type;
         // An implicitly typed parameter takes the type of its final value
         // (IEEE 1800-2017 6.20.2); its identity is already that value.
-        if (type.implicit && !type.packed_range) {
+        if (type.type_of_value()) {
             return value;
         }
         auto width = type.executable_width;
@@ -10391,8 +10391,7 @@ private:
                 || declaration->systemverilog->form
                     == sv::DeclarationForm::local_parameter)
             && (!declaration->systemverilog->type
-                || (declaration->systemverilog->type->implicit
-                    && !declaration->systemverilog->type->packed_range))) {
+                || declaration->systemverilog->type->type_of_value())) {
             return std::nullopt;
         }
         if (declaration->systemverilog->form

@@ -23830,8 +23830,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     || declaration->systemverilog->form
                         == semantic::sv::DeclarationForm::local_parameter)
                 && declaration->systemverilog->type
-                && declaration->systemverilog->type->implicit
-                && !declaration->systemverilog->type->packed_range;
+                && declaration->systemverilog->type->type_of_value();
         }();
         const auto value = implicit_parameter
             ? std::optional<std::int64_t> { }
@@ -24638,7 +24637,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             auto constant_kind = type != nullptr ? hir_declared_type_scalar_kind(
                 *type, declared->systemverilog->scope) : Kind::None;
             if (constant_kind == Kind::None && (type == nullptr
-                    || (type->implicit && !type->packed_range
+                    || (type->type_of_value()
                         && type->packed_dimensions.empty()))) {
                 constant_kind = hir_systemverilog_scalar_kind(*property->constant);
             }
@@ -29289,8 +29288,7 @@ report(
             if (declared_kind == frontend::SystemVerilogScalarKind::None
                 && declared && declared->systemverilog != nullptr
                 && declared->systemverilog->type
-                && declared->systemverilog->type->implicit
-                && !declared->systemverilog->type->packed_range) {
+                && declared->systemverilog->type->type_of_value()) {
                 if (const auto kind = hir_systemverilog_scalar_kind(
                         expression_id);
                     frontend::is_real_scalar_kind(kind)) {

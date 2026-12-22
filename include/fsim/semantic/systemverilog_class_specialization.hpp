@@ -77,10 +77,20 @@ struct ClassIntegralValue {
     bool signed_value { };
 };
 
-/// The integer in a parameter's canonical identity (`value{...}`); none for
-/// a value of another kind.
-[[nodiscard]] std::optional<std::int64_t> class_identity_integer(
+/// The integral value in a parameter's canonical identity (`value{...}`);
+/// none for a value of another kind. Its width and sign are the parameter's
+/// only when that takes the type of its value (6.20.2).
+[[nodiscard]] std::optional<ClassIntegralValue> class_identity_integral(
     std::string_view canonical_identity);
+
+/// How a constraint reads the value of a parameter that takes the type of its
+/// value (6.20.2). The solver computes an operator in the width of its
+/// operands, not in that of the expression around it (11.6.1), extends each
+/// operand by its own sign (against 11.8.2), and holds a constant in one
+/// 64-bit word. So a narrow value is read at 32 bits, where `~U` compared with
+/// an int is right, and a negative one as its bits, which is right in an
+/// unsigned expression and not in a signed one.
+[[nodiscard]] ClassIntegralValue solver_constant(ClassIntegralValue value);
 
 struct SpecializedClassParameter {
     DeclarationId declaration;

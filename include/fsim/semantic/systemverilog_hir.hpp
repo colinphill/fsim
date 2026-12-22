@@ -1415,6 +1415,12 @@ struct TypeReference {
     {
         return !target.spelling.empty() || type_of.has_value();
     }
+    // Whether a parameter of this type takes the type of its value: neither a
+    // data type nor a range was written (IEEE 1800-2023 6.20.2).
+    [[nodiscard]] bool type_of_value() const noexcept
+    {
+        return implicit && !packed_range;
+    }
     // The specialization a parameterized class-handle type denotes once its
     // actuals are bound (IEEE 1800-2017 8.25); set by class specialization,
     // empty in source HIR.
@@ -1449,6 +1455,9 @@ struct TypeReference {
     // t is selected from is the one this type denotes. Empty for any other
     // type; at most one element.
     std::vector<TypeReference> class_owner;
+    // `signed` or `unsigned` was written without a type or range: a
+    // parameter's value takes signed_value as its signing (6.20.2).
+    bool signing_written { };
     // The class unit this type was resolved in (ClassScopeUnit above); empty
     // in compiled HIR and never stored.
     ClassScopeUnit class_scope_unit;

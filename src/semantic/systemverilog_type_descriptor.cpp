@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/systemverilog_structure_image.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -585,9 +586,7 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
             result.kind = Kind::integer_atom;
             result.builtin = support::SystemVerilogBuiltinType::int_type;
             result.is_signed = quote == std::string::npos
-                || (record.text.size() > quote + 1U
-                    && (record.text[quote + 1U] == 's'
-                        || record.text[quote + 1U] == 'S'));
+                || support::systemverilog_based_literal_signed(record.text);
             result.bits = 32U;
             if (quote != std::string::npos) {
                 return vector_type(32U, result.is_signed, true);

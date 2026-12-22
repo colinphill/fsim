@@ -23,6 +23,8 @@ struct ValueBinding {
     std::string canonical;
     std::optional<std::int64_t> integer;
     std::optional<ClassIntegralValue> integral;
+    // The literal of `integral`, with its width and sign.
+    std::string literal;
     std::optional<bool> boolean;
     // A real value (IEEE 1800-2023 6.12, 6.20.2).
     std::optional<double> real;
@@ -51,7 +53,14 @@ struct Environment {
     void take(const Environment& other);
     /// What a unit binds to read an expression here.
     [[nodiscard]] std::vector<SpecializedHirActualIdentity> unit_actuals() const;
+    /// The type `parameter` takes from the integral value bound to it here
+    /// (6.20.2); none for a parameter with a type of its own.
+    [[nodiscard]] std::optional<TypeReference> type_of_value(
+        const Declaration& parameter) const;
 };
+
+/// ConstraintBinding::constant_value: the 64-bit pattern of the value.
+[[nodiscard]] std::string constraint_constant_text(std::int64_t value);
 
 /// The value of a plain decimal literal in 64 bits.
 [[nodiscard]] std::optional<std::int64_t> integer_literal(

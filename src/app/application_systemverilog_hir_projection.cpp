@@ -218,6 +218,7 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     }
     output.source_order = input.systemverilog_source_order;
     output.implicit = input.implicit_type;
+    output.signing_written = input.signing_written;
     output.named = !input.named_type.empty();
     output.through_typedef = input.systemverilog_through_typedef;
     output.default_specialization

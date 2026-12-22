@@ -4,6 +4,7 @@
 
 #include "fsim/support/systemverilog_real_text.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cstdio>
@@ -30,7 +31,9 @@ std::vector<SpecializedHirActualIdentity> Environment::unit_actuals() const
             auto& actual = actuals.emplace_back();
             actual.declaration = parameter;
             actual.actual_expression = bound.expression;
-            actual.identity = bound.integer
+            actual.identity = !bound.literal.empty()
+                ? bound.literal
+                : bound.integer
                 ? std::to_string(*bound.integer)
                 : bound.canonical.starts_with("string:")
                 ? systemverilog_string_identity(bound.display)
@@ -62,21 +65,65 @@ std::optional<std::int64_t> integer_literal(const std::string_view text)
     return value;
 }
 
-std::optional<std::int64_t> class_identity_integer(
+std::optional<TypeReference> Environment::type_of_value(
+    const Declaration& parameter) const
+{
+    const auto bound = values.find(parameter.id);
+    if (bound == values.end() || !bound->second.integral
+        || (parameter.type && !parameter.type->type_of_value())) {
+        return std::nullopt;
+    }
+    TypeReference type;
+    type.builtin = support::SystemVerilogBuiltinType::logic;
+    type.value_form = TypeForm::packed_integral;
+    type.executable_width = bound->second.integral->width;
+    type.signed_value = bound->second.integral->signed_value;
+    type.four_state = true;
+    return type;
+}
+
+std::string constraint_constant_text(const std::int64_t value)
+{
+    return std::to_string(static_cast<std::uint64_t>(value));
+}
+
+ClassIntegralValue solver_constant(ClassIntegralValue value)
+{
+    if (value.value < 0 && value.width < 32U) {
+        value.value &= (std::int64_t { 1 } << value.width) - 1;
+    }
+    value.width = std::clamp(value.width, 32U, 64U);
+    return value;
+}
+
+std::optional<ClassIntegralValue> class_identity_integral(
     const std::string_view canonical_identity)
 {
     constexpr std::string_view prefix { "value{integer:" };
     if (!canonical_identity.starts_with(prefix)) {
         return std::nullopt;
     }
-    std::int64_t value { };
+    // `N`, a 32-bit signed value or one of the declared type, or `N:WIDTHs`
+    // or `N:WIDTHu` (constant_binding).
+    ClassIntegralValue result { 0, 32U, true };
     const auto* const last
         = canonical_identity.data() + canonical_identity.size();
-    const auto [next, error] = std::from_chars(
-        canonical_identity.data() + prefix.size(), last, value, 10);
-    return error == std::errc { } && next != last
-            && (*next == ':' || *next == '}')
-        ? std::optional { value } : std::nullopt;
+    const auto value = std::from_chars(
+        canonical_identity.data() + prefix.size(), last, result.value, 10);
+    if (value.ec != std::errc { } || value.ptr == last) {
+        return std::nullopt;
+    }
+    if (*value.ptr == ':') {
+        const auto width
+            = std::from_chars(value.ptr + 1, last, result.width, 10);
+        if (width.ec != std::errc { } || width.ptr == last
+            || (*width.ptr != 's' && *width.ptr != 'u')) {
+            return std::nullopt;
+        }
+        result.signed_value = *width.ptr == 's';
+        return result;
+    }
+    return *value.ptr == '}' ? std::optional { result } : std::nullopt;
 }
 
 std::string real_canonical(const double value)
@@ -114,6 +161,7 @@ ValueBinding constant_binding(const Hir& hir, const ClassInstanceActual& actual)
         }
         bound.integer = integral.value;
         bound.integral = integral;
+        bound.literal = actual.text;
     }
     bound.expression = hir.intern_constant(literal, actual.text);
     return bound;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_builder_internal.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -34,10 +35,8 @@ std::optional<std::size_t> compiled_literal_width(
 
 bool compiled_literal_signed(const std::string_view text)
 {
-    const auto quote = text.find('\'');
-    return quote == std::string_view::npos
-        || (quote + 1U < text.size()
-            && (text[quote + 1U] == 's' || text[quote + 1U] == 'S'));
+    return text.find('\'') == std::string_view::npos
+        || support::systemverilog_based_literal_signed(text);
 }
 
 std::optional<runtime::PackedLogic4> compiled_logic_literal(

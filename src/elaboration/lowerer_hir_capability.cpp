@@ -4145,9 +4145,7 @@ std::optional<std::int64_t> Lowerer::hir_constant_integer(
                         || receiver_record->systemverilog->form
                             == semantic::sv::DeclarationForm::local_parameter)
                     && (!receiver_record->systemverilog->type
-                        || (receiver_record->systemverilog->type->implicit
-                            && !receiver_record->systemverilog->type
-                                    ->packed_range))) {
+                        || receiver_record->systemverilog->type->type_of_value())) {
                     return finish(std::nullopt);
                 }
                 if (source.system_tf == support::SystemTf::bits && source.operands.size() == 1U) {
@@ -8387,8 +8385,7 @@ bool Lowerer::hir_expression_signed(
                         || source.form
                             == semantic::sv::DeclarationForm::local_parameter)
                     && source.initializer && source.type
-                    && source.type->implicit
-                    && !source.type->packed_range) {
+                    && source.type->type_of_value()) {
                     const auto& actuals
                         = specialized_hir_unit_->specialization()
                               .actual_identities;
@@ -9958,8 +9955,7 @@ Lowerer::hir_referenced_declaration(
         if (source && source->systemverilog != nullptr) {
             const auto& value = *source->systemverilog;
             const bool explicit_type = value.type
-                && (!value.type->implicit
-                    || value.type->packed_range);
+                && !value.type->type_of_value();
             // An implicitly typed parameter takes the type of its final
             // value; when this specialization holds that value it is the
             // value source too (IEEE 1800-2017 6.20.2).
@@ -25402,8 +25398,7 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
                     == semantic::sv::DeclarationForm::local_parameter)
             && record.initializer && record.initializer != expression_id
             && (!record.type
-                || (record.type->implicit
-                    && !record.type->packed_range))) {
+                || record.type->type_of_value())) {
             // A user function call has its declared return type.
             const auto initializer = specialized_hir_unit_->find_expression(
                 *record.initializer);
@@ -25713,8 +25708,7 @@ Lowerer::hir_systemverilog_parameter_type(
     if ((source.form != semantic::sv::DeclarationForm::parameter
             && source.form != semantic::sv::DeclarationForm::local_parameter)
         || !source.type
-        || (source.type->implicit
-            && !source.type->packed_range)
+        || source.type->type_of_value()
         || source.type->container_form
         || source.type->value_form == semantic::sv::TypeForm::string
         || source.type->builtin
@@ -29302,8 +29296,7 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             // 6.20.2).
             if (declaration && declaration->systemverilog != nullptr
                 && declaration->systemverilog->type
-                && (!declaration->systemverilog->type->implicit
-                    || declaration->systemverilog->type->packed_range)) {
+                && !declaration->systemverilog->type->type_of_value()) {
                 if (const auto declared = hir_systemverilog_type_width(
                         *declaration->systemverilog->type,
                         declaration->systemverilog->scope)) {

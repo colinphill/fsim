@@ -1126,8 +1126,7 @@ std::optional<ConstantValue> constant_name_value(
     // other references stay names for the lowerer to convert.
     if (value && declaration->form == sv::DeclarationForm::local_parameter
         && declaration->type
-        && (!declaration->type->implicit
-            || declaration->type->packed_range)) {
+        && !declaration->type->type_of_value()) {
         // int and integer carry their intrinsic [31:0] range.
         const auto builtin = declaration->type->builtin;
         const bool integer_type

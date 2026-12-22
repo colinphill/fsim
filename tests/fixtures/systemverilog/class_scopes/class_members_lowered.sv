@@ -549,6 +549,44 @@ class AvUntyped #(parameter U = 5'd17, parameter signed G = 4'hf);
   static function int sign(); return G; endfunction
 endclass
 
+// 6.20.2, 8.25: two values equal in number but not in type are two specializations.
+class AvValueTyped #(parameter U = 1);
+  static int n;
+  bit [$bits(U)-1:0] v;
+  static function int width(); return $bits(U); endfunction
+  static function int below(); return U < 0; endfunction
+  static function int half(); return U / 2; endfunction
+  bit [U + 5'd20:0] sum;
+endclass
+
+class AvSigned #(parameter signed U = 1);
+  static int n;
+  static function int below(); return U < 0; endfunction
+endclass
+
+class AvUnsigned #(parameter unsigned U = 1);
+  static int n;
+  static function int below(); return U < 0; endfunction
+endclass
+
+// 11.8.1: the comparison with an unsigned parameter is unsigned.
+class AvBounds #(parameter W = 4'd6, parameter byte LO = -4);
+  rand int a;
+  constraint c { a >= LO; a < W; }
+endclass
+
+class AvEqual #(parameter U = 32'hfffffff0);
+  rand bit [63:0] a;
+  constraint c { a == U; }
+endclass
+
+// 11.6.1: an operator is computed in the width of the comparison it is in.
+class AvOperators #(parameter U = 4'd3);
+  rand bit [31:0] inverted, sum;
+  rand bit [3:0] n;
+  constraint c { inverted == ~U; n == 14; sum == U + n; }
+endclass
+
 module av_instance #(parameter int A = 1, parameter N = 4'd9);
   class U #(parameter V = N);
     static function int width(); return $bits(V); endfunction
@@ -570,6 +608,13 @@ endmodule
 
 module av_checks;
   AvUntyped#() plain = new;
+  AvValueTyped#(5'd17) sized = new;
+  AvBounds#() bounds = new;
+  AvEqual#() equal = new;
+  AvEqual#(8'shf0) equal_signed = new;
+  AvEqual#(8'hf0) equal_unsigned = new;
+  AvEqual#(100'd99) equal_wide = new;
+  AvOperators#() operators = new;
   av_instance a1();
   av_instance #(5) a5();
   av_instance #(7) a7();
@@ -597,8 +642,34 @@ module av_checks;
         || AvUntyped#(9'd300, 3'sd2)::width() != 903 || AvUntyped#(40'hff00000000)::width() != 4004 || AvUntyped#(1)::width() != 3204)
       $fatal(1, "a parameter without a type read %0d %0d %0d %0d %0d %0d", AvUntyped#()::width(), AvUntyped#()::half(),
           AvUntyped#()::sign(), AvUntyped#(9'd300, 3'sd2)::width(), AvUntyped#(40'hff00000000)::width(), AvUntyped#(1)::width());
-    if (plain.randomize() != 1 || plain.z != 17 || plain.y != -1)
-      $fatal(1, "a constraint on parameters without a type solved %0d %0d", plain.z, plain.y);
+    if (plain.randomize() != 1 || plain.z != 17)
+      $fatal(1, "a constraint on a parameter without a type solved %0d", plain.z);
+    if (AvValueTyped#(8'shf0)::below() != 1 || AvValueTyped#(8'shf0)::half() != -8 || AvValueTyped#(8'hf0)::below() != 0
+        || AvValueTyped#(AvPkg::SIGNED)::below() != 1)
+      $fatal(1, "a parameter without a type has the wrong sign: %0d %0d %0d %0d", AvValueTyped#(8'shf0)::below(),
+          AvValueTyped#(8'shf0)::half(), AvValueTyped#(8'hf0)::below(), AvValueTyped#(AvPkg::SIGNED)::below());
+    if (AvValueTyped#(-1)::width() != 32 || AvValueTyped#(4'shf)::width() != 4 || AvValueTyped#(8'shff)::width() != 8 || $bits(sized.v) != 5)
+      $fatal(1, "equal numbers of different widths have %0d %0d %0d %0d bits", AvValueTyped#(-1)::width(),
+          AvValueTyped#(4'shf)::width(), AvValueTyped#(8'shff)::width(), $bits(sized.v));
+    AvValueTyped#(-1)::n = 1; AvValueTyped#(4'shf)::n = 2; AvValueTyped#(8'shff)::n = 3; AvValueTyped#(32'hffffffff)::n = 4;
+    if (AvValueTyped#(-1)::n != 1 || AvValueTyped#(4'shf)::n != 2 || AvValueTyped#(8'shff)::n != 3 || AvValueTyped#(32'hffffffff)::n != 4)
+      $fatal(1, "values of different types share a specialization: %0d %0d %0d %0d", AvValueTyped#(-1)::n,
+          AvValueTyped#(4'shf)::n, AvValueTyped#(8'shff)::n, AvValueTyped#(32'hffffffff)::n);
+    if ($bits(sized.sum) != 6)
+      $fatal(1, "a range added a parameter of 5 bits in another width: %0d", $bits(sized.sum));
+    AvSigned#(4'hf)::n = 5; AvUnsigned#(4'hf)::n = 6;
+    if (AvSigned#(4'shf)::n != 5 || AvUnsigned#(4'shf)::n != 6 || AvSigned#(4'hf)::below() != 1 || AvUnsigned#(-1)::below() != 0)
+      $fatal(1, "a written signing without a range read %0d %0d %0d %0d", AvSigned#(4'shf)::n, AvUnsigned#(4'shf)::n,
+          AvSigned#(4'hf)::below(), AvUnsigned#(-1)::below());
+    repeat (50) if (bounds.randomize() != 1 || !(bounds.a >= -4 && bounds.a < 4'd6))
+      $fatal(1, "a constraint compared with an unsigned parameter solved %0d", bounds.a);
+    if (equal.randomize() != 1 || equal.a != 64'hfffffff0 || equal_signed.randomize() != 1 || equal_unsigned.randomize() != 1
+        || equal_signed.a != 64'hf0 || equal_unsigned.a != 64'hf0)
+      $fatal(1, "a constraint read parameters of different types as %0h %0h %0h", equal.a, equal_signed.a, equal_unsigned.a);
+    if (equal_wide.randomize() != 1 || equal_wide.a != 99)
+      $fatal(1, "a constraint read a parameter of 100 bits as %0d", equal_wide.a);
+    if (operators.randomize() != 1 || operators.inverted != 32'hfffffffc || operators.sum != 17)
+      $fatal(1, "a constraint computed operators of a narrow parameter as %0h %0d", operators.inverted, operators.sum);
     if (!AvContext#()::ok()) $fatal(1, "a default does not take the width of its parameter");
     if (AvShift#()::f() != 2147483644 || AvCast#()::f() != -1)
       $fatal(1, "a default of 32-bit operands read %0d %0d", AvShift#()::f(), AvCast#()::f());

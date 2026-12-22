@@ -1688,6 +1688,7 @@ Type VerilogParser::parse_parameter_type() {
           && type.systemverilog_packed_dimensions.empty()) {
         set_systemverilog_type_name(type, "implicit");
         type.implicit_type = true;
+        type.signing_written = true;
         type.domain = ValueDomain::Integer;
         parameter_signing_only_ = true;
       }

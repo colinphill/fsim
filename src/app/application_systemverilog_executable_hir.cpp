@@ -10,6 +10,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -1030,8 +1031,7 @@ namespace {
             const auto signed_value = input.kind
                     == frontend::ExpressionKind::IntegerLiteral
                 || (input.kind == frontend::ExpressionKind::LogicLiteral
-                    && (input.text.find("'s") != std::string::npos
-                        || input.text.find("'S") != std::string::npos))
+                    && support::systemverilog_based_literal_signed(input.text))
                 || (input.call_result_width != 0U
                     && input.call_result_signed);
             const auto clocking_edge

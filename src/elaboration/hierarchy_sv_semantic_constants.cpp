@@ -23,6 +23,12 @@ using semantic::sv::ExpressionKind;
 
 namespace {
 
+// Whether a parameter of type `declared` takes the type of its value.
+bool has_type_of_value(const semantic::sv::TypeReference* const declared)
+{
+    return declared == nullptr || declared->type_of_value();
+}
+
 // The value of `expression`, for a parameter of type `declared` in the
 // context of that type and converted to it (IEEE 1800-2023 6.20.2, 10.8).
 std::optional<HirSystemVerilogConstant>
@@ -31,13 +37,18 @@ typed_parameter_value(
     const semantic::ExpressionId expression,
     const semantic::sv::TypeReference* const declared, std::string& error)
 {
-    const auto kind = declared != nullptr
+    const bool by_value = has_type_of_value(declared);
+    const auto kind = !by_value
         ? hir_systemverilog_declared_scalar_kind(
               specialization, *declared, specialization.scope())
         : frontend::SystemVerilogScalarKind::None;
-    if (declared == nullptr || kind != frontend::SystemVerilogScalarKind::None) {
+    if (by_value || kind != frontend::SystemVerilogScalarKind::None) {
         auto value = evaluate_hir_systemverilog_value(
             specialization, expression, error);
+        if (value && !value->scalar && declared != nullptr
+            && declared->signing_written) {
+            value->signed_value = declared->signed_value;
+        }
         return value && kind != frontend::SystemVerilogScalarKind::None
             ? convert_hir_systemverilog_value_kind(
                   std::move(*value), kind, error)
@@ -154,7 +165,7 @@ bool register_semantic_constant_evaluators()
                 return result;
             }
             result.display = value->display();
-            result.untyped = declared == nullptr;
+            result.untyped = has_type_of_value(declared);
             result.logic = !value->unbounded && !plain_integer(*value);
             result.text = result.logic ? sized_literal(*value) : result.display;
             if (const auto integer = value->integer_value()) {
