@@ -133,6 +133,18 @@ struct VhdlConversionDriver {
       const VhdlConversionDriver&, const VhdlConversionDriver&) = default;
 };
 
+/// `count` VHDL scalar subelements of `width` bits each, `stride` bits apart,
+/// the first at bit `low` of the signal.
+struct VhdlScalarRun {
+  std::uint32_t low{};
+  std::uint32_t width{};
+  std::uint32_t count{};
+  std::uint32_t stride{};
+
+  friend bool operator==(
+      const VhdlScalarRun&, const VhdlScalarRun&) = default;
+};
+
 /// A driver whose initial value is not its signal's default (IEEE 1076-2019
 /// 14.7.2: a driver starts at the default value of its own signal). A driver
 /// inside the instance of a formal port that shares its actual's storage is a
@@ -180,10 +192,10 @@ struct Signal {
       SystemVerilogScalarKind::None};
   bool event_variable { };
   std::optional<VhdlSignalResolver> vhdl_resolver;
-  // Nonzero for a VHDL scalar (integer, enumeration, physical or floating
-  // point) wider than one bit: its bits form one scalar whose projected
-  // transactions are kept or rejected together (IEEE 1076-2008 10.5.2.2).
-  std::uint32_t vhdl_scalar_width { };
+  // The scalar subelements wider than one bit of a VHDL signal, in bit order:
+  // the bits of each keep or lose their projected transactions together
+  // (IEEE 1076-2008 10.5.2.2). Every other bit is a scalar of its own.
+  std::vector<VhdlScalarRun> vhdl_scalar_runs;
   std::vector<VhdlConversionDriver> vhdl_conversion_drivers;
   // A generated signal that samples an object's property (16.5.1).
   std::optional<SampledPropertyChain> sampled_property;

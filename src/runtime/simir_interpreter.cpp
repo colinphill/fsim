@@ -458,8 +458,8 @@ SignalId Interpreter::Impl::push_signal_late(Signal signal)
             direct_wide_signal_logic9_plane3.end(),
             plane3.begin(), plane3.end());
     }
-    if (signal.vhdl_scalar_width != 0U) {
-        vhdl_scalar_widths.emplace(id, signal.vhdl_scalar_width);
+    if (!signal.vhdl_scalar_runs.empty()) {
+        vhdl_scalar_runs.emplace(id, signal.vhdl_scalar_runs);
     }
     if (!signal.vhdl_conversion_drivers.empty()) {
         vhdl_stamp_origins = true;
@@ -5021,7 +5021,7 @@ void Interpreter::schedule_host_driver_waveform(const ProcessId process,
     }
     note_external_signal_write(signal);
     impl_->schedule_projected_waveform(
-        process, signal, elements, offset, rejection, mode);
+        process, signal, elements, offset, rejection, mode, true);
 }
 
 std::vector<DriverTransaction> Interpreter::driver_transactions(

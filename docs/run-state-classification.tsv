@@ -226,7 +226,7 @@ interp.impl	driven_values	P	signal values, driver contributions, forces and hist
 interp.impl	vhdl_resolvers	Cfg	configuration from the artifact or command line
 interp.impl	vhdl_conversion_dependents	Cfg	configuration from the artifact or command line
 interp.impl	vhdl_conversion_drivers	P+ids	driver registrations made after start; replayed from the host.structure journal
-interp.impl	vhdl_scalar_widths	Cfg	configuration from the artifact or command line
+interp.impl	vhdl_scalar_runs	Cfg	configuration from the artifact or command line
 interp.impl	vhdl_disconnected_drivers	P	signal values, driver contributions, forces and history
 interp.impl	vhdl_null_elements	P	signal values, driver contributions, forces and history
 interp.impl	vhdl_null_kept	P	signal values, driver contributions, forces and history
@@ -283,6 +283,7 @@ interp.impl	event_identity_members	D	derived tables rebuilt from the artifact or
 interp.impl	processes	P+ids	object tables; write values, keep ids
 interp.impl	process_program_templates	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	validated_program_templates	D	derived tables rebuilt from the artifact or from saved values
+interp.impl	projected_signals	D	derived from the operations at the first question
 interp.impl	startup_write_body_caches	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	operation_body_kinds	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	mailboxes	P	plain run state
@@ -1081,6 +1082,7 @@ kernel.impl	references_	P	kernel shared-value objects (REPLAN C3a): each held ob
 kernel.impl	reference_objects_	D	derived from the artifact (build_references)
 kernel.impl	nba_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	pending_generic_	S	scratch: empty at a save point (a non-empty queue refuses the save)
+kernel.impl	projected_updates_	S	set only while pending_generic_ holds such an update
 kernel.impl	output_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	trigger_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	triggered_	S	scratch: empty at a save point (a non-empty queue refuses the save)

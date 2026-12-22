@@ -1555,9 +1555,20 @@ namespace codec_detail {
             value.implicit_driver, value.implicit_drive_strength,
             value.charge_strength, value.charge_decay,
             value.systemverilog_scalar, value.event_variable,
-            value.vhdl_resolver, value.vhdl_scalar_width,
+            value.vhdl_resolver, value.vhdl_scalar_runs,
             value.vhdl_conversion_drivers, value.sampled_property,
             value.vhdl_driver_initials);
+    }
+
+    template <typename T>
+        requires std::same_as<
+            std::remove_cv_t<T>, runtime::simir::VhdlScalarRun>
+    auto archive_fields(T& value)
+    {
+        // Every member is listed: one added to the record and not here
+        // fails the build (the binding names each member).
+        [[maybe_unused]] auto& [m0, m1, m2, m3] = value;
+        return std::tie(value.low, value.width, value.count, value.stride);
     }
 
     template <typename T>

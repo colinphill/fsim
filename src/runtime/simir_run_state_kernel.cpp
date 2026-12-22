@@ -99,7 +99,9 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
     FSIM_RS_IDLE("kernel.impl", nba_);
     busy(!nba_.empty(), "nonblocking update queue");
     FSIM_RS_IDLE("kernel.impl", pending_generic_);
+    FSIM_RS_IDLE("kernel.impl", projected_updates_);
     busy(!pending_generic_.empty(), "generic update queue");
+    busy(projected_updates_, "projected update queue");
     FSIM_RS_IDLE("kernel.impl", output_queue_);
     busy(!output_queue_.empty(), "output queue");
     FSIM_RS_IDLE("kernel.impl", trigger_queue_);

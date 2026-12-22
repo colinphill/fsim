@@ -4,6 +4,7 @@
 #include "fsim/runtime/simir.hpp"
 #include "fsim/runtime/simir_coverage.hpp"
 #include "net_strength.hpp"
+#include "projected_waveform.hpp"
 #include "simir_cohort_snapshot_pool.hpp"
 #include "simir_driver_table.hpp"
 #include "simir_signal_storage.hpp"
@@ -1831,7 +1832,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     std::unordered_map<SignalId, std::vector<VhdlConversionDriver>>
         vhdl_conversion_drivers;
     // Per signal: nonzero when its bits form one VHDL scalar.
-    std::unordered_map<SignalId, std::uint32_t> vhdl_scalar_widths;
+    std::unordered_map<SignalId, std::vector<VhdlScalarRun>> vhdl_scalar_runs;
     // Drivers of guarded signals disconnected by a null transaction
     // (IEEE 1076-2008 10.5.2.2); a later value reconnects them.
     std::set<std::pair<SignalId, ProcessId>> vhdl_disconnected_drivers;
@@ -4956,14 +4957,13 @@ struct Interpreter::Impl : SchedulerBatchTask {
     void mature_net_delay(const InertialDriverKey& key, ProcessId process,
         SignalId signal, SignalChangeOrigin origin);
 
-    void schedule_projected_scalar_waveform(
-        const ProcessId process,
-        const SignalId signal,
-        const std::uint32_t offset,
-        const std::vector<ProjectedWaveformValue>& elements,
-        const SimulationTick rejection,
-        const ProjectedDelayMode mode,
-        const std::vector<bool>* retained_old = nullptr);
+    // Whether an operation of the design may give a driver of `signal` a
+    // transaction after the current delta. (A foreign library's assignment,
+    // `foreign`, always goes through the waveform.)
+    [[nodiscard]] bool signal_may_project(SignalId signal);
+    // Its answers per signal, collected at the first question.
+    std::optional<std::vector<std::uint8_t>> projected_signals;
+
     // A matured null transaction of `process`'s driver of the nine-state
     // guarded signal's elements [offset, offset + width) (kind 1 bus, 2
     // register; vhdl_null_elements): the signal is resolved again in this
@@ -4992,7 +4992,8 @@ struct Interpreter::Impl : SchedulerBatchTask {
         const std::vector<ProjectedWaveformValue>& elements,
         const std::optional<std::size_t> offset,
         const SimulationTick rejection,
-        const ProjectedDelayMode mode);
+        const ProjectedDelayMode mode,
+        const bool foreign = false);
 
     void schedule_projected(
         const ProcessId process,

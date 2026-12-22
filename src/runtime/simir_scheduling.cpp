@@ -685,134 +685,53 @@ void Interpreter::Impl::mature_net_delay(const InertialDriverKey& key,
     }
 }
 
-void Interpreter::Impl::schedule_projected_scalar_waveform(
-    const ProcessId process,
-    const SignalId signal,
-    const std::uint32_t offset,
-    const std::vector<ProjectedWaveformValue>& elements,
-    const SimulationTick rejection,
-    const ProjectedDelayMode mode,
-    const std::vector<bool>* const retained_old)
+bool Interpreter::Impl::signal_may_project(const SignalId signal)
 {
-    if (elements.empty()) {
-        throw std::invalid_argument(
-            "a projected waveform must contain at least one element");
-    }
-    const auto first_delay = elements.front().delay;
-    if (mode == ProjectedDelayMode::inertial
-        && rejection > first_delay) {
-        throw std::invalid_argument(
-            "projected-waveform rejection limit exceeds its first delay");
-    }
-    auto previous_delay = first_delay;
-    for (std::size_t index = 0; index < elements.size(); ++index) {
-        const auto delay = elements[index].delay;
-        if (index != 0 && delay <= previous_delay) {
-            throw std::invalid_argument(
-                "projected-waveform delays must be strictly ascending");
-        }
-        if (delay
-            > std::numeric_limits<SimulationTick>::max()
-                - scheduler.now()) {
-            throw std::overflow_error(
-                "simulation time overflow while scheduling projected waveform");
-        }
-        previous_delay = delay;
-    }
-    const auto first_time = scheduler.now() + first_delay;
-    const ProjectedDriverKey key { process, signal, offset };
-    auto [driver, inserted] = projected_drivers.try_emplace(key);
-    (void)inserted;
-    auto& transactions = driver->second.transactions;
-
-    const auto first_deleted = std::lower_bound(
-        transactions.begin(),
-        transactions.end(),
-        first_time,
-        [](const ProjectedTransaction& transaction,
-            const SimulationTick candidate) {
-            return transaction.time < candidate;
-        });
-    for (auto transaction = first_deleted;
-        transaction != transactions.end();
-        ++transaction) {
-        scheduler.cancel(transaction->handle);
-    }
-    transactions.erase(first_deleted, transactions.end());
-
-    const auto old_count = transactions.size();
-    std::vector<std::uint64_t> new_ids;
-    new_ids.reserve(elements.size());
-    for (const auto& element : elements) {
-        const auto id = next_projected_transaction_id++;
-        new_ids.push_back(id);
-        transactions.push_back(ProjectedTransaction {
-            id, scheduler.now() + element.delay,
-            element.value.get_logic9(0U), { }, element.null });
-    }
-    if (mode == ProjectedDelayMode::inertial
-        && old_count != 0) {
-        std::vector<bool> marked(transactions.size(), false);
-        for (std::size_t index = old_count;
-            index < transactions.size();
-            ++index) {
-            marked[index] = true;
-        }
-        if (retained_old != nullptr && retained_old->size() == old_count) {
-            // The scalar this bit belongs to decided which of its old
-            // transactions survive.
-            for (std::size_t index = 0; index < old_count; ++index) {
-                marked[index] = (*retained_old)[index];
+    if (!projected_signals) {
+        projected_signals.emplace(signals.size(), std::uint8_t { });
+        const auto mark = [&](const auto& reference) {
+            if (!reference.is_slot() && reference.id() < projected_signals->size()) {
+                (*projected_signals)[reference.id()] = 1U;
             }
-        } else {
-            const auto threshold = first_time - rejection;
-            for (std::size_t index = 0; index < old_count; ++index) {
-                marked[index] = transactions[index].time < threshold;
-            }
-            for (std::size_t index = transactions.size() - 1;
-                index-- > 0;) {
-                if (!marked[index] && marked[index + 1]
-                    && same_projected_value(
-                        transactions[index], transactions[index + 1])) {
-                    marked[index] = true;
+        };
+        const auto visit = [&](const Operation& operation) {
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    // The program may project on any actual.
+                    std::ranges::for_each(op.signals, mark);
+                } else if constexpr (std::is_same_v<T, VitalTimingCheck>) {
+                    if (op.trigger_signal) {
+                        mark(*op.trigger_signal);
+                    }
+                } else if constexpr (std::is_same_v<T, VitalDelay>) {
+                    mark(op.output);
+                    if (op.kind != VitalDelayKind::primitive) {
+                        std::ranges::for_each(op.wire->mirrors, mark);
+                    }
+                } else if constexpr (requires { op.signal.is_slot(); }) {
+                    if (projects_transactions(op)) {
+                        mark(op.signal);
+                    }
                 }
+            }, operation);
+        };
+        Operation expanded;
+        for (ProcessId process = 0U; process < processes.size(); ++process) {
+            const auto operations = processes.program_view(process).operations();
+            for (std::size_t at = 0U; at < operations.size(); ++at) {
+                visit(operations.expanded_ref(at, expanded));
             }
         }
-
-        for (std::size_t index = old_count; index-- > 0;) {
-            if (!marked[index]) {
-                scheduler.cancel(transactions[index].handle);
-                transactions.erase(
-                    transactions.begin()
-                    + static_cast<std::ptrdiff_t>(index));
+        for (const auto& subprogram : subprograms) {
+            for (std::size_t at = 0U;
+                 subprogram && at < subprogram->operations.size(); ++at) {
+                visit(subprogram->operations.expanded_ref(at, expanded));
             }
         }
     }
-
-    for (std::size_t index = 0; index < new_ids.size(); ++index) {
-        const auto id = new_ids[index];
-        const auto delay = elements[index].delay;
-        const auto pending = std::ranges::find(
-            transactions, id, &ProjectedTransaction::id);
-        if (pending == transactions.end()) {
-            throw std::logic_error(
-                "new projected transaction was not retained");
-        }
-        try {
-            // A registered event (#128), identified by the transaction id.
-            pending->handle = scheduler.schedule_after_cancelable(
-                delay,
-                SchedulerPhase::update,
-                process,
-                Scheduler::Task { events::make<
-                    events::ProjectedTransactionMature>(
-                    events::ProjectedTransactionMature::Payload {
-                        this, process, signal, offset, id }) });
-        } catch (...) {
-            transactions.erase(pending);
-            throw;
-        }
-    }
+    return signal >= projected_signals->size()
+        || (*projected_signals)[signal] != 0U;
 }
 
 void Interpreter::Impl::schedule_projected_waveform(
@@ -821,7 +740,8 @@ void Interpreter::Impl::schedule_projected_waveform(
     const std::vector<ProjectedWaveformValue>& elements,
     const std::optional<std::size_t> offset,
     const SimulationTick rejection,
-    const ProjectedDelayMode mode)
+    const ProjectedDelayMode mode,
+    const bool foreign)
 {
     (void)get_signal(signal);
     if (elements.empty()) {
@@ -874,19 +794,16 @@ void Interpreter::Impl::schedule_projected_waveform(
             }
         }
     }
-    // A single zero-delay inertial element has no pulse to reject.  When this
-    // driver's selected scalar elements have no pending projected
-    // transactions, staging the update in the current update phase is
-    // equivalent to creating and immediately consuming the complete scalar
-    // transaction group.  Pending transactions on unrelated drivers or
-    // disjoint elements cannot affect this assignment and must not disable the
-    // shortcut globally.
-    const auto target_has_pending_transaction = [&] {
-        for (std::size_t bit = 0; bit < width; ++bit) {
+    // A single zero-delay inertial element of a driver that never has other
+    // transactions is this update phase's value: staged at once, without a
+    // transaction. On any other driver a later assignment of the same cycle
+    // may delete the transaction (10.5.2.2), so the waveform holds it. A
+    // foreign library's transactions may be pending on any driver.
+    const auto pending_transaction = [&] {
+        for (std::size_t bit = 0; bit < width && !projected_drivers.empty();
+             ++bit) {
             const auto driver = projected_drivers.find(ProjectedDriverKey {
-                process, signal,
-                static_cast<std::uint32_t>(first + bit)
-            });
+                process, signal, static_cast<std::uint32_t>(first + bit) });
             if (driver != projected_drivers.end()
                 && !driver->second.transactions.empty()) {
                 return true;
@@ -899,7 +816,8 @@ void Interpreter::Impl::schedule_projected_waveform(
         && rejection == 0U
         && elements.front().delay == 0U
         && elements.front().null == 0U
-        && !target_has_pending_transaction()) {
+        && !foreign && !signal_may_project(signal)
+        && !pending_transaction()) {
         const auto& value = elements.front().value;
         // A value transaction reconnects disconnected elements (14.7.2).
         reconnect_vhdl_null_elements(process, signal, first, width);
@@ -933,195 +851,93 @@ void Interpreter::Impl::schedule_projected_waveform(
         }
         return;
     }
-    // The bits of a multi-bit VHDL scalar (an integer, say) keep or reject
-    // their old transactions together (IEEE 1076-2019 10.5.2.2 step 3
-    // compares the value components of whole transactions), which the
-    // per-element path below decides; this bit-wise shortcut serves arrays
-    // and the cases without an old transaction to compare.
-    const bool whole_scalar_inertial = mode == ProjectedDelayMode::inertial
-        && first == 0U && width == target_width
-        && [&] {
-               const auto scalar = vhdl_scalar_widths.find(signal);
-               return scalar != vhdl_scalar_widths.end()
-                   && scalar->second == width && target_has_pending_transaction();
-           }();
-    if (width > 1U && elements.size() == 1U && !whole_scalar_inertial) {
-        const auto& element = elements.front();
-        if (mode == ProjectedDelayMode::inertial
-            && rejection > element.delay) {
+    const auto now = scheduler.now();
+    if (mode == ProjectedDelayMode::inertial
+        && rejection > elements.front().delay) {
+        throw std::invalid_argument(
+            "projected-waveform rejection limit exceeds its first delay");
+    }
+    for (std::size_t index = 0; index < elements.size(); ++index) {
+        const auto delay = elements[index].delay;
+        if (index != 0 && delay <= elements[index - 1U].delay) {
             throw std::invalid_argument(
-                "projected-waveform rejection limit exceeds its first delay");
+                "projected-waveform delays must be strictly ascending");
         }
-        if (element.delay
-            > std::numeric_limits<SimulationTick>::max()
-                - scheduler.now()) {
+        if (delay > std::numeric_limits<SimulationTick>::max() - now) {
             throw std::overflow_error(
                 "simulation time overflow while scheduling projected waveform");
         }
-        const auto transaction_time = scheduler.now() + element.delay;
-        std::vector<std::uint64_t> transaction_ids;
-        transaction_ids.reserve(width);
-        for (std::size_t bit = 0; bit < width; ++bit) {
-            const ProjectedDriverKey key {
-                process, signal,
-                static_cast<std::uint32_t>(first + bit)
-            };
-            auto [driver, inserted] = projected_drivers.try_emplace(key);
-            (void)inserted;
-            auto& transactions = driver->second.transactions;
-            const auto first_deleted = std::lower_bound(
-                transactions.begin(),
-                transactions.end(),
-                transaction_time,
-                [](const ProjectedTransaction& transaction,
-                    const SimulationTick candidate) {
-                    return transaction.time < candidate;
-                });
-            for (auto transaction = first_deleted;
-                transaction != transactions.end(); ++transaction) {
-                scheduler.cancel(transaction->handle);
-            }
-            transactions.erase(first_deleted, transactions.end());
-
-            const auto old_count = transactions.size();
-            const auto id = next_projected_transaction_id++;
-            transaction_ids.push_back(id);
-            transactions.push_back(ProjectedTransaction {
-                id, transaction_time, element.value.get_logic9(bit), { },
-                element.null });
-
-            if (mode == ProjectedDelayMode::inertial
-                && old_count != 0U) {
-                std::vector<bool> marked(transactions.size(), false);
-                marked.back() = true;
-                const auto threshold = transaction_time - rejection;
-                for (std::size_t index = 0; index < old_count; ++index) {
-                    marked[index] = transactions[index].time < threshold;
-                }
-                for (std::size_t index = transactions.size() - 1U;
-                    index-- > 0U;) {
-                    if (!marked[index] && marked[index + 1U]
-                        && same_projected_value(
-                            transactions[index], transactions[index + 1U])) {
-                        marked[index] = true;
-                    }
-                }
-                for (std::size_t index = old_count; index-- > 0U;) {
-                    if (!marked[index]) {
-                        scheduler.cancel(transactions[index].handle);
-                        transactions.erase(
-                            transactions.begin()
-                            + static_cast<std::ptrdiff_t>(index));
-                    }
-                }
+    }
+    const auto first_time = now + elements.front().delay;
+    const auto transactions_of = [&](const std::size_t bit)
+        -> std::vector<ProjectedTransaction>& {
+        return projected_drivers[ProjectedDriverKey { process, signal,
+            static_cast<std::uint32_t>(first + bit) }].transactions;
+    };
+    const auto new_transaction = [&](const std::size_t bit,
+                                     const std::size_t element) {
+        const auto& input = elements[element];
+        return ProjectedTransaction { 0U, now + input.delay,
+            input.value.get_logic9(bit), { }, input.null };
+    };
+    // Whether old transaction `index` of a bit has the value of the next one.
+    const auto same_as_next = [&](const std::size_t bit,
+                                  const std::size_t index) {
+        const auto& transactions = transactions_of(bit);
+        const auto next = index + 1U;
+        return same_projected_value(transactions[index],
+            next < transactions.size() && transactions[next].time < first_time
+                ? transactions[next]
+                : new_transaction(bit, 0U));
+    };
+    const auto first_id = next_projected_transaction_id;
+    const auto cancel = [&](const ProjectedTransaction& transaction) {
+        scheduler.cancel(transaction.handle);
+    };
+    // The bits of one element mature in one event; several elements have an
+    // event per bit and element.
+    const bool grouped = width > 1U && elements.size() == 1U;
+    const auto edit_bit = [&](const std::size_t bit,
+                              const KeptTransactions& kept) {
+        auto& transactions = transactions_of(bit);
+        const auto old_count = kept.size();
+        std::for_each(transactions.begin()
+                + static_cast<std::ptrdiff_t>(old_count),
+            transactions.end(), cancel);
+        transactions.resize(old_count);
+        delete_transactions(transactions, kept, cancel);
+        for (std::size_t element = 0U; element < elements.size(); ++element) {
+            auto& transaction
+                = transactions.emplace_back(new_transaction(bit, element));
+            transaction.id = next_projected_transaction_id++;
+            if (!grouped) {
+                // A registered event (#128), identified by the transaction id.
+                transaction.handle = scheduler.schedule_after_cancelable(
+                    elements[element].delay, SchedulerPhase::update, process,
+                    Scheduler::Task { events::make<
+                        events::ProjectedTransactionMature>(
+                        events::ProjectedTransactionMature::Payload { this,
+                            process, signal,
+                            static_cast<std::uint32_t>(first + bit),
+                            transaction.id }) });
             }
         }
-
+    };
+    const auto runs = vhdl_scalar_runs.find(signal);
+    edit_projected_waveform(
+        runs != vhdl_scalar_runs.end() ? std::span<const VhdlScalarRun> { runs->second }
+                                       : std::span<const VhdlScalarRun> { },
+        first, width, first_time, rejection, mode, transactions_of, same_as_next,
+        edit_bit);
+    if (grouped) {
         // A registered event (#128): the bits' transaction ids are
         // consecutive, and their transactions hold the value.
-        scheduler.schedule_internal_at(
-            scheduler.now() + element.delay,
-            SchedulerPhase::update,
+        scheduler.schedule_internal_at(first_time, SchedulerPhase::update,
             process,
             events::make<events::ProjectedGroupMature>(
                 events::ProjectedGroupMature::Payload { this, process, signal,
                     static_cast<std::uint32_t>(first),
-                    static_cast<std::uint32_t>(width),
-                    transaction_ids.front() }));
-        return;
-    }
-    // The bits of a multi-bit VHDL scalar keep or reject their old
-    // transactions together, by comparing whole values (IEEE 1076-2008
-    // 10.5.2.2); the bits of an array are separate scalars.
-    std::optional<std::vector<bool>> scalar_retained;
-    if (mode == ProjectedDelayMode::inertial && first == 0U
-        && width == target_width) {
-        const auto scalar = vhdl_scalar_widths.find(signal);
-        if (scalar != vhdl_scalar_widths.end() && scalar->second == width) {
-            const auto first_time = scheduler.now() + elements.front().delay;
-            std::vector<const std::vector<ProjectedTransaction>*> bits(width);
-            bool aligned = true;
-            std::size_t old_count = std::numeric_limits<std::size_t>::max();
-            for (std::size_t bit = 0; bit < width && aligned; ++bit) {
-                const auto driver = projected_drivers.find(ProjectedDriverKey {
-                    process, signal, static_cast<std::uint32_t>(bit) });
-                static const std::vector<ProjectedTransaction> empty;
-                bits[bit] = driver == projected_drivers.end()
-                    ? &empty : &driver->second.transactions;
-                std::size_t kept { };
-                while (kept < bits[bit]->size()
-                    && (*bits[bit])[kept].time < first_time) {
-                    ++kept;
-                }
-                if (old_count == std::numeric_limits<std::size_t>::max()) {
-                    old_count = kept;
-                } else if (kept != old_count) {
-                    aligned = false;
-                }
-            }
-            for (std::size_t index = 0; aligned && index < old_count;
-                 ++index) {
-                for (std::size_t bit = 1; bit < width; ++bit) {
-                    if ((*bits[bit])[index].time != (*bits[0])[index].time) {
-                        aligned = false;
-                        break;
-                    }
-                }
-            }
-            if (aligned && old_count != 0U
-                && old_count != std::numeric_limits<std::size_t>::max()) {
-                const auto threshold = first_time - rejection;
-                const auto old_value_equals_next = [&](const std::size_t index) {
-                    for (std::size_t bit = 0; bit < width; ++bit) {
-                        const auto& here = (*bits[bit])[index];
-                        const auto next = index + 1U < old_count
-                            ? (*bits[bit])[index + 1U]
-                            : ProjectedTransaction { 0U, 0U,
-                                  elements.front().value.get_logic9(bit), { },
-                                  elements.front().null };
-                        if (!same_projected_value(here, next)) {
-                            return false;
-                        }
-                    }
-                    return true;
-                };
-                std::vector<bool> retained(old_count + 1U, true);
-                for (std::size_t index = 0; index < old_count; ++index) {
-                    retained[index] = (*bits[0])[index].time < threshold;
-                }
-                for (std::size_t index = old_count; index-- > 0;) {
-                    if (!retained[index] && retained[index + 1U]
-                        && old_value_equals_next(index)) {
-                        retained[index] = true;
-                    }
-                }
-                retained.pop_back();
-                scalar_retained = std::move(retained);
-            }
-        }
-    }
-    std::vector<ProjectedWaveformValue> scalar_elements;
-    scalar_elements.reserve(elements.size());
-    for (std::size_t bit = 0; bit < width; ++bit) {
-        scalar_elements.clear();
-        for (const auto& element : elements) {
-            auto scalar = PackedLogic4 { 1, Logic4::x };
-            if (element.value.is_logic9()) {
-                scalar.fill(element.value.get_logic9(bit));
-            } else {
-                scalar.set(0, element.value.get(bit));
-            }
-            scalar_elements.push_back(
-                { std::move(scalar), element.delay, element.null });
-        }
-        schedule_projected_scalar_waveform(
-            process,
-            signal,
-            static_cast<std::uint32_t>(first + bit),
-            scalar_elements,
-            rejection,
-            mode,
-            scalar_retained ? &*scalar_retained : nullptr);
+                    static_cast<std::uint32_t>(width), first_id }));
     }
 }
 

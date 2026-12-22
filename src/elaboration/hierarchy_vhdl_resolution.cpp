@@ -1702,7 +1702,7 @@ bool HierarchyBuilder::install_compiled_vhdl_port_check(Lowerer& lowerer,
     runtime::simir::Signal signal { info.name, source.initial_value,
         ResolutionKind::none, source.value_kind, std::nullopt,
         { StrengthRank::pull, StrengthRank::pull } };
-    signal.vhdl_scalar_width = source.vhdl_scalar_width;
+    signal.vhdl_scalar_runs = source.vhdl_scalar_runs;
     ElaboratedDesign::record_owner(design_.signal_owners_,
         design_.signal_info_.size(), object_owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));

@@ -875,21 +875,13 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
             const auto program = impl_.processes.program_view(member_spec.process);
             scan.visit(program.operations(),
                 [&](const std::size_t, const Operation& operation) {
-                const auto mark = [&](const SignalId signal,
-                                      const std::vector<ProjectedWaveformElement>& elements) {
-                    if (signal < signal_count && has_null(elements)) {
-                        null_written[signal] = 1U;
+                visit_operation([&](const auto& write) {
+                    if constexpr (requires { has_null(write.elements); write.signal.id(); }) {
+                        if (write.signal.id() < signal_count && has_null(write.elements)) {
+                            null_written[write.signal.id()] = 1U;
+                        }
                     }
-                };
-                if (const auto* write = operation_get_if<WriteProjectedWaveform>(&operation)) {
-                    mark(write->signal.id(), write->elements);
-                } else if (const auto* slice
-                           = operation_get_if<WriteProjectedWaveformSlice>(&operation)) {
-                    mark(slice->signal.id(), slice->elements);
-                } else if (const auto* dynamic
-                           = operation_get_if<WriteProjectedWaveformDynamicSlice>(&operation)) {
-                    mark(dynamic->signal.id(), dynamic->elements);
-                }
+                }, operation);
             });
         }
     }
@@ -6945,6 +6937,7 @@ void Interpreter::Impl::StaticKernel::commit_writes()
             commit_touch(slot_index);
         }
     };
+    queue_projected_updates();
     const auto count = writes_.count;
     if (impl_.driver_transaction_hook) {
         report_driver_writes(count);
@@ -8731,7 +8724,7 @@ void Interpreter::Impl::StaticKernel::push_generic_pending(Pending pending)
         const auto slot_index = slot_of_signal_[pending.target];
         mark_write(slot_index);
         if (slot_index != no_slot && slots_[slot_index].resolved
-            && members_[pending.member].vhdl
+            && members_[pending.member].vhdl && pending.projected_site == no_slot
             && (pending.kind == PendingKind::whole
                 || pending.kind == PendingKind::slice)) {
             // A VHDL assignment resolves into the slot's next block when it

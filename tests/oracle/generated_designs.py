@@ -14,7 +14,8 @@ def simulate(fsim, engine, path, work):
     stopped it."""
     directory = tempfile.mkdtemp(prefix=path.stem + "-", dir=work)
     output = ""
-    for command in (["compile", "--standard", "2023", str(path)],
+    standard = "2023" if path.suffix == ".sv" else "2008"
+    for command in (["compile", "--standard", standard, str(path)],
                     ["elaborate", "--top", "top"],
                     ["simulate", "--engine", engine]):
         result = subprocess.run([fsim, *command], cwd=directory, text=True,
@@ -27,7 +28,8 @@ def simulate(fsim, engine, path, work):
     return output, None
 
 
-def main(description, name, generate, check, add_arguments=None):
+def main(description, name, generate, check, add_arguments=None,
+        suffix=".sv"):
     """Write or check generated designs.
 
     `generate(seed, index, options)` gives a design's text and its answers;
@@ -58,7 +60,7 @@ def main(description, name, generate, check, add_arguments=None):
 
     def one(index):
         text, answers = generate(options.seed, index, options)
-        path = directory / f"{name}_{options.seed}_{index:05d}.sv"
+        path = directory / f"{name}_{options.seed}_{index:05d}{suffix}"
         path.write_text(text, encoding="utf-8")
         if options.write:
             return []

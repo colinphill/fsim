@@ -74,26 +74,6 @@ constexpr bool signal_assignment_operation
     && !std::is_same_v<T, EventArrayElement> && !std::is_same_v<T, ForceSignalSlice>
     && !std::is_same_v<T, ReleaseSignalSlice>;
 
-/// Whether a projected assignment makes transactions after the current delta
-/// (a delay, a rejection limit, transport delay, or a waveform), so its
-/// driver may hold pending transactions (IEEE 1076-2008 10.5.2.2).
-template <typename T>
-[[nodiscard]] bool projects_transactions(const T& op)
-{
-    if constexpr (std::is_same_v<T, WriteProjected>
-        || std::is_same_v<T, WriteProjectedSlice>
-        || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-        return op.delay != 0U || op.rejection != 0U
-            || op.mode != ProjectedDelayMode::inertial;
-    } else if constexpr (std::is_same_v<T, WriteProjectedWaveform>
-        || std::is_same_v<T, WriteProjectedWaveformSlice>
-        || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-        return true;
-    } else {
-        return false;
-    }
-}
-
 /// A halt that ends a program's activation and its invoking thread (a run-time
 /// check's, after its failure report); $exit ends threads of its own
 /// (behavioral_boundary) and keeps the thread path.
@@ -13955,7 +13935,7 @@ void Interpreter::Impl::StaticKernel::mature_projected_due()
     defer_splits_ = has_source_wires_;
     for (std::uint32_t site = 0U; site < projected_sites_.size(); ++site) {
         const bool due = std::ranges::any_of(projected_sites_[site].bits,
-            [&](const std::vector<ProjectedTransaction>& list) {
+            [&](const std::vector<ProjectedCode>& list) {
                 return !list.empty() && list.front().time <= now;
             });
         if (due) {
@@ -14472,6 +14452,22 @@ void Interpreter::Impl::StaticKernel::projected_edit(
         || (!offset && width != slot.width)) {
         fail(member_index, pc, "projected write range is outside its target signal");
     }
+    // The driver's waveform: a driving program's assignment edits its
+    // invoking process's (step 4d).
+    const auto driver = members_[member_index].driver != no_slot
+        ? members_[member_index].driver : member_index;
+    const auto key = (std::uint64_t { driver } << 32U) | slot_index;
+    auto found = projected_site_of_.find(key);
+    if (found == projected_site_of_.end()) {
+        found = projected_site_of_.emplace(key,
+            static_cast<std::uint32_t>(projected_sites_.size())).first;
+        auto& made = projected_sites_.emplace_back();
+        made.member = driver;
+        made.slot = slot_index;
+        made.bits.resize(slot.width);
+    }
+    const auto site_index = found->second;
+    auto& site = projected_sites_[site_index];
     const auto now = kernel_now();
     const auto first_delay = elements.front().delay;
     if (shadow_ != nullptr && shadow_->reference) {
@@ -14479,7 +14475,8 @@ void Interpreter::Impl::StaticKernel::projected_edit(
         // zero-delay element is queued like the compiled run's.
         static_cast<void>(shadow_projected(signal, offset, elements, rejection, mode));
         if (first_delay == 0U) {
-            push_projected_pending(member_index, pc, signal, offset, elements.front());
+            push_projected_pending(member_index, pc, signal, offset, elements.front(),
+                site_index);
         }
         return;
     }
@@ -14499,22 +14496,6 @@ void Interpreter::Impl::StaticKernel::projected_edit(
                 "simulation time overflow while scheduling projected waveform");
         }
     }
-    // The driver's waveform: a driving program's assignment edits its
-    // invoking process's (step 4d).
-    const auto driver = members_[member_index].driver != no_slot
-        ? members_[member_index].driver : member_index;
-    const auto key = (std::uint64_t { driver } << 32U) | slot_index;
-    auto found = projected_site_of_.find(key);
-    if (found == projected_site_of_.end()) {
-        found = projected_site_of_.emplace(key,
-            static_cast<std::uint32_t>(projected_sites_.size())).first;
-        auto& made = projected_sites_.emplace_back();
-        made.member = driver;
-        made.slot = slot_index;
-        made.bits.resize(slot.width);
-    }
-    const auto site_index = found->second;
-    auto& site = projected_sites_[site_index];
     // An element's code for a bit: its STD_ULOGIC character, or a null
     // element's (10.5.2.2) null code; a plain slot's bus null is its value,
     // 'Z', the resolution of no sources (14.7.3.2).
@@ -14526,125 +14507,40 @@ void Interpreter::Impl::StaticKernel::projected_edit(
         return static_cast<std::uint8_t>(to_char(value.value.get_logic9(bit)));
     };
     const auto first_time = now + first_delay;
-    // Which old transactions an inertial assignment keeps: by element, or,
-    // for a multi-bit VHDL scalar written whole, by the whole transaction
-    // (10.5.2.2 compares value components of transactions, not of bits).
-    // Per transaction flags; inline for the few transactions a driver
-    // usually holds (no allocation per assignment).
-    using TransactionFlags = boost::container::small_vector<std::uint8_t, 8U>;
-    std::optional<TransactionFlags> scalar_retained;
-    if (mode == ProjectedDelayMode::inertial && first == 0U && width == slot.width) {
-        const auto scalar = impl_.vhdl_scalar_widths.find(signal);
-        if (scalar != impl_.vhdl_scalar_widths.end() && scalar->second == width) {
-            std::size_t old_count = std::numeric_limits<std::size_t>::max();
-            bool aligned = true;
-            for (std::uint32_t bit = 0U; bit < width && aligned; ++bit) {
-                std::size_t kept { };
-                while (kept < site.bits[bit].size()
-                    && site.bits[bit][kept].time < first_time) {
-                    ++kept;
-                }
-                if (old_count == std::numeric_limits<std::size_t>::max()) {
-                    old_count = kept;
-                } else if (kept != old_count) {
-                    aligned = false;
-                }
+    // Whether old transaction `index` of a bit has the value of the next one.
+    const auto transactions_of = [&](const std::size_t bit) -> auto& {
+        return site.bits[first + bit];
+    };
+    const auto same_as_next = [&](const std::size_t bit,
+                                  const std::size_t index) {
+        const auto& list = transactions_of(bit);
+        const auto next = index + 1U;
+        return list[index].code
+            == (next < list.size() && list[next].time < first_time
+                    ? list[next].code
+                    : code_of(0U, static_cast<std::uint32_t>(bit)));
+    };
+    const auto runs = impl_.vhdl_scalar_runs.find(signal);
+    edit_projected_waveform(runs != impl_.vhdl_scalar_runs.end()
+            ? std::span<const VhdlScalarRun> { runs->second }
+            : std::span<const VhdlScalarRun> { },
+        first, width, first_time, rejection, mode, transactions_of, same_as_next,
+        [&](const std::size_t bit, const KeptTransactions& kept) {
+            auto& list = transactions_of(bit);
+            list.resize(kept.size());
+            delete_transactions(list, kept, [](const ProjectedCode&) { });
+            for (std::size_t element = 0U; element < elements.size(); ++element) {
+                list.push_back({ now + elements[element].delay,
+                    code_of(element, static_cast<std::uint32_t>(bit)) });
             }
-            for (std::size_t index = 0U; aligned && index < old_count; ++index) {
-                for (std::uint32_t bit = 1U; bit < width; ++bit) {
-                    if (site.bits[bit][index].time != site.bits[0][index].time) {
-                        aligned = false;
-                        break;
-                    }
-                }
-            }
-            if (aligned && old_count != 0U
-                && old_count != std::numeric_limits<std::size_t>::max()) {
-                const auto threshold = first_time - rejection;
-                const auto equals_next = [&](const std::size_t index) {
-                    for (std::uint32_t bit = 0U; bit < width; ++bit) {
-                        const auto here = site.bits[bit][index].code;
-                        const auto next = index + 1U < old_count
-                            ? site.bits[bit][index + 1U].code
-                            : code_of(0U, bit);
-                        if (here != next) {
-                            return false;
-                        }
-                    }
-                    return true;
-                };
-                TransactionFlags retained(old_count + 1U, std::uint8_t { 1U });
-                for (std::size_t index = 0U; index < old_count; ++index) {
-                    retained[index] = site.bits[0][index].time < threshold ? 1U : 0U;
-                }
-                for (std::size_t index = old_count; index-- > 0U;) {
-                    if (retained[index] == 0U && retained[index + 1U] != 0U
-                        && equals_next(index)) {
-                        retained[index] = 1U;
-                    }
-                }
-                retained.pop_back();
-                scalar_retained = std::move(retained);
-            }
-        }
-    }
-    for (std::uint32_t bit = 0U; bit < width; ++bit) {
-        auto& list = site.bits[first + bit];
-        // a) Old transactions at or after the earliest new one are deleted.
-        const auto first_deleted = std::ranges::lower_bound(list, first_time, {},
-            &ProjectedTransaction::time);
-        list.erase(first_deleted, list.end());
-        const auto old_count = list.size();
-        // b) The new transactions are appended in order.
-        for (std::size_t element = 0U; element < elements.size(); ++element) {
-            list.push_back({ now + elements[element].delay, code_of(element, bit) });
-        }
-        if (mode != ProjectedDelayMode::inertial || old_count == 0U) {
-            continue;
-        }
-        // Inertial delay: 1) the new transactions are marked; 2) an old
-        // transaction before the first new time minus the rejection limit is
-        // marked; 3) an unmarked old transaction that immediately precedes a
-        // marked one of the same value is marked; 4) the transaction that
-        // gives the driver its current value has already matured and is not
-        // in the list; 5) the unmarked are deleted.
-        TransactionFlags marked(list.size(), std::uint8_t { 0U });
-        for (std::size_t index = old_count; index < list.size(); ++index) {
-            marked[index] = 1U;
-        }
-        if (scalar_retained && scalar_retained->size() == old_count) {
-            for (std::size_t index = 0U; index < old_count; ++index) {
-                marked[index] = (*scalar_retained)[index];
-            }
-        } else {
-            const auto threshold = first_time - rejection;
-            for (std::size_t index = 0U; index < old_count; ++index) {
-                marked[index] = list[index].time < threshold ? 1U : 0U;
-            }
-            for (std::size_t index = list.size() - 1U; index-- > 0U;) {
-                if (marked[index] == 0U && marked[index + 1U] != 0U
-                    && list[index].code == list[index + 1U].code) {
-                    marked[index] = 1U;
-                }
-            }
-        }
-        for (std::size_t index = old_count; index-- > 0U;) {
-            if (marked[index] == 0U) {
-                list.erase(list.begin() + static_cast<std::ptrdiff_t>(index));
-            }
-        }
-    }
-    // The transaction at the current time is this delta's update: queued
-    // like a zero-delay assignment (committed with the round). The later ones
-    // mature through timers.
-    for (std::uint32_t bit = 0U; bit < width; ++bit) {
-        auto& list = site.bits[first + bit];
-        if (!list.empty() && list.front().time == now) {
-            list.erase(list.begin());
-        }
-    }
-    if (elements.front().delay == 0U) {
-        push_projected_pending(member_index, pc, signal, offset, elements.front());
+        });
+    // The transaction at the current time is this delta's update, unless a
+    // later assignment of the round deletes it: the round's commit takes it
+    // from the waveform (queue_projected_updates). The later ones mature
+    // through timers.
+    if (first_delay == 0U) {
+        push_projected_pending(
+            member_index, pc, signal, offset, elements.front(), site_index);
     }
     for (const auto& element : elements) {
         if (element.delay == 0U) {
@@ -14662,7 +14558,8 @@ void Interpreter::Impl::StaticKernel::projected_edit(
 
 void Interpreter::Impl::StaticKernel::push_projected_pending(
     const std::uint32_t member_index, const std::uint32_t pc, const SignalId signal,
-    const std::optional<std::uint32_t> offset, const ProjectedWaveformValue& element)
+    const std::optional<std::uint32_t> offset, const ProjectedWaveformValue& element,
+    const std::uint32_t site)
 {
     // A zero-delay element is this delta's update, queued like a zero-delay
     // assignment. A null element of a register driver of a plain slot (one
@@ -14670,7 +14567,7 @@ void Interpreter::Impl::StaticKernel::push_projected_pending(
     // is the value 'Z' (14.7.3.2); of a resolved slot's driver it
     // disconnects the driver's source (set_net_null).
     const bool resolved = slots_[slot_of_signal_[signal]].resolved;
-    if (element.null == 2U && !resolved) {
+    if (element.null == 2U && !resolved && site == no_slot) {
         return;
     }
     Pending pending;
@@ -14681,7 +14578,74 @@ void Interpreter::Impl::StaticKernel::push_projected_pending(
     pending.offset = offset.value_or(0U);
     pending.value = element.value;
     pending.null = resolved ? element.null : std::uint8_t { };
+    pending.projected_site = site;
+    projected_updates_ = projected_updates_ || site != no_slot;
     push_generic_pending(std::move(pending));
+}
+
+void Interpreter::Impl::StaticKernel::queue_projected_updates()
+{
+    if (!std::exchange(projected_updates_, false)) {
+        return;
+    }
+    // The queued zero-delay assignments through a waveform, one per site,
+    // give way to the transactions of the current time the waveform still
+    // holds.
+    boost::container::small_vector<StaticKernelWrite, 8U> queued;
+    std::uint32_t kept { };
+    for (std::uint32_t index = 0U; index < writes_.count; ++index) {
+        const auto write = writes_.data[index];
+        const auto site_of = [&](const StaticKernelWrite& entry) {
+            return pending_generic_[entry.member].projected_site;
+        };
+        if (write.kind != 1U || site_of(write) == no_slot) {
+            writes_.data[kept++] = write;
+        } else if (std::ranges::find(queued, site_of(write), site_of)
+            == queued.end()) {
+            queued.push_back(write);
+        }
+    }
+    writes_.count = kept;
+    const auto now = kernel_now();
+    for (const auto& write : queued) {
+        const auto member = pending_generic_[write.member].member;
+        const auto instruction = pending_generic_[write.member].instruction;
+        const auto signal = static_cast<SignalId>(pending_generic_[write.member].target);
+        auto& bits = projected_sites_[pending_generic_[write.member].projected_site].bits;
+        const auto due = [&](const std::size_t bit) {
+            return bit < bits.size() && !bits[bit].empty()
+                && bits[bit].front().time <= now;
+        };
+        const auto null_kind = [](const std::uint8_t code) -> std::uint8_t {
+            return code == projected_null_bus ? 1U
+                : code == projected_null_register ? 2U
+                                                  : 0U;
+        };
+        for (std::size_t low = 0U; low < bits.size(); ++low) {
+            if (!due(low)) {
+                continue;
+            }
+            // A run of due bits, all with a value or with one kind of null.
+            const auto kind = null_kind(bits[low].front().code);
+            auto end = low + 1U;
+            while (due(end) && null_kind(bits[end].front().code) == kind) {
+                ++end;
+            }
+            ProjectedWaveformValue element {
+                PackedLogic4(end - low, Logic4::zero), 0U, kind };
+            for (auto bit = low; bit < end; ++bit) {
+                if (kind == 0U) {
+                    element.value.set_logic9(bit - low,
+                        parse_logic9(static_cast<char>(bits[bit].front().code))
+                            .value());
+                }
+                bits[bit].erase(bits[bit].begin());
+            }
+            push_projected_pending(member, instruction, signal,
+                static_cast<std::uint32_t>(low), element, no_slot);
+            low = end - 1U;
+        }
+    }
 }
 
 std::vector<std::vector<StaticKernelProjectedPending>>

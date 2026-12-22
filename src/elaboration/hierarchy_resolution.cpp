@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "vhdl_scalar_elements.hpp"
 #include "hierarchy_builder_internal.hpp"
 #include "fsim/runtime/simir_shared_body_scan.hpp"
 #include "fsim/support/parallel_for.hpp"
@@ -2150,26 +2151,10 @@ void HierarchyBuilder::finish()
         initialize_constant_driven_nets();
     }
     closing_phase.reset();
-    // A multi-bit VHDL scalar's projected transactions are marked as one
-    // value (IEEE 1076-2008 10.5.2.2).
     for (std::size_t index = 0U; index < design_.signal_info_.size()
          && index < design_.signals_.size(); ++index) {
-        const auto& info = design_.signal_info_[index];
-        const bool vhdl_scalar = info.vhdl_array == nullptr
-            && info.packed_members.empty() && info.width > 1U
-            && info.width <= std::numeric_limits<std::uint32_t>::max()
-            && (info.vhdl_physical != nullptr || info.integer_range
-                || !info.enumeration_literals.empty()
-                // A net, of a built-in or user-defined net type, keeps the type's
-                // name in systemverilog_net_type; empty means a variable.
-                || (info.source_domain == frontend::ValueDomain::Integer
-                    && info.systemverilog_net_type.empty()
-                    && info.systemverilog_scalar
-                        == frontend::SystemVerilogScalarKind::None));
-        if (vhdl_scalar) {
-            design_.signals_[index].vhdl_scalar_width
-                = static_cast<std::uint32_t>(info.width);
-        }
+        design_.signals_[index].vhdl_scalar_runs
+            = vhdl_scalar_elements(design_.signal_info_[index]);
     }
     // Each static process and static initializer is seeded with the next
     // value of its design element's initialization random number generator

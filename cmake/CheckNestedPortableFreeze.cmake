@@ -123,7 +123,7 @@ set(FSIM_DESIGN_TEST
 fsim_require_nested_portable_tokens("${FSIM_DESIGN_HEADER}"
   "kCompiledHirDecodeBudgetBytes")
 fsim_require_nested_portable_tokens("${FSIM_SCHEMA_HEADER}"
-  "kRuntimeStateSchema = 155"
+  "kRuntimeStateSchema = 156"
   "kSemanticStateSchema = 10"
   "kDesignIrStateSchema = 31"
   "kCompiledHirBundleSchema = 16"
@@ -145,7 +145,7 @@ fsim_require_nested_portable_tokens("${FSIM_DESIGN_CODEC}"
   "deserialize<runtime::SystemVerilogCoverageState>"
   "coverage state is inconsistent with compiled HIR")
 fsim_require_nested_portable_tokens("${FSIM_DESIGN_TEST}"
-  "kRuntimeStateSchema == 155"
+  "kRuntimeStateSchema == 156"
   "kDesignIrStateSchema == 31"
   "kCompiledHirBundleSchema == 16"
   "kSystemVerilogConstraintHirStateSchema == 67"

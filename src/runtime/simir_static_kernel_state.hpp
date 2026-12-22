@@ -1784,7 +1784,13 @@ private:
         /// A VHDL null transaction of a resolved slot's driver (1 bus, 2
         /// register; set_net_null); `value` only gives its width.
         std::uint8_t null { };
+        /// A zero-delay assignment through this site's projected waveform:
+        /// the commit takes its value from there (queue_projected_updates).
+        std::uint32_t projected_site { static_kernel_detail::no_slot };
     };
+    /// Whether the round's writes hold such an assignment.
+    bool projected_updates_ { };
+    void queue_projected_updates();
 
     /// One deferred nonblocking write, in program order. Narrow slot and
     /// memory element writes are plain data; others refer to a generic
@@ -4618,25 +4624,13 @@ private:
         PendingNetDelayWrites pending;
     };
     std::vector<NetDelaySite> net_delay_sites_;
-    /// One transaction of a scalar element's projected output waveform
-    /// (IEEE 1076-2019 14.7.2): its time and its value as a std_logic code
-    /// character ('U', 'X', '0', '1', 'Z', 'W', 'L', 'H', '-').
-    struct ProjectedTransaction {
-        SimulationTick time { };
-        std::uint8_t code { };
-    };
-    /// The code of a null transaction (10.5.2.2) of a resolved slot's bus
-    /// driver, and of any register driver: no value. A plain slot's bus
-    /// null is the value 'Z', the resolution of no sources.
-    static constexpr std::uint8_t projected_null_bus = 'N';
-    static constexpr std::uint8_t projected_null_register = 'R';
     /// The projected output waveforms of one member's driver of one kernel
     /// slot, a list per bit (every bit is a scalar element, a multi-bit VHDL
     /// scalar keeps and rejects its transactions together, 10.5.2.2).
     struct ProjectedSite {
         std::uint32_t member { };
         std::uint32_t slot { };
-        std::vector<std::vector<ProjectedTransaction>> bits;
+        std::vector<std::vector<ProjectedCode>> bits;
     };
     std::vector<ProjectedSite> projected_sites_;
     /// Site by member << 32 | slot.
@@ -4677,7 +4671,7 @@ private:
     /// update of this round (a null element's too, Pending::null).
     void push_projected_pending(std::uint32_t member, std::uint32_t pc,
         SignalId signal, std::optional<std::uint32_t> offset,
-        const ProjectedWaveformValue& element);
+        const ProjectedWaveformValue& element, std::uint32_t site);
     /// The transactions of site `site` that reach their time: the driver's
     /// new values, written in this update phase.
     void projected_mature(std::uint32_t site, SimulationTick now);

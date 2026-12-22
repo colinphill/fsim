@@ -1100,6 +1100,8 @@ src/elaboration/vhdl_environment_types.cpp
 src/elaboration/vhdl_hir_type_validation.cpp
 src/elaboration/vhdl_hir_type_validation.hpp
 src/elaboration/vhdl_lowering_index.hpp
+src/elaboration/vhdl_scalar_elements.cpp
+src/elaboration/vhdl_scalar_elements.hpp
 src/elaboration/virtual_interface_definition.cpp
 src/elaboration/virtual_interface_definition.hpp
 src/elaboration/vital_wire_sources.cpp
@@ -1253,6 +1255,7 @@ src/runtime/fst_writer.cpp
 src/runtime/native_plugin.cpp
 src/runtime/net_strength.hpp
 src/runtime/packed_value.cpp
+src/runtime/projected_waveform.hpp
 src/runtime/run_state_archive.cpp
 src/runtime/run_state_archive.hpp
 src/runtime/run_state_image.cpp
@@ -4490,6 +4493,7 @@ tests/oracle/check_systemverilog_constraints.py
 tests/oracle/check_systemverilog_delays.py
 tests/oracle/check_systemverilog_nets.py
 tests/oracle/check_systemverilog_strings.py
+tests/oracle/check_vhdl_waveforms.py
 tests/oracle/generated_designs.py
 tests/oracle/systemverilog_constant_model.py
 tests/project/project_config_test.cpp
