@@ -1555,6 +1555,36 @@ struct NetShape {
     }
 }
 
+/// The immediate of a store to a resolved slot whose high half holds the
+/// member's source (net_shape; store_slot sub 2 and 3, store_slot_part and
+/// store_slot_dynamic sub 2 carry it as store_vhdl sub 0 does); null for
+/// any other instruction. A body copied to another member takes that
+/// member's source here.
+[[nodiscard]] inline std::uint64_t* net_source_field(KInst& inst) noexcept
+{
+    switch (inst.op) {
+    case KOp::store_vhdl:
+    case KOp::wide_store:
+        return !net_shape(inst) ? nullptr
+            : inst.op == KOp::store_vhdl && inst.sub == 3U ? &inst.imm_a : &inst.imm_b;
+    case KOp::store_slot:
+    case KOp::store_slot_nba:
+        return inst.sub == 2U || inst.sub == 3U ? &inst.imm_b : nullptr;
+    case KOp::store_slot_part:
+    case KOp::store_slot_dynamic:
+        return inst.sub == 2U ? &inst.imm_b : nullptr;
+    default:
+        return nullptr;
+    }
+}
+
+inline void set_net_source(KInst& inst, const std::uint32_t own) noexcept
+{
+    if (auto* const field = net_source_field(inst)) {
+        *field = (*field & 0xffffffffU) | std::uint64_t { own } << 32U;
+    }
+}
+
 struct ConcatOperand {
     std::uint32_t reg { };
     std::uint32_t width { };

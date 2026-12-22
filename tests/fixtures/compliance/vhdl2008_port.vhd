@@ -1,6 +1,6 @@
--- fsim: top=bf_vhdl_part_range_slices top=bf_partial_record_constant_aggregate_element(test) top=bf_vhdl_physical_quotient_contexts top=vhdl_physical_unit_selected_name top=q06_pkg_inst(t) top=s10_pkg_generic_map(t) top=m45_port_formal_own_index_range(t) top=m45_port_generic_actual_lengths_match(test) top=vhdl_port_conversion_slice(sim) top=vhdl_port_element_resolved(sim) top=vhdl_port_element_wiring(sim) top=bf_vhdl_postponed_assignments top=bf_vhdl_postponed_attributes top=vhdl_batch57_predefined_array_subtype_literals_20261013(test) top=vhdl_predefined_min_max_to_string(a) top=q01_proc_call(t) top=vhdl_procedure_constant_actuals(sim) top=vhdl_procedure_string_actual_range_batch58(sim) top=bf_vhdl_process_relations_of_runtime_slices(sim) top=vhdl_process_unconstrained_constant_aggregate(sim) std=2008
+-- fsim: top=bf_vhdl_part_range_slices top=bf_partial_record_constant_aggregate_element(test) top=bf_vhdl_physical_quotient_contexts top=vhdl_physical_unit_selected_name top=q06_pkg_inst(t) top=s10_pkg_generic_map(t) top=m45_port_formal_own_index_range(t) top=m45_port_generic_actual_lengths_match(test) top=vhdl_port_conversion_slice(sim) top=vhdl_port_element_resolved(sim) top=vhdl_port_element_wiring(sim) top=bf_vhdl_postponed_assignments top=bf_vhdl_postponed_attributes top=vhdl_batch57_predefined_array_subtype_literals_20261013(test) top=vhdl_predefined_min_max_to_string(a) top=q01_proc_call(t) top=vhdl_procedure_constant_actuals(sim) top=vhdl_procedure_string_actual_range_batch58(sim) top=bf_vhdl_process_relations_of_runtime_slices(sim) top=vhdl_process_unconstrained_constant_aggregate(sim) top=vhdl_port_shared_drivers(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== bf_vhdl_part_range_slices ====
 -- Slices of parts of variables by another object's range, or with run-time bounds and an aggregate
@@ -993,6 +993,110 @@ begin
     assert a5'left = 2 and a5(3) = 6 severity failure;
     assert a6(1) = 2 severity failure;
     assert middle = 5 severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_port_shared_drivers ====
+-- Each instance's port is a source of its own of the signal it drives (IEEE
+-- 1076-2008 6.4.2.3, 14.7.2): instances of one architecture that differ only
+-- in the place of their driver among the signal's sources, or in nothing.
+library ieee;
+use ieee.std_logic_1164.all;
+entity vhdl_port_shared_drivers_idle is
+  port (b : inout std_logic; v : inout std_logic_vector(3 downto 0));
+end entity;
+architecture sim of vhdl_port_shared_drivers_idle is
+begin
+  b <= 'Z';
+  v <= (others => 'Z');
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+entity vhdl_port_shared_drivers_device is
+  port (en, d : in std_logic; at : in integer; b : inout std_logic;
+    v : inout std_logic_vector(3 downto 0); w : inout std_logic_vector(3 downto 0));
+end entity;
+architecture sim of vhdl_port_shared_drivers_device is
+begin
+  b <= d when en = '1' else 'Z';
+  v(2 downto 1) <= d & d when en = '1' else "ZZ";
+  v(3) <= 'Z';
+  v(0) <= 'Z';
+  process (en, d, at)
+  begin
+    w <= (others => 'Z');
+    if en = '1' then
+      w(at) <= d;
+    end if;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+entity vhdl_port_shared_drivers is
+end entity;
+architecture sim of vhdl_port_shared_drivers is
+  signal b, one, two : std_logic;
+  signal v, w, x, y : std_logic_vector(3 downto 0);
+  signal e1, e2, d1, d2, both : std_logic := '0';
+  signal a1, a2 : integer := 0;
+begin
+  i1 : entity work.vhdl_port_shared_drivers_idle port map (b, v);
+  i2 : entity work.vhdl_port_shared_drivers_idle port map (b, v);
+  u1 : entity work.vhdl_port_shared_drivers_device port map (e1, d1, a1, b, v, w);
+  u2 : entity work.vhdl_port_shared_drivers_device port map (e2, d2, a2, b, v, w);
+  -- The first source of one signal, the second of the other.
+  p1 : entity work.vhdl_port_shared_drivers_device port map (e1, d1, a1, one, x, x);
+  p2 : entity work.vhdl_port_shared_drivers_idle port map (one, x);
+  q1 : entity work.vhdl_port_shared_drivers_idle port map (two, y);
+  q2 : entity work.vhdl_port_shared_drivers_device port map (e2, d2, a2, two, y, y);
+  -- Alike in every signal.
+  s1 : entity work.vhdl_port_shared_drivers_device port map (both, d1, a1, b, v, w);
+  s2 : entity work.vhdl_port_shared_drivers_device port map (both, d1, a1, b, v, w);
+  process
+    procedure check(ok : boolean; what : string) is
+    begin
+      assert ok report "a driver of another instance: " & what severity failure;
+    end procedure;
+  begin
+    b <= '1';
+    v <= "1010";
+    w <= "ZZZZ";
+    wait for 1 ns;
+    check(b = '1' and v = "1010", "constant");
+    b <= 'Z';
+    v <= "ZZZZ";
+    wait for 1 ns;
+    check(b = 'Z' and v = "ZZZZ" and w = "ZZZZ", "released");
+    check(one = 'Z' and two = 'Z' and x = "ZZZZ" and y = "ZZZZ", "released pair");
+    e1 <= '1';
+    d1 <= '1';
+    a1 <= 1;
+    wait for 1 ns;
+    check(b = '1' and v = "Z11Z" and w = "ZZ1Z", "first drives");
+    check(one = '1' and two = 'Z' and x = "Z11Z" and y = "ZZZZ", "first of the pair");
+    e1 <= '0';
+    e2 <= '1';
+    a2 <= 3;
+    wait for 1 ns;
+    check(b = '0' and v = "Z00Z" and w = "0ZZZ", "second drives");
+    check(one = 'Z' and two = '0' and x = "ZZZZ" and y = "000Z", "second of the pair");
+    e1 <= '1';
+    a1 <= 3;
+    wait for 1 ns;
+    check(b = 'X' and v = "ZXXZ" and w = "XZZZ", "both drive");
+    e1 <= '0';
+    e2 <= '0';
+    both <= '1';
+    wait for 1 ns;
+    check(b = '1' and v = "Z11Z" and w = "1ZZZ", "alike drive");
+    both <= '0';
+    wait for 1 ns;
+    check(b = 'Z' and v = "ZZZZ" and w = "ZZZZ", "alike released");
     report "PASS";
     wait;
   end process;

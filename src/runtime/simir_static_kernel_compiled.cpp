@@ -3914,6 +3914,10 @@ Interpreter::Impl::StaticKernel::copy_compiled_body(
                 field = found->second;
             }
         });
+        // The store's driver is the member, not the template's.
+        if (net_source_field(inst) != nullptr) {
+            set_net_source(inst, net_source_index(inst.d, to.process));
+        }
     }
     return body;
 }
@@ -7710,6 +7714,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             inst.aux = slots_[slot].width;
         }
     };
+    // store_slot's form: sub 1 a narrow slice of a wide slot, sub 2 and 3
+    // sub 0 and 1 of a resolved slot, whose stores resolve its sources
+    // (net_store); imm_a is the slot's word count.
+    const auto slot_store = [&](KInst& inst, const std::uint32_t slot) {
+        inst.sub = static_cast<std::uint8_t>((slots_[slot].words != 1U ? 1U : 0U)
+            + (slots_[slot].resolved ? 2U : 0U));
+        inst.imm_a = slots_[slot].words;
+        net_store(inst, slot);
+    };
     const auto family_leaf = [&](const std::uint32_t family,
                                  const std::uint32_t offset,
                                  const std::uint32_t count) -> const FamilyLeaf* {
@@ -10474,14 +10487,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // source count above the codes' index in imm_b and
                         // the member's source above the width in imm_a.
                         const auto sources = net_source_count(*slot);
-                        const auto own = std::uint64_t {
-                            net_source_index(*slot, member.process) };
-                        if (inst.sub == 3U) {
-                            inst.imm_b |= sources << 32U;
-                            inst.imm_a |= own << 32U;
-                        } else {
-                            inst.imm_b = sources | own << 32U;
-                        }
+                        inst.imm_b = inst.sub == 3U ? inst.imm_b | sources << 32U : sources;
+                        set_net_source(inst, net_source_index(*slot, member.process));
                     }
                     inst.aux = static_cast<std::uint32_t>(body.indices.size());
                     body.indices.push_back(op.selection);
@@ -11048,25 +11055,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // The whole leaf (see the generic decision).
                     inst.d = leaf->slot;
                     inst.offset = 0U;
-                    // Sub 2 and 3: sub 0 and 1 of a resolved slot, whose
-                    // stores resolve its sources (net_store).
-                    inst.sub = static_cast<std::uint8_t>(
-                        (slots_[leaf->slot].words != 1U ? 1U : 0U)
-                        + (slots_[leaf->slot].resolved ? 2U : 0U));
-                    inst.imm_a = slots_[leaf->slot].words;
-                    net_store(inst, leaf->slot);
+                    slot_store(inst, leaf->slot);
                     inst.op = !blocking
                             && domain == SignalUpdateDomain::systemverilog_nba
                         ? KOp::store_slot_nba : KOp::store_slot;
                     inst.flags = 0U;
                 } else if (const auto slot = owned_slot(op.signal.id())) {
-                    // Sub 1: a narrow slice of a wide slot; imm_a is the
-                    // slot's word count.
-                    inst.sub = static_cast<std::uint8_t>(
-                        (slots_[*slot].words != 1U ? 1U : 0U)
-                        + (slots_[*slot].resolved ? 2U : 0U));
-                    inst.imm_a = slots_[*slot].words;
-                    net_store(inst, *slot);
+                    slot_store(inst, *slot);
                     if (offset > slots_[*slot].width
                         || value_width > slots_[*slot].width - offset
                         || (!slice && value_width != slots_[*slot].width)) {
