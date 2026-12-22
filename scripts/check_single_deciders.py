@@ -73,7 +73,7 @@ RAW: dict[str, tuple[re.Pattern[str], tuple[str, ...], str | None]] = {
 
 # clause -> owner file or None; a file counts once per clause it cites.
 CLAUSES: dict[str, str | None] = {
-    "9.2.5": None,      # VHDL adding operators: "&" result bounds
+    "9.2.5": "src/semantic/vhdl_range_rules.hpp",  # "&" result bounds
     "9.3.3.3": None,    # VHDL array aggregates: bounds of the result
     "4.2.2.2": None,    # VHDL constant and variable class formals
 }

@@ -4,6 +4,10 @@
 -- fsim-expect-text: outside its selected source dimension
 -- fsim-expect: FSIM-ELAB-GENERIC-008 top=m45_generic_concatenation_actual_length std=2008 only
 -- fsim-expect-text: does not have the length of the formal's constrained array subtype
+-- fsim-expect: FSIM-ELAB-GENERIC-008 top=generic_null_actual_ascending_formal std=2008 only
+-- fsim-expect-text: does not have the length of the formal's constrained array subtype
+-- fsim-expect: FSIM-ELAB-GENERIC-008 top=generic_null_actual_descending_formal std=2008 only
+-- fsim-expect-text: does not have the length of the formal's constrained array subtype
 -- fsim-expect: FSIM-ELAB-GENERIC-008 top=m45_generic_qualified_actual_length std=2008 only
 -- fsim-expect-text: does not have the length of the formal's constrained array subtype
 -- fsim-expect: FSIM-ELAB-GENERIC-008 top=m45_generic_string_actual_length std=2008 only
@@ -468,4 +472,52 @@ begin
     report "PASS";
     wait;
   end process;
+end architecture;
+
+-- ==== generic_null_actual_ascending_formal ====
+-- IEEE 1076-2008 5.3.2.2, 9.3.6: a null slice has no element for each of the four
+-- of the formal.
+entity generic_null_actual_ascending_formal_sub is
+  generic (g : bit_vector(0 to 3));
+end entity;
+
+architecture a of generic_null_actual_ascending_formal_sub is
+begin
+end architecture;
+
+entity generic_null_actual_ascending_formal is
+end entity;
+
+architecture sim of generic_null_actual_ascending_formal is
+  constant c : bit_vector(0 to 7) := "11111111";
+  function same(x : bit_vector) return bit_vector is
+  begin
+    return x;
+  end function;
+begin
+  u : entity work.generic_null_actual_ascending_formal_sub generic map (g => c(5 to 2));
+end architecture;
+
+-- ==== generic_null_actual_descending_formal ====
+-- IEEE 1076-2008 5.3.2.2, 9.3.6: the null value a function returns has no element
+-- for each of the four of the formal.
+entity generic_null_actual_descending_formal_sub is
+  generic (g : bit_vector(3 downto 0));
+end entity;
+
+architecture a of generic_null_actual_descending_formal_sub is
+begin
+end architecture;
+
+entity generic_null_actual_descending_formal is
+end entity;
+
+architecture sim of generic_null_actual_descending_formal is
+  constant c : bit_vector(0 to 7) := "11111111";
+  function same(x : bit_vector) return bit_vector is
+  begin
+    return x;
+  end function;
+begin
+  u : entity work.generic_null_actual_descending_formal_sub generic map (g => same(c(5 to 2)));
 end architecture;

@@ -44,6 +44,7 @@
 #include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/index_distance.hpp"
+#include "../semantic/vhdl_range_rules.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -10079,12 +10080,8 @@ provided_type_of_stored_identity(
                 if (packed != nullptr
                     && (compatible_layout
                         || missing_unconstrained_layout)) {
-                    const auto distance = index_distance(
-                        packed->left_bound, packed->right_bound);
-                    const bool valid_actual_range
-                        = distance
-                            != std::numeric_limits<std::uint64_t>::max()
-                        && distance + 1U == packed->bits.size();
+                    const bool valid_actual_range = semantic::vhdl_range::bounds_hold(
+                        packed->left_bound, packed->right_bound, packed->bits.size());
                     auto bound_value = *packed;
                     if (valid_actual_range
                         && (unconstrained_formal
@@ -10094,15 +10091,9 @@ provided_type_of_stored_identity(
                         if (!unconstrained_formal) {
                             const auto bounds = compiled_packed_range(
                                 *effective_subtype);
-                            const auto formal_distance = bounds
-                                ? index_distance(
-                                      bounds->left, bounds->right)
-                                : std::numeric_limits<std::uint64_t>::max();
                             valid_formal_range = bounds
-                                && formal_distance
-                                    != std::numeric_limits<std::uint64_t>::max()
-                                && formal_distance + 1U
-                                    == bound_value.bits.size();
+                                && semantic::vhdl_range::holds(bounds->left, bounds->right,
+                                    bounds->descending, bound_value.bits.size());
                             if (valid_formal_range) {
                                 bound_value.left_bound = bounds->left;
                                 bound_value.right_bound = bounds->right;
@@ -10204,12 +10195,8 @@ provided_type_of_stored_identity(
                             == frontend::ValueDomain::Logic9)
                     && packed->bits == composite->to_msb_string()
                     && packed->bits.size() == composite->width()) {
-                    const auto distance = index_distance(
-                        packed->left_bound, packed->right_bound);
-                    const bool valid_range
-                        = distance
-                            != std::numeric_limits<std::uint64_t>::max()
-                        && distance + 1U == packed->bits.size();
+                    const bool valid_range = semantic::vhdl_range::bounds_hold(
+                        packed->left_bound, packed->right_bound, packed->bits.size());
                     const bool unconstrained_builtin_vector
                         = typed_formal_subtype->builtin_type
                                 == semantic::vhdl::BuiltinTypeIdentity::
@@ -10226,15 +10213,9 @@ provided_type_of_stored_identity(
                             const auto bounds
                                 = compiled_packed_range(
                                     *typed_formal_subtype);
-                            const auto bounds_distance = bounds
-                                ? index_distance(bounds->left,
-                                      bounds->right)
-                                : std::numeric_limits<std::uint64_t>::max();
                             if (!bounds
-                                || bounds_distance
-                                    == std::numeric_limits<std::uint64_t>::max()
-                                || bounds_distance + 1U
-                                    != bound_value.bits.size()) {
+                                || !semantic::vhdl_range::holds(bounds->left, bounds->right,
+                                    bounds->descending, bound_value.bits.size())) {
                                 bound_value.bits.clear();
                             } else {
                                 bound_value.left_bound = bounds->left;

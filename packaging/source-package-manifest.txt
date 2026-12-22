@@ -1511,6 +1511,7 @@ src/semantic/vhdl_hir.cpp
 src/semantic/vhdl_interface_package_map.cpp
 src/semantic/vhdl_native_identity.cpp
 src/semantic/vhdl_native_intrinsic_stamp.cpp
+src/semantic/vhdl_range_rules.hpp
 src/semantic/vhdl_standard_catalog.cpp
 src/semantic/vhdl_standard_declaration.cpp
 src/support/allocation_hooks.cpp

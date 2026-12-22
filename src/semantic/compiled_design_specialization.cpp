@@ -22,6 +22,7 @@
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "resolution_memo.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
+#include "vhdl_range_rules.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "integral_identity_memo.hpp"
 
@@ -3954,8 +3955,18 @@ private:
                 ? std::optional { std::move(value) }
                 : std::nullopt;
         }
-        const auto width = vhdl_range_width(bounds->first, bounds->second);
-        if (!width || *width != value.packed.bits.size()) {
+        // A null value fits a null range only, which the direction decides.
+        const bool fits = value.packed.bits.empty()
+            ? std::ranges::any_of(subtype.constraints,
+                  [&](const vhdl::RangeConstraint& constraint) {
+                      return constraint.null
+                          || (!constraint.direction_from_bounds
+                              && vhdl_range::is_null(
+                                  bounds->first, bounds->second, constraint.descending));
+                  })
+            : vhdl_range::bounds_hold(
+                  bounds->first, bounds->second, value.packed.bits.size());
+        if (!fits) {
             return std::nullopt;
         }
         value.packed.left_bound = bounds->first;
@@ -4068,9 +4079,8 @@ private:
             return std::nullopt;
         }
 
-        const auto actual_width = vhdl_range_width(
-            value.packed.left_bound, value.packed.right_bound);
-        if (!actual_width || *actual_width != value.packed.bits.size()) {
+        if (!vhdl_range::bounds_hold(value.packed.left_bound,
+                value.packed.right_bound, value.packed.bits.size())) {
             return std::nullopt;
         }
 
@@ -4196,20 +4206,8 @@ private:
         vhdl::SubtypeIndication element_subtype;
     };
 
-    struct VhdlArrayRange {
-        std::int64_t left { };
-        std::int64_t right { };
-        bool descending { };
-        bool null { };
-    };
-
-    struct VhdlIndexSubtypeRange {
-        std::int64_t left { };
-        std::int64_t right { };
-        std::int64_t minimum { };
-        std::int64_t maximum { };
-        bool descending { };
-    };
+    using VhdlArrayRange = vhdl_range::ArrayRange;
+    using VhdlIndexSubtypeRange = vhdl_range::IndexSubtype;
 
     [[nodiscard]] std::optional<TypeId> vhdl_array_base_type(
         const vhdl::SubtypeIndication& subtype)
@@ -4264,7 +4262,7 @@ private:
             return std::nullopt;
         }
         const auto null = source.null
-            || (source.descending ? *left < *right : *left > *right);
+            || vhdl_range::is_null(*left, *right, source.descending);
         return VhdlArrayRange {
             *left, *right, source.descending, null
         };
@@ -4398,20 +4396,12 @@ private:
     [[nodiscard]] static std::optional<std::size_t>
     vhdl_array_range_width(const VhdlArrayRange& range)
     {
-        if (range.null) {
-            const auto null_by_direction = range.descending
-                ? range.left < range.right
-                : range.left > range.right;
-            if (!null_by_direction) {
-                return std::nullopt;
-            }
-            return std::size_t { 0U };
-        }
-        if ((range.descending && range.left < range.right)
-            || (!range.descending && range.left > range.right)) {
+        if (range.null
+            != vhdl_range::is_null(range.left, range.right, range.descending)) {
             return std::nullopt;
         }
-        return vhdl_range_width(range.left, range.right);
+        return range.null ? std::size_t { 0U }
+                          : vhdl_range_width(range.left, range.right);
     }
 
     [[nodiscard]] std::optional<VhdlArrayRange>
@@ -4822,34 +4812,25 @@ private:
 
     /// The range of `width` (> 0) elements starting at the left bound of an
     /// array type's index subtype, as an unconstrained array value takes
-    /// (IEEE 1076-2008 9.2.5). An invalid `array_type` is the compiler-served
-    /// BOOLEAN_VECTOR (vhdl_boolean_array_subtype_info), indexed by NATURAL
-    /// (16.3): 0 to width - 1.
+    /// (IEEE 1076-2008 9.2.5).
     [[nodiscard]] std::optional<VhdlArrayRange>
     vhdl_index_subtype_leading_range(
         const TypeId array_type, const std::size_t width)
     {
-        const auto index_range = array_type.valid()
+        const auto index = vhdl_result_index_subtype(array_type);
+        return index ? vhdl_range::leading(*index, width) : std::nullopt;
+    }
+
+    /// The index subtype of the array type `array_type`; an invalid one is a
+    /// compiler-served vector with no TypeId (BOOLEAN_VECTOR, BIT_VECTOR),
+    /// indexed by NATURAL (16.3).
+    [[nodiscard]] std::optional<VhdlIndexSubtypeRange>
+    vhdl_result_index_subtype(const TypeId array_type)
+    {
+        constexpr auto high = std::numeric_limits<std::int64_t>::max();
+        return array_type.valid()
             ? vhdl_array_index_subtype_range(array_type)
-            : std::optional { VhdlIndexSubtypeRange { 0,
-                  std::numeric_limits<std::int64_t>::max(), 0,
-                  std::numeric_limits<std::int64_t>::max(), false } };
-        if (!index_range
-            || width - 1U
-                > static_cast<std::size_t>(
-                    std::numeric_limits<std::int64_t>::max())) {
-            return std::nullopt;
-        }
-        const auto offset = static_cast<std::int64_t>(width - 1U);
-        const auto right = index_range->descending
-            ? checked_subtract(index_range->left, offset)
-            : checked_add(index_range->left, offset);
-        if (!right || *right < index_range->minimum
-            || *right > index_range->maximum) {
-            return std::nullopt;
-        }
-        return VhdlArrayRange {
-            index_range->left, *right, index_range->descending, false };
+            : std::optional { VhdlIndexSubtypeRange { 0, high, 0, high, false } };
     }
 
     [[nodiscard]] bool vhdl_boolean_array_is_unconstrained(
@@ -6706,8 +6687,10 @@ private:
             // The predefined equality of two arrays (9.2.3) compares
             // elements: of STD_ULOGIC, its nine literals, each held as its
             // own character, so equal characters are equal values.
-            if (!vhdl_std_ulogic_characters(left->packed.bits)
-                || !vhdl_std_ulogic_characters(right->packed.bits)) {
+            // Null arrays are equal to each other and to no other (9.2.3).
+            if ((!left->packed.bits.empty() && !vhdl_std_ulogic_characters(left->packed.bits))
+                || (!right->packed.bits.empty()
+                    && !vhdl_std_ulogic_characters(right->packed.bits))) {
                 return std::nullopt;
             }
             const bool equal
@@ -6723,8 +6706,9 @@ private:
         if (!expression.resolved_declaration
             && (operation == P::lt || operation == P::le
                 || operation == P::gt || operation == P::ge)) {
-            if (!vhdl_known_bits(left->packed.bits)
-                || !vhdl_known_bits(right->packed.bits)) {
+            // A null array is a proper prefix of every other (9.2.3).
+            if ((!left->packed.bits.empty() && !vhdl_known_bits(left->packed.bits))
+                || (!right->packed.bits.empty() && !vhdl_known_bits(right->packed.bits))) {
                 return std::nullopt;
             }
             const auto order = left->packed.bits.compare(right->packed.bits);
@@ -6995,8 +6979,7 @@ private:
                 }
                 const auto width = *left_width + *right_width;
                 if (width == 0U) {
-                    // IEEE 1076-1993 7.2.4: when both operands are null,
-                    // the result is the right operand.
+                    // Both null: the result is the right operand (9.2.5).
                     result = right_operand;
                     continue;
                 }
@@ -7035,9 +7018,22 @@ private:
             }
             bits += operand.packed.bits;
         }
+        // Both null: the result is the right operand (9.2.5).
         if (bits.empty()) {
-            return std::nullopt;
+            return operands.back();
         }
+        // Elements of BIT or STD_ULOGIC are the packed bits, and the result
+        // takes its bounds from the index subtype of its type (9.2.5).
+        const auto element = vhdl_logic_array_element(expression);
+        if (const auto index = element
+                ? vhdl_result_index_subtype(element->array_type)
+                : std::nullopt) {
+            const auto range = vhdl_range::concatenation(*index, bits.size(), { });
+            return range ? std::optional { vhdl_packed_value(
+                               std::move(bits), range->left, range->right) }
+                         : std::nullopt;
+        }
+        // Else the bounds of the bit layout, the leftmost bit highest.
         const auto left = static_cast<std::int64_t>(bits.size() - 1U);
         return vhdl_packed_value(std::move(bits), left, 0);
     }
@@ -7063,15 +7059,19 @@ private:
         if (!right) {
             return std::nullopt;
         }
-        const auto width = vhdl_range_width(*left, *right);
-        if (!width) {
+        // The discrete range gives the bounds in its written direction, so a
+        // null range gives a null slice (8.5).
+        using Direction = vhdl::WrittenRangeDirection;
+        const auto range = vhdl_range::slice(*left, *right,
+            expression.range_direction == Direction::none
+                ? *left >= *right
+                : expression.range_direction == Direction::downto);
+        const auto width = range.null ? std::optional { std::size_t { 0U } }
+                                      : vhdl_range_width(*left, *right);
+        if (!width || !consume_constant_work_unit(*width)) {
             return std::nullopt;
         }
-        if (!consume_constant_work_unit(*width)) {
-            return std::nullopt;
-        }
-        const auto descending = *left >= *right;
-        const auto step = descending ? -1 : 1;
+        const auto step = range.descending ? -1 : 1;
         std::string bits;
         bits.reserve(*width);
         auto index = *left;
@@ -8492,9 +8492,8 @@ private:
             }
             // A qualified expression has the index range its type mark
             // gives, or, a mark that is unconstrained, its operand's
-            // (9.3.5); a string literal, or a concatenation that starts
-            // with one, takes NATURAL'LEFT = 0 and the ascending direction
-            // there (9.3.2, 9.2.5; KF-1217-82: `std_logic_vector'("10XZ")`
+            // (9.3.5); a string literal takes NATURAL'LEFT = 0 and the
+            // ascending direction there (9.3.2; KF-1217-82: `std_logic_vector'("10XZ")`
             // kept the literal's default 3 downto 0, and an element of a
             // constant of that value read the wrong position).
             if (expression.marker == support::ExpressionMarker::vhdl_qualified) {
@@ -8518,9 +8517,8 @@ private:
                         return std::nullopt;
                     }
                     const auto width = vhdl_range_width(*index->left, *index->right);
-                    const bool null_range = index->descending
-                        ? *index->left < *index->right
-                        : *index->left > *index->right;
+                    const bool null_range = vhdl_range::is_null(
+                        *index->left, *index->right, index->descending);
                     const auto length = null_range ? std::int64_t { }
                         : width ? static_cast<std::int64_t>(*width)
                                 : std::int64_t { -1 };
@@ -8530,19 +8528,9 @@ private:
                     value->packed.left_bound = *index->left;
                     value->packed.right_bound = *index->right;
                 } else if (subtype != nullptr && count != 0) {
-                    const auto literal_start = [&] {
-                        auto current = unit_.find_expression(expression.operands.front());
-                        while (current && current->vhdl != nullptr
-                            && current->vhdl->kind == vhdl::ExpressionKind::binary
-                            && vhdl_folded_operation(*current->vhdl).operation
-                                == vhdl::PredefinedOperation::concatenate
-                            && !current->vhdl->operands.empty()) {
-                            current = unit_.find_expression(current->vhdl->operands.front());
-                        }
-                        return current && current->vhdl != nullptr
-                            && current->vhdl->kind == vhdl::ExpressionKind::string_literal;
-                    };
-                    if (!literal_start()) {
+                    const auto operand = unit_.find_expression(expression.operands.front());
+                    if (!operand || operand->vhdl == nullptr
+                        || operand->vhdl->kind != vhdl::ExpressionKind::string_literal) {
                         return value;
                     }
                     value->packed.left_bound = 0;
@@ -13435,7 +13423,7 @@ private:
     {
         const auto length = [](const std::int64_t left, const std::int64_t right,
                                 const bool descending) -> std::uint64_t {
-            if (descending ? left < right : left > right) {
+            if (vhdl_range::is_null(left, right, descending)) {
                 return 0U;
             }
             return (left > right ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
@@ -13845,7 +13833,7 @@ private:
         const auto& range = written.constraints.front();
         const auto left = value(range.left, range.left_expression);
         const auto right = value(range.right, range.right_expression);
-        if (!left || !right || (range.descending ? *left < *right : *left > *right)) {
+        if (!left || !right || vhdl_range::is_null(*left, *right, range.descending)) {
             return false;
         }
         const auto* const definition = written.type_mark.target.valid()
@@ -14563,10 +14551,15 @@ private:
                         if (!length || *length <= 0 || !start) {
                             return std::nullopt;
                         }
-                        const auto right = start->second ? start->first - (*length - 1)
-                                                         : start->first + (*length - 1);
-                        context_descending = start->second;
-                        return std::pair { start->first, right };
+                        constexpr auto limit = std::numeric_limits<std::int64_t>::max();
+                        const auto leading = vhdl_range::leading(
+                            { start->first, start->first, -limit - 1, limit, start->second },
+                            static_cast<std::uint64_t>(*length));
+                        if (!leading) {
+                            return std::nullopt;
+                        }
+                        context_descending = leading->descending;
+                        return std::pair { leading->left, leading->right };
                     }
                     // A predefined `not` has its operand's index range
                     // (9.2.2): the rule applies to that operand (KF-1216-22;
@@ -14636,9 +14629,8 @@ private:
                                           : evaluate_vhdl_value(*declaration->vhdl->initializer);
                 if (value && value->kind == VhdlConstantValue::Kind::packed
                     && (value->packed.bits.empty()
-                        || vhdl_range_width(value->packed.left_bound,
-                               value->packed.right_bound)
-                            == value->packed.bits.size())) {
+                        || vhdl_range::bounds_hold(value->packed.left_bound,
+                            value->packed.right_bound, value->packed.bits.size()))) {
                     bounds = std::pair { value->packed.left_bound, value->packed.right_bound };
                 } else if (value && value->kind == VhdlConstantValue::Kind::array
                     && (!value->array_null || attribute == Attribute::left
@@ -14748,15 +14740,12 @@ private:
                     *declaration_id);
                 if (actual
                     && actual->kind == VhdlConstantValue::Kind::packed) {
-                    const auto actual_width = vhdl_range_width(
-                        actual->packed.left_bound,
-                        actual->packed.right_bound);
-                    if (actual_width
-                        && *actual_width == actual->packed.bits.size()
-                        && *actual_width
-                            <= static_cast<std::size_t>(
-                                std::numeric_limits<std::int64_t>::max())) {
-                        return static_cast<std::int64_t>(*actual_width);
+                    const auto count = actual->packed.bits.size();
+                    if (vhdl_range::bounds_hold(actual->packed.left_bound,
+                            actual->packed.right_bound, count)
+                        && count <= static_cast<std::size_t>(
+                               std::numeric_limits<std::int64_t>::max())) {
+                        return static_cast<std::int64_t>(count);
                     }
                 }
             }

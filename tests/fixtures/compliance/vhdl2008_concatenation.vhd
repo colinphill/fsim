@@ -723,12 +723,50 @@ end architecture;
 -- bounds: 2 to 7 for `f(2 to 4) & f(2 to 4)`, not 0 to 5.
 -- xsim agrees; nvc 1.x rejects the concatenation of two null slices
 -- ("missing choice for element 0") where 9.2.5 gives the right operand.
+-- The same rules for the values of constants, and 8.5: the discrete range of a
+-- slice gives its bounds in the written direction, so a null range gives a
+-- null slice.
+library ieee;
+use ieee.std_logic_1164.all;
+
 entity bf_vhdl_concatenation_index_subtype_bounds is
 end entity;
 
 architecture sim of bf_vhdl_concatenation_index_subtype_bounds is
   subtype down_index is integer range 10 downto 0;
   type down_bits is array (down_index range <>) of bit;
+
+  function join(a, b : std_logic_vector) return std_logic_vector is
+  begin
+    return a & b;
+  end function;
+  function identity(x : bit_vector) return bit_vector is
+  begin
+    return x;
+  end function;
+  function length_of(x : bit_vector) return integer is
+  begin
+    return x'length;
+  end function;
+  function first(x : std_logic_vector) return std_ulogic is
+  begin
+    return x(0);
+  end function;
+
+  constant word : std_logic_vector(7 downto 0) := "10100100";
+  constant ones : bit_vector(0 to 7) := "11111111";
+  constant joined : std_logic_vector := join(word(7 downto 6), word(1 downto 0));
+  constant empty : std_logic_vector := word(2 downto 5);
+  constant empty_sized : std_logic_vector(2 downto 5) := word(2 downto 5);
+  constant two_empty : std_logic_vector := word(2 downto 5) & word(2 downto 5);
+  constant empty_length : integer := length_of(ones(5 to 2));
+  constant up : std_logic_vector(0 to 7) := x"96";
+  constant leftmost : std_ulogic := first(up(3 to 3) & up(0 to 1));
+  constant empty_count : integer := empty'length;
+  constant two_empty_count : integer := two_empty'length;
+  constant empty_equal : boolean := word(2 downto 5) = word(1 downto 2);
+  constant empty_less : boolean := word(2 downto 5) < word(1 downto 0);
+  constant empty_returned : integer := length_of(identity(ones(5 to 2)));
 begin
   process
     variable errors : natural := 0;
@@ -785,6 +823,16 @@ begin
   begin
     of_formal(v8, s8, d6);
     bits("static slices", v8(2 to 4) & v8(2 to 4), 0, 5, "011011");
+    check("constant result", joined'left, joined'right, 0, 3);
+    assert joined = "1000" and joined(0) = '1' and joined(3) = '0'
+      report "constant result: got " & to_string(joined) severity failure;
+    check("null slice constant", empty_count, empty_sized'length, 0, 0);
+    check("null slice constant bounds", empty_sized'left, empty_sized'right, 2, 5);
+    check("two null slices", two_empty_count, empty_length, 0, 0);
+    assert empty_equal and empty_less report "relations of null slices" severity failure;
+    check("null array returned by a function", empty_returned, 0, 0, 0);
+    assert leftmost = '1'
+      report "element 0 of a concatenation passed to a function: got " & std_ulogic'image(leftmost) severity failure;
     if errors = 0 then
       report "PASS";
     end if;

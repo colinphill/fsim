@@ -49,6 +49,7 @@
 #include "hierarchy_sv_constant_values.hpp"
 #include "scoped_bindings.hpp"
 #include "vhdl_lowering_index.hpp"
+#include "../semantic/vhdl_range_rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -4763,15 +4764,12 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
         if (constant) {
             if (const auto* packed = std::get_if<
                     semantic::SpecializedHirVhdlPackedValue>(&*constant)) {
-                const auto distance = index_distance(
-                    packed->left_bound, packed->right_bound);
                 // The evaluated value's own shape is authoritative for an
                 // unconstrained constant; a reference-width hint can still be
                 // the declaration's unconstrained placeholder width.
-                if (packed->left_bound != packed->right_bound
-                    && distance
-                        != std::numeric_limits<std::uint64_t>::max()
-                    && distance + 1U == packed->bits.size()) {
+                if (packed->left_bound != packed->right_bound && !packed->bits.empty()
+                    && semantic::vhdl_range::bounds_hold(
+                        packed->left_bound, packed->right_bound, packed->bits.size())) {
                     if (proven_width != nullptr) {
                         *proven_width = packed->bits.size();
                     }
@@ -29109,14 +29107,10 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                 if (unconstrained_array && constant_value) {
                     const auto packed = specialized_hir_unit_
                         ->evaluate_vhdl_packed_value_declaration(*selected);
-                    if (packed && !packed->bits.empty()) {
-                        const auto distance = index_distance(
-                            packed->left_bound, packed->right_bound);
-                        if (distance
-                                < std::numeric_limits<std::size_t>::max()
-                            && distance + 1U == packed->bits.size()) {
-                            return packed->bits.size();
-                        }
+                    if (packed && !packed->bits.empty()
+                        && semantic::vhdl_range::bounds_hold(packed->left_bound,
+                            packed->right_bound, packed->bits.size())) {
+                        return packed->bits.size();
                     }
                 }
                 // A deferred constant completed in a package body is
