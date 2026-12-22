@@ -2089,6 +2089,62 @@ void assert_same_link_product(
         right.vhdl_hir.instances());
 }
 
+/// The guard of CompiledDesign::valid()'s check of a dropped type slot's
+/// anchor: every form that declares a type is accepted, and each way to
+/// corrupt the anchor is refused.
+void test_type_target_anchor_validation()
+{
+    auto design = make_compiled_design();
+    assert(design.valid());
+    const auto owner = design.systemverilog_units().front().id;
+    CompiledReference reference;
+    reference.kind = CompiledReferenceKind::package;
+    reference.owner = owner;
+    reference.library = "work";
+    reference.name = "types_pkg";
+    CompiledSystemVerilogTypeTarget anchor;
+    anchor.unit = owner;
+    anchor.typedef_declaration = { "work", "types_pkg",
+        sv::DeclarationForm::typedef_declaration, "word_t", "digest", 1U, 2U };
+    reference.systemverilog_type_target = anchor;
+    const auto valid_with = [&](const auto& corrupt) {
+        auto changed = reference;
+        corrupt(changed);
+        design.mutable_references().push_back(std::move(changed));
+        const auto valid = design.valid();
+        design.mutable_references().pop_back();
+        return valid;
+    };
+    const auto valid_form = [&](const sv::DeclarationForm form) {
+        return valid_with([&](CompiledReference& changed) {
+            changed.systemverilog_type_target->typedef_declaration.form = form;
+        });
+    };
+    assert(valid_form(sv::DeclarationForm::typedef_declaration));
+    assert(valid_form(sv::DeclarationForm::nettype_declaration));
+    assert(valid_form(sv::DeclarationForm::type_parameter));
+    assert(!valid_form(sv::DeclarationForm::function));
+    assert(!valid_form(sv::DeclarationForm::task));
+    assert(!valid_form(sv::DeclarationForm::variable));
+    assert(!valid_form(sv::DeclarationForm::parameter));
+    assert(!valid_form(sv::DeclarationForm::enumeration_literal));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.kind = CompiledReferenceKind::module;
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->unit.reset();
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->class_identity = "work::C";
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->typedef_declaration.name.clear();
+    }));
+    assert(!valid_with([](CompiledReference& changed) {
+        changed.systemverilog_type_target->typedef_declaration.source_end = 1U;
+    }));
+}
+
 void test_compiled_udp_validation()
 {
     const auto source = SourceSpanId::from_index(0);
@@ -14354,6 +14410,7 @@ void run_compiled_design_tests()
     assert(moved.find_unit(UnitKind::vhdl_architecture,
         {}, "entity_unit", "rtl"));
 
+    test_type_target_anchor_validation();
     test_compiled_udp_validation();
     test_compiled_design_linker();
     test_vhdl_call_package_link_references();
