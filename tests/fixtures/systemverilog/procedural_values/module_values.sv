@@ -7,7 +7,52 @@
 // the sampled value of an automatic variable, and a past value of one, is
 // its current value, so it never changes, rises or falls (16.5.1, 16.9.3).
 typedef enum logic [1:0] {RED, GREEN, BLUE} color_t;
+// Every instance writes its own variable through a run-time index (23.3.2).
+module index_write(input logic clk, input logic [1:0] at, output logic [3:0] q, output logic [3:0] decoded);
+  always @(posedge clk) q[at] <= 1'b1;
+  always_comb begin
+    decoded = 0;
+    decoded[at] = 1;
+  end
+endmodule
+// A change made and undone in one activation is two events (9.4.2).
+module undone_edges;
+  logic a = 1, b = 0, go = 0, clk = 0;
+  logic [3:0] q0, q1, d0, d1;
+  int rises = 0, falls = 0, waits = 0, own = 0;
+  index_write i0(clk, 2'd0, q0, d0);
+  index_write i1(clk, 2'd1, q1, d1);
+  always @(posedge a) own++;
+  always @(posedge b) rises++;
+  always @(negedge b) falls++;
+  always @(posedge go) begin
+    b = 1;
+    b = 0;
+  end
+  initial begin
+    @(posedge b);
+    waits = 1;
+  end
+  initial begin
+    #5 a = 0;
+    a = 1;
+    b = 1;
+    b = 0;
+    #1;
+    if (own != 1 || rises != 1 || falls != 1 || waits != 1)
+      $fatal(1, "a change undone in one activation ran %0d %0d %0d %0d processes", own, rises, falls, waits);
+    go = 1;
+    #1;
+    if (rises != 2 || falls != 2)
+      $fatal(1, "a change undone in an edge process ran %0d %0d processes", rises, falls);
+    clk = 1;
+    #1;
+    if (q0 !== 4'bxxx1 || q1 !== 4'bxx1x || d0 !== 4'b0001 || d1 !== 4'b0010)
+      $fatal(1, "two instances wrote through their indexes %b %b %b %b", q0, q1, d0, d1);
+  end
+endmodule
 module top;
+  undone_edges edges();
   color_t color = BLUE;
   int k;
   task automatic locals();

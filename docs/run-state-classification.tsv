@@ -1083,6 +1083,7 @@ kernel.impl	nba_	S	scratch: empty at a save point (a non-empty queue refuses the
 kernel.impl	pending_generic_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	output_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	trigger_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
+kernel.impl	checked_edges_	W	the edge check's working list: filled from trigger_queue_ before every use
 kernel.impl	triggered_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	nba_spare_	W	allocator cache or spare buffer: holds capacity, never run state
 kernel.impl	pending_generic_spare_	W	allocator cache or spare buffer: holds capacity, never run state
@@ -1436,6 +1437,7 @@ kernel.slot	targets	D	slot structure from the artifact
 kernel.slot	edges	D	slot structure from the artifact
 kernel.slot	edge_seen	P	slot dynamic fields (S5)
 kernel.slot	trigger_pending	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
+kernel.slot	trigger_position	S	its place in trigger_queue_: read only while trigger_pending is set, which refuses the save
 kernel.slot	output	D	slot structure from the artifact, or set when the restored run's own observers watch the signal again
 kernel.slot	output_pending	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.slot	publish_nba	D	slot structure from the artifact

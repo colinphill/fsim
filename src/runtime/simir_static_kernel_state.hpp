@@ -13,6 +13,7 @@
 #include "simir_kernel_word_ops.hpp"
 #include "simir_operation_kinds.hpp"
 #include "simir_static_kernel_dynamic.hpp"
+#include "simir_static_kernel_edges.hpp"
 #include "simir_static_kernel_ir.hpp"
 #include "simir_static_kernel_native.hpp"
 #include "simir_static_kernel_pool.hpp"
@@ -246,11 +247,6 @@ struct Reader {
     std::uint32_t offset { };
     /// Zero means the complete signal.
     std::uint32_t width { };
-};
-
-struct EdgeReader {
-    std::uint32_t member { };
-    EdgeKind edge { EdgeKind::posedge };
 };
 
 struct WriterRegion {
@@ -1586,6 +1582,7 @@ private:
         std::vector<EdgeReader> edges;
         Logic4 edge_seen { Logic4::x };
         bool trigger_pending { };
+        std::uint32_t trigger_position { };
         bool output { };
         bool output_pending { };
         /// Changed during or after this activation's NBA commit: published
@@ -3882,7 +3879,9 @@ private:
     bool drain_nettype_resolutions();
     /// Drains pending nettype resolutions at the end of an Active round.
     bool finish_nettype_resolutions();
+    void note_edge_change(std::uint32_t slot);
     void check_owned_edges();
+    void schedule_passed_edge(std::uint32_t id, ProcessId writer);
     void commit_pending();
     /// `immediate` commits Active-region values at once. `ending` (the end
     /// of simulation, where no later region runs and the scheduler may have
@@ -6694,7 +6693,8 @@ private:
     std::vector<NbaEntry> nba_;
     std::vector<Pending> pending_generic_;
     std::vector<std::uint32_t> output_queue_;
-    std::vector<std::uint32_t> trigger_queue_;
+    static_kernel_detail::PendingEdges trigger_queue_;
+    std::vector<static_kernel_detail::PendingEdge> checked_edges_;
     std::vector<std::uint32_t> triggered_;
     /// Spare storage the drained queues above swap with (QueueDrain).
     std::vector<NbaEntry> nba_spare_;

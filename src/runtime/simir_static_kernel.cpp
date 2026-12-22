@@ -4616,9 +4616,8 @@ void Interpreter::Impl::StaticKernel::slot_changed_general(
             wake_waiters(slot_waiters_[slot_index], change);
         }
     }
-    if (!slot.edges.empty() && !slot.trigger_pending) {
-        slot.trigger_pending = true;
-        trigger_queue_.push_back(slot_index);
+    if (!slot.edges.empty()) {
+        note_edge_change(slot_index);
     }
 }
 
@@ -11970,23 +11969,6 @@ void Interpreter::Impl::StaticKernel::run_settle_entry(const std::uint32_t entry
     scratch().running_member = entry;
     run(entry);
     scratch().running_member = no_slot;
-}
-
-void Interpreter::Impl::StaticKernel::check_owned_edges()
-{
-    for (const auto slot_index : trigger_queue_) {
-        auto& slot = slots_[slot_index];
-        slot.trigger_pending = false;
-        const auto before = slot.edge_seen;
-        const auto after = slot_edge_bit(slot_index);
-        slot.edge_seen = after;
-        for (const auto& reader : slot.edges) {
-            if (edge_matches(reader.edge, before, after)) {
-                schedule_edge(reader.member);
-            }
-        }
-    }
-    trigger_queue_.clear();
 }
 
 void Interpreter::Impl::StaticKernel::commit_pending()
