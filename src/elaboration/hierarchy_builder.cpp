@@ -1278,19 +1278,17 @@ make_systemverilog_template_signal_remap(
     return remap;
 }
 
-template<class Remaps>
 bool remap_template_operations(
     OperationList& operations,
     const std::map<SignalId, SignalId>& signal_remap,
     const std::string_view from_hierarchy,
-    const std::string_view to_hierarchy,
-    const Remaps& remaps)
+    const std::string_view to_hierarchy)
 {
     for (std::size_t index = 0; index < operations.size(); ++index) {
         // A template's operations all passed remap_concurrent_operation when
         // it was cached; only signal operands and debug scopes change.
         const auto& stored = std::as_const(operations)[index];
-        if (!visit_operation(remaps, stored)) {
+        if (!operation_names_instance(stored)) {
             continue;
         }
         // A debug point without an instruction override is remapped from
@@ -1372,19 +1370,7 @@ bool remap_systemverilog_template_process(
     }
 
     if (!remap_template_operations(process.operations, signal_remap,
-            from_hierarchy, to_hierarchy,
-            [](const auto& value) {
-                using Type = std::decay_t<decltype(value)>;
-                return std::is_same_v<Type, DebugPoint>
-                    || std::is_same_v<Type, ReadSignal>
-                    || std::is_same_v<Type, WriteBlocking>
-                    || std::is_same_v<Type, WriteUpdate>
-                    || std::is_same_v<Type, WriteBlockingSlice>
-                    || std::is_same_v<Type, WriteUpdateSlice>
-                    || std::is_same_v<Type, WriteUpdateDynamicPartSlice>
-                    || std::is_same_v<Type, WriteProjected>
-                    || std::is_same_v<Type, WriteProjectedSlice>;
-            })) {
+            from_hierarchy, to_hierarchy)) {
         return false;
     }
 
@@ -2329,37 +2315,7 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             // package subprogram invocations); only signal operands and
             // debug scopes change.
             if (!remap_template_operations(replay.operations, signal_remap,
-                    cached_name, replay.name,
-                    [](const auto& value) {
-                        using Type = std::decay_t<decltype(value)>;
-                        return std::is_same_v<Type, DebugPoint>
-                            || std::is_same_v<Type, ReadSignal>
-                            || std::is_same_v<Type, SignalEvent>
-                            || std::is_same_v<Type, SignalLastValue>
-                            || std::is_same_v<Type, SignalLastEvent>
-                            || std::is_same_v<Type, SignalActive>
-                            || std::is_same_v<Type, SignalLastActive>
-                            || std::is_same_v<Type, SignalDriving>
-                            || std::is_same_v<Type, SignalDrivingValue>
-                            || std::is_same_v<Type, WriteBlocking>
-                            || std::is_same_v<Type, WriteUpdate>
-                            || std::is_same_v<Type, WriteBlockingSlice>
-                            || std::is_same_v<Type, WriteUpdateSlice>
-                            || std::is_same_v<Type,
-                                WriteUpdateDynamicPartSlice>
-                            || std::is_same_v<Type, WriteProjected>
-                            || std::is_same_v<Type, WriteProjectedSlice>
-                            || std::is_same_v<Type,
-                                WriteProjectedDynamicSlice>
-                            || std::is_same_v<Type,
-                                WriteProjectedWaveformSlice>
-                            || std::is_same_v<Type,
-                                WriteProjectedWaveformDynamicSlice>
-                            || std::is_same_v<Type,
-                                WriteBlockingDynamicSlice>
-                            || std::is_same_v<Type,
-                                WriteUpdateDynamicSlice>;
-                    })) {
+                    cached_name, replay.name)) {
                 return std::nullopt;
             }
             for (auto& sensitivity : replay.static_sensitivity) {

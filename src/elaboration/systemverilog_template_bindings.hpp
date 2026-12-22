@@ -66,6 +66,11 @@ make_systemverilog_template_signal_remap(
     SignalInfoView signal_info,
     std::span<const runtime::simir::Signal> signals);
 
+// Whether `operation` names a signal or a debug scope of its instance: the
+// operations remap_operation_signals has to rewrite when a template moves.
+[[nodiscard]] bool operation_names_instance(
+    const runtime::simir::Operation& operation);
+
 // Rewrites the signal operands of `operation` through `rename`, and its
 // debug scope from `hierarchy`'s first path to its second; with no
 // hierarchy, debug scopes are kept and every operation that names no signal
