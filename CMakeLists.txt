@@ -595,6 +595,14 @@ function(fsim_configure_test target)
   # them on demand.
   if(TARGET fsim_elaborator)
     target_link_libraries(${target} PRIVATE fsim_elaborator)
+    # The elaboration library gives the semantic library its constant
+    # evaluator when it is loaded. Windows loads a library only for a symbol
+    # the program names, so a test that calls the semantic library alone
+    # names the elaborator's entry here.
+    if(WIN32 AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      target_link_options(
+        ${target} PRIVATE "LINKER:-u,fsim_elaborator_entries_v1")
+    endif()
   endif()
   if(TARGET fsim_systemc)
     target_link_libraries(

@@ -1265,9 +1265,11 @@ def self_test_update() -> int:
         suffixes = (".cpp", ".hpp", ".h", ".c", ".inc", ".cc", ".ipp", ".tpp",
                     ".inl", ".cxx", ".hh", ".hxx", ".tcc", ".ixx", ".cppm",
                     ".CPP")
-        for suffix in suffixes:
-            (root / f"include/fsim/f{suffix}").write_text("y\n" * 3,
-                                                          encoding="utf-8")
+        # One stem each: .cpp and .CPP name one file on Windows.
+        scanned = [f"include/fsim/f{index}{suffix}"
+                   for index, suffix in enumerate(suffixes)]
+        for name in scanned:
+            (root / name).write_text("y\n" * 3, encoding="utf-8")
         script = Path(scratch) / "tables.py"
         script.write_text(tables, encoding="utf-8")
         ceilings, body_ceilings = read_tables(script)
@@ -1282,8 +1284,7 @@ def self_test_update() -> int:
             print(f"self-test failed: a non-source file was scanned: {sizes}")
         if body != SAMPLE_COUNTS or sizes.get("src/big.cpp") != 5900 \
                 or sizes.get("src/cr.cpp") != 9 or any(
-                sizes.get(f"include/fsim/f{suffix}") != 3
-                for suffix in suffixes):
+                sizes.get(name) != 3 for name in scanned):
             failed += 1
             print(f"self-test failed: measure() read {sizes} {body}")
         if update(root, script, ceilings, body_ceilings) != 0 \
