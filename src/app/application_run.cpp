@@ -1266,6 +1266,16 @@ struct VcdPortKind {
     support::SystemVerilogNetKind net_kind { support::SystemVerilogNetKind::none };
 };
 
+// Whether a trace of `format` records the value `signal` has where the trace
+// starts. An event has none: a VCD lists it only where it is triggered (IEEE
+// 1800-2023 21.7.2.2).
+[[nodiscard]] bool records_start_value(const project::TraceFormat format,
+    const elaboration::SignalInfo& signal) noexcept
+{
+    return format != project::TraceFormat::vcd
+        || signal.systemverilog_builtin != support::SystemVerilogBuiltinType::event;
+}
+
 // The VCD var_type of a SystemVerilog object (IEEE 1800-2023 21.7.2.1). A
 // port is a net or a variable as its declaration says; any other object as
 // VPI tells them (37.16, 37.17): a net has a net type, a user-defined
@@ -1799,7 +1809,8 @@ std::unique_ptr<TraceState> attach_trace(
         }
         for (const auto& signal : simulation.runtime_adapter().signals()) {
             if (trace->selection->selected(signal.id)) {
-                if (!trace->handles[signal.id].empty()) {
+                if (!trace->handles[signal.id].empty()
+                    && records_start_value(*format, signal)) {
                     const std::array observed { TraceObservationValue {
                         trace->signal_trace_ids[signal.id],
                         simulation.read_signal_snapshot(signal.id), signal.id } };
@@ -1842,7 +1853,8 @@ std::unique_ptr<TraceState> attach_trace(
                 for (const auto& signal : traced.runtime_adapter().signals()) {
                     if (signal.id < state->handles.size()
                         && !state->handles[signal.id].empty()
-                        && state->selection->selected(signal.id)) {
+                        && state->selection->selected(signal.id)
+                        && records_start_value(state->format, signal)) {
                         const std::array observed { TraceObservationValue {
                             state->signal_trace_ids[signal.id],
                             traced.read_signal_snapshot(signal.id), signal.id } };
@@ -2788,7 +2800,7 @@ void attach_hdl_vcd_control(
                 const runtime::PackedLogic4& value,
                 const SimulationTick time,
                 std::uint64_t) {
-            if (state.begun && state.enabled
+            if (state.begun && state.enabled && !state.writer->limit_reached()
                 && state.selected.at(signal)) {
                 state.writer->set_time(time * state.tick_multiplier);
                 write_hdl_vcd_value(state, signal, value);

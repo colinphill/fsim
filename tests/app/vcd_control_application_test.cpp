@@ -229,7 +229,7 @@ endmodule
         != std::string::npos);
 }
 
-// The dump of `body` in module vcd_control_test, on both engines.
+// The dump of `body` in module vcd_control_test, the same on both engines.
 void check_dump(const std::filesystem::path& directory,
     const std::string_view name, const std::string_view body,
     const std::function<void(const std::string&)>& check)
@@ -239,10 +239,46 @@ void check_dump(const std::filesystem::path& directory,
                           << "\nendmodule\n";
     const auto config = config_for(
         directory, source, fsim::project::Optimization::o0);
-    for (const auto engine : { fsim::app::SimulationEngine::interpreter,
-             fsim::app::SimulationEngine::compiled }) {
-        check(run_once(config, engine, directory / "dump.vcd"));
-    }
+    const auto interpreted = run_once(config,
+        fsim::app::SimulationEngine::interpreter, directory / "dump.vcd");
+    check(interpreted);
+    assert(run_once(config, fsim::app::SimulationEngine::compiled,
+               directory / "dump.vcd")
+        == interpreted);
+}
+
+// The run trace of an event that is never triggered declares it and lists it
+// nowhere (IEEE 1800-2023 21.7.2.2).
+void test_run_trace_event(const std::filesystem::path& directory)
+{
+    const auto source = directory / "run_trace_event.sv";
+    std::ofstream(source) << R"(
+module vcd_control_test;
+  event never;
+  logic value = 0;
+  initial #5 value = 1;
+endmodule
+)";
+    auto config = config_for(
+        directory, source, fsim::project::Optimization::o0);
+    config.run.trace_file = directory / "run-trace.vcd";
+    config.run.trace_format = fsim::project::TraceFormat::vcd;
+    fsim::diagnostic::Engine diagnostics;
+    auto project = fsim::app::build_project(config, diagnostics);
+    assert(project);
+    fsim::app::Simulation simulation { std::move(*project), 1000,
+        fsim::app::SimulationEngine::interpreter };
+    const auto trace = fsim::app::TraceRuntime::attach(
+        simulation, config, diagnostics);
+    assert(trace);
+    assert(simulation.run().status == fsim::runtime::RunStatus::completed);
+    assert(trace->close(diagnostics));
+    std::ifstream input(directory / "run-trace.vcd", std::ios::binary);
+    const std::string text { std::istreambuf_iterator<char> { input }, { } };
+    const auto declared = text.find("$var event 1 ! never $end");
+    assert(declared != std::string::npos);
+    assert(text.find('!', text.find("$enddefinitions")) == std::string::npos);
+    assert(text.find("#5\n1\"") != std::string::npos);
 }
 
 // The text of the time increment `time`: from its line to the next one.
@@ -321,6 +357,19 @@ void test_dump_increments(const std::filesystem::path& directory)
             assert(increment(trace, "5").find("$dumpvars\nb1001 !\n$end")
                 != std::string::npos);
             assert(increment(trace, "6").find("b0110 !")
+                != std::string::npos);
+        });
+    // The changes of a step are listed in declaration order.
+    check_dump(directory, "declaration_order", R"(
+  logic first = 0, second = 0, third = 0;
+  always @(posedge third) first = 1;
+  initial begin
+    $dumpvars;
+    #5 third = 1;
+    second = 1;
+  end)",
+        [](const std::string& trace) {
+            assert(increment(trace, "5").find("#5\n1!\n1\"\n1#\n")
                 != std::string::npos);
         });
 }
@@ -494,6 +543,7 @@ endmodule
     test_invalid_vcd_control(directory.path);
     test_default_file_and_limit(directory.path);
     test_dump_increments(directory.path);
+    test_run_trace_event(directory.path);
     test_extended_vcd_controls(
         directory.path, fsim::project::Optimization::o0);
     test_extended_vcd_controls(
