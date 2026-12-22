@@ -2938,8 +2938,11 @@ Lowerer::hir_class_property_profile(
             if (found->parameter && found->initializer) {
                 result.constant = found->initializer;
                 result.constant_specialization = owner;
+                result.type = hir_systemverilog_constant_type(
+                    *hir_class_specialization_unit(*owner), found->declaration, type);
             }
-            return typed_as(std::move(result), type);
+            const auto value_type = result.type;
+            return typed_as(std::move(result), value_type);
         }
         return std::nullopt;
     }
@@ -3118,6 +3121,11 @@ Lowerer::hir_class_property_profile(
             constant_specialization = class_specializations().ancestor(
                 *accessed, *owner_identity);
         }
+        if (constant_specialization) {
+            specialized_type = hir_systemverilog_constant_type(
+                *hir_class_specialization_unit(*constant_specialization),
+                selected->declaration, specialized_type.value_or(selected->type));
+        }
         // A class without parameters has one specialization, whose types
         // already hold the values of the class's localparams (8.25).
         if (!specialized_type) {
@@ -3175,25 +3183,13 @@ Lowerer::hir_class_property_profile(
         if (type.value_form == semantic::sv::TypeForm::string) {
             return std::nullopt;
         }
-        const auto handle = type.value_form
-                == semantic::sv::TypeForm::class_handle
-            || !type.class_identity.empty();
-        const auto width = handle
-            ? std::optional<std::size_t> { 64U }
-            : hir_systemverilog_type_width(type);
-        if (!type.container_form && width && *width != 0U
-            && *width <= std::numeric_limits<std::uint32_t>::max()) {
+        if (!type.container_form) {
             HirClassPropertyProfile result;
             result.identity = specialized_identity.value_or(selected->canonical_identity);
             result.declaration = selected->declaration;
             if (instance) {
                 result.receiver = access.operands.front();
             }
-            result.width = *width;
-            result.domain = type.four_state && !handle
-                ? frontend::ValueDomain::Logic4
-                : frontend::ValueDomain::Bit2;
-            result.signed_value = !handle && type.signed_value;
             result.static_storage = selected->static_storage;
             result.writable = writable(*selected);
             result.type = type;
@@ -3201,7 +3197,9 @@ Lowerer::hir_class_property_profile(
                 result.constant = selected->initializer;
                 result.constant_specialization = constant_specialization;
             }
-            return result;
+            if (auto typed = typed_as(std::move(result), type)) {
+                return typed;
+            }
         }
     }
     // A property's type is resolved where the class declares it (IEEE

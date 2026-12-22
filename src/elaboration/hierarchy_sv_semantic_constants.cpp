@@ -217,4 +217,27 @@ bool register_semantic_constant_evaluators()
     return true;
 }
 
+semantic::sv::TypeReference hir_systemverilog_constant_type(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::DeclarationId declaration,
+    const semantic::sv::TypeReference& declared)
+{
+    if (!declared.type_of_value()) {
+        return declared;
+    }
+    std::string error;
+    const auto value = evaluate_hir_systemverilog_declaration_value(
+        specialization, declaration, error);
+    if (!value || value->scalar || value->unbounded) {
+        return declared;
+    }
+    auto type = declared;
+    type.builtin = support::SystemVerilogBuiltinType::logic;
+    type.value_form = semantic::sv::TypeForm::packed_integral;
+    type.executable_width = value->width;
+    type.signed_value = value->signed_value;
+    type.four_state = true;
+    return type;
+}
+
 } // namespace fsim::elaboration

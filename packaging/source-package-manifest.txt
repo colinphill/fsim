@@ -4476,6 +4476,7 @@ tests/fuzz/corpus/frontend/minimal_vhdl
 tests/fuzz/corpus/frontend/vhdl_adjacent_context_identifiers
 tests/fuzz/frontend_fuzz.cpp
 tests/library/library_artifact_test.cpp
+tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py
 tests/oracle/generated_designs.py

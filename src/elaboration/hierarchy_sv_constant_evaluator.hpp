@@ -238,6 +238,14 @@ evaluate_hir_systemverilog_declaration_value(
     semantic::DeclarationId declaration,
     std::string& error);
 
+/// The type of a constant declared with `declared`: that type, or the type of
+/// the constant's value for one declared without a type (IEEE 1800-2023
+/// 6.20.2).
+[[nodiscard]] semantic::sv::TypeReference hir_systemverilog_constant_type(
+    const semantic::SpecializedHirUnit& specialization,
+    semantic::DeclarationId declaration,
+    const semantic::sv::TypeReference& declared);
+
 /// The scalar kind a declared type has, following a typedef or type
 /// parameter to the built-in type it names, so that `typedef real real_t;
 /// localparam real_t P = 2.5;` is a real parameter (IEEE 1800-2023 6.18,
