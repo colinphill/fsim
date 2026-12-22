@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_driver_regions.hpp"
+#include "delay_ticks.hpp"
 #include "lowerer_internal.hpp"
 
 #include "fsim/runtime/output_format.hpp"
@@ -10003,26 +10004,9 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                     if (!description.vhdl_disconnection_delay) {
                         return runtime::SimulationTick { };
                     }
-                    const auto& source
-                        = description.vhdl_disconnection_delay->primary;
-                    auto magnitude = source.magnitude;
-                    if (!source.expression) {
-                        return magnitude;
-                    }
-                    const auto evaluated = specialized_hir_unit_
-                        ->evaluate_integral_expression(*source.expression);
-                    if (!evaluated || *evaluated < 0) {
-                        return std::nullopt;
-                    }
-                    const auto multiplier
-                        = static_cast<std::uint64_t>(*evaluated);
-                    if (multiplier != 0U
-                        && magnitude
-                            > std::numeric_limits<std::uint64_t>::max()
-                                / multiplier) {
-                        return std::nullopt;
-                    }
-                    return magnitude * multiplier;
+                    return constant_delay_ticks(
+                        description.vhdl_disconnection_delay->primary,
+                        *specialized_hir_unit_).ticks;
                 }();
                 if (!delay) {
                     process_ = { };

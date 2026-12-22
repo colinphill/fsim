@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "delay_ticks.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -6364,26 +6365,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
 
     const auto delay_magnitude = [&](const auto& delay)
         -> std::optional<runtime::SimulationTick> {
-        auto magnitude = delay.magnitude;
-        if (!delay.expression) {
-            return magnitude;
-        }
         // A user function call in the delay runs when it is evaluated
         // (9.4.5), so such a delay is not a static value.
-        const auto evaluated = hir_calls_user_function(*delay.expression)
+        return delay.expression && hir_calls_user_function(*delay.expression)
             ? std::nullopt
-            : specialized_hir_unit_->evaluate_integral_expression(
-                *delay.expression);
-        if (!evaluated || *evaluated < 0) {
-            return std::nullopt;
-        }
-        const auto multiplier = static_cast<std::uint64_t>(*evaluated);
-        if (multiplier != 0U
-            && magnitude > std::numeric_limits<std::uint64_t>::max()
-                    / multiplier) {
-            return std::nullopt;
-        }
-        return magnitude * multiplier;
+            : constant_delay_ticks(delay, *specialized_hir_unit_).ticks;
     };
     // A delay that is not locally constant is evaluated when the assignment
     // executes and carries WaitFor's dynamic-delay metadata (IEEE 1800-2017
@@ -6420,6 +6406,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
         wait.source_width = static_cast<std::uint32_t>(width);
         wait.source_kind = scalar_kind;
         wait.source_signed = hir_expression_signed(*delay.expression);
+        if constexpr (requires { delay.quantum; }) {
+            wait.rounding_quantum = delay.quantum;
+        }
         return wait;
     };
 
@@ -6746,30 +6735,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
     // (IEEE 1800-2017 10.3.3, 28.16).
     const auto transition_delay = [&](const semantic::sv::Delay& delay)
         -> std::optional<TransitionDelays> {
-        if (delay.additional.size() > 2U) {
-            return std::nullopt;
-        }
-        const auto rise = delay_magnitude(delay.primary);
-        if (!rise) {
-            return std::nullopt;
-        }
-        auto fall = rise;
-        if (!delay.additional.empty()) {
-            fall = delay_magnitude(delay.additional[0].primary);
-            if (!fall) {
-                return std::nullopt;
-            }
-        }
-        auto turnoff = std::min(*rise, *fall);
-        if (delay.additional.size() > 1U) {
-            const auto explicit_turnoff = delay_magnitude(
-                delay.additional[1].primary);
-            if (!explicit_turnoff) {
-                return std::nullopt;
-            }
-            turnoff = *explicit_turnoff;
-        }
-        return TransitionDelays { *rise, *fall, turnoff };
+        return elaboration::transition_delays(delay, delay_magnitude);
     };
     const auto lower_assignment_body = [&](const bool signal_assignment,
                                            const bool nonblocking) {
@@ -28587,48 +28553,32 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             emit_debug_point(DebugPointKind::wait, span);
             const auto& delay = input.delay->primary;
-            if (!delay.expression) {
-                process_.operations.emplace_back(WaitFor {
-                    delay.magnitude });
-                return lower_hir_statements(input.statements);
-            }
-
             // A delay value is evaluated when the statement runs (9.4.1):
             // a user function call in it runs then.
-            const auto constant = hir_calls_user_function(*delay.expression)
-                ? std::nullopt
-                : specialized_hir_unit_->evaluate_integral_expression(
-                    *delay.expression);
-            if (constant) {
-                if (*constant < 0) {
-                    report(
-                        "FSIM-ELAB-SVDELAY-001",
-                        "SystemVerilog delay expression must be a known "
-                        "nonnegative locally constant integral value",
-                        hir_source_span(delay.source));
-                    return true;
-                }
-                const auto multiplier = static_cast<std::uint64_t>(*constant);
-                if (multiplier != 0U
-                    && delay.magnitude
-                        > std::numeric_limits<runtime::SimulationTick>::max()
-                            / multiplier) {
-                    report(
-                        "FSIM-ELAB-SVDELAY-002",
-                        "SystemVerilog delay expression overflows the 64-bit "
-                        "simulation time range after time-unit normalization",
-                        hir_source_span(delay.source));
-                    return true;
-                }
-                process_.operations.emplace_back(WaitFor {
-                    delay.magnitude * multiplier });
-                return lower_hir_statements(input.statements);
+            const auto constant = delay.expression
+                    && hir_calls_user_function(*delay.expression)
+                ? DelayTicks { std::nullopt, DelayFailure::not_constant }
+                : constant_delay_ticks(delay, *specialized_hir_unit_);
+            if (constant.failure == DelayFailure::negative) {
+                report(
+                    "FSIM-ELAB-SVDELAY-001",
+                    "SystemVerilog delay expression must be a known "
+                    "nonnegative locally constant integral value",
+                    hir_source_span(delay.source));
+                return true;
             }
-
-            const auto scalar_kind = hir_systemverilog_scalar_kind(
-                *delay.expression);
-            if (scalar_kind
-                == frontend::SystemVerilogScalarKind::Chandle) {
+            if (constant.failure == DelayFailure::overflow) {
+                report(
+                    "FSIM-ELAB-SVDELAY-002",
+                    "SystemVerilog delay expression overflows the 64-bit "
+                    "simulation time range after time-unit normalization",
+                    hir_source_span(delay.source));
+                return true;
+            }
+            const auto wait = constant.ticks
+                ? std::optional { WaitFor { *constant.ticks } }
+                : dynamic_delay(delay);
+            if (!wait) {
                 report(
                     "FSIM-ELAB-SVDELAY-004",
                     "a runtime delay requires an integral, time, real, "
@@ -28636,36 +28586,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     hir_source_span(delay.source));
                 return true;
             }
-            const auto width = scalar_kind
-                    == frontend::SystemVerilogScalarKind::ShortReal
-                ? std::size_t { 32U }
-                : scalar_kind == frontend::SystemVerilogScalarKind::Real
-                    || scalar_kind
-                        == frontend::SystemVerilogScalarKind::Realtime
-                    || scalar_kind
-                        == frontend::SystemVerilogScalarKind::Time
-                ? std::size_t { 64U }
-                : hir_expression_width(
-                      *delay.expression, hir_process_scope_)
-                      .value_or(32U);
-            const auto source_register = lower_hir_expression(
-                *delay.expression, width, scalar_kind);
-            if (!source_register) {
-                report(
-                    "FSIM-ELAB-SVDELAY-004",
-                    "runtime delay expression cannot be lowered to a packed "
-                    "scalar",
-                    hir_source_span(delay.source));
-                return true;
-            }
-            WaitFor wait;
-            wait.delay = delay.magnitude;
-            wait.source = *source_register;
-            wait.source_width = static_cast<std::uint32_t>(
-                register_width(*source_register));
-            wait.source_kind = scalar_kind;
-            wait.source_signed = hir_expression_signed(*delay.expression);
-            process_.operations.emplace_back(wait);
+            process_.operations.emplace_back(*wait);
             return lower_hir_statements(input.statements);
         }
         case semantic::sv::StatementKind::event_control: {

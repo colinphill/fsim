@@ -941,6 +941,10 @@ struct DelayValue {
     std::string unit;
     std::optional<ExpressionId> expression;
     SourceSpanId source;
+    /// The time precision of the design element in simulation ticks: a real
+    /// delay is rounded to a multiple of it (IEEE 1800-2023 3.14.1). Set with
+    /// the conversion of `magnitude` to ticks.
+    std::uint64_t quantum { 1 };
 };
 
 struct Delay {

@@ -1074,7 +1074,7 @@ template <typename Input>
                                 const frontend::SourceSpan& span) {
         return sv::DelayValue { magnitude, divisor, unit,
             value ? expression(*value, scope, parent) : std::nullopt,
-            source(span) };
+            source(span), 1U };
     };
     sv::Delay output;
     output.primary = make_value(input.magnitude, input.divisor, input.unit,

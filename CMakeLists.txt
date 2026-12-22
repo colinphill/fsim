@@ -1221,6 +1221,7 @@ add_library(
     src/elaboration/hierarchy_sv_strings.cpp
     src/elaboration/hierarchy_sv_type_layout.cpp
     src/elaboration/hierarchy_systemc.cpp
+    src/elaboration/delay_ticks.cpp
     src/elaboration/hierarchy_udp.cpp
     src/elaboration/virtual_interface_definition.cpp
     src/elaboration/lowerer_hir_capability.cpp

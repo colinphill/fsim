@@ -1422,7 +1422,8 @@ namespace {
                 input_expression
                     ? expression(*input_expression, scope, parent)
                     : std::nullopt,
-                source(span)
+                source(span),
+                1U
             };
         }
 

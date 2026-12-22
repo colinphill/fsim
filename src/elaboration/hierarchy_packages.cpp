@@ -4,6 +4,7 @@
 #include "elaboration_vhdl_configuration_hir.hpp"
 #include "fsim/support/sort_unique.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "delay_ticks.hpp"
 #include "hierarchy_builder_internal.hpp"
 #include "hierarchy_compiled_occurrence.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
@@ -18597,41 +18598,29 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
         if (!skew->delay) {
             return 0U;
         }
-        auto magnitude = skew->delay->primary.magnitude;
-        if (skew->delay->primary.expression) {
-            const auto value = specialization.evaluate_integral_expression(
-                *skew->delay->primary.expression);
-            if (!value || *value < 0) {
-                if (unit.standard != "2023") {
-                    return magnitude;
-                }
-                report(
-                    "FSIM-ELAB-CLOCK-008",
-                    "clocking skew for '" + path + "."
-                        + std::string { member }
-                        + "' must be a known nonnegative "
-                          "elaboration-time constant",
-                    compiled_source_span(
-                        *compiled_, skew->delay->primary.source));
-                return std::nullopt;
-            }
-            const auto factor = static_cast<std::uint64_t>(*value);
-            if (factor != 0U
-                && magnitude
-                    > std::numeric_limits<std::uint64_t>::max()
-                        / factor) {
-                report(
-                    "FSIM-ELAB-CLOCK-009",
-                    "clocking skew for '" + path + "."
-                        + std::string { member }
-                        + "' overflows the 64-bit simulation time range",
-                    compiled_source_span(
-                        *compiled_, skew->delay->primary.source));
-                return std::nullopt;
-            }
-            magnitude *= factor;
+        const auto& value = skew->delay->primary;
+        const auto delay = constant_delay_ticks(value, specialization);
+        if (delay.ticks) {
+            return delay.ticks;
         }
-        return magnitude;
+        if (delay.failure == DelayFailure::overflow) {
+            report(
+                "FSIM-ELAB-CLOCK-009",
+                "clocking skew for '" + path + "."
+                    + std::string { member }
+                    + "' overflows the 64-bit simulation time range",
+                compiled_source_span(*compiled_, value.source));
+            return std::nullopt;
+        }
+        if (unit.standard != "2023") {
+            return value.magnitude;
+        }
+        report(
+            "FSIM-ELAB-CLOCK-008",
+            "clocking skew for '" + path + "." + std::string { member }
+                + "' must be a known nonnegative elaboration-time constant",
+            compiled_source_span(*compiled_, value.source));
+        return std::nullopt;
     };
     const auto add_clocking_process = [&](
                                           const std::string& name,

@@ -405,6 +405,7 @@ include/fsim/runtime/code_coverage.hpp
 include/fsim/runtime/constraint_solver.hpp
 include/fsim/runtime/coverage_aggregation.hpp
 include/fsim/runtime/coverage_line_state.hpp
+include/fsim/runtime/delay_rounding.hpp
 include/fsim/runtime/dpi_plugin_abi.h
 include/fsim/runtime/file_binary.hpp
 include/fsim/runtime/file_operations.hpp
@@ -977,6 +978,8 @@ src/elaboration/coverage_hir_points.cpp
 src/elaboration/coverage_instance_identity.cpp
 src/elaboration/coverage_inventory.cpp
 src/elaboration/coverage_points.cpp
+src/elaboration/delay_ticks.cpp
+src/elaboration/delay_ticks.hpp
 src/elaboration/dpi_c_type.cpp
 src/elaboration/elaborate.cpp
 src/elaboration/elaborated_design.cpp
@@ -4483,6 +4486,7 @@ tests/library/library_artifact_test.cpp
 tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py
+tests/oracle/check_systemverilog_delays.py
 tests/oracle/check_systemverilog_strings.py
 tests/oracle/generated_designs.py
 tests/oracle/systemverilog_constant_model.py

@@ -1859,22 +1859,26 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
   else()
     set(oracle_engine interpreter)
   endif()
-  foreach(oracle_set "class_parameters;12;29" "constants;24;5"
-      "constraints;12;1" "strings;24;1")
+  foreach(oracle_set "systemverilog-class_parameters;12;29"
+      "systemverilog-constants;24;5" "systemverilog-constraints;12;1"
+      "systemverilog-delays;24;1"
+      "systemverilog-strings;24;1")
     list(GET oracle_set 0 oracle_name)
+    string(REPLACE "-" "_" oracle_script "check_${oracle_name}.py")
+    string(REGEX REPLACE "-.*" "" oracle_language "${oracle_name}")
     list(GET oracle_set 1 oracle_count)
     list(GET oracle_set 2 oracle_seed)
     add_test(
-      NAME fsim.oracle.systemverilog-${oracle_name}
+      NAME fsim.oracle.${oracle_name}
       COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}"
-        "${PROJECT_SOURCE_DIR}/tests/oracle/check_systemverilog_${oracle_name}.py"
+        "${PROJECT_SOURCE_DIR}/tests/oracle/${oracle_script}"
         --fsim "$<TARGET_FILE:fsim>"
         --engine "${oracle_engine}"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/oracle-systemverilog-${oracle_name}"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/oracle-${oracle_name}"
         --count ${oracle_count} --seed ${oracle_seed} --jobs 4
     )
-    set_tests_properties(fsim.oracle.systemverilog-${oracle_name}
-      PROPERTIES LABELS "fast;elaboration;systemverilog;python"
+    set_tests_properties(fsim.oracle.${oracle_name}
+      PROPERTIES LABELS "fast;elaboration;${oracle_language};python"
       PROCESSORS 4
       TIMEOUT 600)
   endforeach()

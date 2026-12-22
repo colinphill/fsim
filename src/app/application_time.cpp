@@ -1641,6 +1641,9 @@ private:
             return;
         }
         value.magnitude = ticks.total;
+        if constexpr (requires { value.quantum; }) {
+            value.quantum = ticks.per_quantum;
+        }
         value.divisor = 1U;
         value.unit.clear();
     }

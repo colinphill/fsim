@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "simir_execution_shared.hpp"
 
+#include "fsim/runtime/delay_rounding.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 
@@ -42,38 +43,18 @@ namespace fsim::runtime::simir {
                 "runtime WaitFor requires a finite real delay"
             };
         }
-        const auto scaled_quanta = static_cast<long double>(*number)
-            * static_cast<long double>(wait.delay)
-            / static_cast<long double>(wait.rounding_quantum);
-        if (!std::isfinite(scaled_quanta)) {
+        const auto ticks = rounded_delay_ticks(
+            std::abs(*number), wait.delay, wait.rounding_quantum);
+        if (!ticks
+            || (*number < 0.0
+                && *ticks > std::uint64_t { 1U } << 63U)) {
             throw std::overflow_error {
                 "runtime WaitFor delay overflows simulation ticks"
             };
         }
-        const auto rounded_quanta = std::round(scaled_quanta);
-        if (rounded_quanta < 0.0L) {
-            // A negative delay is its two's-complement value read as an
-            // unsigned 64-bit time (IEEE 1364-2005 9.7.1, 1800-2017 9.4.1).
-            if (rounded_quanta < static_cast<long double>(
-                    std::numeric_limits<std::int64_t>::min())) {
-                throw std::overflow_error {
-                    "runtime WaitFor delay overflows simulation ticks"
-                };
-            }
-            return static_cast<SimulationTick>(
-                       static_cast<std::int64_t>(rounded_quanta))
-                * wait.rounding_quantum;
-        }
-        const auto maximum_quanta = static_cast<long double>(
-                                        std::numeric_limits<SimulationTick>::max())
-            / static_cast<long double>(wait.rounding_quantum);
-        if (rounded_quanta > maximum_quanta) {
-            throw std::overflow_error {
-                "runtime WaitFor delay overflows simulation ticks"
-            };
-        }
-        return static_cast<SimulationTick>(rounded_quanta)
-            * wait.rounding_quantum;
+        // A negative delay is its two's-complement value read as an unsigned
+        // 64-bit time (IEEE 1364-2005 9.7.1, 1800-2017 9.4.1).
+        return *number < 0.0 ? SimulationTick { } - *ticks : *ticks;
     }
 
     std::uint64_t magnitude = 0;

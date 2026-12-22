@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "delay_ticks.hpp"
 #include "hierarchy_builder_internal.hpp"
 #include "lowerer_driver_regions.hpp"
 #include "lowerer_internal.hpp"
@@ -305,55 +306,8 @@ std::optional<runtime::SimulationTick> udp_delay_value(
     const semantic::sv::DelayValue& delay,
     const semantic::SpecializedHirUnit& specialization)
 {
-    if (delay.divisor != 1U || !delay.unit.empty()) {
-        return std::nullopt;
-    }
-    auto result = delay.magnitude;
-    if (!delay.expression) {
-        return result;
-    }
-    const auto value = specialization.evaluate_integral_expression(
-        *delay.expression);
-    if (!value || *value < 0) {
-        return std::nullopt;
-    }
-    const auto multiplier = static_cast<std::uint64_t>(*value);
-    if (multiplier != 0U
-        && result > std::numeric_limits<std::uint64_t>::max()
-                / multiplier) {
-        return std::nullopt;
-    }
-    return result * multiplier;
-}
-
-std::optional<runtime::simir::TransitionDelays> udp_transition_delays(
-    const semantic::sv::Delay& delay,
-    const semantic::SpecializedHirUnit& specialization)
-{
-    const auto rise = udp_delay_value(delay.primary, specialization);
-    if (!rise) {
-        return std::nullopt;
-    }
-    auto fall = *rise;
-    auto turnoff = *rise;
-    if (!delay.additional.empty()) {
-        const auto value = udp_delay_value(
-            delay.additional.front().primary, specialization);
-        if (!value) {
-            return std::nullopt;
-        }
-        fall = *value;
-        turnoff = std::min(*rise, fall);
-    }
-    if (delay.additional.size() > 1U) {
-        const auto value = udp_delay_value(
-            delay.additional[1].primary, specialization);
-        if (!value) {
-            return std::nullopt;
-        }
-        turnoff = *value;
-    }
-    return runtime::simir::TransitionDelays { *rise, fall, turnoff };
+    return delay_in_ticks(delay)
+        ? constant_delay_ticks(delay, specialization).ticks : std::nullopt;
 }
 
 // The rise, fall and turn-off delays of a primitive with each of their
@@ -892,7 +846,10 @@ bool HierarchyBuilder::instantiate_compiled_udp(
     const auto table_id = normalized_udp_table(declaration);
     const auto& table = design_.udp_tables_[table_id];
     const auto delays = instance.udp_delay
-        ? udp_transition_delays(*instance.udp_delay, specialization)
+        ? transition_delays(*instance.udp_delay,
+              [&](const semantic::sv::DelayValue& value) {
+                  return udp_delay_value(value, specialization);
+              })
         : std::optional<runtime::simir::TransitionDelays> { };
     if (instance.udp_delay && !delays) {
         report(

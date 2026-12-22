@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "delay_ticks.hpp"
 #include "hierarchy_builder_internal.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -1350,46 +1351,28 @@ void HierarchyBuilder::validate_verilog_specify(
                     source(location));
             }
         };
-        auto ticks = delay.magnitude;
-        const auto expression = expression_override
-            ? expression_override
-            : delay.expression;
-        if (expression) {
-            if (const auto real = real_specparam_value(*expression)) {
-                const auto scaled = *real
-                    * static_cast<double>(delay.magnitude);
-                if (!(scaled >= 0.0) || scaled > 9.0e18
-                    || delay.divisor != 1U || !delay.unit.empty()) {
-                    complain(std::string { code },
-                        std::string { role } + " at '" + path
-                            + "' is not a static nonnegative simulation "
-                              "time");
-                    return std::nullopt;
-                }
-                return static_cast<runtime::SimulationTick>(
-                    std::llround(scaled));
-            }
-            const auto value = static_timing_value(*expression);
-            const bool overflow = !value || *value < 0
-                || delay.divisor == 0U
-                || (delay.magnitude != 0U
-                    && static_cast<std::uint64_t>(*value)
-                        > std::numeric_limits<std::uint64_t>::max()
-                            / delay.magnitude);
-            if (overflow) {
-                complain(std::string { code },
-                    std::string { role } + " at '" + path
-                        + "' is not a static nonnegative simulation time");
-                return std::nullopt;
-            }
-            ticks = static_cast<std::uint64_t>(*value)
-                * delay.magnitude;
-        }
-        if (delay.divisor != 1U || !delay.unit.empty()) {
+        if (!delay_in_ticks(delay)) {
             complain(std::string { code },
                 std::string { role } + " at '" + path
                     + "' was not normalized to project ticks");
             return std::nullopt;
+        }
+        const auto expression = expression_override
+            ? expression_override
+            : delay.expression;
+        if (!expression) {
+            return delay.magnitude;
+        }
+        const auto real = real_specparam_value(*expression);
+        const auto value = real ? std::nullopt
+                                : static_timing_value(*expression);
+        const auto ticks = real ? delay_ticks(delay, *real).ticks
+            : value             ? delay_ticks(delay, *value).ticks
+                                : std::nullopt;
+        if (!ticks) {
+            complain(std::string { code },
+                std::string { role } + " at '" + path
+                    + "' is not a static nonnegative simulation time");
         }
         return ticks;
     };
@@ -1407,7 +1390,7 @@ void HierarchyBuilder::validate_verilog_specify(
                                   const semantic::SourceSpanId location)
         -> std::optional<std::int64_t> {
         const auto& value = delay.primary;
-        if (value.divisor != 1U || !value.unit.empty()) {
+        if (!delay_in_ticks(value)) {
             report("FSIM-ELAB-SVSPEC-016",
                 "timing-check limit at '" + path
                     + "' was not normalized to project ticks",
@@ -1426,47 +1409,27 @@ void HierarchyBuilder::validate_verilog_specify(
             }
             return static_cast<std::int64_t>(value.magnitude);
         }
-        if (const auto real = real_specparam_value(*value.expression)) {
-            const auto scaled = *real
-                * static_cast<double>(value.magnitude);
-            if (!(std::abs(scaled) <= 9.0e18)) {
-                report("FSIM-ELAB-SVSPEC-016",
-                    "timing-check limit at '" + path
-                        + "' is not a static representable simulation time",
-                    source(location));
-                return std::nullopt;
-            }
-            return static_cast<std::int64_t>(std::llround(scaled));
-        }
-        const auto evaluated = static_timing_value(*value.expression);
-        if (!evaluated
-            || value.magnitude
-                > static_cast<std::uint64_t>(
-                    std::numeric_limits<std::int64_t>::max())) {
+        // A limit may be negative (31.4): the ticks of its absolute value.
+        const auto real = real_specparam_value(*value.expression);
+        const auto integral = real ? std::nullopt
+                                   : static_timing_value(*value.expression);
+        const bool negative = real ? *real < 0.0 : integral && *integral < 0;
+        const auto ticks = real ? delay_ticks(value, std::abs(*real)).ticks
+            : integral
+                && *integral != std::numeric_limits<std::int64_t>::min()
+            ? delay_ticks(value, std::abs(*integral)).ticks
+            : std::nullopt;
+        if (!ticks
+            || *ticks > static_cast<std::uint64_t>(
+                   std::numeric_limits<std::int64_t>::max())) {
             report("FSIM-ELAB-SVSPEC-016",
                 "timing-check limit at '" + path
                     + "' is not a static representable simulation time",
                 source(location));
             return std::nullopt;
         }
-        const auto magnitude = static_cast<std::int64_t>(value.magnitude);
-        const bool overflow = magnitude != 0
-            && ((*evaluated > 0
-                    && *evaluated
-                        > std::numeric_limits<std::int64_t>::max()
-                            / magnitude)
-                || (*evaluated < 0
-                    && *evaluated
-                        < std::numeric_limits<std::int64_t>::min()
-                            / magnitude));
-        if (overflow) {
-            report("FSIM-ELAB-SVSPEC-016",
-                "timing-check limit at '" + path
-                    + "' is not a static representable simulation time",
-                source(location));
-            return std::nullopt;
-        }
-        return *evaluated * magnitude;
+        const auto magnitude = static_cast<std::int64_t>(*ticks);
+        return negative ? -magnitude : magnitude;
     };
 
     std::size_t path_ordinal { };
