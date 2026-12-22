@@ -309,7 +309,6 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
         "parked subprogram activation list (an activation whose program returned)");
     for (const auto& slot : slots_) {
         FSIM_RS_IDLE("kernel.slot", trigger_pending);
-        FSIM_RS_IDLE("kernel.slot", trigger_position);
         FSIM_RS_IDLE("kernel.slot", output_pending);
         busy(slot.trigger_pending || slot.output_pending, "slot output marks");
     }

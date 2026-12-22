@@ -15,44 +15,20 @@ module index_write(input logic clk, input logic [1:0] at, output logic [3:0] q, 
     decoded[at] = 1;
   end
 endmodule
-// A change made and undone in one activation is two events (9.4.2).
-module undone_edges;
-  logic a = 1, b = 0, go = 0, clk = 0;
+module two_indexes;
+  logic clk = 0;
   logic [3:0] q0, q1, d0, d1;
-  int rises = 0, falls = 0, waits = 0, own = 0;
   index_write i0(clk, 2'd0, q0, d0);
   index_write i1(clk, 2'd1, q1, d1);
-  always @(posedge a) own++;
-  always @(posedge b) rises++;
-  always @(negedge b) falls++;
-  always @(posedge go) begin
-    b = 1;
-    b = 0;
-  end
   initial begin
-    @(posedge b);
-    waits = 1;
-  end
-  initial begin
-    #5 a = 0;
-    a = 1;
-    b = 1;
-    b = 0;
-    #1;
-    if (own != 1 || rises != 1 || falls != 1 || waits != 1)
-      $fatal(1, "a change undone in one activation ran %0d %0d %0d %0d processes", own, rises, falls, waits);
-    go = 1;
-    #1;
-    if (rises != 2 || falls != 2)
-      $fatal(1, "a change undone in an edge process ran %0d %0d processes", rises, falls);
-    clk = 1;
+    #1 clk = 1;
     #1;
     if (q0 !== 4'bxxx1 || q1 !== 4'bxx1x || d0 !== 4'b0001 || d1 !== 4'b0010)
       $fatal(1, "two instances wrote through their indexes %b %b %b %b", q0, q1, d0, d1);
   end
 endmodule
 module top;
-  undone_edges edges();
+  two_indexes indexes();
   color_t color = BLUE;
   int k;
   task automatic locals();

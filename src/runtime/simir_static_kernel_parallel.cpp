@@ -3073,8 +3073,7 @@ void Interpreter::Impl::StaticKernel::log_change(Lane& lane,
     change.slot = slot;
     change.field_offset = field_offset;
     change.position = lane.scratch.running_position;
-    if (!slots_[slot].edges.empty()
-        || (slot < slot_wait_seen_.size() && slot_waitable_[slot] != 0U)) {
+    if (slot < slot_wait_seen_.size() && slot_waitable_[slot] != 0U) {
         change.edge = static_cast<std::uint8_t>(
             static_cast<std::uint8_t>(slot_edge_bit(slot)) + 1U);
     }

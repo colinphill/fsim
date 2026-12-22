@@ -4616,7 +4616,7 @@ void Interpreter::Impl::StaticKernel::slot_changed_general(
             wake_waiters(slot_waiters_[slot_index], change);
         }
     }
-    if (!slot.edges.empty()) {
+    if (!slot.edges.empty() && !slot.trigger_pending) {
         note_edge_change(slot_index);
     }
 }
