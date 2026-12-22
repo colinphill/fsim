@@ -2107,7 +2107,8 @@ namespace {
         }
         state.writer->begin_checkpoint(command);
         for (const auto& signal : state.simulation->runtime_adapter().signals()) {
-            if (!state.selected.at(signal.id)) {
+            if (!state.selected.at(signal.id)
+                || !records_start_value(project::TraceFormat::vcd, signal)) {
                 continue;
             }
             if (unknown) {

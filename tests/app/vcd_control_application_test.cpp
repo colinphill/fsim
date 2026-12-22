@@ -312,6 +312,27 @@ void test_dump_increments(const std::filesystem::path& directory)
             assert(increment(trace, "5").find('!') != std::string::npos);
             assert(increment(trace, "6").find('!') != std::string::npos);
         });
+    // A checkpoint lists the values of variables; an event has none (21.7.1.3,
+    // 21.7.1.4, 21.7.2.2).
+    check_dump(directory, "event_checkpoints", R"(
+  event pulse;
+  logic value = 0;
+  initial begin
+    $dumpvars;
+    #5 -> pulse;
+    #1 $dumpall;
+    #1 $dumpoff;
+    #1 $dumpon;
+  end)",
+        [](const std::string& trace) {
+            assert(trace.find("$var event 1 ! pulse $end")
+                != std::string::npos);
+            for (const auto* const time : { "6", "7", "8" }) {
+                const auto text = increment(trace, time);
+                assert(text.find('"') != std::string::npos);
+                assert(text.find('!') == std::string::npos);
+            }
+        });
     // The limit is noticed in the last step that has changes too (21.7.1.5).
     check_dump(directory, "limit_last_step", R"(
   logic [999:0] value = '0;
