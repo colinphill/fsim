@@ -17146,6 +17146,28 @@ struct VhdlInitialValueLength {
     std::uint64_t length { };
 };
 
+// The number of elements of a one-dimensional constrained array subtype
+// (5.3.2.2); nullopt when it is not static here.
+std::optional<std::uint64_t> vhdl_one_dimensional_length(
+    const VhdlArrayMetadata* const array)
+{
+    if (array == nullptr || array->unconstrained
+        || array->dimensions.size() != 1U) {
+        return std::nullopt;
+    }
+    const auto& dimension = array->dimensions.front();
+    if (dimension.unconstrained || !dimension.range) {
+        return std::nullopt;
+    }
+    if (dimension.null) {
+        return 0U;
+    }
+    const auto& range = *dimension.range;
+    const auto low = range.descending ? range.right : range.left;
+    const auto high = range.descending ? range.left : range.right;
+    return high < low ? 0U : static_cast<std::uint64_t>(high - low) + 1U;
+}
+
 // The length of a statically constrained one-dimensional array subtype,
 // none for any other subtype. A STANDARD vector keeps no element type here.
 std::optional<std::uint64_t> vhdl_one_dimensional_length(
@@ -17154,17 +17176,8 @@ std::optional<std::uint64_t> vhdl_one_dimensional_length(
     const semantic::ScopeId scope)
 {
     const auto type = compiled_vhdl_signal_type(specialization, subtype, scope);
-    if (!type || !type->vhdl_array
-        || type->vhdl_array->dimensions.size() != 1U
-        || type->vhdl_array->dimensions.front().unconstrained
-        || (!type->vhdl_array->dimensions.front().null
-            && !type->vhdl_array->dimensions.front().range)) {
-        return std::nullopt;
-    }
-    const auto& dimension = type->vhdl_array->dimensions.front();
-    return dimension.null
-        ? 0U
-        : index_distance(dimension.range->left, dimension.range->right) + 1U;
+    return type ? vhdl_one_dimensional_length(type->vhdl_array.get())
+                : std::nullopt;
 }
 
 std::optional<VhdlInitialValueLength> vhdl_initial_value_length(
@@ -24019,28 +24032,6 @@ std::optional<SignalId> HierarchyBuilder::compiled_vhdl_name_signal(
 
 namespace {
 
-    // The number of elements of a one-dimensional constrained array subtype
-    // (5.3.2.2); nullopt when it is not static here.
-    std::optional<std::uint64_t> vhdl_one_dimensional_length(
-        const VhdlArrayMetadata* const array)
-    {
-        if (array == nullptr || array->unconstrained
-            || array->dimensions.size() != 1U) {
-            return std::nullopt;
-        }
-        const auto& dimension = array->dimensions.front();
-        if (dimension.unconstrained || !dimension.range) {
-            return std::nullopt;
-        }
-        if (dimension.null) {
-            return 0U;
-        }
-        const auto& range = *dimension.range;
-        const auto low = range.descending ? range.right : range.left;
-        const auto high = range.descending ? range.left : range.right;
-        return high < low ? 0U : static_cast<std::uint64_t>(high - low) + 1U;
-    }
-
     // The static length of a one-dimensional array value (IEEE 1076-2019
     // 9.4): a string or bit-string literal has one element per character of
     // its value (9.3.2); a positional aggregate one per association, a named
@@ -24048,7 +24039,8 @@ namespace {
     // qualified expression the length of its constrained subtype, else of
     // its operand (9.3.5); a predefined concatenation the sum of its
     // operands, an element operand counting one (9.2.5); a constant that of
-    // its declared subtype. Nullopt when the length is not static here.
+    // its declared subtype, any other constant value (a slice, a function's
+    // result) its own. Nullopt when the length is not static here.
     std::optional<std::uint64_t> vhdl_static_array_length(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::ExpressionId id, const std::size_t depth = 0U)
@@ -24061,13 +24053,10 @@ namespace {
         using Kind = semantic::vhdl::ExpressionKind;
         const auto subtype_length = [&](const semantic::vhdl::Declaration& declaration)
             -> std::optional<std::uint64_t> {
-            if (!declaration.subtype) {
-                return std::nullopt;
-            }
-            const auto type = compiled_vhdl_signal_type(
-                specialization, *declaration.subtype, declaration.scope);
-            return type ? vhdl_one_dimensional_length(type->vhdl_array.get())
-                        : std::nullopt;
+            return declaration.subtype
+                ? vhdl_one_dimensional_length(
+                      specialization, *declaration.subtype, declaration.scope)
+                : std::nullopt;
         };
         if (actual.kind == Kind::string_literal && actual.decoded_string) {
             return actual.decoded_string->size();
@@ -24176,10 +24165,20 @@ namespace {
                 *actual.referenced_name->selected);
             if (constant && constant->vhdl != nullptr
                 && constant->vhdl->form == semantic::vhdl::DeclarationForm::constant) {
-                return subtype_length(*constant->vhdl);
+                if (const auto length = subtype_length(*constant->vhdl)) {
+                    return length;
+                }
             }
         }
-        return std::nullopt;
+        // Any other constant has the elements of its value; an aggregate with
+        // others takes its length from the context (9.3.3.3).
+        const auto value = actual.kind == Kind::aggregate ? std::nullopt
+            : specialization.evaluate_vhdl_constant_expression(id);
+        const auto* const packed = value
+            ? std::get_if<semantic::SpecializedHirVhdlPackedValue>(&*value)
+            : nullptr;
+        return packed != nullptr ? std::optional { packed->bits.size() }
+                                 : std::nullopt;
     }
 
     // Whether an array actual of a static length has the length of a
