@@ -711,7 +711,7 @@ public:
 
 private:
     using Handler = void (*)(int);
-    Handler previous_ { SIG_ERR };
+    Handler previous_;
 };
 
 diagnostic::SourcePosition position(const frontend::SourceLocation& source);
