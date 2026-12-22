@@ -540,7 +540,19 @@ class AvEnums;
 endclass
 
 // A class of a module extends a class of the instance's parameters.
-module av_instance #(parameter int A = 1);
+// A parameter written without a type has the type of its value (6.20.2).
+class AvUntyped #(parameter U = 5'd17, parameter signed G = 4'hf);
+  rand int z, y;
+  constraint c { z == U; y == G; }
+  static function int width(); return $bits(U) * 100 + $bits(G); endfunction
+  static function int half(); return {(U + U) >> 1}; endfunction
+  static function int sign(); return G; endfunction
+endclass
+
+module av_instance #(parameter int A = 1, parameter N = 4'd9);
+  class U #(parameter V = N);
+    static function int width(); return $bits(V); endfunction
+  endclass
   class H extends AvBase #(A * 2);
     function int hr(); return B + A; endfunction
   endclass
@@ -552,10 +564,12 @@ module av_instance #(parameter int A = 1);
     #A;
     if (h.r() != A * 2 || h.q != A * 2 || h.hr() != A * 3 || h.s() != A * 4 || m.r() != A * 2 || H::s() != A * 4)
       $fatal(1, "a base of instance %0d read %0d %0d %0d %0d %0d %0d", A, h.r(), h.q, h.hr(), h.s(), m.r(), H::s());
+    if (U#()::width() != 4) $fatal(1, "a parameter bound to an untyped one of the instance has %0d bits", U#()::width());
   end
 endmodule
 
 module av_checks;
+  AvUntyped#() plain = new;
   av_instance a1();
   av_instance #(5) a5();
   av_instance #(7) a7();
@@ -579,6 +593,12 @@ module av_checks;
           AvOverflow#()::u::b(), AvOverflow#()::u::n());
     if (AvTyped#(.N(1))::up() != 1 || AvTyped#(.N(17))::up() != 2 || AvTyped#(.N(4'd1))::up() != 3 || AvTyped#(.N(2))::up() != 1)
       $fatal(1, "actuals equal after conversion are not one specialization");
+    if (AvUntyped#()::width() != 504 || AvUntyped#()::half() != 1 || AvUntyped#()::sign() != -1
+        || AvUntyped#(9'd300, 3'sd2)::width() != 903 || AvUntyped#(40'hff00000000)::width() != 4004 || AvUntyped#(1)::width() != 3204)
+      $fatal(1, "a parameter without a type read %0d %0d %0d %0d %0d %0d", AvUntyped#()::width(), AvUntyped#()::half(),
+          AvUntyped#()::sign(), AvUntyped#(9'd300, 3'sd2)::width(), AvUntyped#(40'hff00000000)::width(), AvUntyped#(1)::width());
+    if (plain.randomize() != 1 || plain.z != 17 || plain.y != -1)
+      $fatal(1, "a constraint on parameters without a type solved %0d %0d", plain.z, plain.y);
     if (!AvContext#()::ok()) $fatal(1, "a default does not take the width of its parameter");
     if (AvShift#()::f() != 2147483644 || AvCast#()::f() != -1)
       $fatal(1, "a default of 32-bit operands read %0d %0d", AvShift#()::f(), AvCast#()::f());

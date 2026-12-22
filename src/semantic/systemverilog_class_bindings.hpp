@@ -22,6 +22,7 @@ struct ValueBinding {
     std::string display;
     std::string canonical;
     std::optional<std::int64_t> integer;
+    std::optional<ClassIntegralValue> integral;
     std::optional<bool> boolean;
     // A real value (IEEE 1800-2023 6.12, 6.20.2).
     std::optional<double> real;

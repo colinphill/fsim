@@ -634,7 +634,7 @@ private:
         if (found->static_storage && found->constant && found->initializer) {
             if (const auto value = constraint_constant(*found->initializer,
                     level_environment, level_identity, source)) {
-                binding.constant_value = std::to_string(*value);
+                binding.constant_value = constraint_constant_text(*value);
             }
         }
         return binding;
@@ -760,6 +760,12 @@ private:
         }
     }
 
+    // ConstraintBinding::constant_value: the 64-bit pattern of the value.
+    static std::string constraint_constant_text(const std::int64_t value)
+    {
+        return std::to_string(static_cast<std::uint64_t>(value));
+    }
+
     // A parameter of the class declaring the constraint, its value in the
     // specialization (IEEE 1800-2023 8.25).
     std::optional<ConstraintBinding> constraint_parameter_binding(
@@ -782,19 +788,8 @@ private:
         if (parameter == specialization.parameters.end()) {
             return std::nullopt;
         }
-        // The specialization's canonical value (`value{integer:N}`).
-        constexpr std::string_view prefix { "value{integer:" };
-        const std::string_view canonical { parameter->canonical_identity };
-        if (!canonical.starts_with(prefix) || !canonical.ends_with('}')) {
-            return std::nullopt;
-        }
-        const auto digits = canonical.substr(
-            prefix.size(), canonical.size() - prefix.size() - 1U);
-        std::int64_t number { };
-        const auto parsed = std::from_chars(
-            digits.data(), digits.data() + digits.size(), number, 10);
-        if (parsed.ec != std::errc { }
-            || parsed.ptr != digits.data() + digits.size()) {
+        const auto& constant = parameter->integral;
+        if (!constant) {
             return std::nullopt;
         }
         ConstraintBinding binding;
@@ -810,10 +805,11 @@ private:
             specialization_environment(chain[*level]),
             specialization.declaration_identity, source);
         if (!binding.type.executable_width) {
-            binding.type.executable_width = 32U;
-            binding.type.signed_value = true;
+            // The parameter has the type of its value (6.20.2).
+            binding.type.executable_width = constant->width;
+            binding.type.signed_value = constant->signed_value;
         }
-        binding.constant_value = std::to_string(number);
+        binding.constant_value = constraint_constant_text(constant->value);
         return binding;
     }
 
@@ -887,7 +883,7 @@ private:
                 declaration.canonical_identity, spelling);
             binding.type = constraint_binding_type(
                 *found->type, environment, owner, source);
-            binding.constant_value = std::to_string(*value);
+            binding.constant_value = constraint_constant_text(*value);
             return binding;
         }
         const auto* declaring_unit = units_by_scope_.find(found->scope.value())
@@ -916,7 +912,7 @@ private:
                     || declaring_unit->kind == UnitKind::compilation_unit)) {
                 if (const auto value = constraint_constant(
                         *found->initializer, environment, owner, source)) {
-                    binding.constant_value = std::to_string(*value);
+                    binding.constant_value = constraint_constant_text(*value);
                 }
             }
             return binding;
@@ -3852,6 +3848,7 @@ private:
                     return std::nullopt;
                 }
                 retained.expression = resolved->expression;
+                retained.integral = resolved->integral;
                 retained.context_bindings = resolved->context;
                 if (retained.expression) {
                     if (const auto* pooled = hir_.find_interned_constant(

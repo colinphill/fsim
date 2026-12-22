@@ -62,6 +62,23 @@ std::optional<std::int64_t> integer_literal(const std::string_view text)
     return value;
 }
 
+std::optional<std::int64_t> class_identity_integer(
+    const std::string_view canonical_identity)
+{
+    constexpr std::string_view prefix { "value{integer:" };
+    if (!canonical_identity.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    std::int64_t value { };
+    const auto* const last
+        = canonical_identity.data() + canonical_identity.size();
+    const auto [next, error] = std::from_chars(
+        canonical_identity.data() + prefix.size(), last, value, 10);
+    return error == std::errc { } && next != last
+            && (*next == ':' || *next == '}')
+        ? std::optional { value } : std::nullopt;
+}
+
 std::string real_canonical(const double value)
 {
     char text[24];
@@ -73,7 +90,7 @@ std::string real_canonical(const double value)
 ValueBinding constant_binding(const Hir& hir, const ClassInstanceActual& actual)
 {
     ValueBinding bound;
-    bound.display = actual.text;
+    bound.display = actual.display.empty() ? actual.text : actual.display;
     auto literal = ExpressionKind::integer_literal;
     if (actual.real) {
         bound.real = std::strtod(actual.text.c_str(), nullptr);
@@ -87,6 +104,16 @@ ValueBinding constant_binding(const Hir& hir, const ClassInstanceActual& actual)
     } else {
         bound.canonical = "integer:" + actual.text;
         bound.integer = integer_literal(actual.text);
+    }
+    if (actual.integral) {
+        const auto& integral = *actual.integral;
+        bound.canonical = "integer:" + std::to_string(integral.value);
+        if (actual.untyped && (integral.width != 32U || !integral.signed_value)) {
+            bound.canonical += ':' + std::to_string(integral.width)
+                + (integral.signed_value ? 's' : 'u');
+        }
+        bound.integer = integral.value;
+        bound.integral = integral;
     }
     bound.expression = hir.intern_constant(literal, actual.text);
     return bound;

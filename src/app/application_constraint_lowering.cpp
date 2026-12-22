@@ -2269,7 +2269,7 @@ class Lowerer final {
 
   /// A value parameter of a specialization made after the constraints were
   /// bound (`C#(5)`): its value is in the specialization identity
-  /// (`C<len:NAME=len:value{integer:N};...>`), its profile in the
+  /// (`C<len:NAME=len:value{...};...>`), its profile in the
   /// parameter's binding of another specialization.
   [[nodiscard]] std::optional<ExpressionId> specialization_parameter(
       const sv::ConstraintExpression& expression) {
@@ -2297,22 +2297,11 @@ class Lowerer final {
       if (!value_length) return std::nullopt;
       const auto value = identity.substr(value_colon + 1U, *value_length);
       if (identity.substr(at, colon + 1U + *length + 1U - at) == key) {
-        constexpr std::string_view prefix{"value{integer:"};
-        if (!value.starts_with(prefix) || !value.ends_with('}')) {
-          return std::nullopt;
-        }
-        const auto digits
-            = value.substr(prefix.size(), value.size() - prefix.size() - 1U);
-        std::int64_t number{};
-        const auto parsed = std::from_chars(
-            digits.data(), digits.data() + digits.size(), number, 10);
-        if (parsed.ec != std::errc{}
-            || parsed.ptr != digits.data() + digits.size()) {
-          return std::nullopt;
-        }
+        const auto number = sv::class_identity_integer(value);
+        if (!number) return std::nullopt;
         const auto profile = systemverilog_constraint_profile(*parameter);
         return builder_.constant(low_value(profile.width,
-            static_cast<std::uint64_t>(number)), profile);
+            static_cast<std::uint64_t>(*number)), profile);
       }
       at = value_colon + 1U + *value_length + 1U;
     }

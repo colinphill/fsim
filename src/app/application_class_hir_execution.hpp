@@ -345,6 +345,8 @@ public:
         bool context_available { };
         bool found { };
         std::optional<runtime::PackedLogic4> value;
+        // The signedness of a class parameter's value.
+        std::optional<bool> signed_value;
         std::optional<::fsim::semantic::UnitId> owner_unit;
         std::string owner_path;
     };

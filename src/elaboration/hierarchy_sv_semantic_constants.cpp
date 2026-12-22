@@ -5,6 +5,7 @@
 #include "fsim/semantic/systemverilog_constant_array.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/support/systemverilog_real_text.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -44,6 +45,20 @@ typed_parameter_value(
     }
     return evaluate_hir_systemverilog_typed_constant(
         specialization, expression, *declared, error);
+}
+
+// Whether a value is a known 32-bit signed one, as a plain decimal literal
+// is (IEEE 1800-2023 5.7.1).
+bool plain_integer(const HirSystemVerilogConstant& value)
+{
+    return value.known() && value.signed_value && value.width == 32U;
+}
+
+// The literal of an integral value: its width, signedness and bits.
+std::string sized_literal(const HirSystemVerilogConstant& value)
+{
+    return std::to_string(value.width) + (value.signed_value ? "'sb" : "'b")
+        + support::ascii_lower(value.packed.to_msb_string());
 }
 
 } // namespace
@@ -138,8 +153,13 @@ bool register_semantic_constant_evaluators()
                     value->scalar->real().value_or(0.0));
                 return result;
             }
-            result.text = value->display();
-            result.logic = result.text.find('\'') != std::string::npos;
+            result.display = value->display();
+            result.untyped = declared == nullptr;
+            result.logic = !value->unbounded && !plain_integer(*value);
+            result.text = result.logic ? sized_literal(*value) : result.display;
+            if (const auto integer = value->integer_value()) {
+                result.integral = { *integer, value->width, value->signed_value };
+            }
             return result;
         });
     return true;

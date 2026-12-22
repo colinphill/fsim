@@ -6239,8 +6239,8 @@ SystemVerilogClassHirExecution::evaluate_packed(
             if (binding.found && binding.value) {
                 const auto* declared = declaration(selected);
                 return apply_context(*binding.value,
-                    declared != nullptr && declared->type
-                        && declared->type->signed_value);
+                    binding.signed_value.value_or(declared != nullptr
+                        && declared->type && declared->type->signed_value));
             }
         }
     }

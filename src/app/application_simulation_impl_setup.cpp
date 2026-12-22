@@ -1162,38 +1162,17 @@ Simulation::Impl::Impl(
                         found->parameters, declaration,
                         &semantic::sv::SpecializedClassParameter::
                             declaration);
-                            if (parameter != found->parameters.end()) {
-                        constexpr std::string_view prefix {
-                            "value{integer:" };
-                        const std::string_view text {
-                            parameter->canonical_identity };
-                        if (!parameter->type_parameter
-                            && text.starts_with(prefix)
-                            && text.ends_with('}')) {
-                            std::int64_t value { };
-                            const auto digits = text.substr(prefix.size(),
-                                text.size() - prefix.size() - 1U);
-                            const auto parsed = std::from_chars(
-                                digits.data(), digits.data() + digits.size(),
-                                value);
-                            if (parsed.ec == std::errc { }
-                                && parsed.ptr
-                                    == digits.data() + digits.size()) {
-                                const bool narrow = value
-                                        >= std::numeric_limits<
-                                            std::int32_t>::min()
-                                    && value
-                                        <= std::numeric_limits<
-                                            std::int32_t>::max();
-                                result.context_available = true;
-                                result.found = true;
-                                result.value
-                                    = runtime::PackedLogic4::from_aval_bval(
-                                        narrow ? 32U : 64U,
-                                        static_cast<std::uint64_t>(value),
-                                        0U);
-                                return result;
-                            }
+                    if (parameter != found->parameters.end()) {
+                        if (const auto& constant = parameter->integral) {
+                            result.context_available = true;
+                            result.found = true;
+                            result.value
+                                = runtime::PackedLogic4::from_aval_bval(
+                                    constant->width,
+                                    static_cast<std::uint64_t>(constant->value),
+                                    0U);
+                            result.signed_value = constant->signed_value;
+                            return result;
                         }
                         break;
                     }

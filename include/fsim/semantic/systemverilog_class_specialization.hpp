@@ -70,6 +70,18 @@ struct ClassSpecializationRequest {
     SourceSpanId source;
 };
 
+/// A known integral value that 64 bits hold, with its width and signedness.
+struct ClassIntegralValue {
+    std::int64_t value { };
+    std::uint32_t width { };
+    bool signed_value { };
+};
+
+/// The integer in a parameter's canonical identity (`value{...}`); none for
+/// a value of another kind.
+[[nodiscard]] std::optional<std::int64_t> class_identity_integer(
+    std::string_view canonical_identity);
+
 struct SpecializedClassParameter {
     DeclarationId declaration;
     std::string name;
@@ -83,6 +95,8 @@ struct SpecializedClassParameter {
     // constant, and loading interns it again (reintern_class_constants).
     ExpressionKind constant_kind { ExpressionKind::invalid };
     std::string constant_text;
+    // The value of a value parameter, when it is a known integral one.
+    std::optional<ClassIntegralValue> integral;
     // The instantiating specialization's parameters and localparams that
     // `expression` reads (`Cls #(PMINUS1 + 1)` in a parameterized class).
     std::vector<std::pair<DeclarationId, ExpressionId>> context_bindings;
@@ -305,6 +319,12 @@ struct ClassInstanceActual {
     std::optional<TypeReference> type { };
     std::optional<TypeReference> scope_class { };
     TypeId scoped_typedef { };
+    std::optional<ClassIntegralValue> integral { };
+    /// Whether the parameter has the type of its value (6.20.2), which its
+    /// identity then names too.
+    bool untyped { };
+    /// The value as it is shown; `text` when empty.
+    std::string display { };
 };
 
 /// The value the name or constant expression `expression` of a design element
