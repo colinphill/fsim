@@ -705,7 +705,7 @@ namespace codec_detail {
             std::same_as<T, runtime::SystemVerilogConstraintTemplateKind>) {
             return value >= runtime::SystemVerilogConstraintTemplateKind::Name
                 && value
-                <= runtime::SystemVerilogConstraintTemplateKind::Member;
+                <= runtime::SystemVerilogConstraintTemplateKind::last;
         } else if constexpr (
             std::same_as<T, runtime::SystemVerilogConstraintTemplateRole>) {
             return value >= runtime::SystemVerilogConstraintTemplateRole::none

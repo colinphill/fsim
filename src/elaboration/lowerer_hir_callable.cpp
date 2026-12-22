@@ -4329,44 +4329,6 @@ Lowerer::hir_inline_constraints(
     using TemplateKind = runtime::SystemVerilogConstraintTemplateKind;
     using TemplateRole = runtime::SystemVerilogConstraintTemplateRole;
     using DomainKind = runtime::SystemVerilogConstraintDomainKind;
-    const auto constant = [&](const semantic::ExpressionId id,
-                              const std::string_view nominal)
-        -> std::optional<Template> {
-        const auto value = hir_constant_integer(id);
-        const auto width = hir_expression_width(id, process_scope);
-        const auto domain = hir_expression_domain(id, process_scope);
-        if (!value || !width || *width == 0U || !domain) {
-            return std::nullopt;
-        }
-        Template output;
-        output.kind = TemplateKind::Constant;
-        if (*width <= 64U) {
-            output.constant = PackedLogic4::from_aval_bval(
-                *width, static_cast<std::uint64_t>(*value), 0U);
-        } else {
-            // A wide constant's bits above its integer value extend its
-            // sign (IEEE 1800-2017 5.7.1).
-            std::vector<std::uint64_t> aval((*width + 63U) / 64U,
-                *value < 0 ? ~std::uint64_t { } : std::uint64_t { });
-            const std::vector<std::uint64_t> bval(aval.size());
-            aval.front() = static_cast<std::uint64_t>(*value);
-            output.constant = PackedLogic4::from_word_planes(
-                *width, aval, bval);
-        }
-        output.profile = {
-            *domain == frontend::ValueDomain::Integer
-                ? DomainKind::Integer
-                : DomainKind::BitVector,
-            *width,
-            hir_expression_signed(id),
-            nominal.empty()
-                ? std::string { "$inline-constant" }
-                : std::string { nominal },
-            *domain == frontend::ValueDomain::Logic4,
-        };
-        return output;
-    };
-
     const auto same_lvalue = [&](const auto& self,
                                  const semantic::ExpressionId left,
                                  const semantic::ExpressionId right,
@@ -4619,7 +4581,7 @@ Lowerer::hir_inline_constraints(
         }
         const auto width = hir_expression_width(id, process_scope);
         const auto domain = hir_expression_domain(id, process_scope);
-        if (!width || *width == 0U || *width > 64U || !domain
+        if (!width || *width == 0U || !domain
             || (*domain != frontend::ValueDomain::Bit2
                 && *domain != frontend::ValueDomain::Logic4
                 && *domain != frontend::ValueDomain::Integer)) {
@@ -4629,7 +4591,7 @@ Lowerer::hir_inline_constraints(
         value.kind = TemplateKind::Constant;
         value.role = TemplateRole::inline_value;
         value.slot = runtime_values->size();
-        value.constant = PackedLogic4::from_aval_bval(*width, 0U, 0U);
+        value.constant = PackedLogic4(*width, Logic4::zero);
         value.profile = {
             *domain == frontend::ValueDomain::Integer
                 ? DomainKind::Integer : DomainKind::BitVector,
@@ -4640,6 +4602,32 @@ Lowerer::hir_inline_constraints(
         };
         runtime_values->push_back(id);
         return value;
+    };
+    const auto constant = [&](const semantic::ExpressionId id,
+                              const std::string_view nominal)
+        -> std::optional<Template> {
+        const auto width = hir_expression_width(id, process_scope);
+        const auto value = hir_constant_integer(id);
+        const auto domain = hir_expression_domain(id, process_scope);
+        if (!value || !width || *width == 0U || *width > 64U || !domain) {
+            return std::nullopt;
+        }
+        Template output;
+        output.kind = TemplateKind::Constant;
+        output.constant = PackedLogic4::from_aval_bval(
+            *width, static_cast<std::uint64_t>(*value), 0U);
+        output.profile = {
+            *domain == frontend::ValueDomain::Integer
+                ? DomainKind::Integer
+                : DomainKind::BitVector,
+            *width,
+            hir_expression_signed(id),
+            nominal.empty()
+                ? std::string { "$inline-constant" }
+                : std::string { nominal },
+            *domain == frontend::ValueDomain::Logic4,
+        };
+        return output;
     };
     // The loop variables of the enclosing constraint foreach items; the
     // solver binds them per element (IEEE 1800-2017 18.5.8.1).
@@ -5116,32 +5104,23 @@ Lowerer::hir_inline_constraints(
             if (hierarchical_name && !hierarchical_value && name_missed) {
                 return std::nullopt;
             }
+            const auto names_parameter = [&](const auto declared) {
+                using enum semantic::sv::DeclarationForm;
+                const auto form = specialized_hir_unit_->find_declaration(
+                    declared)->systemverilog->form;
+                return form == parameter || form == local_parameter;
+            };
             if ((declaration || hierarchical_value) && width && *width != 0U
-                && *width <= 64U && domain
+                && domain
                 && (hierarchical_value
+                    || (*width > 64U && names_parameter(*declaration))
                     || hir_local_registers_.contains(declaration->value())
                     || hir_runtime_binding(
                         *declaration, process_scope, true)
                     || hir_class_property_profile(id))) {
-                Template value;
-                value.kind = TemplateKind::Constant;
-                value.role = TemplateRole::inline_value;
-                value.slot = runtime_values->size();
-                value.constant = PackedLogic4::from_aval_bval(
-                    *width, 0U, 0U);
-                value.profile = {
-                    *domain == frontend::ValueDomain::Integer
-                        ? DomainKind::Integer
-                        : DomainKind::BitVector,
-                    *width,
-                    hir_expression_signed(id),
-                    source.nominal_type.empty()
-                        ? std::string { "$inline-value" }
-                        : source.nominal_type,
-                    *domain == frontend::ValueDomain::Logic4,
-                };
-                output.operands.push_back(std::move(value));
-                runtime_values->push_back(id);
+                if (auto value = caller_value(id)) {
+                    output.operands.push_back(std::move(*value));
+                }
             }
             if (output.operands.size() == 1U) {
                 const auto root = std::string_view { source.text }.substr(
@@ -5164,7 +5143,21 @@ Lowerer::hir_inline_constraints(
                 == semantic::sv::ExpressionKind::boolean_literal
             || source.kind
                 == semantic::sv::ExpressionKind::logic_literal) {
-            return constant(id, source.nominal_type);
+            using Fill = support::UnbasedUnsizedLiteral;
+            if (source.unbased_unsized == Fill::none) {
+                auto value = constant(id, source.nominal_type);
+                return value ? value : caller_value(id);
+            }
+            output.kind = TemplateKind::Constant;
+            output.role = TemplateRole::fill_literal;
+            output.constant = PackedLogic4(1U,
+                source.unbased_unsized == Fill::zero ? Logic4::zero
+                    : source.unbased_unsized == Fill::one ? Logic4::one
+                    : source.unbased_unsized == Fill::unknown
+                    ? Logic4::x : Logic4::z);
+            output.profile = { DomainKind::BitVector, 1U, false,
+                "$inline-constant", true };
+            return output;
         }
         const auto special_kind = [&]() -> std::optional<TemplateKind> {
             if (source.kind == semantic::sv::ExpressionKind::unary) {
@@ -5187,9 +5180,8 @@ Lowerer::hir_inline_constraints(
                     || source.builtin_method
                         == support::BuiltinMethod::reduce_xor
                     || source.marker == support::ExpressionMarker::sv_cast
-                    || source.system_tf == support::SystemTf::countones
-                    || source.system_tf == support::SystemTf::onehot
-                    || source.system_tf == support::SystemTf::onehot0)) {
+                    || runtime::SystemVerilogConstraintExpressionBuilder::
+                        has_system_function(source.system_tf))) {
                 return TemplateKind::Method;
             }
             if (source.kind == semantic::sv::ExpressionKind::call
@@ -5199,6 +5191,12 @@ Lowerer::hir_inline_constraints(
             }
             if (source.kind == semantic::sv::ExpressionKind::binary) {
                 return TemplateKind::Binary;
+            }
+            if (source.kind == semantic::sv::ExpressionKind::concatenation) {
+                return TemplateKind::Concatenation;
+            }
+            if (source.kind == semantic::sv::ExpressionKind::replication) {
+                return TemplateKind::Replication;
             }
             if (source.kind != semantic::sv::ExpressionKind::call) {
                 return std::nullopt;
@@ -5303,22 +5301,20 @@ Lowerer::hir_inline_constraints(
             return caller_function ? caller_value(id) : std::nullopt;
         }
         output.kind = *special_kind;
+        output.system_tf = source.system_tf;
         if (source.marker
             == support::ExpressionMarker::constraint_dist_divide) {
             output.weight_kind
                 = runtime::SystemVerilogConstraintDistributionWeight::
                     AcrossRange;
         }
-        // A cast carries its target kind, built-in type and width; a cast to
-        // a named type carries its resolved width and signedness (IEEE
-        // 1800-2017 6.24.1).
+        // A cast carries its target kind and width; a cast to a type carries
+        // its width and signedness (IEEE 1800-2017 6.24.1).
         if (output.kind == TemplateKind::Method
             && source.marker == support::ExpressionMarker::sv_cast
             && source.operands.size() == 1U) {
-            using Builtin = support::SystemVerilogBuiltinType;
             using CastTarget = support::SystemVerilogCastTarget;
             output.cast_target = source.cast_target;
-            output.cast_builtin = source.cast_builtin;
             // A size cast's width, or a resolved typedef's width beside its
             // signedness, is the marker payload.
             if (!source.marker_argument.empty()
@@ -5337,22 +5333,12 @@ Lowerer::hir_inline_constraints(
             const bool runtime_target
                 = source.cast_target == CastTarget::signed_type
                 || source.cast_target == CastTarget::unsigned_type
-                || source.cast_target == CastTarget::size
-                || (source.cast_target == CastTarget::builtin
-                    && (source.cast_builtin == Builtin::int_type
-                        || source.cast_builtin == Builtin::integer
-                        || source.cast_builtin == Builtin::shortint
-                        || source.cast_builtin == Builtin::longint
-                        || source.cast_builtin == Builtin::byte
-                        || source.cast_builtin == Builtin::bit
-                        || source.cast_builtin == Builtin::logic
-                        || source.cast_builtin == Builtin::reg));
+                || source.cast_target == CastTarget::size;
             if (!runtime_target) {
                 if (const auto profile = hir_systemverilog_cast_profile(id)) {
                     output.cast_target = profile->signed_value
                         ? CastTarget::signed_type
                         : CastTarget::unsigned_type;
-                    output.cast_builtin = Builtin::none;
                     output.cast_width = profile->width;
                 }
             }

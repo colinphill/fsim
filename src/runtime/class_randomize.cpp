@@ -988,7 +988,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
     // instead of enumerating its complete domain.
     std::set<Key> direct_indices;
     std::set<Key> direct_randc;
-    std::map<Key, std::vector<PackedLogic4>> bounded;
+    std::map<Key, SystemVerilogConstraintDomain> bounded;
     // Bounded properties whose values only the implicit uniform
     // distribution weights (no dist of their own, not a size).
     std::set<Key> uniform_bounded;
@@ -1012,35 +1012,39 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
       }
     }
     if (!wide.empty()) {
-      try {
-        SystemVerilogConstraintSolver probe;
-        SystemVerilogClassRandomizeVariables probe_variables;
-        std::map<SystemVerilogConstraintVariableId, Key> owners;
-        for (std::size_t n = 0; n < nodes.size(); ++n) {
-          const auto& node = nodes[n];
-          for (std::size_t index = 0;
-               index < node.object->properties.size(); ++index) {
-            const auto& property = node.object->properties[index];
-            if (property.packed.empty() || property.packed.is_logic9()) {
-              continue;
-            }
-            SystemVerilogConstraintVariable variable;
-            variable.canonical_identity = identity_of(node, index);
-            variable.profile = profile(property);
-            if (has_exact_domain(
-                    *node.domains, node.object->property_names[index])) {
-              // An enumerated property's constraints use the enumeration
-              // profile (IEEE 1800-2017 18.4).
-              variable.profile.kind
-                  = SystemVerilogConstraintDomainKind::Enumeration;
-            }
-            variable.domain.push_back(property.packed);
-            const auto id = probe.add_variable(std::move(variable));
-            probe_variables.emplace(identity_of(node, index), id);
-            owners.emplace(id, Key{n, index});
+      SystemVerilogConstraintSolver probe;
+      SystemVerilogClassRandomizeVariables probe_variables;
+      std::map<SystemVerilogConstraintVariableId, Key> owners;
+      for (std::size_t n = 0; n < nodes.size(); ++n) {
+        const auto& node = nodes[n];
+        for (std::size_t index = 0;
+             index < node.object->properties.size(); ++index) {
+          const auto& property = node.object->properties[index];
+          if (property.packed.empty() || property.packed.is_logic9()) {
+            continue;
           }
+          SystemVerilogConstraintVariable variable;
+          variable.canonical_identity = identity_of(node, index);
+          variable.profile = profile(property);
+          if (has_exact_domain(
+                  *node.domains, node.object->property_names[index])) {
+            // An enumerated property's constraints use the enumeration
+            // profile (IEEE 1800-2017 18.4).
+            variable.profile.kind
+                = SystemVerilogConstraintDomainKind::Enumeration;
+          }
+          variable.domain.push_back(property.packed);
+          if (node.selected.contains(index)) {
+            variable.extent = SystemVerilogConstraintDomainExtent::Unknown;
+          }
+          const auto id = probe.add_variable(std::move(variable));
+          probe_variables.emplace(identity_of(node, index), id);
+          owners.emplace(id, Key{n, index});
         }
-        configure(probe, probe_variables);
+      }
+      // A constraint the solver cannot read stops the call with its message.
+      configure(probe, probe_variables);
+      try {
         std::set<Key> referenced;
         for (const auto& clause : probe.clauses()) {
           for (const auto id : clause.variables) {
@@ -1120,9 +1124,12 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
                     [&stream] { return stream.next_u64(); }, fixed));
             continue;
           }
-          auto domain = systemverilog_constraint_variable_domain_with_fixed(
-              probe.clauses(), id, profile,
-              [&stream] { return stream.next_u64(); }, fixed, &intervals);
+          auto [domain, extent]
+              = systemverilog_constraint_variable_domain_with_fixed(
+                  probe.clauses(), id, profile,
+                  [&stream] { return stream.next_u64(); }, fixed, &intervals);
+          const bool drawn
+              = extent == SystemVerilogConstraintDomainExtent::Sampled;
           if (const auto interval
               = systemverilog_constraint_value_interval(domain, profile)) {
             const auto known = intervals.find(id);
@@ -1161,7 +1168,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
           }
           // A sampled domain also offers the values of a simple bit
           // structure, which counting and masking constraints select.
-          if (domain.size() > 64U && !preserved.contains(key)) {
+          if (drawn && domain.size() > 64U && !preserved.contains(key)) {
             domain.push_back(PackedLogic4::from_aval_bval(profile.width, 0U, 0U));
             domain.push_back(
                 PackedLogic4::from_aval_bval(profile.width, mask, 0U));
@@ -1189,6 +1196,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
             // A size is not negative; a size bounded only from below takes
             // one of the smallest allowed sizes.
             const bool sampled = unique.size() > 64U;
+            if (sampled) extent = SystemVerilogConstraintDomainExtent::Sampled;
             std::vector<std::uint64_t> sizes;
             bool below_zero{};
             for (const auto& value : unique) {
@@ -1227,7 +1235,8 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
           } else {
             uniform_bounded.erase(key);
           }
-          bounded.insert_or_assign(key, std::move(unique));
+          bounded.insert_or_assign(key,
+              SystemVerilogConstraintDomain{std::move(unique), extent});
         }
         if (derived.size() == derived_before && !(coupled && narrowed)) break;
         }
@@ -1268,8 +1277,10 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
               || preserved.contains(second->second)) {
             continue;
           }
-          auto& one = bounded.at(first->second);
-          auto& other = bounded.at(second->second);
+          auto& first_domain = bounded.at(first->second);
+          auto& second_domain = bounded.at(second->second);
+          const auto& one = first_domain.values;
+          const auto& other = second_domain.values;
           const auto& profile = probe.variables()[left.variable].profile;
           if (one.size() <= 1U || other.size() <= 1U || profile.width > 64U
               || one.front().width() != other.front().width()
@@ -1286,8 +1297,12 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
           merged.insert(merged.end(), other.begin(), other.end());
           std::ranges::sort(merged, {}, order);
           merged.erase(std::ranges::unique(merged).begin(), merged.end());
-          one = merged;
-          other = std::move(merged);
+          // A value both may take is in the complete list of either.
+          const auto extent = first_domain.extent == second_domain.extent
+              ? first_domain.extent
+              : SystemVerilogConstraintDomainExtent::Complete;
+          first_domain = {merged, extent};
+          second_domain = {std::move(merged), extent};
         }
       } catch (const std::exception&) {
         direct_indices.clear();
@@ -1327,6 +1342,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
           variable.profile.kind = SystemVerilogConstraintDomainKind::Enumeration;
         }
         std::vector<PackedLogic4> base_domain;
+        auto extent = SystemVerilogConstraintDomainExtent::Complete;
         std::optional<SystemVerilogClassRandomState> staged_randc;
         const bool wide_randc = chosen && direct_randc.contains(Key{n, index});
         if (wide_randc) {
@@ -1369,11 +1385,12 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
                 random_packed(stream, property.packed.width()));
           } else if (const auto found = bounded.find(Key{n, index});
                      found != bounded.end()) {
-            if (found->second.empty()) {
+            if (found->second.values.empty()) {
               return {{SystemVerilogConstraintSolveStatus::Unsatisfiable,
                   SystemVerilogConstraintResource::None, 0, 0}, {}, {}};
             }
-            base_domain = found->second;
+            base_domain = found->second.values;
+            extent = found->second.extent;
           } else {
             base_domain = exact_domain(
                 *node.domains, name, property, available);
@@ -1399,6 +1416,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
             variable.domain = randc_domain(base_domain, *staged_randc);
           } else {
             variable.domain = base_domain;
+            variable.extent = extent;
           }
         } else {
           variable.domain.push_back(property.packed);
@@ -1413,7 +1431,8 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
                 systemverilog_constraint_implicit_uniform_distribution(
                     retained.canonical_identity + "::$randomize", id,
                     retained.domain, retained.profile,
-                    uniform_bounded.contains(Key{n, index})));
+                    extent == SystemVerilogConstraintDomainExtent::Sampled
+                        && uniform_bounded.contains(Key{n, index})));
           }
           selected.push_back({n,
               {index, id, std::move(base_domain), std::move(staged_randc),

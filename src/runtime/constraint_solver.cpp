@@ -280,11 +280,10 @@ std::optional<bool> SystemVerilogConstraintSolver::fixed_truth(
     if (node.operation != SystemVerilogConstraintExpressionOperator::Variable) {
       continue;
     }
-    if (node.variable >= variables_.size()
-        || variables_[node.variable].domain.size() != 1U) {
-      return std::nullopt;
-    }
-    values[node.variable] = variables_[node.variable].domain.front();
+    const auto* value = node.variable < variables_.size()
+        ? variables_[node.variable].fixed_value() : nullptr;
+    if (value == nullptr) return std::nullopt;
+    values[node.variable] = *value;
   }
   const SystemVerilogConstraintAssignment assignment{variables_, values};
   const auto result = evaluate_systemverilog_constraint_expression(
@@ -847,27 +846,9 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
       ordered[later] = true;
     }
     const auto sampled = [&](const SystemVerilogConstraintVariableId variable) {
-      const auto& values = candidates[variable];
-      const auto width = variables_[variable].profile.width;
-      if (values.size() < 2U || width == 0U || width > 64U) return false;
-      // The candidates' values span more values than they hold when they
-      // are a sample, read as unsigned or as signed values.
-      const auto bias = std::uint64_t{1} << (width - 1U);
-      auto unsigned_low = std::numeric_limits<std::uint64_t>::max();
-      std::uint64_t unsigned_high{};
-      auto signed_low = unsigned_low;
-      std::uint64_t signed_high{};
-      for (const auto index : values) {
-        const auto& value = variables_[variable].domain[index];
-        if (value.is_logic9()) return false;
-        const auto word = value.low_word().aval;
-        unsigned_low = std::min(unsigned_low, word);
-        unsigned_high = std::max(unsigned_high, word);
-        signed_low = std::min(signed_low, word ^ bias);
-        signed_high = std::max(signed_high, word ^ bias);
-      }
-      return std::min(unsigned_high - unsigned_low, signed_high - signed_low)
-          >= values.size();
+      return candidates[variable].size() > 1U
+          && variables_[variable].extent
+              == SystemVerilogConstraintDomainExtent::Sampled;
     };
     for (const auto& clause : clauses_) {
       if (clause.soft || !clause.expression
@@ -939,7 +920,9 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
   // sampled domain rarely holds the solution (IEEE 1800-2023 18.5).
   const auto synthesize = [&](const SystemVerilogConstraintClause& clause,
                               const std::size_t unit) -> bool {
-    if (!clause.expression || clause.soft || guarded_variable[unit]) {
+    if (!clause.expression || clause.soft || guarded_variable[unit]
+        || variables_[unit].extent
+            != SystemVerilogConstraintDomainExtent::Sampled) {
       return false;
     }
     const auto& graph = *clause.expression;

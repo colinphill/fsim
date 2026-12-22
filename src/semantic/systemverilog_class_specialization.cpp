@@ -801,7 +801,6 @@ private:
         if (declared.type_of_value() || !binding.type.executable_width) {
             // The parameter has the type of its value (6.20.2).
             binding.type.implicit = true;
-            constant = solver_constant(*constant);
             binding.type.executable_width = constant->width;
             binding.type.signed_value = constant->signed_value;
         }

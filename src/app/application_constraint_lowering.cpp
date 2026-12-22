@@ -32,14 +32,6 @@ truth_profile() {
       1, false, "", false, support::SystemVerilogBuiltinType::bit};
 }
 
-// A value of `width` bits with only bit `bit` set.
-[[nodiscard]] runtime::PackedLogic4 bit_value(
-    const std::size_t width, const std::size_t bit) {
-  runtime::PackedLogic4 result(width, runtime::Logic4::zero);
-  result.set(bit, runtime::Logic4::one);
-  return result;
-}
-
 [[nodiscard]] runtime::PackedLogic4 low_value(
     const std::size_t width,
     const std::uint64_t value) {
@@ -187,40 +179,33 @@ literal(const sv::ConstraintExpression& expression) {
   }
 }
 
-[[nodiscard]] std::optional<Operator> unary_operator(
-    const std::string_view spelling) noexcept {
-  if (spelling == "+") return Operator::UnaryPlus;
-  if (spelling == "-") return Operator::UnaryMinus;
-  if (spelling == "~") return Operator::BitwiseNot;
-  if (spelling == "!") return Operator::LogicalNot;
-  return std::nullopt;
+// The value of `'0`, `'1`, `'x` or `'z`, which sets every bit of its context
+// (IEEE 1800-2023 5.7.1).
+[[nodiscard]] std::optional<runtime::Logic4> fill_literal(
+    const sv::ConstraintExpression& expression) {
+  if (expression.kind != sv::ConstraintExpressionKind::logic_literal
+      || expression.text.size() != 2U || expression.text.front() != '\'') {
+    return std::nullopt;
+  }
+  const auto retained = literal(expression);
+  return retained ? std::optional{retained->first.get(0)} : std::nullopt;
 }
 
-[[nodiscard]] std::optional<Operator> binary_operator(
-    const std::string_view spelling) noexcept {
-  if (spelling == "+") return Operator::Add;
-  if (spelling == "-") return Operator::Subtract;
-  if (spelling == "*") return Operator::Multiply;
-  if (spelling == "**") return Operator::Power;
-  if (spelling == "/") return Operator::Divide;
-  if (spelling == "%") return Operator::Modulo;
-  if (spelling == "&") return Operator::BitwiseAnd;
-  if (spelling == "|") return Operator::BitwiseOr;
-  if (spelling == "^") return Operator::BitwiseXor;
-  if (spelling == "==") return Operator::Equal;
-  if (spelling == "!=") return Operator::NotEqual;
-  if (spelling == "===") return Operator::CaseEqual;
-  if (spelling == "!==") return Operator::CaseNotEqual;
-  if (spelling == "<") return Operator::Less;
-  if (spelling == "<=") return Operator::LessEqual;
-  if (spelling == ">") return Operator::Greater;
-  if (spelling == ">=") return Operator::GreaterEqual;
-  if (spelling == "&&") return Operator::LogicalAnd;
-  if (spelling == "||") return Operator::LogicalOr;
-  if (spelling == "<<" || spelling == "<<<") return Operator::ShiftLeft;
-  if (spelling == ">>") return Operator::ShiftRight;
-  if (spelling == ">>>") return Operator::ArithmeticShiftRight;
-  return std::nullopt;
+// A parameter's value in its type; its text is the value's low 64 bits.
+[[nodiscard]] std::optional<std::pair<
+    runtime::PackedLogic4,
+    runtime::SystemVerilogConstraintVariableProfile>>
+parameter_value(const sv::ConstraintBinding& binding) {
+  const auto bits = decimal(binding.constant_value);
+  if (!bits) return std::nullopt;
+  auto profile = systemverilog_constraint_profile(binding);
+  auto value = low_value(profile.width, *bits);
+  if (profile.signed_value && (*bits >> 63U) != 0U) {
+    for (std::size_t bit = 64U; bit < profile.width; ++bit) {
+      value.set(bit, runtime::Logic4::one);
+    }
+  }
+  return std::pair{std::move(value), std::move(profile)};
 }
 
 class Lowerer final {
@@ -230,7 +215,7 @@ class Lowerer final {
       const std::map<std::string,
                      runtime::SystemVerilogConstraintVariableId>& variables,
       const std::map<std::string, std::vector<
-          runtime::SystemVerilogConstraintVariableId>>& container_variables,
+          runtime::SystemVerilogConstraintVariableId>>* container_variables,
       std::vector<runtime::SystemVerilogConstraintVariableId>& dependencies,
       std::string& error,
       std::span<const runtime::SystemVerilogConstraintVariable>
@@ -243,6 +228,7 @@ class Lowerer final {
 
   [[nodiscard]] std::optional<ExpressionId> lower(
       const sv::ConstraintExpression& expression) {
+    if (const auto bit = fill_literal(expression)) return builder_.fill(*bit);
     if (const auto retained_literal = literal(expression)) {
       return builder_.constant(
           retained_literal->first, retained_literal->second);
@@ -313,14 +299,16 @@ class Lowerer final {
         return std::nullopt;
       }
       if (!binding->constant_value.empty()) {
-        const auto value = decimal(binding->constant_value);
+        auto value = parameter_value(*binding);
         if (!value) {
-          error_ = "constraint parameter value is not a bounded integer";
+          error_ = "constraint parameter value is not a retained integer";
           return std::nullopt;
         }
-        const auto profile = binding_profile(*binding);
         return builder_.constant(
-            low_value(profile.width, *value), profile);
+            std::move(value->first), std::move(value->second));
+      }
+      if (pinned_ && binding->canonical_identity == pinned_->identity) {
+        return builder_.constant(pinned_->value, pinned_->profile);
       }
       const auto variable = variables_.find(binding->canonical_identity);
       if (variable == variables_.end()) {
@@ -368,10 +356,10 @@ class Lowerer final {
                 binding->canonical_identity + "[]");
             count != variables_.end()
             && count->second < solver_variables_.size()
-            && solver_variables_[count->second].domain.size() == 1U) {
+            && solver_variables_[count->second].fixed_value() != nullptr) {
           return builder_.constant(low_value(32,
-              solver_variables_[count->second].domain.front()
-                  .low_word().aval), index_profile());
+              solver_variables_[count->second].fixed_value()
+                  ->low_word().aval), index_profile());
         }
         if (nested_ != nullptr
             && nested_->contains(binding->canonical_identity)) {
@@ -436,203 +424,68 @@ class Lowerer final {
       const auto operand = lower(expression.operands.front());
       if (!operand) return std::nullopt;
       const std::string_view target{expression.marker_argument};
-      auto profile = builder_.profile(*operand);
-      const bool sign_cast = expression.cast_target == Target::signed_type
-          || expression.cast_target == Target::unsigned_type;
-      if (sign_cast && !target.empty()) {
-        // A typedef cast resolved to its signedness and width.
-        const auto width = decimal(target);
-        if (!width || *width == 0U || *width > 4096U) {
-          error_ = "constraint cast width is out of range";
-          return std::nullopt;
-        }
-        profile.signed_value = expression.cast_target == Target::signed_type;
-        profile.width = static_cast<std::size_t>(*width);
-      } else if (sign_cast) {
-        profile.signed_value = expression.cast_target == Target::signed_type;
-      } else if (expression.cast_target == Target::size) {
-        const auto width = decimal(target);
-        if (!width || *width == 0U || *width > 4096U) {
-          error_ = "constraint cast width is out of range";
-          return std::nullopt;
-        }
-        profile.width = static_cast<std::size_t>(*width);
-      } else if (const auto scalar = expression.cast_target == Target::builtin
-                     ? integral_cast(expression.cast_builtin)
-                     : std::nullopt) {
-        profile = *scalar;
-      } else {
+      // A size, or the width of a typedef resolved to its signedness.
+      const bool sized = expression.cast_target == Target::size
+          || ((expression.cast_target == Target::signed_type
+                  || expression.cast_target == Target::unsigned_type)
+              && !target.empty());
+      const auto width = sized ? decimal(target) : std::nullopt;
+      const auto result = sized && (!width || *width == 0U)
+          ? std::nullopt
+          : builder_.cast(expression.cast_target, expression.cast_builtin,
+                static_cast<std::size_t>(width.value_or(0U)), *operand);
+      if (!result) {
         error_ = "unsupported constraint cast '"
-            + std::string{expression.cast_target == Target::builtin
+            + std::string{target.empty()
                   ? support::systemverilog_builtin_type_name(
                         expression.cast_builtin)
                   : target} + "'";
-        return std::nullopt;
-      }
-      return builder_.resize(*operand, profile);
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::unary
-        && expression.operands.size() == 1U
-        && (expression.text == "&" || expression.text == "|"
-            || expression.text == "^" || expression.text == "~&"
-            || expression.text == "~|" || expression.text == "~^"
-            || expression.text == "^~")) {
-      // Reduction operators (IEEE 1800-2017 11.4.9).
-      const auto operand = lower(expression.operands.front());
-      if (!operand) return std::nullopt;
-      auto profile = builder_.profile(*operand);
-      if (profile.width == 0U) {
-        error_ = "constraint reduction requires a sized operand";
-        return std::nullopt;
-      }
-      profile.signed_value = false;
-      const auto value = builder_.resize(*operand, profile);
-      const auto width = profile.width;
-      ExpressionId reduced{};
-      if (expression.text == "|" || expression.text == "~|") {
-        reduced = builder_.binary(Operator::NotEqual, value,
-            builder_.constant(
-                runtime::PackedLogic4(width, runtime::Logic4::zero), profile));
-      } else if (expression.text == "&" || expression.text == "~&") {
-        reduced = builder_.binary(Operator::Equal, value,
-            builder_.constant(
-                runtime::PackedLogic4(width, runtime::Logic4::one), profile));
-      } else {
-        const auto count = count_ones(value, profile);
-        reduced = builder_.binary(Operator::NotEqual,
-            builder_.binary(Operator::BitwiseAnd, count,
-                builder_.constant(low_value(32, 1), index_profile())),
-            builder_.constant(low_value(32, 0), index_profile()));
-      }
-      return expression.text.starts_with('~') || expression.text == "^~"
-          ? builder_.unary(Operator::LogicalNot, reduced) : reduced;
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::call
-        && expression.system_tf == support::SystemTf::countbits && expression.operands.size() >= 2U) {
-      // $countbits counts the bits equal to any control bit (20.9); a
-      // two-state variable has only '0 and '1 bits.
-      const auto operand = lower(expression.operands.front());
-      if (!operand) return std::nullopt;
-      auto profile = builder_.profile(*operand);
-      if (profile.width == 0U) {
-        error_ = "constraint bit count requires a sized operand";
-        return std::nullopt;
-      }
-      profile.signed_value = false;
-      bool ones{};
-      bool zeros{};
-      for (std::size_t index = 1; index < expression.operands.size(); ++index) {
-        const auto control = literal(expression.operands[index]);
-        if (!control || control->first.width() == 0U) {
-          error_ = "constraint $countbits control is not a constant bit";
-          return std::nullopt;
-        }
-        const auto bit = control->first.get(0);
-        ones = ones || bit == runtime::Logic4::one;
-        zeros = zeros || bit == runtime::Logic4::zero;
-      }
-      const auto value = builder_.resize(*operand, profile);
-      const auto set = count_ones(value, profile);
-      if (ones && zeros) {
-        return builder_.constant(low_value(32, profile.width), index_profile());
-      }
-      if (ones) return set;
-      if (zeros) {
-        return builder_.binary(Operator::Subtract,
-            builder_.constant(low_value(32, profile.width), index_profile()),
-            set);
-      }
-      return builder_.constant(low_value(32, 0), index_profile());
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::call
-        && expression.system_tf == support::SystemTf::clog2 && expression.operands.size() == 1U) {
-      // $clog2 counts the powers of two below its argument (20.8.1).
-      const auto operand = lower(expression.operands.front());
-      if (!operand) return std::nullopt;
-      auto profile = builder_.profile(*operand);
-      if (profile.width == 0U || profile.width > 64U) {
-        error_ = "constraint $clog2 requires a 1- to 64-bit operand";
-        return std::nullopt;
-      }
-      profile.signed_value = false;
-      const auto value = builder_.resize(*operand, profile);
-      std::optional<ExpressionId> count;
-      for (std::size_t bit = 0; bit < profile.width; ++bit) {
-        const auto above = builder_.resize(builder_.binary(Operator::Greater,
-            value, builder_.constant(low_value(profile.width,
-                std::uint64_t{1} << bit), profile)), index_profile());
-        count = count ? builder_.binary(Operator::Add, *count, above) : above;
-      }
-      return count;
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::call
-        && (expression.system_tf == support::SystemTf::countones || expression.system_tf == support::SystemTf::onehot
-            || expression.system_tf == support::SystemTf::onehot0)
-        && expression.operands.size() == 1U) {
-      // Bit-count functions (IEEE 1800-2017 20.9).
-      const auto operand = lower(expression.operands.front());
-      if (!operand) return std::nullopt;
-      const auto width = builder_.profile(*operand).width;
-      if (width == 0U || width > 64U) {
-        error_ = "constraint bit count requires a 1- to 64-bit operand";
-        return std::nullopt;
-      }
-      auto bit_profile = builder_.profile(*operand);
-      bit_profile.signed_value = false;
-      const auto unsigned_operand = builder_.resize(*operand, bit_profile);
-      std::optional<ExpressionId> count;
-      for (std::size_t bit = 0; bit < width; ++bit) {
-        const auto mask = builder_.constant(
-            low_value(width, std::uint64_t{1} << bit), bit_profile);
-        const auto set = builder_.binary(Operator::NotEqual,
-            builder_.binary(Operator::BitwiseAnd, unsigned_operand, mask),
-            builder_.constant(low_value(width, 0), bit_profile));
-        const auto counted = builder_.resize(set, index_profile());
-        count = count ? builder_.binary(Operator::Add, *count, counted)
-                      : counted;
-      }
-      if (expression.system_tf == support::SystemTf::countones) return count;
-      return builder_.binary(
-          expression.system_tf == support::SystemTf::onehot ? Operator::Equal : Operator::LessEqual,
-          *count, builder_.constant(low_value(32, 1), index_profile()));
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::concatenation
-        && !expression.operands.empty()) {
-      // {a, b} is a * 2^width(b) + b over the concatenated width.
-      std::vector<ExpressionId> parts;
-      std::size_t total{};
-      for (const auto& operand : expression.operands) {
-        const auto part = lower(operand);
-        if (!part) return std::nullopt;
-        parts.push_back(*part);
-        total += builder_.profile(*part).width;
-      }
-      if (total == 0U || total > 64U) {
-        error_ = "constraint concatenation requires a 1- to 64-bit result";
-        return std::nullopt;
-      }
-      const runtime::SystemVerilogConstraintVariableProfile result_profile{
-          runtime::SystemVerilogConstraintDomainKind::BitVector,
-          total, false, "", false,
-          support::SystemVerilogBuiltinType::logic};
-      std::optional<ExpressionId> result;
-      for (const auto part : parts) {
-        auto part_profile = builder_.profile(part);
-        part_profile.signed_value = false;
-        const auto widened = builder_.resize(
-            builder_.resize(part, part_profile), result_profile);
-        if (result) {
-          const auto shift = builder_.profile(part).width;
-          const auto scale = builder_.constant(
-              low_value(total, shift >= 64U ? 0U : std::uint64_t{1} << shift),
-              result_profile);
-          result = builder_.binary(Operator::Add,
-              builder_.binary(Operator::Multiply, *result, scale), widened);
-        } else {
-          result = widened;
-        }
       }
       return result;
+    }
+    if (expression.kind == sv::ConstraintExpressionKind::call
+        && runtime::SystemVerilogConstraintExpressionBuilder::
+            has_system_function(expression.system_tf)) {
+      std::vector<ExpressionId> arguments;
+      for (const auto& argument : expression.operands) {
+        const auto value = lower(argument);
+        if (!value) return std::nullopt;
+        arguments.push_back(*value);
+      }
+      const auto result
+          = builder_.system_function(expression.system_tf, arguments);
+      if (!result) {
+        error_ = "unsupported arguments of constraint function '"
+            + expression.text + "'";
+      }
+      return result;
+    }
+    if ((expression.kind == sv::ConstraintExpressionKind::concatenation
+            && !expression.operands.empty())
+        || (expression.kind == sv::ConstraintExpressionKind::replication
+            && expression.operands.size() >= 2U)) {
+      const bool repeated
+          = expression.kind == sv::ConstraintExpressionKind::replication;
+      std::vector<ExpressionId> parts;
+      for (std::size_t index = repeated ? 1U : 0U;
+           index < expression.operands.size(); ++index) {
+        const auto part = lower(expression.operands[index]);
+        if (!part) return std::nullopt;
+        parts.push_back(*part);
+      }
+      if (repeated) {
+        const auto count = constant_value(expression.operands.front());
+        if (!count || *count <= 0 || *count > 4096) {
+          error_ = "constraint replication count is not a constant from 1 to "
+                   "4096";
+          return std::nullopt;
+        }
+        const auto once = parts;
+        for (std::int64_t copy = 1; copy < *count; ++copy) {
+          parts.insert(parts.end(), once.begin(), once.end());
+        }
+      }
+      return builder_.concatenation(parts);
     }
     if ((expression.kind == sv::ConstraintExpressionKind::index
             && expression.operands.size() == 2U)
@@ -655,42 +508,13 @@ class Lowerer final {
              }();
       const bool packed = !element_of_container && !member_array
           && (binding == nullptr
-              || (!container_variables_.contains(binding->canonical_identity)
+              || (elements_of(binding->canonical_identity) == nullptr
                   && !variables_.contains(
                       binding->canonical_identity + ".size()")));
       if (packed) {
         if (const auto selected = packed_select(expression)) return selected;
         if (!error_.empty()) return std::nullopt;
       }
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::binary
-        && expression.operands.size() == 2U
-        && (expression.text == "<<" || expression.text == ">>"
-            || expression.text == "<<<" || expression.text == ">>>")) {
-      // A shift is a product or quotient by a power of two; the result
-      // keeps the shifted operand's width (IEEE 1800-2017 11.4.10).
-      const auto value = lower(expression.operands[0]);
-      if (!value) return std::nullopt;
-      const auto amount = lower(expression.operands[1]);
-      if (!amount) return std::nullopt;
-      const auto profile = builder_.profile(*value);
-      auto unsigned_profile = profile;
-      unsigned_profile.signed_value = false;
-      if (expression.text == ">>>" && profile.signed_value) {
-        error_ = "constraint arithmetic right shift of a signed value is "
-            "not supported";
-        return std::nullopt;
-      }
-      runtime::PackedLogic4 two(profile.width, runtime::Logic4::zero);
-      if (profile.width > 1U) two.set(1, runtime::Logic4::one);
-      const auto factor = builder_.binary(Operator::Power,
-          builder_.constant(std::move(two), unsigned_profile),
-          builder_.resize(*amount, index_profile()));
-      const auto shifted = expression.text.starts_with("<<")
-          ? builder_.binary(Operator::Multiply, *value, factor)
-          : builder_.binary(Operator::Divide,
-                builder_.resize(*value, unsigned_profile), factor);
-      return builder_.resize(shifted, profile);
     }
     if (expression.kind == sv::ConstraintExpressionKind::call
         && expression.marker == support::ExpressionMarker::sv_select
@@ -1052,14 +876,15 @@ class Lowerer final {
     }
     if (expression.kind == sv::ConstraintExpressionKind::unary
         && operands.size() == 1U) {
-      const auto operation = unary_operator(expression.text);
-      if (operation) return builder_.unary(*operation, operands[0]);
+      if (const auto result = builder_.unary(expression.text, operands[0])) {
+        return result;
+      }
     }
     if (expression.kind == sv::ConstraintExpressionKind::binary
         && operands.size() == 2U) {
-      const auto operation = binary_operator(expression.text);
-      if (operation) {
-        return builder_.binary(*operation, operands[0], operands[1]);
+      if (const auto result
+          = builder_.binary(expression.text, operands[0], operands[1])) {
+        return result;
       }
     }
     if (expression.kind == sv::ConstraintExpressionKind::conditional
@@ -1364,7 +1189,10 @@ class Lowerer final {
     if (!random) return result;
     const auto& held = solver_variables_[*random];
     const auto width = held.profile.width;
-    std::vector<runtime::PackedLogic4> values = held.domain;
+    std::vector<runtime::PackedLogic4> values;
+    if (held.extent != runtime::SystemVerilogConstraintDomainExtent::Unknown) {
+      values = held.domain;
+    }
     if (values.empty() && width != 0U && width <= 8U) {
       for (std::uint64_t value = 0; value < (std::uint64_t{1} << width);
            ++value) {
@@ -1373,18 +1201,7 @@ class Lowerer final {
     }
     if (values.empty() || values.size() > 256U) return result;
     for (const auto& value : values) {
-      if (value.width() == 0U || value.width() > 64U || value.is_logic9()
-          || value.low_word().bval != 0U) {
-        result.clear();
-        return result;
-      }
-      auto word = value.low_word().aval;
-      if (held.profile.signed_value && value.width() < 64U
-          && ((word >> (value.width() - 1U)) & 1U) != 0U) {
-        word |= ~((std::uint64_t{1} << value.width()) - 1U);
-      }
-      pinned_ = Pinned{random_identity, static_cast<std::int64_t>(word),
-          random_source, value, held.profile};
+      pinned_ = Pinned{random_identity, random_source, value, held.profile};
       auto one = guarded_distribution(expression);
       pinned_.reset();
       if (!one) {
@@ -1405,85 +1222,13 @@ class Lowerer final {
     error_.clear();
     // Only a variable's values are weighted; any other subject is a
     // membership test (IEEE 1800-2017 18.5.4).
-    const auto bare = [&](const sv::ConstraintExpression& source) {
-      return source.kind == sv::ConstraintExpressionKind::name
-          || source.kind == sv::ConstraintExpressionKind::index
-          || (source.kind == sv::ConstraintExpressionKind::call
-              && source.marker == support::ExpressionMarker::sv_select);
-    };
-    // `v + c`, `c + v` and `v - c` with `c` a constant weight `v` at the
-    // items less (or plus) `c`.
-    const auto& whole = expression.operands.front();
-    const sv::ConstraintExpression* subject_source = &whole;
-    std::optional<std::uint64_t> offset;
-    bool subtract = false;
-    if (whole.kind == sv::ConstraintExpressionKind::binary
-        && whole.operands.size() == 2U
-        && (whole.text == "+" || whole.text == "-")) {
-      // Only a constant is known here: a random variable's domain may
-      // already be narrowed to one candidate.
-      const auto fixed = [&](const sv::ConstraintExpression& source)
-          -> std::optional<std::uint64_t> {
-        if (const auto retained = literal(source)) {
-          return retained->first.known_unsigned_value();
-        }
-        if (source.kind != sv::ConstraintExpressionKind::name
-            || iterator(source.text) != nullptr) {
-          return std::nullopt;
-        }
-        const auto* binding = exact_binding(source);
-        if (binding == nullptr || binding->constant_value.empty()) {
-          return std::nullopt;
-        }
-        return decimal(binding->constant_value);
-      };
-      for (std::size_t side = 0; side < 2U && !offset; ++side) {
-        if (side == 0U && whole.text == "-") continue;
-        const auto& candidate = whole.operands[1U - side];
-        if (!bare(candidate)) continue;
-        if (const auto value = fixed(whole.operands[side])) {
-          subject_source = &candidate;
-          offset = *value;
-          subtract = whole.text == "-";
-        }
-      }
-      if (!offset) return std::nullopt;
-    } else if (!bare(whole)) {
-      return std::nullopt;
-    }
-    const auto subject = lower(*subject_source);
-    if (!subject || dependencies_.size() != 1U
+    if (!lower(expression.operands.front()) || dependencies_.size() != 1U
         || dependencies_.front() >= solver_variables_.size()) {
       error_.clear();
       return std::nullopt;
     }
-    const auto variable = dependencies_.front();
-    const auto width = solver_variables_[variable].profile.width;
-    if (width == 0U || width > 64U) return std::nullopt;
-    const auto mask = width == 64U
-        ? ~std::uint64_t{} : (std::uint64_t{1} << width) - 1U;
-    if (offset) {
-      // The sum keeps the variable's width only when nothing wider takes
-      // part (IEEE 1800-2017 11.6.1).
-      const auto sum = lower(whole);
-      if (!sum || builder_.profile(*sum).width != width) {
-        error_.clear();
-        return std::nullopt;
-      }
-    }
-    // An item value of the subject, as a value of the variable.
-    const auto shifted = [&](const std::uint64_t item) {
-      return (subtract ? item + offset.value_or(0U)
-                       : item - offset.value_or(0U)) & mask;
-    };
     runtime::SystemVerilogConstraintDistribution distribution;
-    distribution.variable = variable;
-    const auto value = [&](const sv::ConstraintExpression& item)
-        -> std::optional<runtime::PackedLogic4> {
-      const auto constant = constant_value(item);
-      if (!constant) return std::nullopt;
-      return low_value(width, shifted(static_cast<std::uint64_t>(*constant)));
-    };
+    distribution.variable = dependencies_.front();
     for (std::size_t index = 1; index < expression.operands.size(); ++index) {
       const auto& item = expression.operands[index];
       if (item.kind != sv::ConstraintExpressionKind::distribution_item
@@ -1492,35 +1237,32 @@ class Lowerer final {
       }
       const auto weight = constant_value(item.operands[1]);
       if (!weight || *weight < 0) return std::nullopt;
-      runtime::SystemVerilogConstraintDistributionEntry entry;
-      entry.weight = static_cast<std::uint64_t>(*weight);
-      entry.weight_kind = item.marker
-              == support::ExpressionMarker::constraint_dist_divide
-          ? runtime::SystemVerilogConstraintDistributionWeight::AcrossRange
-          : runtime::SystemVerilogConstraintDistributionWeight::PerValue;
-      const auto& choice = item.operands[0];
-      if (choice.kind == sv::ConstraintExpressionKind::inside_range
-          && choice.operands.size() == 2U) {
-        auto low = value(choice.operands[0]);
-        auto high = value(choice.operands[1]);
-        if (!low || !high) return std::nullopt;
-        // A range the offset carries across the variable's bounds is two
-        // ranges; it is left to membership.
-        if (offset && low->known_unsigned_value()
-            && high->known_unsigned_value()
-            && *low->known_unsigned_value() > *high->known_unsigned_value()) {
-          return std::nullopt;
-        }
-        entry.low = std::move(*low);
-        entry.high = std::move(*high);
-      } else {
-        auto single = value(choice);
-        if (!single) return std::nullopt;
-        entry.low = *single;
-        entry.high = std::move(*single);
+      // The item is compared with the subject as in `inside`.
+      sv::ConstraintExpression membership;
+      membership.kind = sv::ConstraintExpressionKind::inside_set;
+      membership.text = "inside";
+      membership.source = expression.source;
+      membership.operands = {expression.operands.front(), item.operands[0]};
+      builder_ = {};
+      const auto holds = lower(membership);
+      auto entries = holds
+          ? runtime::systemverilog_constraint_distribution_entries(
+                std::move(builder_).finish(*holds), distribution.variable,
+                solver_variables_, static_cast<std::uint64_t>(*weight),
+                item.marker
+                        == support::ExpressionMarker::constraint_dist_divide
+                    ? runtime::SystemVerilogConstraintDistributionWeight::
+                        AcrossRange
+                    : runtime::SystemVerilogConstraintDistributionWeight::
+                        PerValue)
+          : std::nullopt;
+      if (!entries) {
+        error_.clear();
+        return std::nullopt;
       }
-      distribution.entries.push_back(std::move(entry));
+      std::ranges::move(*entries, std::back_inserter(distribution.entries));
     }
+    if (distribution.entries.empty()) return std::nullopt;
     // The guard: the conjunction of the enclosing conditions.
     builder_ = {};
     dependencies_.clear();
@@ -1538,14 +1280,15 @@ class Lowerer final {
       holds = builder_.binary(Operator::LogicalAnd, holds, *condition);
     }
     if (pinned_) {
-      const auto chosen = lower(*pinned_->source);
+      const auto pin = std::exchange(pinned_, std::nullopt);
+      const auto chosen = lower(*pin->source);
       if (!chosen) {
         error_.clear();
         return std::nullopt;
       }
       holds = builder_.binary(Operator::LogicalAnd, holds,
           builder_.binary(Operator::Equal, *chosen,
-              builder_.constant(pinned_->value, pinned_->profile)));
+              builder_.constant(pin->value, pin->profile)));
     }
     Clause clause{std::move(builder_).finish(holds), dependencies_, false,
         false, {}, std::move(distribution)};
@@ -1560,13 +1303,18 @@ class Lowerer final {
         : shapes_->container_shape(shape_prefix_ + path);
   }
 
+  /// The element variables of the container at `path`; none of another path.
+  [[nodiscard]] const std::vector<runtime::SystemVerilogConstraintVariableId>*
+  elements_of(const std::string& path) const {
+    if (container_variables_ == nullptr) return nullptr;
+    const auto found = container_variables_->find(path);
+    return found == container_variables_->end() ? nullptr : &found->second;
+  }
+
   /// The number of elements of the container at `path`.
   [[nodiscard]] std::optional<std::size_t> node_size(
       const std::string& path) const {
-    if (const auto found = container_variables_.find(path);
-        found != container_variables_.end()) {
-      return found->second.size();
-    }
+    if (const auto* elements = elements_of(path)) return elements->size();
     if (nested_ != nullptr) {
       if (const auto found = nested_->find(path); found != nested_->end()) {
         return found->second.size();
@@ -1880,7 +1628,7 @@ class Lowerer final {
     auto result = spelled;
     if (binding != expression.bindings.end()) {
       auto bound = base + "." + binding->canonical_identity;
-      if (variables_.contains(bound) || container_variables_.contains(bound)) {
+      if (variables_.contains(bound) || elements_of(bound) != nullptr) {
         result = std::move(bound);
       }
     }
@@ -1900,7 +1648,7 @@ class Lowerer final {
   /// selected_member_path).
   [[nodiscard]] std::string solver_path_oracle(const std::string& spelled) const {
     if (variables_.contains(spelled)
-        || container_variables_.contains(spelled)) {
+        || elements_of(spelled) != nullptr) {
       return spelled;
     }
     const auto split = [](std::string_view text) {
@@ -2013,10 +1761,10 @@ class Lowerer final {
         && binding != nullptr) {
       return binding_profile(*binding);
     }
-    if (const auto found = container_variables_.find(path);
-        found != container_variables_.end() && !found->second.empty()
-        && found->second.front() < solver_variables_.size()) {
-      return solver_variables_[found->second.front()].profile;
+    if (const auto* elements = elements_of(path);
+        elements != nullptr && !elements->empty()
+        && elements->front() < solver_variables_.size()) {
+      return solver_variables_[elements->front()].profile;
     }
     return binding != nullptr ? binding_profile(*binding) : index_profile();
   }
@@ -2108,32 +1856,6 @@ class Lowerer final {
   [[nodiscard]] static runtime::SystemVerilogConstraintVariableProfile
   size_profile() {
     return index_profile();
-  }
-
-  [[nodiscard]] static std::optional<
-      runtime::SystemVerilogConstraintVariableProfile>
-  integral_cast(const support::SystemVerilogBuiltinType type) {
-    using Kind = runtime::SystemVerilogConstraintDomainKind;
-    using Builtin = support::SystemVerilogBuiltinType;
-    switch (type) {
-      case Builtin::int_type:
-        return {{Kind::Integer, 32, true, "", false, Builtin::int_type}};
-      case Builtin::integer:
-        return {{Kind::Integer, 32, true, "", true, Builtin::integer}};
-      case Builtin::shortint:
-        return {{Kind::Integer, 16, true, "", false, Builtin::shortint}};
-      case Builtin::longint:
-        return {{Kind::Integer, 64, true, "", false, Builtin::longint}};
-      case Builtin::byte:
-        return {{Kind::Integer, 8, true, "", false, Builtin::byte}};
-      case Builtin::bit:
-        return {{Kind::BitVector, 1, false, "", false, Builtin::bit}};
-      case Builtin::logic:
-      case Builtin::reg:
-        return {{Kind::BitVector, 1, false, "", true, Builtin::logic}};
-      default:
-        return std::nullopt;
-    }
   }
 
   /// A variable read with the declared profile of its binding. The solver
@@ -2302,7 +2024,6 @@ class Lowerer final {
         auto profile = systemverilog_constraint_profile(*parameter);
         if (parameter->type.implicit) {
           // It has the type of its value here (IEEE 1800-2023 6.20.2).
-          number = sv::solver_constant(*number);
           profile.width = number->width;
           profile.signed_value = number->signed_value;
         }
@@ -2335,27 +2056,9 @@ class Lowerer final {
   /// size is still a variable defers the expression.
   [[nodiscard]] const std::vector<runtime::SystemVerilogConstraintVariableId>*
   container(const std::string& identity) {
-    const auto found = container_variables_.find(identity);
-    if (found != container_variables_.end()) return &found->second;
+    if (const auto* elements = elements_of(identity)) return elements;
     if (variables_.contains(identity + ".size()")) deferred_ = true;
     return nullptr;
-  }
-
-  /// The number of set bits of an unsigned 1- to 64-bit value, as an int.
-  [[nodiscard]] ExpressionId count_ones(
-      const ExpressionId value,
-      const runtime::SystemVerilogConstraintVariableProfile& profile) {
-    std::optional<ExpressionId> count;
-    for (std::size_t bit = 0; bit < profile.width; ++bit) {
-      const auto set = builder_.binary(Operator::NotEqual,
-          builder_.binary(Operator::BitwiseAnd, value,
-              builder_.constant(bit_value(profile.width, bit), profile)),
-          builder_.constant(low_value(profile.width, 0), profile));
-      const auto counted = builder_.resize(set, index_profile());
-      count = count ? builder_.binary(Operator::Add, *count, counted)
-                    : counted;
-    }
-    return *count;
   }
 
   /// `width` bits of `value` starting at bit `low`.
@@ -2446,111 +2149,25 @@ class Lowerer final {
   /// parameters, loop indices and materialized sizes.
   [[nodiscard]] std::optional<std::int64_t> constant_value(
       const sv::ConstraintExpression& expression) {
-    if (const auto retained = literal(expression)) {
-      const auto value = retained->first.known_unsigned_value();
-      if (!value || *value > static_cast<std::uint64_t>(
-              std::numeric_limits<std::int64_t>::max())) {
-        return std::nullopt;
-      }
-      return static_cast<std::int64_t>(*value);
+    auto outer = std::exchange(builder_, {});
+    const auto dependencies = dependencies_;
+    const auto error = error_;
+    std::optional<std::int64_t> result;
+    if (const auto value = lower(expression)) {
+      result = runtime::systemverilog_constraint_integer(
+          std::move(builder_).finish(*value), solver_variables_);
     }
-    if (expression.kind == sv::ConstraintExpressionKind::name) {
-      if (const auto* frame = iterator(expression.text);
-          frame != nullptr && !frame->item) {
-        if (frame->string_key) return std::nullopt;
-        return static_cast<std::int64_t>(frame->index);
-      }
-      // `item.index` (IEEE 1800-2023 7.12.4): the selected name's member is
-      // the typed index query.
-      if (const auto dot = expression.text.rfind('.');
-          expression.builtin_method == support::BuiltinMethod::index
-          && dot != std::string::npos) {
-        if (const auto* frame = iterator(
-                std::string_view{expression.text}.substr(0, dot));
-            frame != nullptr && frame->item) {
-          return static_cast<std::int64_t>(frame->index);
-        }
-      }
-      const auto* binding = exact_binding(expression);
-      if (binding == nullptr) return std::nullopt;
-      if (pinned_ && binding->canonical_identity == pinned_->identity) {
-        return pinned_->number;
-      }
-      // A state variable holds its value during the call.
-      if (binding->constant_value.empty()) {
-        const auto variable = variables_.find(binding->canonical_identity);
-        if (variable == variables_.end()
-            || variable->second >= solver_variables_.size()
-            || solver_variables_[variable->second].domain.size() != 1U) {
-          return std::nullopt;
-        }
-        const auto& held = solver_variables_[variable->second];
-        const auto& state = held.domain.front();
-        if (state.width() == 0U || state.width() > 64U || state.is_logic9()
-            || state.low_word().bval != 0U) {
-          return std::nullopt;
-        }
-        auto word = state.low_word().aval;
-        if (held.profile.signed_value && state.width() < 64U
-            && ((word >> (state.width() - 1U)) & 1U) != 0U) {
-          word |= ~((std::uint64_t{1} << state.width()) - 1U);
-        }
-        return static_cast<std::int64_t>(word);
-      }
-      const auto value = decimal(binding->constant_value);
-      if (!value || *value > static_cast<std::uint64_t>(
-              std::numeric_limits<std::int64_t>::max())) {
-        return std::nullopt;
-      }
-      return static_cast<std::int64_t>(*value);
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::call
-        && expression.builtin_method == support::BuiltinMethod::size
-        && expression.operands.size() == 1U) {
-      if (expression.operands.front().kind
-          == sv::ConstraintExpressionKind::index) {
-        const auto path = aggregate_path(expression.operands.front());
-        if (!path) return std::nullopt;
-        return static_cast<std::int64_t>(node_size(*path).value_or(0U));
-      }
-      const auto* binding = exact_binding(expression.operands.front());
-      if (binding == nullptr) return std::nullopt;
-      const auto size = node_size(binding->canonical_identity);
-      if (!size) return std::nullopt;
-      return static_cast<std::int64_t>(*size);
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::unary
-        && expression.operands.size() == 1U
-        && (expression.text == "-" || expression.text == "+")) {
-      const auto value = constant_value(expression.operands.front());
-      if (!value) return std::nullopt;
-      return expression.text == "-" ? -*value : *value;
-    }
-    if (expression.kind == sv::ConstraintExpressionKind::binary
-        && expression.operands.size() == 2U) {
-      const auto left = constant_value(expression.operands[0]);
-      const auto right = constant_value(expression.operands[1]);
-      if (!left || !right) return std::nullopt;
-      constexpr std::int64_t bound = std::int64_t{1} << 40;
-      if (*left > bound || *left < -bound || *right > bound
-          || *right < -bound) {
-        return std::nullopt;
-      }
-      if (expression.text == "+") return *left + *right;
-      if (expression.text == "-") return *left - *right;
-      if (expression.text == "*") return *left * *right;
-      if ((expression.text == "/" || expression.text == "%") && *right != 0) {
-        return expression.text == "/" ? *left / *right : *left % *right;
-      }
-    }
-    return std::nullopt;
+    builder_ = std::move(outer);
+    dependencies_ = dependencies;
+    error_ = error;
+    return result;
   }
 
   std::string_view specialization_;
   const std::map<std::string,
                  runtime::SystemVerilogConstraintVariableId>& variables_;
   const std::map<std::string, std::vector<
-      runtime::SystemVerilogConstraintVariableId>>& container_variables_;
+      runtime::SystemVerilogConstraintVariableId>>* container_variables_{};
   std::vector<runtime::SystemVerilogConstraintVariableId>& dependencies_;
   std::string& error_;
   std::vector<Iterator> iterators_;
@@ -2558,7 +2175,6 @@ class Lowerer final {
   // A random variable a dist item names, at one of its values.
   struct Pinned {
     std::string identity;
-    std::int64_t number{};
     const sv::ConstraintExpression* source{};
     runtime::PackedLogic4 value;
     runtime::SystemVerilogConstraintVariableProfile profile;
@@ -2621,7 +2237,7 @@ lower_systemverilog_constraint_expression(
   dependencies.clear();
   error.clear();
   Lowerer lowerer{
-      specialization_identity, variables, container_variables,
+      specialization_identity, variables, &container_variables,
       dependencies, error};
   const auto root = lowerer.lower(expression);
   if (!root) {
@@ -2634,7 +2250,7 @@ lower_systemverilog_constraint_expression(
 std::optional<runtime::SystemVerilogConstraintDistribution>
 lower_systemverilog_constraint_distribution(
     const semantic::sv::ConstraintExpression& expression,
-    const std::string_view requested_specialization,
+    const std::string_view specialization_identity,
     const std::map<std::string,
                    runtime::SystemVerilogConstraintVariableId>& variables,
     const std::span<const runtime::SystemVerilogConstraintVariable>
@@ -2642,152 +2258,16 @@ lower_systemverilog_constraint_distribution(
     std::string canonical_identity,
     std::string& error) {
   error.clear();
-  // A generated class shares the member bindings of the specialization it
-  // is made from.
-  const auto specialization_identity
-      = sv::generated_specialization_source(requested_specialization);
-  if (expression.kind != semantic::sv::ConstraintExpressionKind::distribution
-      || expression.operands.size() < 2U
-      || expression.operands.front().kind
-          != semantic::sv::ConstraintExpressionKind::name) {
-    error = "a dist constraint requires a bound property and weighted items";
+  std::vector<runtime::SystemVerilogConstraintVariableId> dependencies;
+  Lowerer lowerer{specialization_identity, variables, nullptr,
+      dependencies, error, solver_variables};
+  std::vector<Lowerer::Clause> clauses;
+  if (!lowerer.lower_clauses(expression, clauses) || clauses.empty()
+      || !clauses.front().distribution) {
     return std::nullopt;
   }
-  const auto& subject = expression.operands.front();
-  const auto binding = std::ranges::find(
-      subject.bindings, specialization_identity,
-      &semantic::sv::ConstraintBinding::specialization_identity);
-  if (binding == subject.bindings.end()) {
-    error = "dist property has no exact specialization binding";
-    return std::nullopt;
-  }
-  const auto variable = variables.find(binding->canonical_identity);
-  if (variable == variables.end() || variable->second >= solver_variables.size()) {
-    error = "dist property has no solver variable";
-    return std::nullopt;
-  }
-  const auto& profile = solver_variables[variable->second].profile;
-  const auto retained_constant = [&](
-      const semantic::sv::ConstraintExpression& item)
-      -> std::optional<std::pair<
-          runtime::PackedLogic4,
-          runtime::SystemVerilogConstraintVariableProfile>> {
-    if (const auto retained = literal(item)) return retained;
-    if (item.kind != semantic::sv::ConstraintExpressionKind::name) {
-      return std::nullopt;
-    }
-    const auto item_binding = std::ranges::find(
-        item.bindings, specialization_identity,
-        &semantic::sv::ConstraintBinding::specialization_identity);
-    if (item_binding == item.bindings.end()
-        || item_binding->constant_value.empty()) {
-      return std::nullopt;
-    }
-    const auto value = decimal(item_binding->constant_value);
-    if (!value) return std::nullopt;
-    auto item_profile = systemverilog_constraint_profile(*item_binding);
-    return std::pair{
-        low_value(item_profile.width, *value), std::move(item_profile)};
-  };
-  const auto resize_literal = [&](const semantic::sv::ConstraintExpression& item)
-      -> std::optional<runtime::PackedLogic4> {
-    const auto retained = retained_constant(item);
-    if (!retained) return std::nullopt;
-    const auto& value = retained->first;
-    const auto extension = retained->second.signed_value && !value.empty()
-        ? value.get(value.width() - 1U) : runtime::Logic4::zero;
-    runtime::PackedLogic4 result(profile.width, extension);
-    for (std::size_t index = 0;
-         index < std::min(profile.width, value.width()); ++index) {
-      result.set(index, value.get(index));
-    }
-    return result;
-  };
-  runtime::SystemVerilogConstraintDistribution distribution;
-  distribution.canonical_identity = std::move(canonical_identity);
-  distribution.variable = variable->second;
-  for (std::size_t index = 1; index < expression.operands.size(); ++index) {
-    const auto& item = expression.operands[index];
-    if (item.kind
-            != semantic::sv::ConstraintExpressionKind::distribution_item
-        || item.operands.size() != 2U) {
-      error = "dist list contains an invalid weighted item";
-      return std::nullopt;
-    }
-    const auto weight = retained_constant(item.operands[1]);
-    const auto sampled_weight = weight
-        ? weight->first.known_unsigned_value()
-        : std::nullopt;
-    if (!sampled_weight) {
-        error = "dist weight is not a known host-representable sampling integer";
-        return std::nullopt;
-    }
-    // An unpacked array item contributes each element's value with the
-    // item's weight (IEEE 1800-2017 18.5.4, 11.4.13).
-    if (item.operands[0].kind
-            == semantic::sv::ConstraintExpressionKind::name) {
-      const auto array_binding = std::ranges::find(
-          item.operands[0].bindings, specialization_identity,
-          &semantic::sv::ConstraintBinding::specialization_identity);
-      if (array_binding != item.operands[0].bindings.end()
-          && variables.contains(array_binding->canonical_identity + "[]")) {
-        for (std::size_t element = 0;; ++element) {
-          const auto found = variables.find(array_binding->canonical_identity
-              + "[" + std::to_string(element) + "]");
-          if (found == variables.end()) break;
-          if (found->second >= solver_variables.size()
-              || solver_variables[found->second].domain.size() != 1U) {
-            error = "dist array item is not a state array";
-            return std::nullopt;
-          }
-          const auto& value = solver_variables[found->second].domain.front();
-          runtime::PackedLogic4 resized(profile.width,
-              solver_variables[found->second].profile.signed_value
-                      && !value.empty()
-                  ? value.get(value.width() - 1U) : runtime::Logic4::zero);
-          for (std::size_t bit = 0;
-               bit < std::min(profile.width, value.width()); ++bit) {
-            resized.set(bit, value.get(bit));
-          }
-          runtime::SystemVerilogConstraintDistributionEntry entry;
-          entry.weight = *sampled_weight;
-          entry.weight_kind
-              = runtime::SystemVerilogConstraintDistributionWeight::PerValue;
-          entry.low = resized;
-          entry.high = std::move(resized);
-          distribution.entries.push_back(std::move(entry));
-        }
-        continue;
-      }
-    }
-    runtime::SystemVerilogConstraintDistributionEntry retained;
-    retained.weight = *sampled_weight;
-    retained.weight_kind = item.marker
-            == support::ExpressionMarker::constraint_dist_divide
-        ? runtime::SystemVerilogConstraintDistributionWeight::AcrossRange
-        : runtime::SystemVerilogConstraintDistributionWeight::PerValue;
-    if (item.operands[0].kind
-            == semantic::sv::ConstraintExpressionKind::inside_range
-        && item.operands[0].operands.size() == 2U) {
-      const auto low = resize_literal(item.operands[0].operands[0]);
-      const auto high = resize_literal(item.operands[0].operands[1]);
-      if (!low || !high) {
-        error = "dist range bounds are not bounded constants";
-        return std::nullopt;
-      }
-      retained.low = *low;
-      retained.high = *high;
-    } else {
-      const auto choice = resize_literal(item.operands[0]);
-      if (!choice) {
-        error = "dist choice is not a bounded constant";
-        return std::nullopt;
-      }
-      retained.low = *choice;
-      retained.high = *choice;
-    }
-    distribution.entries.push_back(std::move(retained));
-  }
+  auto distribution = std::move(clauses.front().distribution);
+  distribution->canonical_identity = std::move(canonical_identity);
   return distribution;
 }
 
@@ -2944,9 +2424,9 @@ void configure_class_constraints(
     // past its solved size keep their variables as state.
     std::size_t count = std::numeric_limits<std::size_t>::max();
     if (id < solver.variables().size()
-        && solver.variables()[id].domain.size() == 1U) {
+        && solver.variables()[id].fixed_value() != nullptr) {
       count = static_cast<std::size_t>(
-          solver.variables()[id].domain.front().low_word().aval);
+          solver.variables()[id].fixed_value()->low_word().aval);
     }
     for (std::size_t index = 0; index < count; ++index) {
       auto element_name = base + "[" + std::to_string(index) + "]";
@@ -2994,17 +2474,6 @@ void configure_class_constraints(
               constraint->canonical_identity, std::to_string(index));
       std::string error;
       if (expression.kind
-          == semantic::sv::ConstraintExpressionKind::distribution) {
-        auto distribution = lower_systemverilog_constraint_distribution(
-            expression, specialization.specialization_identity, variables,
-            solver.variables(), identity, error);
-        // Other subjects and bounds take the general path below.
-        if (distribution) {
-          solver.add_distribution(std::move(*distribution));
-          continue;
-        }
-      }
-      if (expression.kind
           == semantic::sv::ConstraintExpressionKind::solve_before) {
         auto edges = lower_systemverilog_solve_before(
             expression, specialization.specialization_identity,
@@ -3036,7 +2505,7 @@ void configure_class_constraints(
         continue;
       }
       Lowerer lowerer{specialization.specialization_identity, variables,
-          container_variables, dependencies, error, solver.variables()};
+          &container_variables, dependencies, error, solver.variables()};
       lowerer.set_container_shapes(
           &nested_containers, &solver, identity_prefix);
       lowerer.set_string_state(&string_state);

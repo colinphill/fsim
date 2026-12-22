@@ -125,7 +125,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_scope(
         // clauses' comparisons with constants allow (IEEE 1800-2017 18.12).
         auto selection = request.selection;
         std::set<std::size_t> direct;
-        std::map<std::size_t, std::vector<PackedLogic4>> bounded;
+        std::map<std::size_t, SystemVerilogConstraintDomain> bounded;
         // Bounded variables whose values only the implicit uniform
         // distribution weights (no dist of their own).
         std::set<std::size_t> uniform_bounded;
@@ -138,15 +138,22 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_scope(
                 }
             }
             if (!wide.empty()) {
+                SystemVerilogConstraintSolver probe;
+                SystemVerilogClassRandomizeVariables probe_variables;
+                for (const auto& input : request.variables) {
+                    const auto id = probe.add_variable(
+                        { input.canonical_identity, input.profile,
+                            { *input.target },
+                            input.domain.empty()
+                                ? SystemVerilogConstraintDomainExtent::Unknown
+                                : SystemVerilogConstraintDomainExtent::
+                                    Complete });
+                    probe_variables.emplace(input.canonical_identity, id);
+                }
+                // A constraint the solver cannot read stops the call with its
+                // message.
+                request.inline_constraints(probe, probe_variables);
                 try {
-                    SystemVerilogConstraintSolver probe;
-                    SystemVerilogClassRandomizeVariables probe_variables;
-                    for (const auto& input : request.variables) {
-                        const auto id = probe.add_variable({ input.canonical_identity,
-                            input.profile, { *input.target } });
-                        probe_variables.emplace(input.canonical_identity, id);
-                    }
-                    request.inline_constraints(probe, probe_variables);
                     // A calling-scope array's elements keep their values,
                     // so `x inside {q}` bounds `x` (18.7).
                     std::map<SystemVerilogConstraintVariableId, PackedLogic4>
@@ -222,7 +229,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_scope(
                                         fixed, &intervals);
                                 if (const auto interval
                                     = systemverilog_constraint_value_interval(
-                                        domain, input.profile)) {
+                                        domain.values, input.profile)) {
                                     const auto known = intervals.find(id);
                                     if (known == intervals.end()
                                         || !(known->second == *interval)) {
@@ -264,11 +271,12 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_scope(
                     arbitrary_value(input.profile.width, selection));
             } else if (const auto found = bounded.find(index);
                        found != bounded.end()) {
-                if (found->second.empty()) {
+                if (found->second.values.empty()) {
                     return { SystemVerilogConstraintSolveStatus::Unsatisfiable,
                         SystemVerilogConstraintResource::None, 0, 0 };
                 }
-                variable.domain = found->second;
+                variable.domain = found->second.values;
+                variable.extent = found->second.extent;
             }
             if (variable.domain.empty()) {
                 const auto available = request.limits.maximum_domain_values
@@ -287,7 +295,9 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_scope(
                 systemverilog_constraint_implicit_uniform_distribution(
                     retained.canonical_identity + "::$std-randomize", id,
                     retained.domain, retained.profile,
-                    uniform_bounded.contains(index)));
+                    retained.extent
+                            == SystemVerilogConstraintDomainExtent::Sampled
+                        && uniform_bounded.contains(index)));
         }
         request.inline_constraints(solver, variables);
         auto solved = solver.solve(request.selection);

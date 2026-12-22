@@ -1149,6 +1149,26 @@ void test_systemverilog_constraint_solver()
         constrained_wide_result.language_result() == 1
             && constrained_wide == constrained_wide_value,
         "portable inline constraint templates must preserve exact 137-bit values without a host-word cap");
+
+    // A constraint that cannot be read is an error, not an unsatisfiable one
+    // (IEEE 1800-2023 18.6.1).
+    SystemVerilogConstraintTemplate unreadable;
+    unreadable.kind = SystemVerilogConstraintTemplateKind::Method;
+    unreadable.text = ".unknown";
+    auto unreadable_request = wide_request;
+    unreadable_request.inline_constraints = [&](auto& configured,
+                                                const auto& ids) {
+        configure_systemverilog_inline_constraints(
+            configured, ids, std::span { &unreadable, 1U }, "process::unreadable");
+    };
+    bool reported { };
+    try {
+        (void)randomize_systemverilog_scope(unreadable_request);
+    } catch (const std::invalid_argument&) {
+        reported = true;
+    }
+    require(reported,
+        "a constraint that cannot be read must stop std::randomize");
 }
 
 } // namespace fsim::tests::runtime

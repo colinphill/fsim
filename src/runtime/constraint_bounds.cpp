@@ -75,59 +75,187 @@ struct Analysis {
   return result;
 }
 
-// The satisfying keys of `variable op constant` (or the mirrored form),
-// following the comparison's context width and signedness (11.8.1).
-[[nodiscard]] std::optional<Ranges> comparison_ranges(
-    const SystemVerilogConstraintExpression& expression,
-    const SystemVerilogConstraintExpressionNode& node,
-    const SystemVerilogConstraintVariableId variable,
-    const std::size_t width) {
-  if (node.operands.size() != 2U) return std::nullopt;
-  const auto* left = &expression.nodes[node.operands[0]];
-  const auto* right = &expression.nodes[node.operands[1]];
-  auto operation = node.operation;
-  if (right->operation == Operator::Variable
-      && left->operation == Operator::Constant) {
-    std::swap(left, right);
-    switch (operation) {
-    case Operator::Less: operation = Operator::Greater; break;
-    case Operator::LessEqual: operation = Operator::GreaterEqual; break;
-    case Operator::Greater: operation = Operator::Less; break;
-    case Operator::GreaterEqual: operation = Operator::LessEqual; break;
-    default: break;
-    }
-  }
-  if (left->operation != Operator::Variable || left->variable != variable
-      || right->operation != Operator::Constant) {
-    return std::nullopt;
-  }
-  const auto& constant = right->constant;
-  const auto constant_width = constant.width();
-  if (constant_width == 0U || constant_width > 64U || constant.is_logic9()
+// Numbers of more than 126 bits are read in a 126-bit type that keeps the
+// order and equality of every value a 64-bit variable can have there.
+constexpr std::size_t widest_number = 126U;
+constexpr std::size_t exact_bits = 124U;
+
+struct NumberType {
+  std::size_t width{};
+  bool signed_value{};
+};
+
+[[nodiscard]] NumberType number_type(
+    const SystemVerilogConstraintVariableProfile& profile) {
+  return {std::min(profile.width, widest_number), profile.signed_value};
+}
+
+[[nodiscard]] SystemVerilogConstraintValueInterval number_range(
+    const NumberType type) {
+  const Wide one{1};
+  return type.signed_value
+      ? SystemVerilogConstraintValueInterval{-(one << (type.width - 1U)),
+            (one << (type.width - 1U)) - 1}
+      : SystemVerilogConstraintValueInterval{0, (one << type.width) - 1};
+}
+
+[[nodiscard]] bool within(const SystemVerilogConstraintValueInterval& inner,
+    const SystemVerilogConstraintValueInterval& outer) {
+  return outer.low <= inner.low && inner.high <= outer.high;
+}
+
+// The number a known constant has in its node's type.
+[[nodiscard]] std::optional<Wide> known_number(
+    const SystemVerilogConstraintExpressionNode& node) {
+  const auto& constant = node.constant;
+  const auto width = constant.width();
+  if (node.operation != Operator::Constant || width == 0U
+      || constant.is_logic9()
       || std::ranges::any_of(constant.bval_words(),
              [](const auto word) { return word != 0U; })) {
     return std::nullopt;
   }
-  const bool variable_signed = left->profile.signed_value;
-  const bool signed_context = variable_signed && right->profile.signed_value;
-  const auto context_width = std::max(width, constant_width);
   const Wide one{1};
-  auto raw = static_cast<Wide>(constant.unchecked_low_word().aval);
-  if (constant_width < 64U) raw &= (one << constant_width) - 1;
-  // The constant extended to the context width by its own signedness.
-  Wide value = raw;
-  if (right->profile.signed_value && (raw >> (constant_width - 1U)) != 0) {
-    value = raw - (one << constant_width);
+  const auto type = number_type(node.profile);
+  const auto words = constant.aval_words();
+  if (width <= widest_number) {
+    auto value = static_cast<Wide>(words[0]);
+    if (width > 64U) value |= static_cast<Wide>(words[1]) << 64U;
+    value &= (one << width) - 1;
+    return type.signed_value && (value >> (width - 1U)) != 0
+        ? value - (one << width) : value;
   }
-  Wide context_low{};
-  Wide context_high{};
-  if (signed_context) {
-    context_low = -(one << (context_width - 1U));
-    context_high = (one << (context_width - 1U)) - 1;
-  } else {
-    context_high = (one << context_width) - 1;
-    if (value < 0) value += one << context_width;
+  // The constant's distance from the end of the type its high bits put it
+  // near, or a number no value of a 64-bit variable has.
+  const auto high = constant.get(width - 1U);
+  bool uniform = true;
+  for (auto bit = exact_bits; bit < width && uniform; ++bit) {
+    uniform = constant.get(bit) == high;
   }
+  const auto range = number_range(type);
+  if (!uniform) {
+    return type.signed_value && high == Logic4::one ? -(one << exact_bits)
+                                                    : one << exact_bits;
+  }
+  const auto low = (static_cast<Wide>(words[0])
+      | static_cast<Wide>(words[1]) << 64U) & ((one << exact_bits) - 1);
+  if (high != Logic4::one) return low;
+  const auto below = (one << exact_bits) - low;
+  return type.signed_value ? -below : range.high + 1 - below;
+}
+
+// How an expression reads the variable's value: each piece maps a run of the
+// expression's numbers to consecutive keys of the variable, rising or
+// (`falling`) dropping from `low_key`, the key of `low`.
+struct VariablePiece {
+  Wide low{};
+  Wide high{};
+  Wide low_key{};
+  bool falling{};
+  friend bool operator==(const VariablePiece&, const VariablePiece&) = default;
+};
+
+// The pieces of the variable, of value-preserving conversions of it, and of
+// sums, differences, negation and complement of such a reading with
+// constants, each in the modular arithmetic of its type (IEEE 1800-2023
+// 11.4.3); nothing for any other expression.
+[[nodiscard]] std::optional<std::vector<VariablePiece>> variable_pieces(
+    const std::vector<SystemVerilogConstraintExpressionNode>& nodes,
+    std::size_t id, const SystemVerilogConstraintVariableId variable) {
+  // Each step reads `offset + value`, or `offset - value`.
+  struct Step {
+    std::size_t node{};
+    Wide offset{};
+    bool negated{};
+  };
+  std::vector<Step> steps;
+  while (nodes[id].operation != Operator::Variable) {
+    const auto& node = nodes[id];
+    Step step{id, 0, false};
+    std::size_t next{};
+    switch (node.operation) {
+    case Operator::Convert: break;
+    case Operator::UnaryMinus: step.negated = true; break;
+    case Operator::BitwiseNot:
+      step.negated = true;
+      step.offset = -1;
+      break;
+    case Operator::Add:
+    case Operator::Subtract: {
+      // A constant of more bits than a number is not exact here.
+      if (node.profile.width > widest_number) return std::nullopt;
+      const auto left = known_number(nodes[node.operands[0]]);
+      const auto right = known_number(nodes[node.operands[1]]);
+      const bool subtract = node.operation == Operator::Subtract;
+      if (right) {
+        step.offset = subtract ? -*right : *right;
+      } else if (left) {
+        step.offset = *left;
+        step.negated = subtract;
+        next = 1U;
+      } else {
+        return std::nullopt;
+      }
+      break;
+    }
+    default: return std::nullopt;
+    }
+    steps.push_back(step);
+    id = node.operands[next];
+  }
+  if (nodes[id].variable != variable || nodes[id].profile.width == 0U
+      || nodes[id].profile.width > 64U) {
+    return std::nullopt;
+  }
+  auto width = nodes[id].profile.width;
+  const auto values = number_range(number_type(nodes[id].profile));
+  std::vector<VariablePiece> pieces{{values.low, values.high, 0, false}};
+  for (const auto& step : steps | std::views::reverse) {
+    const auto& profile = nodes[step.node].profile;
+    // The top of a type of `exact_bits` or more is not its own number in a
+    // wider one.
+    if (profile.width < width
+        || (width >= exact_bits && profile.width > width
+            && std::ranges::any_of(pieces, [](const auto& piece) {
+                 return piece.high >= Wide{1} << 64U;
+               }))) {
+      return std::nullopt;
+    }
+    width = profile.width;
+    // A number outside the type moves by a multiple of its span.
+    const auto type = number_type(profile);
+    const auto range = number_range(type);
+    const auto span = Wide{1} << type.width;
+    std::vector<VariablePiece> moved;
+    for (auto piece : pieces) {
+      if (step.negated) {
+        const auto last = piece.high - piece.low;
+        piece = {-piece.high, -piece.low,
+            piece.low_key + (piece.falling ? -last : last), !piece.falling};
+      }
+      piece.low += step.offset;
+      piece.high += step.offset;
+      for (auto by = -2; by <= 2; ++by) {
+        const auto shift = by * span;
+        const auto low = std::max(piece.low + shift, range.low);
+        const auto high = std::min(piece.high + shift, range.high);
+        if (low > high) continue;
+        const auto skipped = low - (piece.low + shift);
+        moved.push_back({low, high,
+            piece.low_key + (piece.falling ? -skipped : skipped),
+            piece.falling});
+      }
+    }
+    pieces = std::move(moved);
+  }
+  return pieces;
+}
+
+// The keys whose value satisfies `expression op value`.
+[[nodiscard]] std::optional<Ranges> comparison_ranges(
+    const std::span<const VariablePiece> pieces, const Operator operation,
+    const Wide value, const NumberType type) {
+  const auto range = number_range(type);
   std::vector<std::pair<Wide, Wide>> accepted;
   switch (operation) {
   case Operator::Equal:
@@ -136,35 +264,16 @@ struct Analysis {
     break;
   case Operator::NotEqual:
   case Operator::CaseNotEqual:
-    accepted.emplace_back(context_low, value - 1);
-    accepted.emplace_back(value + 1, context_high);
+    accepted.emplace_back(range.low, value - 1);
+    accepted.emplace_back(value + 1, range.high);
     break;
-  case Operator::Less: accepted.emplace_back(context_low, value - 1); break;
-  case Operator::LessEqual: accepted.emplace_back(context_low, value); break;
-  case Operator::Greater: accepted.emplace_back(value + 1, context_high); break;
+  case Operator::Less: accepted.emplace_back(range.low, value - 1); break;
+  case Operator::LessEqual: accepted.emplace_back(range.low, value); break;
+  case Operator::Greater: accepted.emplace_back(value + 1, range.high); break;
   case Operator::GreaterEqual:
-    accepted.emplace_back(value, context_high);
+    accepted.emplace_back(value, range.high);
     break;
   default: return std::nullopt;
-  }
-  // Each piece maps a run of context values to consecutive keys.
-  struct Piece {
-    Wide low;
-    Wide high;
-    Wide first_key;
-  };
-  std::vector<Piece> pieces;
-  const auto half = one << (width - 1U);
-  if (!variable_signed) {
-    pieces.push_back({0, (one << width) - 1, 0});
-  } else if (signed_context) {
-    pieces.push_back({-half, half - 1, 0});
-  } else {
-    // A signed variable in an unsigned comparison is sign-extended, so its
-    // negative values sit at the top of the context range.
-    pieces.push_back({0, half - 1, half});
-    pieces.push_back({(one << context_width) - half,
-                      (one << context_width) - 1, 0});
   }
   Ranges result;
   for (const auto& [low, high] : accepted) {
@@ -172,12 +281,51 @@ struct Analysis {
       const auto from = std::max(low, piece.low);
       const auto to = std::min(high, piece.high);
       if (from > to) continue;
-      result.push_back({
-          static_cast<std::uint64_t>(piece.first_key + (from - piece.low)),
-          static_cast<std::uint64_t>(piece.first_key + (to - piece.low))});
+      const auto key = [&](const Wide number) {
+        const auto distance = number - piece.low;
+        return static_cast<std::uint64_t>(
+            piece.low_key + (piece.falling ? -distance : distance));
+      };
+      result.push_back(piece.falling
+              ? SystemVerilogConstraintKeyRange{key(to), key(from)}
+              : SystemVerilogConstraintKeyRange{key(from), key(to)});
     }
   }
   return normalized(std::move(result));
+}
+
+// A comparison read with its variable side first.
+struct VariableComparison {
+  std::vector<VariablePiece> pieces;
+  Operator operation{};
+  std::size_t other{};
+  NumberType type;
+};
+
+[[nodiscard]] std::optional<VariableComparison> variable_comparison(
+    const SystemVerilogConstraintExpression& expression,
+    const SystemVerilogConstraintExpressionNode& node,
+    const SystemVerilogConstraintVariableId variable) {
+  if (node.operands.size() != 2U) return std::nullopt;
+  for (std::size_t side = 0; side < 2U; ++side) {
+    auto pieces = variable_pieces(
+        expression.nodes, node.operands[side], variable);
+    if (!pieces) continue;
+    auto operation = node.operation;
+    if (side == 1U) {
+      switch (operation) {
+      case Operator::Less: operation = Operator::Greater; break;
+      case Operator::LessEqual: operation = Operator::GreaterEqual; break;
+      case Operator::Greater: operation = Operator::Less; break;
+      case Operator::GreaterEqual: operation = Operator::LessEqual; break;
+      default: break;
+      }
+    }
+    return VariableComparison{std::move(*pieces), operation,
+        node.operands[1U - side],
+        number_type(expression.nodes[node.operands[side]].profile)};
+  }
+  return std::nullopt;
 }
 
 // Keys within ranges: every key when there are at most 4096, otherwise
@@ -229,19 +377,10 @@ namespace {
 // The 64-bit value of a known constant node, extended by its signedness.
 [[nodiscard]] std::optional<std::uint64_t> constant_bits(
     const SystemVerilogConstraintExpressionNode& node) {
-  const auto bits = node.constant.width();
-  if (node.operation != Operator::Constant || bits == 0U || bits > 64U
-      || node.constant.is_logic9() || node.constant.low_word().bval != 0U) {
-    return std::nullopt;
-  }
-  auto value = node.constant.low_word().aval;
-  if (bits < 64U) {
-    value &= (std::uint64_t{1} << bits) - 1U;
-    if (node.profile.signed_value && ((value >> (bits - 1U)) & 1U) != 0U) {
-      value |= ~((std::uint64_t{1} << bits) - 1U);
-    }
-  }
-  return value;
+  if (node.constant.width() > 64U) return std::nullopt;
+  const auto value = known_number(node);
+  if (!value) return std::nullopt;
+  return static_cast<std::uint64_t>(*value);
 }
 
 [[nodiscard]] PackedLogic4 constant_of_width(
@@ -250,103 +389,41 @@ namespace {
   return PackedLogic4::from_aval_bval(bits, value, 0U);
 }
 
-// Folds integral arithmetic over constants (state values already
-// substituted), and turns `v + c == k`, `v - c == k` and `c - v == k`
-// into `v == k'` in the comparison's modular context (IEEE 1800-2017
-// 11.4.3, 11.8.1), so the range analysis bounds `v`.
+// Inverts equalities with a constant until the variable stands alone:
+// `v + c == k`, `v - c == k`, `c - v == k`, `v ^ c == k`, `~v == k`, `-v ==
+// k`, `c * v == k` and a widening of any of these, each in the modular
+// arithmetic of its type (IEEE 1800-2023 11.4.3), so the range analysis
+// bounds `v`.
 [[nodiscard]] SystemVerilogConstraintExpression normalized_expression(
     const SystemVerilogConstraintExpression& expression,
     const SystemVerilogConstraintVariableId variable) {
   auto result = expression;
   auto& nodes = result.nodes;
-  const auto original_count = nodes.size();
-  for (std::size_t index = 0; index < original_count; ++index) {
-    auto& node = nodes[index];
-    const auto width = node.profile.width;
-    if (width == 0U || width > 64U) continue;
-    const auto operand = [&](const std::size_t position)
-        -> std::optional<std::uint64_t> {
-      return position < node.operands.size()
-              && node.operands[position] < index
-          ? constant_bits(nodes[node.operands[position]])
-          : std::nullopt;
-    };
-    // A selection by a known condition is its chosen operand (IEEE
-    // 1800-2017 11.4.11).
-    if (node.operation == Operator::Conditional
-        && node.operands.size() == 3U) {
-      if (const auto condition = operand(0)) {
-        const auto chosen = node.operands[*condition != 0U ? 1U : 2U];
-        if (nodes[chosen].profile.width == width) {
-          node.operation = Operator::UnaryPlus;
-          node.operands = { chosen };
-        }
-      }
-      continue;
+  const auto is_constant = [&](const std::size_t id) {
+    return nodes[id].operation == Operator::Constant;
+  };
+  // The value of `operation` over constants, in `profile`.
+  const auto computed = [&](const Operator operation,
+                            const SystemVerilogConstraintVariableProfile& profile,
+                            std::vector<SystemVerilogConstraintExpressionNode>
+                                operands) {
+    SystemVerilogConstraintExpression single;
+    single.nodes = std::move(operands);
+    SystemVerilogConstraintExpressionNode node;
+    node.operation = operation;
+    node.profile = profile;
+    for (std::size_t at = 0; at < single.nodes.size(); ++at) {
+      node.operands.push_back(at);
     }
-    std::optional<std::uint64_t> folded;
-    switch (node.operation) {
-    case Operator::UnaryMinus:
-      if (node.operands.size() == 1U) {
-        if (const auto value = operand(0)) folded = ~*value + 1U;
-      }
-      break;
-    case Operator::BitwiseNot:
-      if (node.operands.size() == 1U) {
-        if (const auto value = operand(0)) folded = ~*value;
-      }
-      break;
-    case Operator::Add:
-    case Operator::Subtract:
-    case Operator::Multiply:
-    case Operator::BitwiseAnd:
-    case Operator::BitwiseOr:
-    case Operator::BitwiseXor:
-      if (node.operands.size() == 2U) {
-        const auto left = operand(0);
-        const auto right = operand(1);
-        if (!left || !right) break;
-        switch (node.operation) {
-        case Operator::Add: folded = *left + *right; break;
-        case Operator::Subtract: folded = *left - *right; break;
-        case Operator::Multiply: folded = *left * *right; break;
-        case Operator::BitwiseAnd: folded = *left & *right; break;
-        case Operator::BitwiseOr: folded = *left | *right; break;
-        default: folded = *left ^ *right; break;
-        }
-      }
-      break;
-    default:
-      break;
-    }
-    if (folded) {
-      node.operation = Operator::Constant;
-      node.constant = constant_of_width(*folded, width);
-      node.operands.clear();
-    }
-  }
-  const auto is_variable = [&](std::size_t id) {
-    std::vector<std::size_t> followed;
-    while (id < nodes.size()) {
-      if (std::ranges::find(followed, id) != followed.end()) {
-        return std::optional<std::size_t> {};
-      }
-      followed.push_back(id);
-      if (nodes[id].operation == Operator::Variable) {
-        return nodes[id].variable == variable ? std::optional { id }
-                                              : std::nullopt;
-      }
-      if (nodes[id].operation != Operator::UnaryPlus
-          || nodes[id].operands.size() != 1U) {
-        return std::optional<std::size_t> {};
-      }
-      id = nodes[id].operands.front();
-    }
-    return std::optional<std::size_t> {};
+    single.nodes.push_back(std::move(node));
+    single.root = single.nodes.size() - 1U;
+    single = settled_systemverilog_constraint_expression(single);
+    return std::move(single.nodes[single.root]);
   };
   // `c * v == k` and `v + v == k` hold for the few values of `v` that solve
   // the congruence modulo 2^w (IEEE 1800-2017 11.4.3): a disjunction of
   // equalities, or a constant when no value does.
+  std::vector<std::size_t> open;
   const auto rewrite_scaled = [&](const std::size_t index,
                                   const std::size_t arithmetic_id,
                                   const std::uint64_t known,
@@ -354,25 +431,27 @@ namespace {
     const auto& arithmetic = nodes[arithmetic_id];
     std::optional<std::size_t> found;
     std::optional<std::uint64_t> factor;
-    const auto left = is_variable(arithmetic.operands[0]);
-    const auto right = is_variable(arithmetic.operands[1]);
+    if (arithmetic.operands.size() != 2U || context > 64U) return false;
+    const auto left = arithmetic.operands[0];
+    const auto right = arithmetic.operands[1];
     if (arithmetic.operation == Operator::Add) {
-      if (left && right) {
+      const auto pieces = variable_pieces(nodes, left, variable);
+      if (left == right
+          || (pieces && pieces == variable_pieces(nodes, right, variable))) {
         found = left;
         factor = 2U;
       }
     } else if (arithmetic.operation == Operator::Multiply) {
-      if (left) {
-        found = left;
-        factor = constant_bits(nodes[arithmetic.operands[1]]);
-      } else if (right) {
-        found = right;
-        factor = constant_bits(nodes[arithmetic.operands[0]]);
+      found = is_constant(right) ? left : right;
+      factor = constant_bits(nodes[is_constant(right) ? right : left]);
+    } else if (arithmetic.operation == Operator::ShiftLeft) {
+      found = left;
+      if (const auto distance = known_number(nodes[right]);
+          distance && *distance >= 0 && *distance < 64) {
+        factor = std::uint64_t{1} << static_cast<unsigned>(*distance);
       }
     }
-    if (!found || !factor || nodes[*found].profile.width != context) {
-      return false;
-    }
+    if (!found || !factor) return false;
     const auto mask = context == 64U
         ? ~std::uint64_t{} : (std::uint64_t{1} << context) - 1U;
     const auto scale = *factor & mask;
@@ -397,19 +476,21 @@ namespace {
     const auto low_mask = low_bits == 64U
         ? ~std::uint64_t{} : (std::uint64_t{1} << low_bits) - 1U;
     const auto first = ((target >> shift) * inverse) & low_mask;
+    const auto subject_profile = nodes[*found].profile;
     std::optional<std::size_t> combined;
     for (std::uint64_t step = 0; step < (std::uint64_t{1} << shift); ++step) {
       SystemVerilogConstraintExpressionNode value;
       value.operation = Operator::Constant;
       value.constant = constant_of_width(
           first + (low_bits == 64U ? 0U : step << low_bits), context);
-      value.profile = nodes[*found].profile;
+      value.profile = subject_profile;
       nodes.push_back(std::move(value));
       SystemVerilogConstraintExpressionNode compare;
       compare.operation = equal ? Operator::Equal : Operator::NotEqual;
       compare.profile = nodes[index].profile;
       compare.operands = { *found, nodes.size() - 1U };
       nodes.push_back(std::move(compare));
+      open.push_back(nodes.size() - 1U);
       if (combined) {
         SystemVerilogConstraintExpressionNode join;
         join.operation = equal ? Operator::LogicalOr : Operator::LogicalAnd;
@@ -422,9 +503,16 @@ namespace {
     const auto replacement = nodes[*combined];
     nodes[index].operation = replacement.operation;
     nodes[index].operands = replacement.operands;
+    open.push_back(index);
     return true;
   };
+  const auto original_count = nodes.size();
   for (std::size_t index = 0; index < original_count; ++index) {
+    open.push_back(index);
+  }
+  while (!open.empty()) {
+    const auto index = open.back();
+    open.pop_back();
     const auto operation = nodes[index].operation;
     if ((operation != Operator::Equal && operation != Operator::NotEqual
             && operation != Operator::CaseEqual
@@ -432,132 +520,82 @@ namespace {
         || nodes[index].operands.size() != 2U) {
       continue;
     }
-    for (std::size_t side = 0; side < 2U; ++side) {
-      const auto arithmetic_id = nodes[index].operands[side];
-      const auto other_id = nodes[index].operands[1U - side];
-      const auto& arithmetic = nodes[arithmetic_id];
-      const auto known = constant_bits(nodes[other_id]);
-      const auto context = std::max(
-          arithmetic.profile.width, nodes[other_id].profile.width);
-      if (known && context != 0U && context <= 64U
-          && arithmetic.operands.size() == 2U
-          && rewrite_scaled(index, arithmetic_id, *known, context)) {
+    const bool constant_first = is_constant(nodes[index].operands[0]);
+    const auto arithmetic_id = nodes[index].operands[constant_first ? 1U : 0U];
+    const auto known_id = nodes[index].operands[constant_first ? 0U : 1U];
+    if (!known_number(nodes[known_id])
+        || variable_pieces(nodes, arithmetic_id, variable)) {
+      continue;
+    }
+    const auto arithmetic = nodes[arithmetic_id];
+    const auto known = nodes[known_id];
+    const auto width = arithmetic.profile.width;
+    // The comparison becomes `subject == value`.
+    const auto replace = [&](const std::size_t subject,
+                             SystemVerilogConstraintExpressionNode value) {
+      nodes.push_back(std::move(value));
+      nodes[index].operands = {subject, nodes.size() - 1U};
+      open.push_back(index);
+    };
+    switch (arithmetic.operation) {
+    case Operator::BitwiseNot:
+    case Operator::UnaryMinus:
+      replace(arithmetic.operands[0],
+          computed(arithmetic.operation, arithmetic.profile, {known}));
+      break;
+    case Operator::Convert: {
+      // A widening keeps every value, so one the operand cannot have
+      // equals none of them.
+      const auto& operand = nodes[arithmetic.operands[0]].profile;
+      if (operand.width > width) break;
+      auto narrow = computed(Operator::Convert, operand, {known});
+      if (computed(Operator::Convert, arithmetic.profile, {narrow}).constant
+          != known.constant) {
+        const bool equal = operation == Operator::Equal
+            || operation == Operator::CaseEqual;
+        nodes[index].operation = Operator::Constant;
+        nodes[index].constant = constant_of_width(equal ? 0U : 1U, 1U);
+        nodes[index].operands.clear();
         break;
       }
-      // `~v == k` and `-v == k` invert: `v == ~k`, `v == -k`.
-      if (known && context != 0U && context <= 64U
-          && (arithmetic.operation == Operator::BitwiseNot
-              || arithmetic.operation == Operator::UnaryMinus)
-          && arithmetic.operands.size() == 1U) {
-        const auto inverted = is_variable(arithmetic.operands.front());
-        if (inverted && nodes[*inverted].profile.width == context) {
-          SystemVerilogConstraintExpressionNode constant;
-          constant.operation = Operator::Constant;
-          constant.constant = constant_of_width(
-              arithmetic.operation == Operator::BitwiseNot
-                  ? ~*known : ~*known + 1U,
-              context);
-          constant.profile = nodes[*inverted].profile;
-          const auto variable_id = *inverted;
-          nodes.push_back(std::move(constant));
-          nodes[index].operands = { variable_id, nodes.size() - 1U };
-          break;
-        }
-      }
-      if (!known || context == 0U || context > 64U
-          || (arithmetic.operation != Operator::Add
-              && arithmetic.operation != Operator::Subtract)
-          || arithmetic.operands.size() != 2U) {
-        continue;
-      }
-      std::optional<std::size_t> found;
-      std::optional<std::uint64_t> offset;
-      bool variable_first = true;
-      if (const auto left = is_variable(arithmetic.operands[0])) {
-        found = left;
-        offset = constant_bits(nodes[arithmetic.operands[1]]);
-      } else if (const auto right = is_variable(arithmetic.operands[1])) {
-        found = right;
-        offset = constant_bits(nodes[arithmetic.operands[0]]);
-        variable_first = false;
-      }
-      if (!found || !offset) continue;
-      std::uint64_t value{};
-      if (arithmetic.operation == Operator::Add) {
-        value = *known - *offset;
-      } else if (variable_first) {
-        value = *known + *offset;
-      } else {
-        value = *offset - *known;
-      }
-      SystemVerilogConstraintExpressionNode constant;
-      constant.operation = Operator::Constant;
-      constant.constant = constant_of_width(value, context);
-      constant.profile = nodes[*found].profile;
-      constant.profile.width = context;
-      nodes.push_back(std::move(constant));
-      nodes[index].operands = { *found, nodes.size() - 1U };
+      replace(arithmetic.operands[0], std::move(narrow));
       break;
     }
-  }
-  // A rewritten comparison names nodes appended after it; restore source
-  // order, every operand before its user.
-  bool ordered = true;
-  for (std::size_t index = 0; index < nodes.size() && ordered; ++index) {
-    for (const auto operand : nodes[index].operands) {
-      if (operand >= index) {
-        ordered = false;
-        break;
+    case Operator::Add:
+    case Operator::Subtract:
+    case Operator::BitwiseXor: {
+      const auto left = arithmetic.operands[0];
+      const auto right = arithmetic.operands[1];
+      if (is_constant(right)) {
+        replace(left, computed(arithmetic.operation == Operator::Add
+                    ? Operator::Subtract
+                    : arithmetic.operation == Operator::Subtract
+                    ? Operator::Add : Operator::BitwiseXor,
+                arithmetic.profile, {known, nodes[right]}));
+      } else if (is_constant(left)) {
+        replace(right, arithmetic.operation == Operator::Subtract
+                ? computed(Operator::Subtract, arithmetic.profile,
+                      {nodes[left], known})
+                : computed(arithmetic.operation == Operator::Add
+                          ? Operator::Subtract : Operator::BitwiseXor,
+                      arithmetic.profile, {known, nodes[left]}));
+      } else if (const auto bits = constant_bits(known)) {
+        (void)rewrite_scaled(index, arithmetic_id, *bits, width);
       }
+      break;
+    }
+    case Operator::Multiply:
+    case Operator::ShiftLeft:
+      if (const auto bits = constant_bits(known)) {
+        (void)rewrite_scaled(index, arithmetic_id, *bits, width);
+      }
+      break;
+    default: break;
     }
   }
-  if (ordered) return result;
-  std::vector<std::optional<std::size_t>> renumbered(nodes.size());
-  std::vector<SystemVerilogConstraintExpressionNode> sorted;
-  sorted.reserve(nodes.size());
-  std::vector<std::pair<std::size_t, std::size_t>> stack;
-  for (std::size_t start = 0; start < nodes.size(); ++start) {
-    if (renumbered[start]) continue;
-    stack.emplace_back(start, 0U);
-    while (!stack.empty()) {
-      auto& [id, next] = stack.back();
-      if (next < nodes[id].operands.size()) {
-        const auto operand = nodes[id].operands[next++];
-        if (operand < nodes.size() && !renumbered[operand]) {
-          stack.emplace_back(operand, 0U);
-        }
-        continue;
-      }
-      auto node = nodes[id];
-      for (auto& operand : node.operands) {
-        if (operand < nodes.size()) operand = *renumbered[operand];
-      }
-      renumbered[id] = sorted.size();
-      sorted.push_back(std::move(node));
-      stack.pop_back();
-    }
-  }
-  nodes = std::move(sorted);
-  if (result.root < renumbered.size() && renumbered[result.root]) {
-    result.root = *renumbered[result.root];
-  }
+  // A rewritten comparison names nodes appended after it.
+  sort_systemverilog_constraint_nodes(result);
   return result;
-}
-
-// The values a profile represents.
-[[nodiscard]] SystemVerilogConstraintValueInterval profile_range(
-    const SystemVerilogConstraintVariableProfile& profile) {
-  const Wide one{1};
-  const auto width = profile.width;
-  return profile.signed_value
-      ? SystemVerilogConstraintValueInterval{
-            -(one << (width - 1U)), (one << (width - 1U)) - 1}
-      : SystemVerilogConstraintValueInterval{0, (one << width) - 1};
-}
-
-[[nodiscard]] bool within(const SystemVerilogConstraintValueInterval& inner,
-    const SystemVerilogConstraintValueInterval& outer) {
-  return outer.low <= inner.low && inner.high <= outer.high;
 }
 
 // The values an expression over constants and variables of known
@@ -568,32 +606,26 @@ node_interval(const SystemVerilogConstraintExpression& expression,
     const SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintValueIntervals& intervals,
     const std::size_t depth) {
-  if (id >= expression.nodes.size()) return std::nullopt;
   const auto& node = expression.nodes[id];
-  const auto width = node.profile.width;
-  if (width == 0U || width > 64U) return std::nullopt;
-  const auto representable = profile_range(node.profile);
+  if (node.profile.width == 0U || node.profile.width > 64U) {
+    return std::nullopt;
+  }
+  const auto representable = number_range(number_type(node.profile));
   const auto operand = [&](const std::size_t position)
       -> std::optional<SystemVerilogConstraintValueInterval> {
     if (position >= node.operands.size()) return std::nullopt;
     auto value = node_interval(expression, node.operands[position], variable,
         intervals, depth + 1U);
-    // An operand is extended to the node's width keeping its value only
-    // when the node's profile represents every value it can take.
+    // A conversion keeps its operand's value only when the node's profile
+    // represents every value the operand can take.
     if (!value || !within(*value, representable)) return std::nullopt;
     return value;
   };
   switch (node.operation) {
   case Operator::Constant: {
-    const auto bits = constant_bits(node);
-    if (!bits) return std::nullopt;
-    auto value = static_cast<Wide>(*bits);
-    if (!node.profile.signed_value && width < 64U) {
-      value &= (Wide{1} << width) - 1;
-    } else if (node.profile.signed_value) {
-      value = static_cast<Wide>(static_cast<std::int64_t>(*bits));
-    }
-    return SystemVerilogConstraintValueInterval{value, value};
+    const auto value = known_number(node);
+    if (!value) return std::nullopt;
+    return SystemVerilogConstraintValueInterval{*value, *value};
   }
   case Operator::Variable: {
     if (node.variable == variable) return std::nullopt;
@@ -603,7 +635,7 @@ node_interval(const SystemVerilogConstraintExpression& expression,
     }
     return found->second;
   }
-  case Operator::UnaryPlus:
+  case Operator::Convert:
     if (node.operands.size() != 1U) return std::nullopt;
     return operand(0);
   case Operator::Add:
@@ -631,60 +663,16 @@ node_interval(const SystemVerilogConstraintExpression& expression,
 // values (IEEE 1800-2017 18.5).
 [[nodiscard]] std::optional<Ranges> interval_comparison_ranges(
     const SystemVerilogConstraintExpression& expression,
-    const SystemVerilogConstraintExpressionNode& node,
+    const VariableComparison& read,
     const SystemVerilogConstraintVariableId variable,
-    const std::size_t width,
     const SystemVerilogConstraintValueIntervals& intervals) {
-  if (node.operands.size() != 2U) return std::nullopt;
-  auto variable_side = node.operands[0];
-  auto other_side = node.operands[1];
-  auto operation = node.operation;
-  const auto is_variable = [&](const SystemVerilogConstraintExpressionId id) {
-    return id < expression.nodes.size()
-        && expression.nodes[id].operation == Operator::Variable
-        && expression.nodes[id].variable == variable;
-  };
-  if (!is_variable(variable_side)) {
-    if (!is_variable(other_side)) return std::nullopt;
-    std::swap(variable_side, other_side);
-    switch (operation) {
-    case Operator::Less: operation = Operator::Greater; break;
-    case Operator::LessEqual: operation = Operator::GreaterEqual; break;
-    case Operator::Greater: operation = Operator::Less; break;
-    case Operator::GreaterEqual: operation = Operator::LessEqual; break;
-    default: break;
-    }
-  }
-  const auto& variable_node = expression.nodes[variable_side];
-  const auto& other = expression.nodes[other_side];
   const auto bound = node_interval(
-      expression, other_side, variable, intervals, 0U);
-  if (!bound || other.profile.width == 0U || other.profile.width > 64U) {
-    return std::nullopt;
-  }
-  // The comparison orders e's values monotonically only when it reads
-  // them in their own signedness.
-  const bool signed_context = variable_node.profile.signed_value
-      && other.profile.signed_value;
-  if (!signed_context && bound->low < 0) return std::nullopt;
+      expression, read.other, variable, intervals, 0U);
+  if (!bound) return std::nullopt;
   const auto compare = [&](const Operator with, const Wide value) {
-    SystemVerilogConstraintExpression synthetic;
-    synthetic.nodes.push_back(variable_node);
-    SystemVerilogConstraintExpressionNode constant;
-    constant.operation = Operator::Constant;
-    constant.profile = other.profile;
-    constant.constant = constant_of_width(
-        static_cast<std::uint64_t>(value), other.profile.width);
-    synthetic.nodes.push_back(std::move(constant));
-    SystemVerilogConstraintExpressionNode comparison;
-    comparison.operation = with;
-    comparison.profile = node.profile;
-    comparison.operands = {0U, 1U};
-    synthetic.nodes.push_back(std::move(comparison));
-    synthetic.root = 2U;
-    return comparison_ranges(synthetic, synthetic.nodes[2], variable, width);
+    return comparison_ranges(read.pieces, with, value, read.type);
   };
-  switch (operation) {
+  switch (read.operation) {
   case Operator::Less: return compare(Operator::Less, bound->high);
   case Operator::LessEqual: return compare(Operator::LessEqual, bound->high);
   case Operator::Greater: return compare(Operator::Greater, bound->low);
@@ -702,7 +690,7 @@ node_interval(const SystemVerilogConstraintExpression& expression,
   }
 }
 
-[[nodiscard]] std::vector<SystemVerilogConstraintKeyRange> key_ranges(
+[[nodiscard]] Analysis satisfying_keys(
     const SystemVerilogConstraintExpression& source_expression,
     const SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintVariableProfile& profile,
@@ -721,89 +709,16 @@ node_interval(const SystemVerilogConstraintExpression& expression,
   const auto operand = [&](const SystemVerilogConstraintExpressionId id) {
     return id < results.size() && results[id] ? *results[id] : full;
   };
-  // A predicate over constants only (`!(10 > 0)` from a guard) is
-  // decided: every key or none.
-  std::vector<std::optional<std::uint64_t>> known(expression.nodes.size());
-  std::vector<std::optional<bool>> truth(expression.nodes.size());
-  const auto signed_key = [](const std::uint64_t value, const std::size_t bits,
-                             const bool signed_value) {
-    return signed_value && bits < 64U && ((value >> (bits - 1U)) & 1U) != 0U
-        ? value | ~((std::uint64_t{1} << bits) - 1U) : value;
-  };
   for (std::size_t index = 0; index < expression.nodes.size(); ++index) {
     const auto& node = expression.nodes[index];
-    const auto operand_known = [&](const std::size_t position) {
-      return position < node.operands.size()
-              && node.operands[position] < index
-          ? known[node.operands[position]] : std::nullopt;
-    };
-    const auto operand_truth = [&](const std::size_t position) {
-      return position < node.operands.size()
-              && node.operands[position] < index
-          ? truth[node.operands[position]] : std::nullopt;
-    };
-    if (node.operation == Operator::Constant && node.constant.width() <= 64U
-        && !node.constant.is_logic9() && node.constant.low_word().bval == 0U
-        && node.constant.width() > 0U) {
-      known[index] = node.constant.low_word().aval;
-      truth[index] = known[index] != 0U;
-    } else if (node.operation == Operator::LogicalNot) {
-      if (const auto value = operand_truth(0)) truth[index] = !*value;
-    } else if (node.operation == Operator::LogicalAnd
-               || node.operation == Operator::LogicalOr) {
-      const auto left = operand_truth(0);
-      const auto right = operand_truth(1);
-      const bool conjunction = node.operation == Operator::LogicalAnd;
-      if ((left && *left != conjunction) || (right && *right != conjunction)) {
-        truth[index] = !conjunction;
-      } else if (left && right) {
-        truth[index] = conjunction;
-      }
-    } else if (node.operation >= Operator::Equal
-               && node.operation <= Operator::GreaterEqual
-               && node.operation != Operator::CaseEqual
-               && node.operation != Operator::CaseNotEqual) {
-      const auto left = operand_known(0);
-      const auto right = operand_known(1);
-      if (left && right) {
-        const auto& left_profile = expression.nodes[node.operands[0]].profile;
-        const auto& right_profile = expression.nodes[node.operands[1]].profile;
-        const auto bits = std::max(left_profile.width, right_profile.width);
-        const bool signed_compare
-            = left_profile.signed_value && right_profile.signed_value;
-        if (bits <= 64U) {
-          const auto a = signed_key(*left, left_profile.width,
-              left_profile.signed_value);
-          const auto b = signed_key(*right, right_profile.width,
-              right_profile.signed_value);
-          const auto less = signed_compare
-              ? static_cast<std::int64_t>(a) < static_cast<std::int64_t>(b)
-              : a < b;
-          const auto equal = a == b;
-          switch (node.operation) {
-          case Operator::Equal: truth[index] = equal; break;
-          case Operator::NotEqual: truth[index] = !equal; break;
-          case Operator::Less: truth[index] = less; break;
-          case Operator::LessEqual: truth[index] = less || equal; break;
-          case Operator::Greater: truth[index] = !less && !equal; break;
-          case Operator::GreaterEqual: truth[index] = !less; break;
-          default: break;
-          }
-        }
-      }
-    }
-  }
-  for (std::size_t index = 0; index < expression.nodes.size(); ++index) {
-    const auto& node = expression.nodes[index];
-    if (truth[index]
-        && (node.operation == Operator::LogicalNot
-            || (node.operation >= Operator::Equal
-                && node.operation <= Operator::LogicalOr))) {
-      results[index] = Analysis{
-          *truth[index] ? Ranges{{0U, maximum_key}} : Ranges{}, true};
-      continue;
-    }
     switch (node.operation) {
+    case Operator::Constant:
+      // A decided predicate allows every key or none.
+      if (const auto value = known_number(node)) {
+        results[index] = Analysis{
+            *value != 0 ? Ranges{{0U, maximum_key}} : Ranges{}, true};
+      }
+      break;
     case Operator::LogicalAnd:
     case Operator::LogicalOr: {
       if (node.operands.size() != 2U) break;
@@ -832,24 +747,38 @@ node_interval(const SystemVerilogConstraintExpression& expression,
     case Operator::Less:
     case Operator::LessEqual:
     case Operator::Greater:
-    case Operator::GreaterEqual:
-      if (auto ranges = comparison_ranges(expression, node, variable, width)) {
-        results[index] = Analysis{std::move(*ranges), true};
+    case Operator::GreaterEqual: {
+      const auto read = variable_comparison(expression, node, variable);
+      if (!read) break;
+      if (const auto value = known_number(expression.nodes[read->other])) {
+        if (auto ranges = comparison_ranges(
+                read->pieces, read->operation, *value, read->type)) {
+          results[index] = Analysis{std::move(*ranges), true};
+        }
       } else if (intervals != nullptr) {
         if (auto bounded = interval_comparison_ranges(
-                expression, node, variable, width, *intervals)) {
+                expression, *read, variable, *intervals)) {
           results[index] = Analysis{std::move(*bounded), false};
         }
       }
       break;
+    }
     default:
       break;
     }
   }
-  return operand(expression.root).ranges;
+  return operand(expression.root);
 }
 
-[[nodiscard]] std::vector<PackedLogic4> variable_domain(
+[[nodiscard]] Ranges key_ranges(
+    const SystemVerilogConstraintExpression& expression,
+    const SystemVerilogConstraintVariableId variable,
+    const SystemVerilogConstraintVariableProfile& profile,
+    const SystemVerilogConstraintValueIntervals* intervals) {
+  return satisfying_keys(expression, variable, profile, intervals).ranges;
+}
+
+[[nodiscard]] SystemVerilogConstraintDomain variable_domain(
     const std::span<const SystemVerilogConstraintClause> clauses,
     const SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintVariableProfile& profile,
@@ -879,35 +808,29 @@ node_interval(const SystemVerilogConstraintExpression& expression,
   // A value the variable is compared equal to under a guard
   // (`if (c) x == 'h333`) is a candidate even when the guard keeps the
   // comparison from bounding the domain (18.5.6, 18.5.7).
-  const auto sign_bit = profile.signed_value
-      ? std::uint64_t{1} << (profile.width - 1U)
-      : std::uint64_t{};
   const auto width_mask = profile.width == 64U
       ? std::numeric_limits<std::uint64_t>::max()
       : (std::uint64_t{1} << profile.width) - 1U;
   for (const auto& clause : clauses) {
     if (!depends(clause)) continue;
-    const auto& nodes = clause.expression->nodes;
-    // The compared operand reads the variable, possibly as an arm of a
+    const auto inverted = normalized_expression(*clause.expression, variable);
+    const auto& nodes = inverted.nodes;
+    // How the compared operand reads the variable, possibly in the arms of a
     // conditional (`(b ? x : y) == 5` offers 5 to both x and y).
-    const auto reads_variable = [&](const auto& self, const std::size_t id,
-                                    const std::size_t depth) -> bool {
-      if (id >= nodes.size()) return false;
-      const auto& node = nodes[id];
-      if (node.operation == Operator::Variable) {
-        return node.variable == variable;
+    const auto readings = [&](const std::size_t id) {
+      std::vector<std::vector<VariablePiece>> result;
+      std::vector<std::size_t> open{id};
+      while (!open.empty()) {
+        const auto next = open.back();
+        open.pop_back();
+        if (nodes[next].operation == Operator::Conditional) {
+          open.push_back(nodes[next].operands[1]);
+          open.push_back(nodes[next].operands[2]);
+        } else if (auto pieces = variable_pieces(nodes, next, variable)) {
+          result.push_back(std::move(*pieces));
+        }
       }
-      if (node.operation == Operator::UnaryPlus
-          && node.operands.size() == 1U) {
-        return self(self, node.operands.front(), depth + 1U);
-      }
-      return node.operation == Operator::Conditional
-          && node.operands.size() == 3U
-          && (self(self, node.operands[1], depth + 1U)
-              || self(self, node.operands[2], depth + 1U));
-    };
-    const auto is_variable = [&](const std::size_t id) {
-      return reads_variable(reads_variable, id, 0U);
+      return result;
     };
     for (const auto& node : nodes) {
       // A comparison with a constant under a guard (`if (c) {x > 4;
@@ -926,23 +849,8 @@ node_interval(const SystemVerilogConstraintExpression& expression,
       }
       for (std::size_t side = 0; side < 2U; ++side) {
         const auto& other = nodes[node.operands[1U - side]];
-        if (!is_variable(node.operands[side])
-            || other.operation != Operator::Constant
-            || other.constant.width() == 0U || other.constant.width() > 64U
-            || other.constant.is_logic9()
-            || other.constant.low_word().bval != 0U) {
-          continue;
-        }
-        const auto from = other.constant.width();
-        auto bits = other.constant.low_word().aval;
-        if (from < 64U) {
-          bits &= (std::uint64_t{1} << from) - 1U;
-          if (other.profile.signed_value
-              && ((bits >> (from - 1U)) & 1U) != 0U) {
-            bits |= ~((std::uint64_t{1} << from) - 1U);
-          }
-        }
-        const auto key = (bits & width_mask) ^ sign_bit;
+        const auto value = known_number(other);
+        if (!value) continue;
         const auto add = [&](const std::uint64_t candidate) {
           if (std::ranges::any_of(hard, [&](const auto& range) {
                 return range.low <= candidate && candidate <= range.high;
@@ -950,10 +858,17 @@ node_interval(const SystemVerilogConstraintExpression& expression,
             keys.push_back(candidate);
           }
         };
-        add(key);
-        if (relational) {
-          if (key != 0U) add(key - 1U);
-          if (key != width_mask) add(key + 1U);
+        for (const auto& pieces : readings(node.operands[side])) {
+          const auto equal = comparison_ranges(pieces, Operator::Equal, *value,
+              number_type(nodes[node.operands[side]].profile));
+          if (!equal) continue;
+          for (const auto& [key, last] : *equal) {
+            add(key);
+            if (relational) {
+              if (key != 0U) add(key - 1U);
+              if (key != width_mask) add(key + 1U);
+            }
+          }
         }
       }
     }
@@ -972,13 +887,61 @@ node_interval(const SystemVerilogConstraintExpression& expression,
   const auto sign = profile.signed_value
       ? std::uint64_t{1} << (profile.width - 1U)
       : std::uint64_t{};
-  std::vector<PackedLogic4> result;
-  result.reserve(keys.size());
+  unsigned __int128 allowed{};
+  for (const auto& range : hard) {
+    allowed += static_cast<unsigned __int128>(range.high - range.low) + 1U;
+  }
+  SystemVerilogConstraintDomain result;
+  if (allowed != keys.size()) {
+    result.extent = SystemVerilogConstraintDomainExtent::Sampled;
+  }
+  result.values.reserve(keys.size());
   for (const auto key : keys) {
-    result.push_back(
+    result.values.push_back(
         PackedLogic4::from_aval_bval(profile.width, key ^ sign, 0));
   }
   return result;
+}
+
+// Whether `left` orders before `right` as known values of one width.
+[[nodiscard]] bool value_less(const PackedLogic4& left,
+                              const PackedLogic4& right,
+                              const bool signed_value) {
+  // Known single-word values compare as integers.
+  if (left.width() > 0U && left.width() <= 64U
+      && left.width() == right.width() && !left.is_logic9()
+      && !right.is_logic9()) {
+    const auto l = left.low_word();
+    const auto r = right.low_word();
+    if ((l.bval | r.bval) == 0U) {
+      const auto flip = signed_value
+          ? std::uint64_t{1} << (left.width() - 1U) : std::uint64_t{};
+      return (l.aval ^ flip) < (r.aval ^ flip);
+    }
+  }
+  for (std::size_t bit = left.width(); bit-- > 0U;) {
+    auto a = left.get(bit) == Logic4::one;
+    auto b = right.get(bit) == Logic4::one;
+    if (signed_value && bit + 1U == left.width()) std::swap(a, b);
+    if (a != b) return b;
+  }
+  return false;
+}
+
+// `expression` with each variable `value` knows read as that constant.
+template <typename Value>
+[[nodiscard]] SystemVerilogConstraintExpression with_constants(
+    SystemVerilogConstraintExpression expression, const Value& value) {
+  for (auto& node : expression.nodes) {
+    if (node.operation != Operator::Variable) continue;
+    const auto* constant = value(node.variable);
+    if (constant == nullptr || constant->width() != node.profile.width) {
+      continue;
+    }
+    node.operation = Operator::Constant;
+    node.constant = *constant;
+  }
+  return settled_systemverilog_constraint_expression(expression);
 }
 
 }  // namespace
@@ -991,15 +954,7 @@ systemverilog_constraint_key_ranges(
   return key_ranges(expression, variable, profile, nullptr);
 }
 
-std::vector<PackedLogic4> systemverilog_constraint_variable_domain(
-    const std::span<const SystemVerilogConstraintClause> clauses,
-    const SystemVerilogConstraintVariableId variable,
-    const SystemVerilogConstraintVariableProfile& profile,
-    const std::function<std::uint64_t()>& random) {
-  return variable_domain(clauses, variable, profile, random, nullptr);
-}
-
-std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
+SystemVerilogConstraintDomain systemverilog_constraint_wide_variable_domain(
     const std::span<const SystemVerilogConstraintClause> clauses,
     const SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintVariableProfile& profile,
@@ -1040,12 +995,20 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
         || std::ranges::any_of(bval, [](const auto word) { return word != 0U; })
         || std::ranges::any_of(aval | std::views::drop(1),
                [](const auto word) { return word != 0U; })
-        || (node.profile.signed_value && node.constant.width() <= 64U
-            && node.constant.width() > 0U
-            && ((aval.front() >> (node.constant.width() - 1U)) & 1U) != 0U)) {
+       ) {
       return std::nullopt;
     }
     return aval.front();
+  };
+  // Whether the operand is the variable, or a widening of it.
+  const auto reads_variable = [&](const auto& nodes, std::size_t id) {
+    while (nodes[id].operation == Operator::Convert) {
+      const auto operand = nodes[id].operands.front();
+      if (nodes[operand].profile.width > nodes[id].profile.width) return false;
+      id = operand;
+    }
+    return nodes[id].operation == Operator::Variable
+        && nodes[id].variable == variable;
   };
   if (!profile.signed_value) {
     // The variable's comparisons with such constants read as 64-bit
@@ -1055,7 +1018,7 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
     for (const auto& clause : clauses) {
       auto copy = clause;
       if (depends(clause)) {
-        auto expression = *clause.expression;
+        auto expression = normalized_expression(*clause.expression, variable);
         const auto count = expression.nodes.size();
         for (std::size_t index = 0; index < count; ++index) {
           const auto operation = expression.nodes[index].operation;
@@ -1067,21 +1030,26 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
             const auto variable_id = expression.nodes[index].operands[side];
             const auto constant_id
                 = expression.nodes[index].operands[1U - side];
-            const auto& subject = expression.nodes[variable_id];
             const auto value = low_constant(expression.nodes[constant_id]);
-            if (subject.operation != Operator::Variable
-                || subject.variable != variable || !value) {
+            if (!reads_variable(expression.nodes, variable_id) || !value) {
               continue;
             }
+            SystemVerilogConstraintExpressionNode subject;
+            subject.operation = Operator::Variable;
+            subject.variable = variable;
+            subject.profile = profile;
+            subject.profile.width = 64U;
             SystemVerilogConstraintExpressionNode constant;
             constant.operation = Operator::Constant;
-            constant.profile = expression.nodes[constant_id].profile;
-            constant.profile.width = 64U;
-            constant.profile.signed_value = false;
+            constant.profile = subject.profile;
             constant.constant = PackedLogic4::from_aval_bval(64U, *value, 0U);
+            expression.nodes.push_back(std::move(subject));
             expression.nodes.push_back(std::move(constant));
+            expression.nodes[index].operands[side]
+                = expression.nodes.size() - 2U;
             expression.nodes[index].operands[1U - side]
                 = expression.nodes.size() - 1U;
+            break;
           }
         }
         copy.expression = std::make_shared<const SystemVerilogConstraintExpression>(
@@ -1091,24 +1059,23 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
     }
     auto proxy = profile;
     proxy.width = 64U;
-    const auto bounded = variable_domain(narrowed, variable, proxy, random,
+    auto bounded = variable_domain(narrowed, variable, proxy, random,
         nullptr);
-    if (!bounded.empty()
-        && bounded.back().low_word().aval
+    if (!bounded.values.empty()
+        && bounded.values.back().low_word().aval
             != std::numeric_limits<std::uint64_t>::max()) {
-      std::vector<PackedLogic4> result;
-      result.reserve(bounded.size());
-      for (const auto& value : bounded) {
-        result.push_back(widened(value.low_word().aval));
+      for (auto& value : bounded.values) {
+        value = widened(value.low_word().aval);
       }
-      return result;
+      return bounded;
     }
   }
   // The constants the variable is compared equal to, and uniform samples.
   std::vector<PackedLogic4> values;
   for (const auto& clause : clauses) {
     if (!depends(clause)) continue;
-    const auto& nodes = clause.expression->nodes;
+    const auto inverted = normalized_expression(*clause.expression, variable);
+    const auto& nodes = inverted.nodes;
     for (const auto& node : nodes) {
       if ((node.operation != Operator::Equal
               && node.operation != Operator::CaseEqual)
@@ -1116,21 +1083,15 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
         continue;
       }
       for (std::size_t side = 0; side < 2U; ++side) {
-        const auto& subject = nodes[node.operands[side]];
         const auto& other = nodes[node.operands[1U - side]];
-        if (subject.operation != Operator::Variable
-            || subject.variable != variable
+        if (!reads_variable(nodes, node.operands[side])
             || other.operation != Operator::Constant
-            || other.constant.is_logic9() || other.constant.empty()) {
+            || other.constant.is_logic9()) {
           continue;
         }
-        const auto& constant = other.constant;
-        const auto extension = other.profile.signed_value
-            ? constant.get(constant.width() - 1U) : Logic4::zero;
-        PackedLogic4 value(width, extension);
-        for (std::size_t bit = 0; bit < std::min(width, constant.width());
-             ++bit) {
-          value.set(bit, constant.get(bit));
+        PackedLogic4 value(width, Logic4::zero);
+        for (std::size_t bit = 0; bit < width; ++bit) {
+          value.set(bit, other.constant.get(bit));
         }
         values.push_back(std::move(value));
       }
@@ -1154,13 +1115,14 @@ std::vector<PackedLogic4> systemverilog_constraint_wide_variable_domain(
     values.push_back(std::move(sign_bit));
     values.push_back(std::move(below_sign));
   }
-  std::vector<PackedLogic4> unique;
+  SystemVerilogConstraintDomain result{
+      {}, SystemVerilogConstraintDomainExtent::Sampled};
   for (auto& value : values) {
-    if (std::ranges::find(unique, value) == unique.end()) {
-      unique.push_back(std::move(value));
+    if (std::ranges::find(result.values, value) == result.values.end()) {
+      result.values.push_back(std::move(value));
     }
   }
-  return unique;
+  return result;
 }
 
 // The implicit uniform distribution of a randomized property over its
@@ -1194,8 +1156,6 @@ systemverilog_constraint_implicit_uniform_distribution(std::string identity,
   }
   const auto low_key = (lowest.low_word().aval & mask) ^ sign;
   const auto high_key = (highest.low_word().aval & mask) ^ sign;
-  // A domain that lists every value of its range is exact.
-  if (high_key - low_key == domain.size() - 1U) return result;
   constexpr std::uint64_t draw_weight = std::uint64_t{1} << 20U;
   result.value_weights.reserve(domain.size());
   for (const auto& value : domain) {
@@ -1241,7 +1201,8 @@ systemverilog_constraint_value_interval(
   return result;
 }
 
-std::vector<PackedLogic4> systemverilog_constraint_variable_domain_with_fixed(
+SystemVerilogConstraintDomain
+systemverilog_constraint_variable_domain_with_fixed(
     const std::span<const SystemVerilogConstraintClause> clauses,
     const SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintVariableProfile& profile,
@@ -1264,53 +1225,14 @@ std::vector<SystemVerilogConstraintClause> clauses_with_fixed(
   for (const auto& clause : clauses) {
     auto copy = clause;
     if (clause.expression) {
-      auto expression = *clause.expression;
-      for (auto& node : expression.nodes) {
-        if (node.operation != Operator::Variable) continue;
-        const auto value = fixed.find(node.variable);
-        if (value == fixed.end() || node.variable == variable
-            || value->second.width() != node.profile.width) {
-          continue;
-        }
-        node.operation = Operator::Constant;
-        node.constant = value->second;
-      }
-      // A substituted state value read through a profile conversion
-      // (UnaryPlus) is itself a constant of the conversion's profile, so
-      // `x == state` bounds `x` like `x == 10` (18.5).
-      for (bool folded = true; folded;) {
-        folded = false;
-        for (auto& node : expression.nodes) {
-          if (node.operation != Operator::UnaryPlus
-              || node.operands.size() != 1U) {
-            continue;
-          }
-          const auto& operand = expression.nodes[node.operands.front()];
-          const auto from = operand.constant.width();
-          const auto to = node.profile.width;
-          if (operand.operation != Operator::Constant || from == 0U
-              || from > 64U || to == 0U || to > 64U
-              || operand.constant.is_logic9()
-              || operand.constant.low_word().bval != 0U) {
-            continue;
-          }
-          auto bits = operand.constant.low_word().aval;
-          if (from < 64U) {
-            bits &= (std::uint64_t{1} << from) - 1U;
-            if (operand.profile.signed_value
-                && ((bits >> (from - 1U)) & 1U) != 0U) {
-              bits |= ~((std::uint64_t{1} << from) - 1U);
-            }
-          }
-          if (to < 64U) bits &= (std::uint64_t{1} << to) - 1U;
-          node.constant = PackedLogic4::from_aval_bval(to, bits, 0U);
-          node.operation = Operator::Constant;
-          node.operands.clear();
-          folded = true;
-        }
-      }
       copy.expression = std::make_shared<const SystemVerilogConstraintExpression>(
-          std::move(expression));
+          with_constants(*clause.expression,
+              [&](const SystemVerilogConstraintVariableId id)
+                  -> const PackedLogic4* {
+                const auto value = fixed.find(id);
+                return value == fixed.end() || id == variable
+                    ? nullptr : &value->second;
+              }));
       std::erase_if(copy.variables,
           [&](const SystemVerilogConstraintVariableId id) {
             return id != variable && fixed.contains(id);
@@ -1321,34 +1243,89 @@ std::vector<SystemVerilogConstraintClause> clauses_with_fixed(
   return substituted;
 }
 
-namespace {
-
-// Whether `left` orders before `right` as known values of one width.
-[[nodiscard]] bool value_less(const PackedLogic4& left,
-                              const PackedLogic4& right,
-                              const bool signed_value) {
-  // Known single-word values compare as integers.
-  if (left.width() > 0U && left.width() <= 64U
-      && left.width() == right.width() && !left.is_logic9()
-      && !right.is_logic9()) {
-    const auto l = left.low_word();
-    const auto r = right.low_word();
-    if ((l.bval | r.bval) == 0U) {
-      const auto flip = signed_value
-          ? std::uint64_t{1} << (left.width() - 1U) : std::uint64_t{};
-      return (l.aval ^ flip) < (r.aval ^ flip);
-    }
+std::optional<std::int64_t> systemverilog_constraint_integer(
+    const SystemVerilogConstraintExpression& expression,
+    const std::span<const SystemVerilogConstraintVariable> variables) {
+  const auto settled = with_constants(expression,
+      [&](const SystemVerilogConstraintVariableId id) {
+        return id < variables.size() ? variables[id].fixed_value() : nullptr;
+      });
+  const auto number = known_number(settled.nodes[settled.root]);
+  if (!number || *number < std::numeric_limits<std::int64_t>::min()
+      || *number > std::numeric_limits<std::int64_t>::max()) {
+    return std::nullopt;
   }
-  for (std::size_t bit = left.width(); bit-- > 0U;) {
-    auto a = left.get(bit) == Logic4::one;
-    auto b = right.get(bit) == Logic4::one;
-    if (signed_value && bit + 1U == left.width()) std::swap(a, b);
-    if (a != b) return b;
-  }
-  return false;
+  return static_cast<std::int64_t>(*number);
 }
 
-}  // namespace
+std::optional<std::vector<SystemVerilogConstraintDistributionEntry>>
+systemverilog_constraint_distribution_entries(
+    const SystemVerilogConstraintExpression& membership,
+    const SystemVerilogConstraintVariableId variable,
+    const std::span<const SystemVerilogConstraintVariable> variables,
+    const std::uint64_t weight,
+    const SystemVerilogConstraintDistributionWeight weight_kind) {
+  if (variable >= variables.size()) return std::nullopt;
+  const auto& profile = variables[variable].profile;
+  const auto expression = normalized_expression(
+      with_constants(membership,
+          [&](const SystemVerilogConstraintVariableId id)
+              -> const PackedLogic4* {
+            return id == variable || id >= variables.size()
+                ? nullptr : variables[id].fixed_value();
+          }),
+      variable);
+  std::vector<SystemVerilogConstraintDistributionEntry> entries;
+  const auto add = [&](PackedLogic4 low, PackedLogic4 high) {
+    entries.push_back(
+        {std::move(low), std::move(high), weight, weight_kind});
+  };
+  if (profile.width > 64U) {
+    // A wider variable: `v == k`, or `v >= low && v <= high`.
+    const auto bound = [&](const SystemVerilogConstraintExpressionNode& node,
+                           const Operator operation) -> const PackedLogic4* {
+      if (node.operation != operation) return nullptr;
+      const auto& subject = expression.nodes[node.operands[0]];
+      const auto& value = expression.nodes[node.operands[1]];
+      return subject.operation == Operator::Variable
+              && subject.variable == variable
+              && value.operation == Operator::Constant
+          ? &value.constant : nullptr;
+    };
+    const auto& root = expression.nodes[expression.root];
+    if (root.operation == Operator::Constant) {
+      return root.constant.get(0) == Logic4::one ? std::nullopt
+                                                 : std::optional{entries};
+    }
+    if (const auto* value = bound(root, Operator::Equal)) {
+      add(*value, *value);
+      return entries;
+    }
+    if (root.operation != Operator::LogicalAnd) return std::nullopt;
+    const auto* low = bound(
+        expression.nodes[root.operands[0]], Operator::GreaterEqual);
+    const auto* high = bound(
+        expression.nodes[root.operands[1]], Operator::LessEqual);
+    if (low == nullptr || high == nullptr) return std::nullopt;
+    if (!value_less(*high, *low, profile.signed_value)) add(*low, *high);
+    return entries;
+  }
+  const auto keys = satisfying_keys(expression, variable, profile, nullptr);
+  // Several runs would each take the whole weight of a `:/` item.
+  if (!keys.exact
+      || (keys.ranges.size() > 1U
+          && weight_kind
+              == SystemVerilogConstraintDistributionWeight::AcrossRange)) {
+    return std::nullopt;
+  }
+  const auto sign = profile.signed_value
+      ? std::uint64_t{1} << (profile.width - 1U) : std::uint64_t{};
+  for (const auto& range : keys.ranges) {
+    add(PackedLogic4::from_aval_bval(profile.width, range.low ^ sign, 0),
+        PackedLogic4::from_aval_bval(profile.width, range.high ^ sign, 0));
+  }
+  return entries;
+}
 
 std::pair<PackedLogic4, PackedLogic4> systemverilog_constraint_domain_bounds(
     const std::span<const PackedLogic4> domain, const bool signed_value) {

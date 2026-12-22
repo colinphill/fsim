@@ -1,6 +1,6 @@
-// fsim: top=bf_sv_string_change_events top=bf_sv_string_element_events top=bf_sv_string_element_methods top=bf_sv_string_element_port_actuals top=bf_sv_string_event_chain top=bf_sv_string_method_argument_effects top=top_c2 top=top_c4 std=2023
+// fsim: top=bf_sv_string_change_events top=bf_sv_string_element_events top=bf_sv_string_element_methods top=bf_sv_string_element_port_actuals top=bf_sv_string_event_chain top=bf_sv_string_method_argument_effects top=top_c2 top=top_c4 top=sv_constraint_operand_types std=2023
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 8 self-checking designs, each run as its own top (run_compliance.cmake).
+// Topic file: 9 self-checking designs, each run as its own top (run_compliance.cmake).
 
 // ==== bf_sv_string_change_events ====
 // IEEE 1800-2023 9.4.2: any change of a string variable is an event, however
@@ -537,3 +537,120 @@ module top_c4;
   end
 endmodule
 `resetall
+
+// ==== sv_constraint_operand_types ====
+// IEEE 1800-2023 18.5: the expressions of a constraint follow the general
+// expression rules. 11.6.1, 11.8.2: every operand of `==` has the width and
+// the sign of the whole comparison; 5.7.1: '1 fills it; 6.24.1: a cast's
+// operand is not cut before it is computed. 18.5.3: a dist item is compared
+// with its subject, so one that it cannot equal weights nothing. 18.3, 18.4:
+// a state variable keeps its value and an enumeration takes its members
+// only. The three forms (class, with, std::randomize) agree. The answers are
+// computed by hand from the standard.
+class sv_constraint_types #(int U = 262, bit [63:0] P = '1);
+  rand bit [15:0] a, b, c, d, e;
+  rand bit [7:0] f, g, h, k, m;
+  rand int n;
+  rand bit [63:0] w;
+  bit [7:0] ub = 255, x = 8'hff;
+  bit [3:0] nib = 4'hf;
+  byte sb = -1, s8 = -8;
+  constraint sums { a == ub + 1; b == sb + 0 * b; c == 16'(x << 4); }
+  constraint fills { d == '1; e == (ub * ub) / 2; }
+  constraint operators {
+    f == (nib ~^ 8'h33); g == $unsigned(s8); h == 8'(s8 >>> 2);
+    n == $signed(nib) + $clog2(ub + 1); k == {2{nib}}; m == {nib, 1'b0, ^x};
+  }
+  constraint wide { w == P; }
+endclass
+class sv_constraint_dist #(int U = 262);
+  rand bit [7:0] a;
+  rand byte b;
+  constraint c { a dist {U := 9, 6 := 1, [8:9] := 1}; }
+  constraint d { b dist {253 := 9, -3 := 1}; }
+endclass
+typedef enum bit [2:0] {SV_CT_A = 1, SV_CT_B = 5} sv_constraint_enum;
+class sv_constraint_closed;
+  rand sv_constraint_enum e;
+  rand bit [5:0] v;
+  bit [5:0] t = 3;
+  int state = 3;
+  constraint is_state { v == 5; v == t; }
+  constraint not_member { e == state; }
+endclass
+class sv_constraint_set;
+  rand int x;
+  constraint c { x inside {4, 6, 9}; }
+endclass
+
+module sv_constraint_operand_types;
+  sv_constraint_types #() o;
+  sv_constraint_dist #() q;
+  sv_constraint_closed z;
+  sv_constraint_set y;
+  int ok, seen4, seen6, seen9, weight = 1;
+  bit [15:0] a, c, d;
+  bit [7:0] f, g, h, k, m, ub = 255, x = 8'hff;
+  bit [3:0] nib = 4'hf;
+  byte s8 = -8;
+  logic [79:0] big = 80'h8000_0000_0000_0000_0003;
+  bit [79:0] v80;
+  bit r;
+  sv_constraint_enum e;
+  int failures = 0;
+`define CT(NAME, COND) if (!(COND)) begin failures++; $display("FAIL %s", NAME); end
+  initial begin
+    o = new; q = new; z = new; y = new;
+    ok = o.randomize();
+    `CT("class constraints with a solution", ok == 1)
+    `CT("an operator keeps the carry of its context", o.a == 256)
+    `CT("an operand in an unsigned comparison is extended with zeros", o.b == 255)
+    `CT("a cast computes its operand in the cast's width", o.c == 16'h0ff0)
+    `CT("'1 fills the width of the comparison", o.d == 16'hffff)
+    `CT("a product keeps its high bits", o.e == 32512)
+    `CT("~^", o.f == 8'hc3)
+    `CT("$unsigned", o.g == 8'hf8)
+    `CT(">>> of a signed value", o.h == 8'hfe)
+    `CT("$signed and $clog2", o.n == 7)
+    `CT("replication", o.k == 8'hff)
+    `CT("concatenation and reduction", o.m == 8'h3c)
+    `CT("a parameter of 64 one bits", o.w == '1)
+    repeat (40) begin
+      ok = q.randomize();
+      `CT("a dist item the subject cannot equal weights nothing",
+          ok == 1 && (q.a == 6 || q.a == 8 || q.a == 9) && q.b == -3)
+    end
+    z.not_member.constraint_mode(0);
+    `CT("a state variable keeps its value", z.randomize() == 0)
+    z.is_state.constraint_mode(0); z.not_member.constraint_mode(1);
+    `CT("an enumeration takes its members only", z.randomize() == 0)
+    repeat (300) begin
+      ok = y.randomize();
+      seen4 += y.x == 4; seen6 += y.x == 6; seen9 += y.x == 9;
+    end
+    `CT("the values of a set are equally likely",
+        seen4 + seen6 + seen9 == 300 && seen4 > 60 && seen6 > 60 && seen9 > 60)
+    // The calling scope's forms.
+    ok = std::randomize(a, c, d) with {
+      a == ub + 1; c == 16'(x << 4); d == '1; };
+    `CT("std::randomize widths", ok == 1 && a == 256 && c == 16'h0ff0 && d == 16'hffff)
+    ok = std::randomize(f, g, h, k, m) with {
+      f == (nib ~^ 8'h33); g == $unsigned(s8); h == 8'(s8 >>> 2);
+      k == {2{nib}}; m == {nib, 1'b0, ^x}; };
+    `CT("std::randomize operators", ok == 1 && f == 8'hc3 && g == 8'hf8
+        && h == 8'hfe && k == 8'hff && m == 8'h3c)
+    ok = std::randomize(v80, r) with { v80 == big; r == (big >= 65'h1_0000_0000_0000_0000); };
+    `CT("a value of the calling scope wider than 64 bits", ok == 1 && v80 == big && r)
+    repeat (40) begin
+      ok = std::randomize(f) with { f dist {262 := 9, 6 := weight + 1, 7 := 2 - 2}; };
+      `CT("std::randomize dist", ok == 1 && f == 6)
+    end
+    ok = std::randomize(e) with { e == nib - 12; };
+    `CT("std::randomize of an enumeration", ok == 0)
+    y.c.constraint_mode(0);
+    ok = y.randomize() with { x == $countones(big) + (|ub) - {1'b1, 2'(nib)}; };
+    `CT("randomize with operators", ok == 1 && y.x == -3)
+    if (failures == 0) $display("PASS");
+  end
+`undef CT
+endmodule

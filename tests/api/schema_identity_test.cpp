@@ -20,7 +20,7 @@ static_assert(fsim::library::kFormatVersion == 9);
 static_assert(fsim::library::kPortableSchemaVersion == 16);
 static_assert(fsim::library::kCompiledHirSchemaVersion == 16);
 static_assert(fsim::artifact::kDesignFormatVersion == 18);
-static_assert(fsim::app::kRuntimeStateSchema == 154);
+static_assert(fsim::app::kRuntimeStateSchema == 155);
 static_assert(fsim::app::kSemanticStateSchema == 10);
 static_assert(fsim::app::kDesignIrStateSchema == 31);
 static_assert(fsim::app::kCompiledHirBundleSchema == 16);

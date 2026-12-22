@@ -2,6 +2,7 @@
 #pragma once
 
 #include "fsim/runtime/packed_value.hpp"
+#include "fsim/support/system_tf.hpp"
 #include "fsim/support/systemverilog_builtin_type.hpp"
 
 #include <chrono>
@@ -66,10 +67,33 @@ struct SystemVerilogConstraintVariableProfile {
       && left.state_property == right.state_property;
 }
 
+/// What a variable's `domain` says about the values it may take.
+enum class SystemVerilogConstraintDomainExtent : std::uint8_t {
+  /// All of them: a state variable's value, an enumeration's members, the
+  /// values a randc cycle has left, every value of a small type.
+  Complete,
+  /// Some of a wide type's values the hard constraints allow; the solver may
+  /// compute another one from an equality.
+  Sampled,
+  /// Nothing yet: the current value of a random variable.
+  Unknown,
+};
+
 struct SystemVerilogConstraintVariable {
   std::string canonical_identity;
   SystemVerilogConstraintVariableProfile profile;
   std::vector<PackedLogic4> domain;
+  SystemVerilogConstraintDomainExtent extent{
+      SystemVerilogConstraintDomainExtent::Complete};
+
+  /// The value the variable holds during the call, when it is known: that of
+  /// a state variable, or the only candidate of a random one (IEEE 1800-2023
+  /// 18.3).
+  [[nodiscard]] const PackedLogic4* fixed_value() const noexcept {
+    return extent != SystemVerilogConstraintDomainExtent::Unknown
+            && domain.size() == 1U
+        ? &domain.front() : nullptr;
+  }
 };
 
 using SystemVerilogConstraintVariables = std::map<
@@ -232,6 +256,10 @@ enum class SystemVerilogConstraintExpressionOperator : std::uint8_t {
   ShiftLeft,
   ShiftRight,
   ArithmeticShiftRight,
+  /// The operand's value in the node's profile: truncated, or extended by
+  /// the operand's own sign. A finished expression has one at each operand
+  /// whose type is not the one its operator evaluates it in.
+  Convert,
 };
 
 /// Frontend-neutral, owning constraint syntax retained by SimIR randomize
@@ -260,11 +288,17 @@ enum class SystemVerilogConstraintTemplateKind : std::uint8_t {
     Foreach,
     /// A method or built-in call on an operand list: `.size`, the array
     /// reductions (whose optional trailing operands are an iterator name and
-    /// a with-expression), casts (cast_target) and bit counts.
+    /// a with-expression), casts (cast_target) and system functions
+    /// (system_tf).
     Method,
     /// `a[i].m`: the text is the member's name or canonical identity; the
     /// one operand is Index(a, i).
     Member,
+    /// `{a, b}`.
+    Concatenation,
+    /// `{n{a, b}}`: the count, then the parts.
+    Replication,
+    last = Replication,
 };
 
 /// What a Name or Constant template node stands for when it is a placeholder
@@ -290,7 +324,10 @@ enum class SystemVerilogConstraintTemplateRole : std::uint8_t {
     /// A Name `item.index`: the index query of a with-clause iterator
     /// (IEEE 1800-2023 7.12.4); its text is the iterator and member.
     iterator_index,
-    last = iterator_index,
+    /// A one-bit Constant written `'0`, `'1`, `'x` or `'z`, which sets every
+    /// bit of its context (IEEE 1800-2023 5.7.1).
+    fill_literal,
+    last = fill_literal,
 };
 
 struct SystemVerilogConstraintTemplate {
@@ -301,15 +338,14 @@ struct SystemVerilogConstraintTemplate {
     PackedLogic4 constant;
     SystemVerilogConstraintVariableProfile profile;
     std::vector<SystemVerilogConstraintTemplate> operands;
-    // A Method node that is a cast (IEEE 1800-2023 6.24.1): the target kind,
-    // its built-in type, and the width of a size or resolved typedef cast.
+    // A Method node that is a cast (IEEE 1800-2023 6.24.1): the target kind
+    // and the width, 0 for the operand's.
     support::SystemVerilogCastTarget cast_target {
         support::SystemVerilogCastTarget::none
     };
-    support::SystemVerilogBuiltinType cast_builtin {
-        support::SystemVerilogBuiltinType::none
-    };
     std::size_t cast_width { };
+    // A Method node that calls a system function.
+    support::SystemTf system_tf { support::SystemTf::none };
     // A DistributionItem: whether its weight is `:=` or `:/`.
     SystemVerilogConstraintDistributionWeight weight_kind {
         SystemVerilogConstraintDistributionWeight::PerValue
@@ -327,6 +363,9 @@ struct SystemVerilogConstraintExpressionNode {
   SystemVerilogConstraintVariableId variable{};
   PackedLogic4 constant;
   std::vector<SystemVerilogConstraintExpressionId> operands;
+  /// A Constant written `'0`, `'1`, `'x` or `'z` (`fill` below); a finished
+  /// expression holds it in the width of its context.
+  bool fill{};
 };
 
 struct SystemVerilogConstraintExpression {
@@ -336,7 +375,9 @@ struct SystemVerilogConstraintExpression {
 
 /// Constructs a validated source-order expression graph. Every operand must
 /// refer to an earlier node, keeping evaluation iterative and corruption
-/// checks independent of the host call stack.
+/// checks independent of the host call stack. `profile` gives an operand's
+/// self-determined type; `finish` applies the widths and signs of contexts
+/// (IEEE 1800-2023 11.6, 11.8), folds constants and drops unused nodes.
 class SystemVerilogConstraintExpressionBuilder final {
  public:
   [[nodiscard]] SystemVerilogConstraintExpressionId variable(
@@ -352,6 +393,36 @@ class SystemVerilogConstraintExpressionBuilder final {
       SystemVerilogConstraintExpressionOperator operation,
       SystemVerilogConstraintExpressionId left,
       SystemVerilogConstraintExpressionId right);
+  /// The operator a spelling names, reductions included (IEEE 1800-2023
+  /// 11.3); nothing for another spelling.
+  [[nodiscard]] std::optional<SystemVerilogConstraintExpressionId> unary(
+      std::string_view spelling,
+      SystemVerilogConstraintExpressionId operand);
+  [[nodiscard]] std::optional<SystemVerilogConstraintExpressionId> binary(
+      std::string_view spelling,
+      SystemVerilogConstraintExpressionId left,
+      SystemVerilogConstraintExpressionId right);
+  /// `{a, b}`: unsigned, the first part highest (11.4.12); `parts` is not
+  /// empty.
+  [[nodiscard]] SystemVerilogConstraintExpressionId concatenation(
+      std::span<const SystemVerilogConstraintExpressionId> parts);
+  /// Whether `system_function` gives the function's value.
+  [[nodiscard]] static bool has_system_function(
+      support::SystemTf function) noexcept;
+  /// `$bits`, `$clog2`, `$signed`, `$unsigned` and the bit counts (20.6.2,
+  /// 20.8.1, 20.9, 11.7); nothing when the function is another one or its
+  /// arguments do not fit it.
+  [[nodiscard]] std::optional<SystemVerilogConstraintExpressionId>
+  system_function(
+      support::SystemTf function,
+      std::span<const SystemVerilogConstraintExpressionId> arguments);
+  /// A cast (6.24.1) to a size or sign, `width` being 0 for the operand's, or
+  /// to an integral built-in type; nothing for another target.
+  [[nodiscard]] std::optional<SystemVerilogConstraintExpressionId> cast(
+      support::SystemVerilogCastTarget target,
+      support::SystemVerilogBuiltinType builtin,
+      std::size_t width,
+      SystemVerilogConstraintExpressionId operand);
   [[nodiscard]] SystemVerilogConstraintExpressionId conditional(
       SystemVerilogConstraintExpressionId condition,
       SystemVerilogConstraintExpressionId when_true,
@@ -366,8 +437,11 @@ class SystemVerilogConstraintExpressionBuilder final {
           std::nullopt);
   [[nodiscard]] SystemVerilogConstraintExpressionId conjunction(
       std::span<const SystemVerilogConstraintExpressionId> predicates);
-  /// The operand converted to `profile`: truncated, or extended by its own
-  /// signedness (a cast, IEEE 1800-2017 6.24.1).
+  /// `'0`, `'1`, `'x` or `'z`: every bit of its context has this value; one
+  /// bit where it is self-determined (IEEE 1800-2023 5.7.1).
+  [[nodiscard]] SystemVerilogConstraintExpressionId fill(Logic4 value);
+  /// The operand assigned to `profile`: truncated, or extended by its own
+  /// signedness (a cast, IEEE 1800-2023 6.24.1).
   [[nodiscard]] SystemVerilogConstraintExpressionId resize(
       SystemVerilogConstraintExpressionId operand,
       SystemVerilogConstraintVariableProfile profile);
@@ -410,17 +484,27 @@ systemverilog_constraint_key_ranges(
     SystemVerilogConstraintVariableId variable,
     const SystemVerilogConstraintVariableProfile& profile);
 
-/// A solver domain for a 1- to 64-bit variable from the clauses that depend
-/// on it, in ascending value order. The hard clauses' comparisons with
-/// constants bound it; within those bounds it holds every value when there
-/// are at most 4096, otherwise each range's ends and a uniform sample drawn
-/// with `random`, and likewise the values each soft clause prefers. It is
-/// empty when the hard clauses exclude every value.
-[[nodiscard]] std::vector<PackedLogic4> systemverilog_constraint_variable_domain(
-    std::span<const SystemVerilogConstraintClause> clauses,
+/// The value of an expression whose variables all have one value
+/// (`fixed_value`), by its own type; nothing for another expression, a value
+/// with x or z bits or one that 64 signed bits do not hold.
+[[nodiscard]] std::optional<std::int64_t> systemverilog_constraint_integer(
+    const SystemVerilogConstraintExpression& expression,
+    std::span<const SystemVerilogConstraintVariable> variables);
+
+/// The entries that give `weight` to the values of `variable` for which
+/// `membership` holds: an item of a `dist` list, compared with its subject as
+/// `subject == item` or `subject inside {[low:high]}` (IEEE 1800-2023
+/// 18.5.3). A variable of `variables` with one value reads as that value.
+/// Nothing when the values are not known as ranges, or when a `:/` weight
+/// would be shared by several.
+[[nodiscard]] std::optional<
+    std::vector<SystemVerilogConstraintDistributionEntry>>
+systemverilog_constraint_distribution_entries(
+    const SystemVerilogConstraintExpression& membership,
     SystemVerilogConstraintVariableId variable,
-    const SystemVerilogConstraintVariableProfile& profile,
-    const std::function<std::uint64_t()>& random);
+    std::span<const SystemVerilogConstraintVariable> variables,
+    std::uint64_t weight,
+    SystemVerilogConstraintDistributionWeight weight_kind);
 
 [[nodiscard]] SystemVerilogConstraintClause
 systemverilog_constraint_expression_clause(

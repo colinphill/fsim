@@ -87,15 +87,6 @@ std::string constraint_constant_text(const std::int64_t value)
     return std::to_string(static_cast<std::uint64_t>(value));
 }
 
-ClassIntegralValue solver_constant(ClassIntegralValue value)
-{
-    if (value.value && *value.value < 0 && value.width < 32U) {
-        *value.value &= (std::int64_t { 1 } << value.width) - 1;
-    }
-    value.width = std::clamp(value.width, 32U, 64U);
-    return value;
-}
-
 std::optional<ClassIntegralValue> class_identity_integral(
     const std::string_view canonical_identity)
 {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/constraint_solver.hpp"
+#include "constraint_bounds_internal.hpp"
 
 #include <algorithm>
 #include <map>
@@ -30,6 +31,12 @@ using Profile = SystemVerilogConstraintVariableProfile;
 [[nodiscard]] bool binary_operator(const Operator operation) noexcept {
   return (operation >= Operator::Add && operation <= Operator::LogicalOr)
       || shift_operator(operation);
+}
+
+// The right operand of a shift and the exponent are self-determined and do
+// not take part in the result's type (IEEE 1800-2023 11.4.3, Table 11-21).
+[[nodiscard]] bool self_determined_right(const Operator operation) noexcept {
+  return shift_operator(operation) || operation == Operator::Power;
 }
 
 [[nodiscard]] bool logical_result(const Operator operation) noexcept {
@@ -481,7 +488,295 @@ enum class Truth : std::uint8_t { False, True, Unknown };
   return result;
 }
 
+// The width and sign an operand is evaluated in.
+struct Type {
+  std::size_t width{};
+  bool signed_value{};
+  friend bool operator==(const Type&, const Type&) = default;
+};
+
+[[nodiscard]] Type type_of(const Profile& profile) noexcept {
+  return {profile.width, profile.signed_value};
+}
+
+using Node = SystemVerilogConstraintExpressionNode;
+
+// Whether a node takes its context's type and passes it on to its
+// context-determined operands (IEEE 1800-2023 11.6.1, Table 11-21); any
+// other node is evaluated in its own type and its value converted.
+[[nodiscard]] bool context_determined(const Operator operation) noexcept {
+  return operation == Operator::UnaryMinus
+      || operation == Operator::BitwiseNot
+      || operation == Operator::Conditional
+      || (operation >= Operator::Add && operation <= Operator::BitwiseXor)
+      || shift_operator(operation);
+}
+
+// The type operand `position` of `node` is evaluated in, when `node` itself
+// is evaluated in `type` (IEEE 1800-2023 11.6.1, 11.8.1, 11.8.2). This is
+// the only place that rule is written for constraints.
+[[nodiscard]] Type operand_type(const std::vector<Node>& nodes,
+    const Node& node, const std::size_t position, const Type type) {
+  const auto self = [&](const std::size_t at) {
+    return type_of(nodes[node.operands[at]].profile);
+  };
+  if (node.operation == Operator::Convert) {
+    // A cast's operand is assigned to the target type (6.24.1, 10.7).
+    const auto own = self(0);
+    return {std::max(own.width, node.profile.width), own.signed_value};
+  }
+  if (node.operation >= Operator::Equal
+      && node.operation <= Operator::GreaterEqual) {
+    // The two sides of a comparison are each other's context.
+    const auto left = self(0);
+    const auto right = self(1);
+    return {std::max(left.width, right.width),
+        left.signed_value && right.signed_value};
+  }
+  if (!context_determined(node.operation)
+      || (node.operation == Operator::Conditional && position == 0U)
+      || (self_determined_right(node.operation) && position == 1U)) {
+    return self(position);
+  }
+  return type;
+}
+
+// The value of an operator over operands of the types it evaluates them in.
+template <typename Value, typename OperandProfile>
+[[nodiscard]] PackedLogic4 evaluate_operator(const Node& node,
+    const Value& value, const OperandProfile& profile) {
+  const auto arity = node.operands.size();
+  if (node.operation == Operator::Conditional ? arity != 3U
+      : binary_operator(node.operation)       ? arity != 2U
+      : node.operation == Operator::Convert || unary_operator(node.operation)
+      ? arity != 1U : true) {
+    throw std::invalid_argument{
+        "constraint expression has an invalid operator or arity"};
+  }
+  const auto same_width = [&](const std::size_t position,
+                              const std::size_t width) {
+    if (value(position).width() != width) {
+      throw std::invalid_argument{
+          "constraint expression operand is not of its operator's width"};
+    }
+  };
+  switch (node.operation) {
+    case Operator::Convert:
+      return resized(value(0), node.profile.width, profile(0).signed_value);
+    case Operator::UnaryMinus:
+      same_width(0, node.profile.width);
+      return has_unknown(value(0))
+          ? PackedLogic4(node.profile.width, Logic4::x)
+          : negate_known(value(0));
+    case Operator::BitwiseNot: {
+      same_width(0, node.profile.width);
+      return bitwise(Operator::BitwiseXor, value(0),
+          PackedLogic4(node.profile.width, Logic4::one));
+    }
+    case Operator::LogicalNot: {
+      const auto state = truth(value(0));
+      return truth_value(state == Truth::True ? Truth::False
+              : state == Truth::False ? Truth::True : Truth::Unknown);
+    }
+    case Operator::LogicalAnd:
+    case Operator::LogicalOr: {
+      const auto left = truth(value(0));
+      const auto right = truth(value(1));
+      const auto absorbing = node.operation == Operator::LogicalAnd
+          ? Truth::False : Truth::True;
+      return truth_value(left == absorbing || right == absorbing ? absorbing
+              : left == Truth::Unknown || right == Truth::Unknown
+              ? Truth::Unknown : left);
+    }
+    case Operator::Conditional: {
+      same_width(1, node.profile.width);
+      same_width(2, node.profile.width);
+      const auto condition = truth(value(0));
+      if (condition != Truth::Unknown) {
+        return value(condition == Truth::True ? 1U : 2U);
+      }
+      PackedLogic4 result(node.profile.width, Logic4::x);
+      for (std::size_t index = 0; index < result.width(); ++index) {
+        if (value(1).get(index) == value(2).get(index)) {
+          result.set(index, value(1).get(index));
+        }
+      }
+      return result;
+    }
+    default: break;
+  }
+  if (shift_operator(node.operation)) {
+    same_width(0, node.profile.width);
+    return shift(node.operation, value(0), value(1),
+        node.profile.signed_value);
+  }
+  if (node.operation >= Operator::Equal
+      && node.operation <= Operator::GreaterEqual) {
+    same_width(1, value(0).width());
+    return comparison(node.operation, value(0), value(1),
+        profile(0).signed_value);
+  }
+  same_width(0, node.profile.width);
+  if (node.operation != Operator::Power) same_width(1, node.profile.width);
+  if (node.operation >= Operator::BitwiseAnd) {
+    return bitwise(node.operation, value(0), value(1));
+  }
+  return arithmetic(node.operation, value(0), value(1),
+      node.profile.signed_value, profile(1).signed_value);
+}
+
 }  // namespace
+
+SystemVerilogConstraintExpression settled_systemverilog_constraint_expression(
+    const SystemVerilogConstraintExpression& expression) {
+  const auto& nodes = expression.nodes;
+  const auto root = expression.root;
+  // The types each node is wanted in, and the node holding it in each.
+  struct Wanted {
+    Type type;
+    std::size_t node{};
+  };
+  std::vector<std::vector<Wanted>> wanted(nodes.size());
+  const auto want = [&](const std::size_t id, const Type type) {
+    auto& types = wanted[id];
+    if (std::ranges::find(types, type, &Wanted::type) == types.end()) {
+      types.push_back({type, 0U});
+    }
+  };
+  // Operands precede their users, so one pass down reaches every node after
+  // all of its users.
+  want(root, type_of(nodes[root].profile));
+  for (auto id = root + 1U; id-- > 0U;) {
+    const auto& node = nodes[id];
+    if (node.operands.empty()) continue;
+    for (std::size_t at = 0; at < wanted[id].size(); ++at) {
+      const auto type = wanted[id][at].type;
+      for (std::size_t position = 0; position < node.operands.size();
+           ++position) {
+        want(node.operands[position],
+            operand_type(nodes, node, position, type));
+      }
+    }
+  }
+  std::vector<Node> result;
+  result.reserve(nodes.size());
+  const auto emit = [&](Node node, const Type type) {
+    if (type_of(node.profile) != type) {
+      node.profile.kind = SystemVerilogConstraintDomainKind::BitVector;
+      node.profile.width = type.width;
+      node.profile.signed_value = type.signed_value;
+      node.profile.nominal_type = "$constraint-expression";
+      node.profile.nominal_type_id.reset();
+      node.profile.builtin = support::SystemVerilogBuiltinType::none;
+      node.profile.state_property = false;
+    }
+    const auto operand = [&](const std::size_t position) -> const Node& {
+      return result[node.operands[position]];
+    };
+    if (node.operation == Operator::Convert
+        && type_of(operand(0).profile) == type) {
+      return node.operands[0];
+    }
+    if (node.operation == Operator::Conditional
+        && operand(0).operation == Operator::Constant) {
+      const auto condition = truth(operand(0).constant);
+      if (condition != Truth::Unknown) {
+        return node.operands[condition == Truth::True ? 1U : 2U];
+      }
+    }
+    if (!node.operands.empty()
+        && std::ranges::all_of(node.operands, [&](const auto id) {
+             return result[id].operation == Operator::Constant;
+           })) {
+      node.constant = evaluate_operator(node,
+          [&](const std::size_t position) -> const PackedLogic4& {
+            return operand(position).constant;
+          },
+          [&](const std::size_t position) -> const auto& {
+            return operand(position).profile;
+          });
+      node.operation = Operator::Constant;
+      node.operands.clear();
+    }
+    result.push_back(std::move(node));
+    return result.size() - 1U;
+  };
+  const auto converted = [&](const std::size_t id, const Type type) {
+    Node node;
+    node.operation = Operator::Convert;
+    node.profile = result[id].profile;
+    node.operands = {id};
+    return emit(std::move(node), type);
+  };
+  for (std::size_t id = 0; id <= root; ++id) {
+    const auto& node = nodes[id];
+    const auto own = type_of(node.profile);
+    const auto copy = [&](const Type type) {
+      auto settled_node = node;
+      for (std::size_t position = 0; position < node.operands.size();
+           ++position) {
+        const auto operand = node.operands[position];
+        settled_node.operands[position] = std::ranges::find(wanted[operand],
+            operand_type(nodes, node, position, type), &Wanted::type)->node;
+      }
+      return emit(std::move(settled_node), type);
+    };
+    std::optional<std::size_t> own_node;
+    for (auto& [type, settled_id] : wanted[id]) {
+      if (context_determined(node.operation)) {
+        settled_id = copy(type);
+        continue;
+      }
+      if (node.fill) {
+        // `'1` sets every bit of its context (IEEE 1800-2023 5.7.1).
+        auto filled = node;
+        filled.constant = PackedLogic4(type.width, node.constant.get(0));
+        settled_id = emit(std::move(filled), type);
+        continue;
+      }
+      if (!own_node) own_node = copy(own);
+      settled_id = *own_node;
+      if (type == own) continue;
+      // The value takes the sign of its context first and is then extended
+      // by that sign (11.8.2).
+      if (own.signed_value != type.signed_value) {
+        settled_id = converted(settled_id, {own.width, type.signed_value});
+      }
+      if (own.width != type.width) settled_id = converted(settled_id, type);
+    }
+  }
+  SystemVerilogConstraintExpression settled{
+      std::move(result), wanted[root].front().node};
+  sort_systemverilog_constraint_nodes(settled);
+  return settled;
+}
+
+void sort_systemverilog_constraint_nodes(
+    SystemVerilogConstraintExpression& expression) {
+  auto& nodes = expression.nodes;
+  std::vector<std::optional<std::size_t>> renumbered(nodes.size());
+  std::vector<Node> sorted;
+  sorted.reserve(nodes.size());
+  std::vector<std::pair<std::size_t, std::size_t>> stack{
+      {expression.root, 0U}};
+  while (!stack.empty()) {
+    auto& [id, next] = stack.back();
+    if (next < nodes[id].operands.size()) {
+      const auto operand = nodes[id].operands[next++];
+      if (!renumbered[operand]) stack.emplace_back(operand, 0U);
+      continue;
+    }
+    if (!renumbered[id]) {
+      auto node = std::move(nodes[id]);
+      for (auto& operand : node.operands) operand = *renumbered[operand];
+      renumbered[id] = sorted.size();
+      sorted.push_back(std::move(node));
+    }
+    stack.pop_back();
+  }
+  nodes = std::move(sorted);
+  expression.root = nodes.size() - 1U;
+}
 
 SystemVerilogConstraintExpressionId
 SystemVerilogConstraintExpressionBuilder::append(
@@ -529,6 +824,8 @@ SystemVerilogConstraintExpressionBuilder::unary(
   if (!unary_operator(operation) || operand >= nodes_.size()) {
     throw std::invalid_argument{"invalid unary constraint expression"};
   }
+  // `+a` is `a`: its operand is context-determined (Table 11-21).
+  if (operation == Operator::UnaryPlus) return operand;
   SystemVerilogConstraintExpressionNode node;
   node.operation = operation;
   node.profile = logical_result(operation)
@@ -548,14 +845,253 @@ SystemVerilogConstraintExpressionBuilder::binary(
   }
   SystemVerilogConstraintExpressionNode node;
   node.operation = operation;
-  // A shift's result has the left operand's type (11.6.1).
+  // A shift and a power have the left operand's type (Table 11-21).
   node.profile = logical_result(operation)
       ? logical_profile()
-      : shift_operator(operation)
+      : self_determined_right(operation)
           ? nodes_[left].profile
           : common_profile(nodes_[left].profile, nodes_[right].profile);
   node.operands = {left, right};
   return append(std::move(node));
+}
+
+namespace {
+
+// A count, an index or a size: `int`.
+[[nodiscard]] SystemVerilogConstraintVariableProfile index_profile() {
+  return {SystemVerilogConstraintDomainKind::Integer, 32, true,
+      std::string{}, false, support::SystemVerilogBuiltinType::int_type};
+}
+
+[[nodiscard]] SystemVerilogConstraintVariableProfile truth_profile() {
+  return {SystemVerilogConstraintDomainKind::BitVector, 1, false,
+      std::string{}, false, support::SystemVerilogBuiltinType::bit};
+}
+
+[[nodiscard]] std::optional<SystemVerilogConstraintVariableProfile>
+integral_cast_profile(const support::SystemVerilogBuiltinType type) {
+  using Kind = SystemVerilogConstraintDomainKind;
+  using Builtin = support::SystemVerilogBuiltinType;
+  const auto profile = [&](const Kind kind, const std::size_t width,
+                           const bool signed_value, const bool four_state,
+                           const Builtin builtin) {
+    return SystemVerilogConstraintVariableProfile{kind, width, signed_value,
+        std::string{}, four_state, builtin};
+  };
+  switch (type) {
+  case Builtin::int_type:
+    return profile(Kind::Integer, 32, true, false, Builtin::int_type);
+  case Builtin::integer:
+    return profile(Kind::Integer, 32, true, true, Builtin::integer);
+  case Builtin::shortint:
+    return profile(Kind::Integer, 16, true, false, Builtin::shortint);
+  case Builtin::longint:
+    return profile(Kind::Integer, 64, true, false, Builtin::longint);
+  case Builtin::byte:
+    return profile(Kind::Integer, 8, true, false, Builtin::byte);
+  case Builtin::bit:
+    return profile(Kind::BitVector, 1, false, false, Builtin::bit);
+  case Builtin::logic:
+  case Builtin::reg:
+    return profile(Kind::BitVector, 1, false, true, Builtin::logic);
+  default: return std::nullopt;
+  }
+}
+
+// `width` bits with only bit `bit` set.
+[[nodiscard]] PackedLogic4 one_bit(
+    const std::size_t width, const std::size_t bit) {
+  PackedLogic4 result(width, Logic4::zero);
+  result.set(bit, Logic4::one);
+  return result;
+}
+
+}  // namespace
+
+std::optional<SystemVerilogConstraintExpressionId>
+SystemVerilogConstraintExpressionBuilder::unary(
+    const std::string_view spelling,
+    const SystemVerilogConstraintExpressionId operand) {
+  if (spelling == "+") return unary(Operator::UnaryPlus, operand);
+  if (spelling == "-") return unary(Operator::UnaryMinus, operand);
+  if (spelling == "~") return unary(Operator::BitwiseNot, operand);
+  if (spelling == "!") return unary(Operator::LogicalNot, operand);
+  // The reductions (11.4.9).
+  const auto type = profile(operand);
+  const bool any = spelling == "|" || spelling == "~|";
+  const bool all = spelling == "&" || spelling == "~&";
+  const bool odd = spelling == "^" || spelling == "~^" || spelling == "^~";
+  if (!any && !all && !odd) return std::nullopt;
+  const auto reduced = odd
+      ? resize(*system_function(support::SystemTf::countones,
+                   std::span{&operand, 1U}),
+            truth_profile())
+      : binary(any ? Operator::NotEqual : Operator::Equal, operand,
+            constant(PackedLogic4(type.width,
+                         any ? Logic4::zero : Logic4::one), type));
+  return spelling.size() == 2U ? unary(Operator::LogicalNot, reduced)
+                               : reduced;
+}
+
+std::optional<SystemVerilogConstraintExpressionId>
+SystemVerilogConstraintExpressionBuilder::binary(
+    const std::string_view spelling,
+    const SystemVerilogConstraintExpressionId left,
+    const SystemVerilogConstraintExpressionId right) {
+  if (spelling == "~^" || spelling == "^~") {
+    return unary(Operator::BitwiseNot,
+        binary(Operator::BitwiseXor, left, right));
+  }
+  const auto operation = [&]() -> std::optional<Operator> {
+    if (spelling == "+") return Operator::Add;
+    if (spelling == "-") return Operator::Subtract;
+    if (spelling == "*") return Operator::Multiply;
+    if (spelling == "**") return Operator::Power;
+    if (spelling == "/") return Operator::Divide;
+    if (spelling == "%") return Operator::Modulo;
+    if (spelling == "&") return Operator::BitwiseAnd;
+    if (spelling == "|") return Operator::BitwiseOr;
+    if (spelling == "^") return Operator::BitwiseXor;
+    if (spelling == "==") return Operator::Equal;
+    if (spelling == "!=") return Operator::NotEqual;
+    if (spelling == "===") return Operator::CaseEqual;
+    if (spelling == "!==") return Operator::CaseNotEqual;
+    if (spelling == "<") return Operator::Less;
+    if (spelling == "<=") return Operator::LessEqual;
+    if (spelling == ">") return Operator::Greater;
+    if (spelling == ">=") return Operator::GreaterEqual;
+    if (spelling == "&&") return Operator::LogicalAnd;
+    if (spelling == "||") return Operator::LogicalOr;
+    if (spelling == "<<" || spelling == "<<<") return Operator::ShiftLeft;
+    if (spelling == ">>") return Operator::ShiftRight;
+    if (spelling == ">>>") return Operator::ArithmeticShiftRight;
+    return std::nullopt;
+  }();
+  if (!operation) return std::nullopt;
+  return binary(*operation, left, right);
+}
+
+SystemVerilogConstraintExpressionId
+SystemVerilogConstraintExpressionBuilder::concatenation(
+    const std::span<const SystemVerilogConstraintExpressionId> parts) {
+  SystemVerilogConstraintVariableProfile result_type{
+      SystemVerilogConstraintDomainKind::BitVector, 0, false, std::string{},
+      false, support::SystemVerilogBuiltinType::logic};
+  for (const auto part : parts) {
+    result_type.width += profile(part).width;
+    result_type.four_state |= profile(part).four_state;
+  }
+  if (parts.empty()) {
+    throw std::invalid_argument{"empty constraint concatenation"};
+  }
+  // The sum of the parts, each multiplied by the weight of its lowest bit.
+  auto low = result_type.width;
+  std::optional<SystemVerilogConstraintExpressionId> result;
+  for (const auto part : parts) {
+    auto type = profile(part);
+    low -= type.width;
+    type.signed_value = false;
+    const auto placed = binary(Operator::Multiply,
+        resize(resize(part, std::move(type)), result_type),
+        constant(one_bit(result_type.width, low), result_type));
+    result = result ? binary(Operator::Add, *result, placed) : placed;
+  }
+  return *result;
+}
+
+bool SystemVerilogConstraintExpressionBuilder::has_system_function(
+    const support::SystemTf function) noexcept {
+  using enum support::SystemTf;
+  return function == bits || function == clog2
+      || function == signed_conversion || function == unsigned_conversion
+      || function == countbits || function == countones
+      || function == onehot || function == onehot0;
+}
+
+std::optional<SystemVerilogConstraintExpressionId>
+SystemVerilogConstraintExpressionBuilder::system_function(
+    const support::SystemTf function,
+    const std::span<const SystemVerilogConstraintExpressionId> arguments) {
+  using enum support::SystemTf;
+  if (!has_system_function(function) || arguments.empty()
+      || (function == countbits) != (arguments.size() > 1U)) {
+    return std::nullopt;
+  }
+  const auto operand = arguments.front();
+  const auto type = profile(operand);
+  const auto number = [&](const std::size_t value) {
+    return constant(PackedLogic4::from_aval_bval(32, value, 0),
+        index_profile());
+  };
+  if (function == bits) return number(type.width);
+  if (function == signed_conversion || function == unsigned_conversion) {
+    auto converted = type;
+    converted.signed_value = function == signed_conversion;
+    return resize(operand, std::move(converted));
+  }
+  // The number of bits `counted` gives a truth value for.
+  const auto count = [&](const auto& counted) {
+    std::optional<SystemVerilogConstraintExpressionId> result;
+    for (std::size_t bit = 0; bit < type.width; ++bit) {
+      const auto one = resize(
+          counted(constant(one_bit(type.width, bit), type)), index_profile());
+      result = result ? binary(Operator::Add, *result, one) : one;
+    }
+    return *result;
+  };
+  if (function == clog2) {
+    // The powers of two below the argument, read as unsigned.
+    auto plain = type;
+    plain.signed_value = false;
+    const auto value = resize(operand, plain);
+    return count([&](const SystemVerilogConstraintExpressionId power) {
+      return binary(Operator::Greater, value, resize(power, plain));
+    });
+  }
+  const auto ones = count([&](const SystemVerilogConstraintExpressionId mask) {
+    return binary(Operator::NotEqual,
+        binary(Operator::BitwiseAnd, operand, mask),
+        constant(PackedLogic4(type.width, Logic4::zero), type));
+  });
+  if (function == countones) return ones;
+  if (function == onehot) return binary(Operator::Equal, ones, number(1U));
+  if (function == onehot0) return binary(Operator::LessEqual, ones, number(1U));
+  // $countbits counts the bits equal to any control bit; a two-state value
+  // has only '0 and '1 bits.
+  bool count_one{};
+  bool count_zero{};
+  for (const auto control : arguments.subspan(1U)) {
+    const auto& node = nodes_[control];
+    if (node.operation != Operator::Constant) return std::nullopt;
+    count_one |= node.constant.get(0) == Logic4::one;
+    count_zero |= node.constant.get(0) == Logic4::zero;
+  }
+  if (count_one && count_zero) return number(type.width);
+  if (count_one) return ones;
+  return count_zero ? binary(Operator::Subtract, number(type.width), ones)
+                    : number(0U);
+}
+
+std::optional<SystemVerilogConstraintExpressionId>
+SystemVerilogConstraintExpressionBuilder::cast(
+    const support::SystemVerilogCastTarget target,
+    const support::SystemVerilogBuiltinType builtin, const std::size_t width,
+    const SystemVerilogConstraintExpressionId operand) {
+  using Target = support::SystemVerilogCastTarget;
+  auto type = profile(operand);
+  if (width > 4096U) return std::nullopt;
+  if (target == Target::signed_type || target == Target::unsigned_type) {
+    type.signed_value = target == Target::signed_type;
+    if (width != 0U) type.width = width;
+  } else if (target == Target::size && width != 0U) {
+    type.width = width;
+  } else if (auto scalar = target == Target::builtin
+                 ? integral_cast_profile(builtin) : std::nullopt) {
+    type = std::move(*scalar);
+  } else {
+    return std::nullopt;
+  }
+  return resize(operand, std::move(type));
 }
 
 SystemVerilogConstraintExpressionId
@@ -565,19 +1101,21 @@ SystemVerilogConstraintExpressionBuilder::resize(
   if (operand >= nodes_.size() || profile.width == 0U) {
     throw std::invalid_argument{"invalid constraint expression conversion"};
   }
-  // A converted constant is the constant of the target type (`65'(-37)`),
-  // so domain analysis sees it as one (IEEE 1800-2017 6.24.1).
-  if (const auto& source = nodes_[operand];
-      source.operation == Operator::Constant && !source.constant.is_logic9()
-      && names_type(profile)) {
-    auto value = resized(
-        source.constant, profile.width, source.profile.signed_value);
-    return constant(std::move(value), std::move(profile));
-  }
   SystemVerilogConstraintExpressionNode node;
-  node.operation = Operator::UnaryPlus;
+  node.operation = Operator::Convert;
   node.profile = std::move(profile);
   node.operands = {operand};
+  return append(std::move(node));
+}
+
+SystemVerilogConstraintExpressionId
+SystemVerilogConstraintExpressionBuilder::fill(const Logic4 value) {
+  SystemVerilogConstraintExpressionNode node;
+  node.operation = Operator::Constant;
+  node.profile = logical_profile();
+  node.profile.four_state = value == Logic4::x || value == Logic4::z;
+  node.constant = PackedLogic4(1, value);
+  node.fill = true;
   return append(std::move(node));
 }
 
@@ -653,14 +1191,15 @@ SystemVerilogConstraintExpressionBuilder::finish(
   if (root >= nodes_.size()) {
     throw std::invalid_argument{"constraint expression root is invalid"};
   }
-  return {std::move(nodes_), root};
+  return settled_systemverilog_constraint_expression(
+      {std::move(nodes_), root});
 }
 
 namespace {
 
 // With `partial`, an unassigned variable reads as all X. Evaluation is
 // X-pessimistic, so a known result holds for every completion.
-PackedLogic4 evaluate_graph(
+[[nodiscard]] PackedLogic4 evaluate_graph(
     const SystemVerilogConstraintExpression& expression,
     const SystemVerilogConstraintAssignment& assignment,
     const bool partial,
@@ -714,122 +1253,13 @@ PackedLogic4 evaluate_graph(
       values.push_back(node.constant);
       continue;
     }
-    if (unary_operator(node.operation)) {
-      if (node.operands.size() != 1) {
-        throw std::invalid_argument{
-            "unary constraint expression has invalid arity"};
-      }
-      const auto& operand = values[node.operands[0]];
-      if (node.operation == Operator::UnaryPlus) {
-        // Unary plus keeps its operand; a conversion resizes it.
-        values.push_back(operand.width() == node.profile.width
-            ? operand
-            : resized(operand, node.profile.width,
-                  expression.nodes[node.operands[0]].profile.signed_value));
-      } else if (node.operation == Operator::UnaryMinus) {
-        values.push_back(has_unknown(operand)
-            ? PackedLogic4(operand.width(), Logic4::x)
-            : negate_known(operand));
-      } else if (node.operation == Operator::LogicalNot) {
-        const auto state = truth(operand);
-        values.push_back(truth_value(
-            state == Truth::True ? Truth::False
-                : state == Truth::False ? Truth::True : Truth::Unknown));
-      } else {
-        PackedLogic4 result(operand.width(), Logic4::x);
-        for (std::size_t index = 0; index < operand.width(); ++index) {
-          result.set(index,
-              operand.get(index) == Logic4::zero ? Logic4::one
-                  : operand.get(index) == Logic4::one
-                      ? Logic4::zero : Logic4::x);
-        }
-        values.push_back(std::move(result));
-      }
-      continue;
-    }
-    if (node.operation == Operator::Conditional) {
-      if (node.operands.size() != 3) {
-        throw std::invalid_argument{
-            "conditional constraint expression has invalid arity"};
-      }
-      const auto condition = truth(values[node.operands[0]]);
-      const auto& true_node = expression.nodes[node.operands[1]];
-      const auto& false_node = expression.nodes[node.operands[2]];
-      const auto when_true = resized(
-          values[node.operands[1]], node.profile.width,
-          true_node.profile.signed_value);
-      const auto when_false = resized(
-          values[node.operands[2]], node.profile.width,
-          false_node.profile.signed_value);
-      if (condition == Truth::True) {
-        values.push_back(when_true);
-      } else if (condition == Truth::False) {
-        values.push_back(when_false);
-      } else {
-        PackedLogic4 result(node.profile.width, Logic4::x);
-        for (std::size_t index = 0; index < result.width(); ++index) {
-          if (when_true.get(index) == when_false.get(index)) {
-            result.set(index, when_true.get(index));
-          }
-        }
-        values.push_back(std::move(result));
-      }
-      continue;
-    }
-    if (!binary_operator(node.operation) || node.operands.size() != 2) {
-      throw std::invalid_argument{
-          "binary constraint expression has invalid operation or arity"};
-    }
-    const auto& left_node = expression.nodes[node.operands[0]];
-    const auto& right_node = expression.nodes[node.operands[1]];
-    if (shift_operator(node.operation)) {
-      values.push_back(shift(node.operation,
-          resized(values[node.operands[0]], node.profile.width,
-              left_node.profile.signed_value),
-          values[node.operands[1]], node.profile.signed_value));
-      continue;
-    }
-    const auto operand_width = std::max(
-        left_node.profile.width, right_node.profile.width);
-    const auto signed_values = left_node.profile.signed_value
-        && right_node.profile.signed_value;
-    auto left = resized(
-        values[node.operands[0]], operand_width,
-        left_node.profile.signed_value);
-    auto right = resized(
-        values[node.operands[1]], operand_width,
-        right_node.profile.signed_value);
-    if (node.operation >= Operator::Add
-        && node.operation <= Operator::Modulo) {
-      values.push_back(arithmetic(
-          node.operation, std::move(left), std::move(right), signed_values,
-          right_node.profile.signed_value));
-    } else if (node.operation >= Operator::BitwiseAnd
-               && node.operation <= Operator::BitwiseXor) {
-      values.push_back(bitwise(node.operation, left, right));
-    } else if (node.operation >= Operator::Equal
-               && node.operation <= Operator::GreaterEqual) {
-      values.push_back(comparison(
-          node.operation, left, right, signed_values));
-    } else {
-      const auto lhs = truth(left);
-      const auto rhs = truth(right);
-      Truth result = Truth::Unknown;
-      if (node.operation == Operator::LogicalAnd) {
-        if (lhs == Truth::False || rhs == Truth::False) {
-          result = Truth::False;
-        } else if (lhs == Truth::True && rhs == Truth::True) {
-          result = Truth::True;
-        }
-      } else {
-        if (lhs == Truth::True || rhs == Truth::True) {
-          result = Truth::True;
-        } else if (lhs == Truth::False && rhs == Truth::False) {
-          result = Truth::False;
-        }
-      }
-      values.push_back(truth_value(result));
-    }
+    values.push_back(evaluate_operator(node,
+        [&](const std::size_t position) -> const PackedLogic4& {
+          return values[node.operands[position]];
+        },
+        [&](const std::size_t position) -> const auto& {
+          return expression.nodes[node.operands[position]].profile;
+        }));
   }
   auto root = values[expression.root];
   if (node_values != nullptr) {
@@ -930,14 +1360,11 @@ struct Bounds {
     const auto operand = [&](const std::size_t index) -> const Bounds& {
       return bounds[node.operands[index]];
     };
-    const auto operand_node = [&](const std::size_t index) -> const auto& {
-      return expression.nodes[node.operands[index]];
-    };
     switch (node.operation) {
       case Operator::Variable:
         bounds[id] = bounds_range(profile.width, profile.signed_value);
         break;
-      case Operator::UnaryPlus:
+      case Operator::Convert:
         bounds[id] = bounds_as(
             operand(0), profile.width, profile.signed_value);
         break;
@@ -969,19 +1396,13 @@ struct Bounds {
       }
       case Operator::Conditional: {
         const auto condition = bounds_truth(operand(0));
-        const auto branch = [&](const std::size_t index) {
-          return bounds_as(bounds_as(operand(index),
-                               operand_node(index).profile.width,
-                               operand_node(index).profile.signed_value),
-              profile.width, profile.signed_value);
-        };
         if (condition == Truth::True) {
-          bounds[id] = branch(1);
+          bounds[id] = operand(1);
         } else if (condition == Truth::False) {
-          bounds[id] = branch(2);
+          bounds[id] = operand(2);
         } else {
-          const auto when_true = branch(1);
-          const auto when_false = branch(2);
+          const auto& when_true = operand(1);
+          const auto& when_false = operand(2);
           bounds[id] = when_true.bounded && when_false.bounded
               ? Bounds{true, std::min(when_true.low, when_false.low),
                     std::max(when_true.high, when_false.high)}
@@ -998,12 +1419,8 @@ struct Bounds {
       case Operator::LessEqual:
       case Operator::Greater:
       case Operator::GreaterEqual: {
-        const auto width = std::max(
-            operand_node(0).profile.width, operand_node(1).profile.width);
-        const bool signed_values = operand_node(0).profile.signed_value
-            && operand_node(1).profile.signed_value;
-        const auto left = bounds_as(operand(0), width, signed_values);
-        const auto right = bounds_as(operand(1), width, signed_values);
+        const auto& left = operand(0);
+        const auto& right = operand(1);
         if (!left.bounded || !right.bounded) {
           bounds[id] = node.operation >= Operator::Equal
               ? truth_bounds(Truth::Unknown)
@@ -1094,41 +1511,6 @@ SystemVerilogConstraintClause systemverilog_constraint_expression_clause(
     std::string canonical_identity,
     std::vector<SystemVerilogConstraintVariableId> variables,
     SystemVerilogConstraintExpression expression) {
-  // `-4` and profile conversions of constants are constants, so
-  // comparisons with them bound their variable's domain (18.5).
-  for (bool folded = true; folded;) {
-    folded = false;
-    for (auto& node : expression.nodes) {
-      if ((node.operation != Operator::UnaryPlus
-              && node.operation != Operator::UnaryMinus)
-          || node.operands.size() != 1U) {
-        continue;
-      }
-      const auto& operand = expression.nodes[node.operands.front()];
-      const auto from = operand.constant.width();
-      const auto to = node.profile.width;
-      if (operand.operation != Operator::Constant || from == 0U
-          || from > 64U || to == 0U || to > 64U
-          || operand.constant.is_logic9()
-          || operand.constant.low_word().bval != 0U) {
-        continue;
-      }
-      auto bits = operand.constant.low_word().aval;
-      if (from < 64U) {
-        bits &= (std::uint64_t{1} << from) - 1U;
-        if (operand.profile.signed_value
-            && ((bits >> (from - 1U)) & 1U) != 0U) {
-          bits |= ~((std::uint64_t{1} << from) - 1U);
-        }
-      }
-      if (node.operation == Operator::UnaryMinus) bits = ~bits + 1U;
-      if (to < 64U) bits &= (std::uint64_t{1} << to) - 1U;
-      node.constant = PackedLogic4::from_aval_bval(to, bits, 0U);
-      node.operation = Operator::Constant;
-      node.operands.clear();
-      folded = true;
-    }
-  }
   std::set<SystemVerilogConstraintVariableId> declared(
       variables.begin(), variables.end());
   for (const auto& node : expression.nodes) {
@@ -1222,72 +1604,6 @@ namespace {
     using TemplateKind = SystemVerilogConstraintTemplateKind;
     using TemplateRole = SystemVerilogConstraintTemplateRole;
 
-    [[nodiscard]] std::optional<Operator> template_unary_operator(
-        const std::string_view spelling) noexcept
-    {
-        if (spelling == "+")
-            return Operator::UnaryPlus;
-        if (spelling == "-")
-            return Operator::UnaryMinus;
-        if (spelling == "~")
-            return Operator::BitwiseNot;
-        if (spelling == "!")
-            return Operator::LogicalNot;
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<Operator> template_binary_operator(
-        const std::string_view spelling) noexcept
-    {
-        if (spelling == "+")
-            return Operator::Add;
-        if (spelling == "-")
-            return Operator::Subtract;
-        if (spelling == "*")
-            return Operator::Multiply;
-        if (spelling == "**")
-            return Operator::Power;
-        if (spelling == "/")
-            return Operator::Divide;
-        if (spelling == "%")
-            return Operator::Modulo;
-        if (spelling == "&")
-            return Operator::BitwiseAnd;
-        if (spelling == "|")
-            return Operator::BitwiseOr;
-        if (spelling == "^")
-            return Operator::BitwiseXor;
-        if (spelling == "==")
-            return Operator::Equal;
-        if (spelling == "!=")
-            return Operator::NotEqual;
-        if (spelling == "===")
-            return Operator::CaseEqual;
-        if (spelling == "!==")
-            return Operator::CaseNotEqual;
-        if (spelling == "<")
-            return Operator::Less;
-        if (spelling == "<=")
-            return Operator::LessEqual;
-        if (spelling == ">")
-            return Operator::Greater;
-        if (spelling == ">=")
-            return Operator::GreaterEqual;
-        if (spelling == "&&")
-            return Operator::LogicalAnd;
-        if (spelling == "||")
-            return Operator::LogicalOr;
-        if (spelling == "<<" || spelling == "<<<")
-            return Operator::ShiftLeft;
-        if (spelling == ">>")
-            return Operator::ShiftRight;
-        if (spelling == ">>>")
-            return Operator::ArithmeticShiftRight;
-        return std::nullopt;
-    }
-
-    // The solver variable a template name denotes: the lowering names each
-    // property by its canonical identity (IEEE 1800-2023 18.7, 8.14).
     [[nodiscard]] std::optional<SystemVerilogConstraintVariableId>
     find_optional_template_variable(
         const SystemVerilogConstraintVariables& variables,
@@ -1312,44 +1628,6 @@ namespace {
         return *result;
     }
 
-    [[nodiscard]] std::uint64_t template_unsigned_word(
-        const Template& expression,
-        const std::string_view role)
-    {
-        if (expression.kind != TemplateKind::Constant
-            || expression.constant.empty()
-            || expression.constant.is_logic9()) {
-            throw std::invalid_argument {
-                std::string { role } + " must be a known packed constant"
-            };
-        }
-        if (expression.profile.signed_value
-            && expression.constant.get(expression.constant.width() - 1U)
-                == Logic4::one) {
-            throw std::invalid_argument {
-                std::string { role } + " cannot be negative"
-            };
-        }
-        std::uint64_t result { };
-        for (std::size_t bit = 0; bit < expression.constant.width(); ++bit) {
-            const auto value = expression.constant.get(bit);
-            if (value == Logic4::x || value == Logic4::z) {
-                throw std::invalid_argument {
-                    std::string { role } + " cannot contain X or Z"
-                };
-            }
-            if (value == Logic4::zero)
-                continue;
-            if (bit >= 64U) {
-                throw std::overflow_error {
-                    std::string { role } + " exceeds the distribution-weight ABI"
-                };
-            }
-            result |= std::uint64_t { 1 } << bit;
-        }
-        return result;
-    }
-
     // The canonical identity a template name denotes.
     [[nodiscard]] std::optional<std::string> find_template_key(
         const SystemVerilogConstraintVariables& variables,
@@ -1358,51 +1636,6 @@ namespace {
         std::string key { name };
         return variables.contains(key) ? std::optional { std::move(key) }
                                        : std::nullopt;
-    }
-
-    [[nodiscard]] SystemVerilogConstraintVariableProfile index_profile()
-    {
-        return { SystemVerilogConstraintDomainKind::Integer, 32, true,
-            std::string { }, false,
-            support::SystemVerilogBuiltinType::int_type };
-    }
-
-    [[nodiscard]] SystemVerilogConstraintVariableProfile truth_profile()
-    {
-        return { SystemVerilogConstraintDomainKind::BitVector, 1, false,
-            std::string { }, false, support::SystemVerilogBuiltinType::bit };
-    }
-
-    [[nodiscard]] std::optional<SystemVerilogConstraintVariableProfile>
-    integral_cast_profile(const support::SystemVerilogBuiltinType type)
-    {
-        using Kind = SystemVerilogConstraintDomainKind;
-        using Builtin = support::SystemVerilogBuiltinType;
-        const auto profile = [&](const Kind kind, const std::size_t width,
-                                 const bool signed_value,
-                                 const bool four_state, const Builtin builtin) {
-            return SystemVerilogConstraintVariableProfile { kind, width,
-                signed_value, std::string { }, four_state, builtin };
-        };
-        switch (type) {
-        case Builtin::int_type:
-            return profile(Kind::Integer, 32, true, false, Builtin::int_type);
-        case Builtin::integer:
-            return profile(Kind::Integer, 32, true, true, Builtin::integer);
-        case Builtin::shortint:
-            return profile(Kind::Integer, 16, true, false, Builtin::shortint);
-        case Builtin::longint:
-            return profile(Kind::Integer, 64, true, false, Builtin::longint);
-        case Builtin::byte:
-            return profile(Kind::Integer, 8, true, false, Builtin::byte);
-        case Builtin::bit:
-            return profile(Kind::BitVector, 1, false, false, Builtin::bit);
-        case Builtin::logic:
-        case Builtin::reg:
-            return profile(Kind::BitVector, 1, false, true, Builtin::logic);
-        default:
-            return std::nullopt;
-        }
     }
 
     class InlineTemplateLowerer final {
@@ -1420,6 +1653,21 @@ namespace {
             std::vector<SystemVerilogConstraintVariableId> dependencies;
             bool soft { };
         };
+
+        /// The value of an index, a count or a weight known while lowering.
+        [[nodiscard]] std::optional<std::int64_t> constant_value(
+            const Template& expression)
+        {
+            auto outer = std::exchange(builder_, { });
+            const auto dependencies = dependencies_;
+            std::optional<std::int64_t> result;
+            if (const auto value = lower(expression))
+                result = systemverilog_constraint_integer(
+                    std::move(builder_).finish(*value), solver_.variables());
+            builder_ = std::move(outer);
+            dependencies_ = dependencies;
+            return result;
+        }
 
         /// Lower a constraint as separate clauses: block members, foreach
         /// iterations and unique pairs, each under its guards. A clause
@@ -1496,6 +1744,10 @@ namespace {
                     throw std::invalid_argument {
                         "inline constraint constant has inconsistent metadata"
                     };
+                }
+                if (expression.role
+                    == SystemVerilogConstraintTemplateRole::fill_literal) {
+                    return builder_.fill(expression.constant.get(0));
                 }
                 return builder_.constant(expression.constant, expression.profile);
             }
@@ -1861,16 +2113,35 @@ namespace {
             }
             if (expression.kind == TemplateKind::Unary
                 && operands.size() == 1U) {
-                const auto operation = template_unary_operator(expression.text);
-                if (operation)
-                    return builder_.unary(*operation, operands.front());
+                if (const auto result
+                    = builder_.unary(expression.text, operands.front()))
+                    return result;
             }
             if (expression.kind == TemplateKind::Binary
                 && operands.size() == 2U) {
-                const auto operation = template_binary_operator(expression.text);
-                if (operation) {
-                    return builder_.binary(*operation, operands[0], operands[1]);
+                if (const auto result = builder_.binary(
+                        expression.text, operands[0], operands[1]))
+                    return result;
+            }
+            if (expression.kind == TemplateKind::Concatenation
+                && !operands.empty()) {
+                return builder_.concatenation(operands);
+            }
+            if (expression.kind == TemplateKind::Replication
+                && operands.size() >= 2U) {
+                const auto count = constant_value(expression.operands.front());
+                if (!count || *count <= 0 || *count > 4096) {
+                    throw std::invalid_argument {
+                        "inline constraint replication count is not a "
+                        "constant from 1 to 4096"
+                    };
                 }
+                std::vector<SystemVerilogConstraintExpressionId> parts;
+                for (std::int64_t copy = 0; copy < *count; ++copy) {
+                    parts.insert(parts.end(), operands.begin() + 1,
+                        operands.end());
+                }
+                return builder_.concatenation(parts);
             }
             if (expression.kind == TemplateKind::Conditional
                 && operands.size() == 3U) {
@@ -2236,84 +2507,6 @@ namespace {
             return method;
         }
 
-        /// The value of an index expression known while lowering.
-        [[nodiscard]] std::optional<std::int64_t> constant_value(
-            const Template& expression)
-        {
-            if (const auto size = size_method(expression))
-                return constant_value(*size);
-            if (expression.kind == TemplateKind::Constant) {
-                if (expression.constant.width() > 64U
-                    || expression.constant.is_logic9())
-                    return std::nullopt;
-                const auto word = expression.constant.low_word();
-                if (word.bval != 0U)
-                    return std::nullopt;
-                auto value = word.aval;
-                const auto width = expression.constant.width();
-                if (expression.profile.signed_value && width < 64U
-                    && ((value >> (width - 1U)) & 1U) != 0U) {
-                    value |= ~((std::uint64_t { 1 } << width) - 1U);
-                }
-                return static_cast<std::int64_t>(value);
-            }
-            if (expression.kind == TemplateKind::Name) {
-                if (const auto* frame = iterator(expression.text);
-                    frame != nullptr && !frame->item) {
-                    return static_cast<std::int64_t>(frame->index);
-                }
-                if (expression.operands.size() == 1U
-                    && !find_optional_template_variable(
-                        variables_, expression.text)) {
-                    return constant_value(expression.operands.front());
-                }
-                return std::nullopt;
-            }
-            if (expression.kind == TemplateKind::Method
-                && expression.text == ".size"
-                && !expression.operands.empty()
-                && expression.operands[0].kind == TemplateKind::Name) {
-                const auto* elements = container(expression.operands[0].text);
-                if (elements == nullptr) {
-                    return expression.operands.size() == 2U
-                        ? constant_value(expression.operands[1])
-                        : std::nullopt;
-                }
-                return static_cast<std::int64_t>(elements->size());
-            }
-            if (expression.kind == TemplateKind::Unary
-                && expression.operands.size() == 1U
-                && (expression.text == "-" || expression.text == "+")) {
-                const auto value = constant_value(expression.operands[0]);
-                if (!value)
-                    return std::nullopt;
-                return expression.text == "-" ? -*value : *value;
-            }
-            if (expression.kind == TemplateKind::Binary
-                && expression.operands.size() == 2U) {
-                const auto left = constant_value(expression.operands[0]);
-                const auto right = constant_value(expression.operands[1]);
-                if (!left || !right)
-                    return std::nullopt;
-                constexpr std::int64_t bound = std::int64_t { 1 } << 40;
-                if (*left > bound || *left < -bound || *right > bound
-                    || *right < -bound)
-                    return std::nullopt;
-                if (expression.text == "+")
-                    return *left + *right;
-                if (expression.text == "-")
-                    return *left - *right;
-                if (expression.text == "*")
-                    return *left * *right;
-                if ((expression.text == "/" || expression.text == "%")
-                    && *right != 0) {
-                    return expression.text == "/" ? *left / *right
-                                                  : *left % *right;
-                }
-            }
-            return std::nullopt;
-        }
-
         [[nodiscard]] std::optional<SystemVerilogConstraintExpressionId>
         lower_method(const Template& expression)
         {
@@ -2407,72 +2600,28 @@ namespace {
             // type; or a size.
             if (expression.cast_target != support::SystemVerilogCastTarget::none
                 && expression.operands.size() == 1U) {
-                using CastTarget = support::SystemVerilogCastTarget;
                 const auto operand = lower(expression.operands[0]);
                 if (!operand)
                     return std::nullopt;
-                auto profile = builder_.profile(*operand);
-                const auto cast_width = expression.cast_width;
-                if (expression.cast_target == CastTarget::signed_type
-                    || expression.cast_target == CastTarget::unsigned_type) {
-                    profile.signed_value
-                        = expression.cast_target == CastTarget::signed_type;
-                    if (cast_width != 0U) {
-                        profile.width = cast_width;
-                    }
-                } else if (const auto scalar
-                           = expression.cast_target == CastTarget::builtin
-                               ? integral_cast_profile(expression.cast_builtin)
-                               : std::nullopt) {
-                    profile = *scalar;
-                } else if (expression.cast_target == CastTarget::size
-                           && cast_width != 0U && cast_width <= 4096U) {
-                    profile.width = cast_width;
-                } else {
-                    throw std::invalid_argument {
-                        "unsupported inline constraint cast"
-                    };
-                }
-                return builder_.resize(*operand, profile);
+                if (const auto result = builder_.cast(expression.cast_target,
+                        support::SystemVerilogBuiltinType::none,
+                        expression.cast_width, *operand))
+                    return result;
+                throw std::invalid_argument {
+                    "unsupported inline constraint cast"
+                };
             }
-            if ((method == "$countones" || method == "$onehot"
-                    || method == "$onehot0")
-                && expression.operands.size() == 1U) {
-                // Bit-count functions (IEEE 1800-2017 20.9).
-                const auto operand = lower(expression.operands[0]);
-                if (!operand)
-                    return std::nullopt;
-                auto profile = builder_.profile(*operand);
-                const auto width = profile.width;
-                if (width == 0U || width > 64U) {
-                    throw std::invalid_argument {
-                        "inline bit count requires a 1- to 64-bit operand"
-                    };
+            if (expression.system_tf != support::SystemTf::none) {
+                std::vector<SystemVerilogConstraintExpressionId> arguments;
+                for (const auto& argument : expression.operands) {
+                    const auto value = lower(argument);
+                    if (!value)
+                        return std::nullopt;
+                    arguments.push_back(*value);
                 }
-                profile.signed_value = false;
-                const auto value = builder_.resize(*operand, profile);
-                std::optional<SystemVerilogConstraintExpressionId> count;
-                for (std::size_t bit = 0; bit < width; ++bit) {
-                    const auto set = builder_.binary(Operator::NotEqual,
-                        builder_.binary(Operator::BitwiseAnd, value,
-                            builder_.constant(PackedLogic4::from_aval_bval(
-                                                  width,
-                                                  std::uint64_t { 1 } << bit, 0),
-                                profile)),
-                        builder_.constant(
-                            PackedLogic4::from_aval_bval(width, 0, 0), profile));
-                    const auto counted = builder_.resize(set, index_profile());
-                    count = count
-                        ? builder_.binary(Operator::Add, *count, counted)
-                        : counted;
-                }
-                if (method == "$countones")
-                    return count;
-                return builder_.binary(method == "$onehot" ? Operator::Equal
-                                                           : Operator::LessEqual,
-                    *count,
-                    builder_.constant(
-                        PackedLogic4::from_aval_bval(32, 1, 0), index_profile()));
+                if (const auto result = builder_.system_function(
+                        expression.system_tf, arguments))
+                    return result;
             }
             throw std::invalid_argument {
                 "unsupported inline constraint method '" + method + "'"
@@ -2658,16 +2807,6 @@ namespace {
                 "inline distribution variable id is outside the solver"
             };
         }
-        const auto& profile = solver.variables()[result.variable].profile;
-        const auto normalize_choice = [&](const Template& choice) {
-            if (choice.kind != TemplateKind::Constant || choice.constant.empty()) {
-                throw std::invalid_argument {
-                    "inline distribution choice is not a packed constant"
-                };
-            }
-            return resized(
-                choice.constant, profile.width, choice.profile.signed_value);
-        };
         for (const auto& item : expression.operands | std::views::drop(1)) {
             if (item.kind != TemplateKind::DistributionItem
                 || item.operands.size() != 2U) {
@@ -2675,26 +2814,34 @@ namespace {
                     "inline distribution has an invalid weighted item"
                 };
             }
-            const auto& choice = item.operands[0];
-            const auto& weight = item.operands[1];
-            SystemVerilogConstraintDistributionEntry entry;
-            if (choice.kind == TemplateKind::InsideRange
-                && choice.operands.size() == 2U
-                && choice.operands[0].kind == TemplateKind::Constant
-                && choice.operands[1].kind == TemplateKind::Constant) {
-                entry.low = normalize_choice(choice.operands[0]);
-                entry.high = normalize_choice(choice.operands[1]);
-            } else if (choice.kind == TemplateKind::Constant) {
-                entry.low = normalize_choice(choice);
-                entry.high = entry.low;
-            } else {
+            // The item is compared with the variable as in `inside`.
+            Template membership;
+            membership.kind = TemplateKind::InsideSet;
+            membership.operands = { expression.operands.front(),
+                item.operands[0] };
+            InlineTemplateLowerer lowerer { solver, variables };
+            const auto weight = lowerer.constant_value(item.operands[1]);
+            if (!weight || *weight < 0) {
+                throw std::invalid_argument {
+                    "inline distribution weight must be a constant that is "
+                    "not negative"
+                };
+            }
+            std::vector<InlineTemplateLowerer::Clause> clauses;
+            lowerer.lower_clauses(membership, clauses);
+            auto entries = clauses.size() != 1U
+                ? std::nullopt
+                : systemverilog_constraint_distribution_entries(
+                    clauses.front().expression, result.variable,
+                    solver.variables(),
+                    static_cast<std::uint64_t>(*weight),
+                    item.weight_kind);
+            if (!entries) {
                 throw std::invalid_argument {
                     "inline distribution choices must be constant values or ranges"
                 };
             }
-            entry.weight = template_unsigned_word(weight, "distribution weight");
-            entry.weight_kind = item.weight_kind;
-            result.entries.push_back(std::move(entry));
+            std::ranges::move(*entries, std::back_inserter(result.entries));
         }
         return result;
     }
