@@ -264,7 +264,7 @@ void VcdBegin::dispatch(Scheduler& runtime, const Payload& scheduled)
     }
     VcdControlEvent begin;
     begin.kind = scheduled.kind;
-    begin.time = runtime.now();
+    begin.time = scheduled.time;
     begin.delta = runtime.delta();
     owner.vcd_control_hook(begin);
 }

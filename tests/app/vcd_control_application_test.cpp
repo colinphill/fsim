@@ -11,10 +11,12 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -227,6 +229,102 @@ endmodule
         != std::string::npos);
 }
 
+// The dump of `body` in module vcd_control_test, on both engines.
+void check_dump(const std::filesystem::path& directory,
+    const std::string_view name, const std::string_view body,
+    const std::function<void(const std::string&)>& check)
+{
+    const auto source = directory / (std::string { name } + ".sv");
+    std::ofstream(source) << "module vcd_control_test;\n" << body
+                          << "\nendmodule\n";
+    const auto config = config_for(
+        directory, source, fsim::project::Optimization::o0);
+    for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+             fsim::app::SimulationEngine::compiled }) {
+        check(run_once(config, engine, directory / "dump.vcd"));
+    }
+}
+
+// The text of the time increment `time`: from its line to the next one.
+std::string increment(const std::string& trace, const std::string_view time)
+{
+    const auto line = "\n#" + std::string { time } + "\n";
+    const auto begin = trace.find(line);
+    if (begin == std::string::npos) {
+        return { };
+    }
+    const auto end = trace.find("\n#", begin + line.size() - 1U);
+    return trace.substr(begin + 1U,
+        end == std::string::npos ? end : end - begin);
+}
+
+void test_dump_increments(const std::filesystem::path& directory)
+{
+    // An event triggered in a time step is listed there, however often (IEEE
+    // 1800-2023 21.7.2.2), and declared as an event (21.7.2.1).
+    check_dump(directory, "event_triggers", R"(
+  event pulse;
+  initial begin
+    $dumpvars;
+    #5 -> pulse;
+    #1 -> pulse;
+    #0 -> pulse;
+  end)",
+        [](const std::string& trace) {
+            assert(trace.find("$var event 1 ! pulse $end")
+                != std::string::npos);
+            assert(increment(trace, "5").find('!') != std::string::npos);
+            assert(increment(trace, "6").find('!') != std::string::npos);
+        });
+    // The limit is noticed in the last step that has changes too (21.7.1.5).
+    check_dump(directory, "limit_last_step", R"(
+  logic [999:0] value = '0;
+  initial begin
+    $dumplimit(2000);
+    $dumpvars;
+    #5 value = '1;
+  end)",
+        [](const std::string& trace) {
+            assert(increment(trace, "5").find(
+                       "1 !\n$comment dump limit reached $end\n")
+                != std::string::npos);
+        });
+    // The value the limit stops at is an end-of-step value.
+    check_dump(directory, "limit_end_of_step", R"(
+  logic [999:0] value = '0;
+  initial begin
+    $dumplimit(2000);
+    $dumpvars;
+    #5 value = 1;
+    #0 value = 3;
+    #5 value = 5;
+    #0 value = 7;
+  end)",
+        [](const std::string& trace) {
+            assert(increment(trace, "5").find(
+                       "0011 !\n$comment dump limit reached $end\n")
+                != std::string::npos);
+            assert(trace.find("0001 !") == std::string::npos);
+            assert(trace.find("#10") == std::string::npos);
+        });
+    // A dump that starts in a later step is stamped with that step
+    // (21.7.1.3, 21.7.2) and holds its end-of-step values.
+    check_dump(directory, "late_start", R"(
+  logic [3:0] value = 0;
+  initial begin
+    #5 $dumpvars;
+    value = 9;
+    #1 value = 6;
+  end)",
+        [](const std::string& trace) {
+            assert(trace.find("\n#0\n") == std::string::npos);
+            assert(increment(trace, "5").find("$dumpvars\nb1001 !\n$end")
+                != std::string::npos);
+            assert(increment(trace, "6").find("b0110 !")
+                != std::string::npos);
+        });
+}
+
 void check_extended_trace(const std::string& trace)
 {
     const auto contains = [&](const std::string_view text) {
@@ -395,6 +493,7 @@ endmodule
         directory.path, source, fsim::project::Optimization::o2);
     test_invalid_vcd_control(directory.path);
     test_default_file_and_limit(directory.path);
+    test_dump_increments(directory.path);
     test_extended_vcd_controls(
         directory.path, fsim::project::Optimization::o0);
     test_extended_vcd_controls(

@@ -311,6 +311,9 @@ namespace {
             return fst_var_realtime;
         case TraceVarKind::Time:
             return fst_var_time;
+        case TraceVarKind::Event:
+            // The FST trace records an event's toggling bit, not its triggers.
+            return fst_var_reg;
         }
         throw std::invalid_argument("unsupported FST var kind");
     }

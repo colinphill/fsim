@@ -664,6 +664,7 @@ std::string_view trace_var_keyword(const TraceVarKind kind) noexcept
     case TraceVarKind::Real: return "real";
     case TraceVarKind::Realtime: return "realtime";
     case TraceVarKind::Time: return "time";
+    case TraceVarKind::Event: return "event";
     }
     return "wire";
 }

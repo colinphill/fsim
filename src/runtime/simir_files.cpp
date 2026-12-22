@@ -1695,8 +1695,8 @@ void Interpreter::Impl::control_vcd(const ProcessId process,
 {
     event.selections = operation.selections;
     event.scope = operation.scope;
-    event.time = scheduler.now();
-    event.delta = scheduler.delta();
+    event.time = current_time();
+    event.delta = current_delta();
     vcd_control_hook(event);
     if (operation.kind == VcdControlKind::variables
         || operation.kind == VcdControlKind::ports) {
@@ -1708,7 +1708,7 @@ void Interpreter::Impl::control_vcd(const ProcessId process,
             SchedulerPhase::postponed,
             process,
             events::make<events::VcdBegin>(
-                events::VcdBegin::Payload { this, begin_kind }));
+                events::VcdBegin::Payload { this, begin_kind, event.time }));
     }
 }
 

@@ -252,8 +252,12 @@ struct MonitorPublishVhdl : Codec<MonitorPublishPayload,
 struct VcdBeginPayload {
     Impl* owner { };
     VcdControlKind kind { VcdControlKind::begin_variables };
+    /// The time step the task ran in: a kernel that runs time steps itself
+    /// is ahead of the scheduler (Impl::current_time).
+    SimulationTick time { };
 };
-struct VcdBegin : Codec<VcdBeginPayload, &VcdBeginPayload::kind> {
+struct VcdBegin : Codec<VcdBeginPayload, &VcdBeginPayload::kind,
+                      &VcdBeginPayload::time> {
     using Payload = VcdBeginPayload;
     static constexpr std::string_view name { "interp.vcd_begin" };
     static void dispatch(Scheduler&, const Payload&);

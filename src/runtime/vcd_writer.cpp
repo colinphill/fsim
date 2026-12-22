@@ -181,6 +181,8 @@ struct VcdWriter::Impl {
   bool checkpoint_open{};
   SimulationTick current_time{};
   std::uint64_t byte_count{};
+  std::optional<std::uint64_t> byte_limit;
+  bool limit_reached{};
   std::optional<TraceEvent> last_event;
   std::optional<TraceSelection> selected_trace;
   std::unordered_map<std::uint64_t, TraceSelection> trace_signals;
@@ -270,6 +272,9 @@ struct VcdWriter::Impl {
 
   // A change outside a checkpoint waits for the end of its time increment.
   void hold(Declaration& declaration, const std::string_view value) {
+    if (limit_reached) {
+      return;
+    }
     if (!declaration.pending) {
       declaration.pending = true;
       pending_order.push_back(static_cast<std::size_t>(
@@ -279,20 +284,39 @@ struct VcdWriter::Impl {
   }
 
   // The end of a time increment: each variable whose value differs from the
-  // last one dumped is written once (IEEE 1800-2023 21.7.1.4, 21.7.2).
+  // last one dumped, and each event triggered in it, is written once (IEEE
+  // 1800-2023 21.7.1.4, 21.7.2, 21.7.2.2).
   void commit() {
+    std::ranges::sort(pending_order);
     for (const auto index : pending_order) {
       auto& declaration = declarations[index];
       declaration.pending = false;
-      if (declaration.has_value
+      if (limit_reached) {
+        continue;
+      }
+      if (declaration.var_kind != TraceVarKind::Event && declaration.has_value
           && declaration.last_value == declaration.pending_value) {
         continue;
       }
       declaration.last_value.swap(declaration.pending_value);
       declaration.has_value = true;
       emit(declaration);
+      apply_limit();
     }
     pending_order.clear();
+  }
+
+  void append_comment(const std::string_view text) {
+    append("$comment ");
+    append(text);
+    append(" $end\n");
+  }
+
+  void apply_limit() {
+    if (started && !limit_reached && byte_limit && byte_count >= *byte_limit) {
+      append_comment("dump limit reached");
+      limit_reached = true;
+    }
   }
 
   void emit(const Declaration& declaration) {
@@ -681,6 +705,9 @@ void VcdWriter::begin_checkpoint(const std::string_view command) {
     throw std::invalid_argument("invalid VCD checkpoint command");
   }
   impl_->commit();
+  if (impl_->limit_reached) {
+    throw std::logic_error("VCD checkpoint after the dump limit was reached");
+  }
   impl_->append("$");
   impl_->append(command);
   impl_->append("\n");
@@ -693,6 +720,7 @@ void VcdWriter::end_checkpoint() {
   }
   impl_->append("$end\n");
   impl_->checkpoint_open = false;
+  impl_->apply_limit();
 }
 
 void VcdWriter::change_unknown(const VcdSignal signal) {
@@ -710,10 +738,17 @@ void VcdWriter::comment(const std::string_view text) {
     throw std::logic_error("VCD writer has not begun");
   }
   impl_->commit();
-  impl_->append("$comment ");
-  impl_->append(text);
-  impl_->append(" $end\n");
+  if (!impl_->limit_reached) {
+    impl_->append_comment(text);
+  }
 }
+
+void VcdWriter::set_byte_limit(const std::uint64_t bytes) {
+  impl_->byte_limit = bytes;
+  impl_->apply_limit();
+}
+
+bool VcdWriter::limit_reached() const noexcept { return impl_->limit_reached; }
 
 void VcdWriter::set_time(SimulationTick time) {
   if (!impl_->started) {
@@ -726,6 +761,9 @@ void VcdWriter::set_time(SimulationTick time) {
     return;
   }
   impl_->commit();
+  if (impl_->limit_reached) {
+    return;
+  }
   impl_->append("#");
   impl_->append(std::to_string(time));
   impl_->append("\n");
@@ -760,6 +798,12 @@ void VcdWriter::set_event(
   }
   impl_->last_event = event;
   set_time(event.time * tick_multiplier);
+}
+
+void VcdWriter::end_increment() {
+  if (impl_->started) {
+    impl_->commit();
+  }
 }
 
 void VcdWriter::flush() {

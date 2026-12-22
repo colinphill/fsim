@@ -1272,7 +1272,7 @@ struct VcdPortKind {
 // nettype or a resolution. A real-family object is `real` (`realtime` for a
 // realtime variable). A net of a built-in net type takes its keyword (a
 // `uwire`, which 21.7.2.1 does not list, is a `wire`), any other net is a
-// `wire`. A variable of a time or integer type takes that keyword, and any
+// `wire`. A variable of a time, integer or event type takes that keyword, and any
 // other variable `reg`.
 [[nodiscard]] runtime::TraceVarKind systemverilog_vcd_var_kind(
     const elaboration::SignalInfo& signal,
@@ -1294,6 +1294,10 @@ struct VcdPortKind {
         return Var::Real;
     }
     if (!net) {
+        if (signal.systemverilog_builtin == Builtin::event
+            && signal.width == 1U) {
+            return Var::Event;
+        }
         if (signal.systemverilog_scalar == Scalar::Time) {
             return Var::Time;
         }
@@ -2070,33 +2074,25 @@ namespace {
         }
     }
 
-    void check_hdl_vcd_limit(HdlVcdState& state)
-    {
-        if (!state.writer || !state.byte_limit || state.limit_reached
-            || state.writer->bytes_written() < *state.byte_limit) {
-            return;
-        }
-        state.limit_reached = true;
-        state.enabled = false;
-        state.writer->comment("dump limit reached");
-        state.writer->flush();
-        state.stream.flush();
-    }
-
     void hdl_vcd_checkpoint(
         HdlVcdState& state,
         const std::string_view command,
-        const bool unknown)
+        const bool unknown,
+        const SimulationTick time)
     {
-        if (!state.begun || state.limit_reached) {
+        if (!state.begun) {
             return;
         }
-        const auto time = state.simulation->now();
         if (time > std::numeric_limits<SimulationTick>::max()
                 / state.tick_multiplier) {
             throw std::overflow_error { "trace timestamp scaling overflow" };
         }
         state.writer->set_time(time * state.tick_multiplier);
+        // Values the open increment holds go before the checkpoint.
+        state.writer->end_increment();
+        if (state.writer->limit_reached()) {
+            return;
+        }
         state.writer->begin_checkpoint(command);
         for (const auto& signal : state.simulation->runtime_adapter().signals()) {
             if (!state.selected.at(signal.id)) {
@@ -2112,7 +2108,6 @@ namespace {
             }
         }
         state.writer->end_checkpoint();
-        check_hdl_vcd_limit(state);
     }
 
     [[nodiscard]] std::filesystem::path hdl_vcd_path(
@@ -2243,12 +2238,13 @@ namespace {
         HdlVcdState& state,
         HdlVcdState::ExtendedFile& file,
         const std::string_view command,
-        const bool unknown)
+        const bool unknown,
+        const SimulationTick time)
     {
         if (!file.begun || file.limit_reached) {
             return;
         }
-        set_extended_vcd_time(file, state.simulation->now());
+        set_extended_vcd_time(file, time);
         append_extended_vcd(file, "$" + std::string { command } + "\n");
         for (std::size_t index = 0U; index < file.ports.size(); ++index) {
             const auto& port = state.extended_ports.at(file.ports[index]);
@@ -2326,7 +2322,7 @@ namespace {
         append_extended_vcd(file, "$enddefinitions $end\n");
         file.begun = true;
         set_extended_vcd_time(file, time);
-        extended_vcd_checkpoint(state, file, "dumpports", false);
+        extended_vcd_checkpoint(state, file, "dumpports", false, time);
     }
 
     [[nodiscard]] std::string qualify_vcd_selection(
@@ -2512,18 +2508,18 @@ namespace {
             if (event.kind == VcdControlKind::ports_off) {
                 if (file->enabled) {
                     extended_vcd_checkpoint(
-                        state, *file, "dumpportsoff", true);
+                        state, *file, "dumpportsoff", true, event.time);
                     file->enabled = false;
                 }
             } else if (event.kind == VcdControlKind::ports_on) {
                 if (!file->enabled) {
                     file->enabled = true;
                     extended_vcd_checkpoint(
-                        state, *file, "dumpportson", false);
+                        state, *file, "dumpportson", false, event.time);
                 }
             } else if (event.kind == VcdControlKind::ports_all) {
                 extended_vcd_checkpoint(
-                    state, *file, "dumpportsall", false);
+                    state, *file, "dumpportsall", false, event.time);
             } else if (event.kind == VcdControlKind::ports_limit) {
                 file->byte_limit = event.value;
                 check_extended_vcd_limit(*file);
@@ -2704,6 +2700,9 @@ void attach_hdl_vcd_control(
                 state.tick_multiplier = scale->tick_multiplier;
                 state.writer = std::make_unique<runtime::VcdWriter>(
                     state.stream, scale->timescale);
+                if (state.byte_limit) {
+                    state.writer->set_byte_limit(*state.byte_limit);
+                }
                 // A scope at no instance's path is a block in one (a
                 // generate or named block).
                 const std::unordered_set<std::string_view> instance_paths {
@@ -2743,16 +2742,18 @@ void attach_hdl_vcd_control(
                 }
                 state.writer->begin(event.time * state.tick_multiplier);
                 state.begun = true;
-                hdl_vcd_checkpoint(state, "dumpvars", false);
+                hdl_vcd_checkpoint(state, "dumpvars", false, event.time);
                 return;
             }
             if (event.kind == VcdControlKind::limit) {
                 state.byte_limit = event.value;
-                check_hdl_vcd_limit(state);
+                if (state.writer) {
+                    state.writer->set_byte_limit(event.value);
+                }
                 return;
             }
             if (event.kind == VcdControlKind::off) {
-                hdl_vcd_checkpoint(state, "dumpoff", true);
+                hdl_vcd_checkpoint(state, "dumpoff", true, event.time);
                 state.enabled = false;
                 return;
             }
@@ -2761,11 +2762,11 @@ void attach_hdl_vcd_control(
                     return;
                 }
                 state.enabled = true;
-                hdl_vcd_checkpoint(state, "dumpon", false);
+                hdl_vcd_checkpoint(state, "dumpon", false, event.time);
                 return;
             }
             if (event.kind == VcdControlKind::all) {
-                hdl_vcd_checkpoint(state, "dumpall", false);
+                hdl_vcd_checkpoint(state, "dumpall", false, event.time);
                 return;
             }
             if (event.kind == VcdControlKind::flush) {
@@ -2787,11 +2788,10 @@ void attach_hdl_vcd_control(
                 const runtime::PackedLogic4& value,
                 const SimulationTick time,
                 std::uint64_t) {
-            if (state.begun && state.enabled && !state.limit_reached
+            if (state.begun && state.enabled
                 && state.selected.at(signal)) {
                 state.writer->set_time(time * state.tick_multiplier);
                 write_hdl_vcd_value(state, signal, value);
-                check_hdl_vcd_limit(state);
             }
             for (auto& file : state.extended_files) {
                 if (!file->begun || !file->enabled

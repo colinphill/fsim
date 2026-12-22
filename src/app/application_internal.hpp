@@ -1422,7 +1422,6 @@ struct HdlVcdState {
     bool inventory_initialized { };
     bool begun { };
     bool enabled { true };
-    bool limit_reached { };
 
     struct ExtendedPort {
         std::string scope;

@@ -135,7 +135,8 @@ enum class TraceVarKind : std::uint8_t {
     Integer,
     Real,
     Realtime,
-    Time
+    Time,
+    Event
 };
 
 /// The VCD keyword of `kind`.

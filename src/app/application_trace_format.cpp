@@ -350,7 +350,9 @@ bool flush_trace(TraceState& state, diagnostic::Engine& diagnostics)
             if (!state.writer) {
                 throw std::logic_error { "VCD trace lifecycle is incomplete" };
             }
-            state.writer->flush();
+            // As $dumpflush: the running time increment is written when it
+            // ends, wherever a flush runs.
+            state.writer->flush_ended_increments();
         }
         state.stream.flush();
         if (!state.stream) {

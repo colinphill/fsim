@@ -62,8 +62,9 @@ public:
     /// A change outside a checkpoint is held until the time increment ends
     /// (set_time to a later time, a checkpoint, a comment, flush): each
     /// variable whose value then differs from the last one dumped is
-    /// written once, in the order of its first change (IEEE 1800-2023
-    /// 21.7.1.4, 21.7.2).
+    /// written once, in declaration order (IEEE 1800-2023 21.7.1.4,
+    /// 21.7.2). A named event (TraceVarKind::Event) is written whenever it
+    /// was triggered in the increment: its value means nothing (21.7.2.2).
     void change(VcdSignal signal, Logic4 value);
     void change(VcdSignal signal, Logic9 value);
     void change(VcdSignal signal, const PackedBit2& value);
@@ -79,14 +80,21 @@ public:
     void end_checkpoint();
     void change_unknown(VcdSignal signal);
     void comment(std::string_view text);
+    /// Once the dump holds this many bytes it ends with a comment that says
+    /// so, and later changes, times and checkpoints are ignored (IEEE
+    /// 1800-2023 21.7.1.5). A checkpoint is always completed.
+    void set_byte_limit(std::uint64_t bytes);
+    [[nodiscard]] bool limit_reached() const noexcept;
 
     /// Advance the output timestamp. Time may remain equal but never decrease.
     void set_time(SimulationTick time);
     void set_event(const TraceEvent& event, SimulationTick tick_multiplier = 1);
+    /// Ends the open time increment: writes the values it holds.
+    void end_increment();
     /// Ends the open time increment and writes everything to the stream.
     void flush();
     /// Writes the buffered text of the ended time increments; the open one
-    /// stays held ($dumpflush, 21.7.1.6, may run before it ends).
+    /// stays held (a flush, 21.7.1.6, may run before it ends).
     void flush_ended_increments();
 
     [[nodiscard]] bool begun() const noexcept;
