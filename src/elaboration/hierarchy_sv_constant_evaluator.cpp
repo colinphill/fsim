@@ -19,6 +19,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/shared_cache_lock.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
+#include "hierarchy_sv_constant_operands.hpp"
 #include "hierarchy_sv_constant_program.hpp"
 #include "fsim/support/trace.hpp"
 
@@ -260,9 +261,9 @@ resolve_constant_name_declaration(
     return selected;
 }
 
-/// The declaration a constant name selects. The result depends only on the
-/// specialization and the expression, so it is kept per specialization.
-[[nodiscard]] std::optional<semantic::DeclarationId>
+} // namespace
+
+std::optional<semantic::DeclarationId>
 systemverilog_constant_name_declaration(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::sv::Expression& expression)
@@ -281,6 +282,8 @@ systemverilog_constant_name_declaration(
     constants.name_declarations.emplace(&expression, result);
     return result;
 }
+
+namespace {
 
 [[nodiscard]] std::optional<Scalar> parse_scalar_identity(
     std::string_view identity);
@@ -1664,10 +1667,21 @@ public:
         const semantic::ExpressionId expression,
         const semantic::sv::TypeReference& type)
     {
+        // The operands take the type's width where it is the wider one (IEEE
+        // 1800-2023 10.8, 11.6.1); the value then converts to the type.
+        const bool integral = hir_systemverilog_explicit_integral_type(type)
+            && !unpacked_aggregate(type);
+        std::unordered_set<std::uint32_t> visiting;
+        const auto width = integral
+            ? resolved_type_width(type, &specialization_, visiting)
+            : std::nullopt;
+        if (width && *width != 0U && *width <= maximum_constant_width) {
+            contexts_[expression.value()] = static_cast<std::uint32_t>(*width);
+        }
         auto result = evaluate_typed(expression, type);
-        if (result && hir_systemverilog_explicit_integral_type(type)
-            && !unpacked_aggregate(type)) {
-            result = convert_record_type(std::move(*result), type);
+        contexts_.erase(expression.value());
+        if (result && integral) {
+            result = convert_to_type(std::move(*result), type, width);
         }
         return result;
     }
@@ -1813,12 +1827,21 @@ private:
             SharedCacheLock lock { constants.mutex };
             constants.record_type_widths.emplace(&type, *width);
         }
+        return convert_to_type(std::move(value), type, *width);
+    }
+
+    /// The value in `type`, whose width the caller resolved. `type` may be
+    /// a temporary: nothing is kept by its address.
+    [[nodiscard]] std::optional<Value> convert_to_type(Value value,
+        const semantic::sv::TypeReference& type,
+        const std::optional<std::uint64_t> width)
+    {
         if (const auto kind = typedef_real_kind(type, &specialization_);
             kind != ScalarKind::None) {
             return convert_value_kind(std::move(value), kind, error_);
         }
-        return convert_constant_to_width(std::move(value), type, error_,
-            *width);
+        return convert_constant_to_width(
+            std::move(value), type, error_, width);
     }
 
     // Hierarchy identities read so far, including through cached values
@@ -1863,6 +1886,11 @@ private:
         // declarations (IEEE 1800-2023 12.6).
         std::map<std::uint32_t, Value> pattern_values;
         std::optional<Value> result;
+    };
+    // Ends the innermost frame with its scope.
+    struct FramePop {
+        std::vector<Frame>& frames;
+        ~FramePop() { frames.pop_back(); }
     };
 
     enum class Flow : std::uint8_t { normal,
@@ -2320,6 +2348,16 @@ private:
             return finish(expression_width(
                 record.operands.front(), visiting));
         }
+        // A call has the width of the function's return type (11.6.1).
+        if (const auto* const type = constant_call_type(
+                specialization_, record)) {
+            std::unordered_set<std::uint32_t> type_visiting;
+            if (const auto width = resolved_type_width(
+                    *type, &specialization_, type_visiting);
+                width && *width != 0U && *width <= maximum_constant_width) {
+                return finish(static_cast<std::uint32_t>(*width));
+            }
+        }
         // A class property select has its declared type's width (20.6.2).
         if (record.kind == ExpressionKind::class_property
             && !record.class_member_identity.empty()) {
@@ -2558,13 +2596,12 @@ private:
         const auto actual = std::ranges::find(actuals, declaration,
             &semantic::SpecializedHirActualIdentity::declaration);
         if (actual != actuals.end()) {
-            if (const auto scalar = parse_scalar_identity(actual->identity);
-                scalar && scalar->kind == ScalarKind::Time) {
+            const auto scalar = parse_scalar_identity(actual->identity);
+            if (scalar && scalar->kind == ScalarKind::Time) {
                 return keep(make_known(
                     scalar->bits, 64U, false, false));
             }
-            if (const auto scalar = parse_scalar_identity(actual->identity);
-                scalar && real_family(scalar->kind)) {
+            if (scalar && real_family(scalar->kind)) {
                 auto value = real_value(
                     scalar->real().value_or(0.0), scalar->kind);
                 // A real actual of an integral formal rounds (6.12.2).
@@ -2578,8 +2615,7 @@ private:
                 if (real_family(formal_kind)) {
                     auto converted = convert_value_kind(
                         std::move(value), formal_kind, error_);
-                    return converted ? keep(std::move(converted))
-                                     : std::nullopt;
+                    return keep(std::move(converted));
                 }
                 if (view && view->systemverilog != nullptr
                     && view->systemverilog->type
@@ -2588,13 +2624,11 @@ private:
                     value.scalar.reset();
                     auto converted = convert_record_type(
                         std::move(value), *view->systemverilog->type);
-                    return converted ? keep(std::move(converted))
-                                     : std::nullopt;
+                    return keep(std::move(converted));
                 }
                 return keep(std::move(value));
             }
-            if (const auto scalar = parse_scalar_identity(actual->identity);
-                scalar && scalar->kind == ScalarKind::Chandle) {
+            if (scalar && scalar->kind == ScalarKind::Chandle) {
                 return keep(chandle_value(scalar->bits));
             }
             if (auto parsed = parse_canonical(actual->identity)) {
@@ -2603,6 +2637,16 @@ private:
             std::string ignored;
             if (auto parsed = parse_literal(
                     actual->identity, true, ignored)) {
+                // A plain number has the parameter's type (6.20.2).
+                const auto view = specialization_.find_declaration(
+                    declaration);
+                if (view && view->systemverilog != nullptr
+                    && view->systemverilog->type
+                    && hir_systemverilog_explicit_integral_type(
+                        *view->systemverilog->type)) {
+                    parsed = convert_record_type(
+                        std::move(*parsed), *view->systemverilog->type);
+                }
                 return keep(std::move(parsed));
             }
         }
@@ -2614,8 +2658,15 @@ private:
             active_declarations_.erase(declaration.value());
         };
         const auto view = specialization_.find_declaration(declaration);
-        if (!view || view->systemverilog == nullptr
-            || !view->systemverilog->initializer) {
+        // A class parameter's actual whose identity is not its value is
+        // evaluated, never the default it replaces (IEEE 1800-2023 8.25).
+        const auto initializer
+            = actual != actuals.end() && actual->actual_expression
+            ? actual->actual_expression
+            : view && view->systemverilog != nullptr
+            ? view->systemverilog->initializer
+            : std::nullopt;
+        if (!initializer) {
             remove();
             return std::nullopt;
         }
@@ -2628,13 +2679,10 @@ private:
         auto result = view->systemverilog->type
                 && !real_family(declared_kind)
                 && declared_kind != ScalarKind::Chandle
-            ? evaluate_typed(*view->systemverilog->initializer,
-                  *view->systemverilog->type)
-            : evaluate(*view->systemverilog->initializer);
-        if (result && real_family(declared_kind)) {
-            result = convert_value_kind(
-                std::move(*result), declared_kind, error_);
-        } else if (result && declared_kind == ScalarKind::Chandle) {
+            ? evaluate_typed(*initializer, *view->systemverilog->type)
+            : evaluate(*initializer);
+        if (result && (real_family(declared_kind)
+                || declared_kind == ScalarKind::Chandle)) {
             result = convert_value_kind(
                 std::move(*result), declared_kind, error_);
         } else if (result && view->systemverilog->type
@@ -3277,6 +3325,13 @@ private:
             return std::nullopt;
         }
         const auto& plan = binary_plan(record);
+        if (plan.relational_context && frames_.empty()) {
+            if (const auto strings
+                = compare_constant_strings(specialization_, record)) {
+                return logical_result(
+                    *strings ? Truth::true_value : Truth::false_value);
+            }
+        }
         if (!plan.real_operator && !plan.logical_operator
             && plan.real_operand) {
             error_ = "operator '" + record.text
@@ -5035,21 +5090,18 @@ private:
                 // width (IEEE 1800-2017 11.6.1).
                 const auto selected = record.operands[
                     state == Truth::true_value ? 1U : 2U];
-                const auto outer = take_context(record.id);
-                if (when_true_width && when_false_width) {
-                    auto width = std::max(*when_true_width, *when_false_width);
-                    if (outer) {
-                        width = std::max(width, *outer);
-                    }
+                const auto width = when_true_width && when_false_width
+                    ? std::max({ *when_true_width, *when_false_width,
+                          take_context(record.id).value_or(0U) })
+                    : 0U;
+                if (width != 0U) {
                     contexts_[selected.value()] = width;
                 }
                 auto result = evaluate(selected);
                 contexts_.erase(selected.value());
-                if (result && when_true_width && when_false_width) {
+                if (result && width != 0U) {
                     result = common_operand(
-                        *result,
-                        std::max(*when_true_width, *when_false_width),
-                        result->signed_value);
+                        *result, width, result->signed_value);
                 }
                 return result;
             }
@@ -5160,50 +5212,8 @@ private:
         // A static method of a class specialization (`C#(7)::f()`) runs
         // with the selection's parameters (IEEE 1800-2017 8.25.1, 13.4.3).
         if (record.marker == support::ExpressionMarker::sv_static_method) {
-            const std::string_view identity { record.marker_argument };
-            // BD2 E1 R2: the methods of this canonical identity (class order,
-            // then member order); the first one of a non-forward class is the
-            // old first match.
-            const auto& static_design = specialization_.design();
-            // The first non-forward class with a method of this identity.
-            const auto first = semantic::checked_find(
-                "hierarchy_sv_constant_evaluator.cpp:static method constant "
-                "call: class method by canonical identity",
-                [&] {
-                    std::pair<const semantic::sv::ClassDeclaration*,
-                        const semantic::sv::ClassMethod*> found { };
-                    for (const auto& holder : static_design
-                            .systemverilog_class_methods_with_identity(
-                                identity)) {
-                        const auto& candidate
-                            = static_design.systemverilog_hir.classes()[
-                                holder.class_position];
-                        if (candidate.forward_declaration) continue;
-                        found = { &candidate,
-                            &*(candidate.methods.begin()
-                                + holder.member_position) };
-                        break;
-                    }
-                    return found;
-                },
-                [&] {
-                    std::pair<const semantic::sv::ClassDeclaration*,
-                        const semantic::sv::ClassMethod*> found { };
-                    for (const auto& candidate :
-                        static_design.systemverilog_hir.classes()) {
-                        if (candidate.forward_declaration) continue;
-                        const auto method = std::ranges::find(
-                            candidate.methods, identity,
-                            &semantic::sv::ClassMethod::canonical_identity);
-                        if (method == candidate.methods.end()) continue;
-                        found = { &candidate, &*method };
-                        break;
-                    }
-                    return found;
-                },
-                [](const auto& indexed, const auto& scanned) {
-                    return indexed.second == scanned.second;
-                });
+            const auto first = constant_static_method(
+                specialization_, record);
             if (first.first != nullptr) {
                 const auto& candidate = *first.first;
                 const auto* const method = first.second;
@@ -5216,15 +5226,12 @@ private:
                     if (!push_selected_class_frame(candidate, record)) {
                         return std::nullopt;
                     }
-                    struct Pop {
-                        std::vector<Frame>& frames;
-                        ~Pop() { frames.pop_back(); }
-                    } pop { frames_ };
+                    const FramePop pop { frames_ };
                     return evaluate_callable(*declaration->systemverilog, record);
                 }
             }
             error_ = "unsupported SystemVerilog static method constant call '"
-                + std::string { identity } + "'";
+                + record.marker_argument + "'";
             return std::nullopt;
         }
         if (record.referenced_name && record.referenced_name->selected) {
@@ -5633,22 +5640,13 @@ private:
         const auto reads_before = hierarchy_reads_;
         const auto work_before = work_units_used_;
         const auto error_before = error_;
+        const auto& result_type = callable.callable->return_type;
         auto result = make_known(0U, 32U, true, false);
-        if (typedef_real_kind(callable.callable->return_type,
-                &specialization_) != ScalarKind::None) {
-            // A real result variable starts at 0.0 (6.8).
-            result = *convert_record_type(
-                std::move(result), callable.callable->return_type);
-        } else if (callable.callable->return_type.executable_width) {
-            result = *convert_record_type(
-                std::move(result), callable.callable->return_type);
-        }
-        // A 4-state result variable starts unknown (IEEE 1800-2017 6.8
-        // Table 6-7), so a body that never assigns it yields x.
-        if (callable.callable->return_type.four_state
-            && (result.domain == frontend::ValueDomain::Logic4
-                || result.domain == frontend::ValueDomain::Integer)) {
-            result.packed = PackedLogic4 { result.width, Logic4::x };
+        if (!result_type.container_form
+            && result_type.unpacked_dimensions.empty()) {
+            if (auto start = variable_start_value(result_type)) {
+                result = std::move(*start);
+            }
         }
         frame.values.emplace(callable.id, result);
         frames_.push_back(std::move(frame));
@@ -5702,27 +5700,9 @@ private:
                     && local.type->unpacked_dimensions.empty()
                     && !frames_.back().arrays.contains(child_id)
                     && !frames_.back().values.contains(child_id)) {
-                    std::unordered_set<std::uint32_t> visiting;
-                    if (const auto width = resolved_type_width(
-                            *local.type, &specialization_, visiting);
-                        width && *width != 0U
-                        && *width <= maximum_constant_width) {
-                        auto initial = local.type->four_state
-                            ? make_unknown(
-                                  static_cast<std::uint32_t>(*width),
-                                  local.type->signed_value)
-                            : make_known(0U,
-                                  static_cast<std::uint32_t>(*width),
-                                  local.type->signed_value, false);
-                        // The declared range indexes its selects (`[2:1]`,
-                        // IEEE 1800-2017 7.4.6).
-                        auto typed = convert_record_type(
-                            initial, *local.type);
-                        if (typed && local.type->four_state) {
-                            typed->packed = initial.packed;
-                        }
-                        frames_.back().values.emplace(child_id,
-                            typed ? std::move(*typed) : std::move(initial));
+                    if (auto start = variable_start_value(*local.type)) {
+                        frames_.back().values.emplace(
+                            child_id, std::move(*start));
                     }
                 }
             }
@@ -7732,20 +7712,33 @@ private:
     [[nodiscard]] std::optional<Value> local_default_value(
         const semantic::sv::Declaration& source)
     {
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(
-            *source.type, &specialization_, visiting);
-        if (!width || *width == 0U || *width > maximum_constant_width) {
+        auto value = variable_start_value(*source.type);
+        if (!value) {
             error_ = "constant function local type width is unresolved";
+        }
+        return value;
+    }
+
+    /// The value a variable of `type`, a function's result among them
+    /// (13.4.1), starts with: 0.0 for a real type, x bits for a 4-state
+    /// one, zeros for a 2-state one (IEEE 1800-2023 6.8 Table 6-7); none
+    /// when the type has no packed width.
+    [[nodiscard]] std::optional<Value> variable_start_value(
+        const semantic::sv::TypeReference& type)
+    {
+        if (typedef_real_kind(type, &specialization_) != ScalarKind::None) {
+            return convert_to_type(
+                make_known(0U, 32U, true, false), type, std::nullopt);
+        }
+        std::unordered_set<std::uint32_t> visiting;
+        const auto width = resolved_type_width(type, &specialization_, visiting);
+        if (!width || *width == 0U || *width > maximum_constant_width) {
             return std::nullopt;
         }
-        auto initial_value = make_value(
-            PackedLogic4 {
-                static_cast<std::size_t>(*width),
-                source.type->four_state ? Logic4::x : Logic4::zero },
-            source.type->signed_value, false,
-            type_domain(*source.type));
-        return convert_record_type(std::move(initial_value), *source.type);
+        return convert_to_type(make_value(
+                PackedLogic4 { static_cast<std::size_t>(*width),
+                    type.four_state ? Logic4::x : Logic4::zero },
+                type.signed_value, false, type_domain(type)), type, width);
     }
 
     [[nodiscard]] bool initialize_declarations(
@@ -7770,8 +7763,7 @@ private:
                     && source.type
                     && typedef_real_kind(*source.type, &specialization_)
                         != ScalarKind::None) {
-                    auto zero = convert_record_type(
-                        make_known(0U, 32U, true, false), *source.type);
+                    auto zero = variable_start_value(*source.type);
                     if (!zero) {
                         return false;
                     }
@@ -10708,10 +10700,7 @@ private:
         if (!push_selected_class_frame(*owner, record)) {
             return std::nullopt;
         }
-        struct Pop {
-            std::vector<Frame>& frames;
-            ~Pop() { frames.pop_back(); }
-        } pop { frames_ };
+        const FramePop pop { frames_ };
         if (formal != nullptr) {
             return frames_.back().values.at(formal->declaration);
         }
@@ -10794,7 +10783,8 @@ private:
         if (record.kind == ExpressionKind::assignment_pattern) {
             return evaluate_pattern(record);
         }
-        if (record.kind == ExpressionKind::call) {
+        if (record.kind == ExpressionKind::call
+            || record.kind == ExpressionKind::class_static_method_call) {
             return evaluate_call(record);
         }
         if (record.kind == ExpressionKind::class_static_property) {
@@ -11240,7 +11230,6 @@ std::optional<double> evaluate_hir_systemverilog_real(
     return value->scalar->real();
 }
 
-
 std::optional<HirSystemVerilogArrayConstant>
 evaluate_hir_systemverilog_array_constant(
     const semantic::SpecializedHirUnit& specialization,
@@ -11413,79 +11402,8 @@ convert_hir_systemverilog_constant(
 
 namespace {
 
-// Generate selection in a specialization reaches this evaluator where its
-// integral fast path stops (IEEE 1800-2017 27.5).
-[[maybe_unused]] const bool shared_constant_integral_registered = [] {
-    semantic::set_systemverilog_constant_integral(
-        [](const semantic::SpecializedHirUnit& unit,
-            const semantic::ExpressionId expression)
-            -> std::optional<std::int64_t> {
-            std::string error;
-            const auto value = evaluate_hir_systemverilog_constant(
-                unit, expression, error);
-            return value ? value->integer_value() : std::nullopt;
-        });
-    return true;
-}();
-
-// An element of an unpacked array parameter actual whose elements are not
-// all 64-bit integers: a string, a real-family value, or a pattern in the
-// formal's element type (IEEE 1800-2017 6.20.2, 10.9).
-[[maybe_unused]] const bool shared_constant_element_registered = [] {
-    semantic::set_systemverilog_constant_element(
-        [](const semantic::SpecializedHirUnit& unit,
-            const semantic::ExpressionId expression,
-            const semantic::sv::TypeReference& element_type)
-            -> std::optional<std::string> {
-            if (element_type.value_form == semantic::sv::TypeForm::string
-                || element_type.builtin
-                    == support::SystemVerilogBuiltinType::string) {
-                const auto text = unit.evaluate_string_expression(expression);
-                return text ? std::optional {
-                                  semantic::systemverilog_string_identity(
-                                      *text) }
-                            : std::nullopt;
-            }
-            std::string error;
-            const auto view = unit.find_expression(expression);
-            const auto value = view && view->systemverilog != nullptr
-                    && view->systemverilog->kind
-                        == ExpressionKind::assignment_pattern
-                ? evaluate_hir_systemverilog_typed_constant(
-                      unit, expression, element_type, error)
-                : evaluate_hir_systemverilog_value(unit, expression, error);
-            return value ? std::optional { value->canonical() }
-                         : std::nullopt;
-        });
-    return true;
-}();
-
-// A constant function call as an unpacked array parameter actual
-// (IEEE 1800-2017 13.4.3, 23.10).
-[[maybe_unused]] const bool shared_constant_array_registered = [] {
-    semantic::set_systemverilog_constant_array(
-        [](const semantic::SpecializedHirUnit& unit,
-            const semantic::ExpressionId expression)
-            -> std::optional<std::vector<std::int64_t>> {
-            std::string error;
-            const auto array = evaluate_hir_systemverilog_array_constant(
-                unit, expression, error);
-            if (!array) {
-                return std::nullopt;
-            }
-            std::vector<std::int64_t> values;
-            values.reserve(array->elements.size());
-            for (const auto& element : array->elements) {
-                const auto value = element.integer_value();
-                if (!value) {
-                    return std::nullopt;
-                }
-                values.push_back(*value);
-            }
-            return values;
-        });
-    return true;
-}();
+[[maybe_unused]] const bool semantic_constants_registered
+    = register_semantic_constant_evaluators();
 
 } // namespace
 

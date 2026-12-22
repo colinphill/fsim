@@ -2,7 +2,6 @@
 #include "fsim/semantic/systemverilog_structure_image.hpp"
 
 #include "fsim/support/index_distance.hpp"
-#include "systemverilog_class_constant_arithmetic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +57,72 @@ namespace {
         }
         return integer_type_width(type.builtin);
     }
+
+// The pattern of a decimal literal; analysis stores a negated one with its
+// sign.
+std::optional<std::uint64_t> decimal_literal_bits(const std::string_view text)
+{
+    const auto parsed = [&](auto value) -> std::optional<std::uint64_t> {
+        const auto* const last = text.data() + text.size();
+        const auto [end, error] = std::from_chars(text.data(), last, value, 10);
+        return error == std::errc { } && end == last
+            ? std::optional { static_cast<std::uint64_t>(value) }
+            : std::nullopt;
+    };
+    const auto negated = parsed(std::int64_t { });
+    return negated ? negated : parsed(std::uint64_t { });
+}
+
+// The operators an enumeration literal's value folds from (IEEE 1800-2023
+// 6.19), on 64-bit patterns; none for any other operator.
+std::optional<std::int64_t> enumeration_unary(
+    const std::string_view operation, const std::int64_t operand)
+{
+    const auto bits = static_cast<std::uint64_t>(operand);
+    if (operation == "+") {
+        return operand;
+    }
+    if (operation == "-") {
+        return static_cast<std::int64_t>(std::uint64_t { } - bits);
+    }
+    if (operation == "~") {
+        return static_cast<std::int64_t>(~bits);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::int64_t> enumeration_binary(
+    const std::string_view operation, const std::int64_t left,
+    const std::int64_t right)
+{
+    const auto lhs = static_cast<std::uint64_t>(left);
+    const auto rhs = static_cast<std::uint64_t>(right);
+    if (operation == "+") {
+        return static_cast<std::int64_t>(lhs + rhs);
+    }
+    if (operation == "-") {
+        return static_cast<std::int64_t>(lhs - rhs);
+    }
+    if (operation == "*") {
+        return static_cast<std::int64_t>(lhs * rhs);
+    }
+    const bool divisible = right != 0
+        && (right != -1 || left != std::numeric_limits<std::int64_t>::min());
+    if (divisible && operation == "/") {
+        return left / right;
+    }
+    if (divisible && operation == "%") {
+        return left % right;
+    }
+    if (right >= 0 && right < 64 && operation == "<<") {
+        return static_cast<std::int64_t>(lhs << rhs);
+    }
+    // The bits shifted into a negative value depend on its width (11.4.10).
+    if (left >= 0 && right >= 0 && right < 64 && operation == ">>") {
+        return left >> right;
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -132,13 +197,7 @@ std::vector<std::uint64_t> systemverilog_enumeration_values(
         if (expression->kind == ExpressionKind::logic_literal) {
             bits = systemverilog_based_literal_bits(expression->text);
         } else if (expression->kind == ExpressionKind::integer_literal) {
-            std::uint64_t decimal { };
-            const auto& text = expression->text;
-            const auto [end, error] = std::from_chars(
-                text.data(), text.data() + text.size(), decimal, 10);
-            if (error == std::errc { } && end == text.data() + text.size()) {
-                bits = decimal;
-            }
+            bits = decimal_literal_bits(expression->text);
         } else if (expression->kind == ExpressionKind::name
             && expression->referenced_name) {
             const auto& literals = definition.enumeration_literals;
@@ -150,30 +209,30 @@ std::vector<std::uint64_t> systemverilog_enumeration_values(
             }
         } else if (expression->kind == ExpressionKind::unary
             && expression->operands.size() == 1U) {
-            const auto computed = class_constant_unary(expression->text,
-                { self(self, expression->operands.front()), std::nullopt });
-            return computed ? computed->integer : std::nullopt;
+            const auto operand = self(self, expression->operands.front());
+            return operand ? enumeration_unary(expression->text, *operand)
+                           : std::nullopt;
         } else if (expression->kind == ExpressionKind::binary
             && expression->operands.size() == 2U) {
-            const auto computed = class_constant_binary(expression->text,
-                { self(self, expression->operands.front()), std::nullopt },
-                { self(self, expression->operands.back()), std::nullopt });
-            return computed ? computed->integer : std::nullopt;
+            const auto left = self(self, expression->operands.front());
+            const auto right = self(self, expression->operands.back());
+            return left && right
+                ? enumeration_binary(expression->text, *left, *right)
+                : std::nullopt;
         }
-        return bits && *bits <= static_cast<std::uint64_t>(
-                           std::numeric_limits<std::int64_t>::max())
-            ? std::optional { static_cast<std::int64_t>(*bits) }
-            : std::nullopt;
+        return bits ? std::optional { static_cast<std::int64_t>(*bits) }
+                    : std::nullopt;
     };
-    std::int64_t next { };
+    std::uint64_t next { };
     for (const auto& literal : definition.enumeration_literals) {
-        const auto value = literal.value
-            ? folded(folded, *literal.value) : std::optional { next };
-        if (!value || *value == std::numeric_limits<std::int64_t>::max()) {
-            return { };
+        if (literal.value) {
+            const auto value = folded(folded, *literal.value);
+            if (!value) {
+                return { };
+            }
+            next = static_cast<std::uint64_t>(*value);
         }
-        result.push_back(static_cast<std::uint64_t>(*value));
-        next = *value + 1;
+        result.push_back(next++);
     }
     return result;
 }

@@ -3227,44 +3227,25 @@ Resolver::resolve_class_name(
   if (name.scoped()) {
     const auto owners = resolve_class_name(name.qualifier(), scope);
     const auto& alias_name = name.last();
+    // The nested class or typedef of the class the qualifier denotes, else
+    // the nearest one it inherits (IEEE 1800-2023 8.13, 8.23).
     for (const auto* owner : owners) {
-      const auto alias =
-          class_aliases_.find(owner->identity_path.child(alias_name));
-      if (alias == class_aliases_.end()) {
-        continue;
-      }
-      const auto identity = class_identity(*alias->second);
-      if (identity) {
-        if (const auto declaration = find_class(*identity)) {
-          matches.push_back(declaration);
-        }
-      }
-    }
-    // `Derived::Inner` names a class or typedef that `Derived` inherits
-    // from a base class (IEEE 1800-2017 8.13, 8.23).
-    if (matches.empty()) {
-      for (const auto* owner : owners) {
-        std::set<support::ScopedName> visited;
-        for (auto base = find_base_class(*owner);
-             base != nullptr && matches.empty()
-             && visited.insert(base->identity_path).second;
-             base = find_base_class(*base)) {
-          if (const auto nested =
-                  find_class(base->identity_path.child(alias_name))) {
-            matches.push_back(nested);
-            break;
-          }
-          const auto alias =
-              class_aliases_.find(base->identity_path.child(alias_name));
-          if (alias != class_aliases_.end()) {
-            if (const auto identity = class_identity(*alias->second)) {
-              if (const auto declaration = find_class(*identity)) {
-                matches.push_back(declaration);
-              }
-            }
+      const SystemVerilogClassDeclaration* found{};
+      std::set<support::ScopedName> visited;
+      for (auto holder = owner; holder != nullptr && found == nullptr
+           && visited.insert(holder->identity_path).second;
+           holder = find_base_class(*holder)) {
+        const auto member = holder->identity_path.child(alias_name);
+        found = find_class(member);
+        if (found != nullptr) break;
+        if (const auto alias = class_aliases_.find(member);
+            alias != class_aliases_.end()) {
+          if (const auto identity = class_identity(*alias->second)) {
+            found = find_class(*identity);
           }
         }
       }
+      if (found != nullptr) matches.push_back(found);
     }
     if (!matches.empty()) {
       std::ranges::sort(matches, {}, [](const auto* declaration) {

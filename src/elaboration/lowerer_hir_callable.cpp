@@ -5765,9 +5765,7 @@ std::optional<std::uint32_t> Lowerer::hir_instance_class_specialization(
     }
     return semantic::sv::specialize_in_instance(class_specializations(),
         *specialized_hir_unit_, named, hir_running_class_specialization(),
-        source, or_running, [&](const semantic::ExpressionId id) {
-            return evaluate_hir_systemverilog_real(*specialized_hir_unit_, id);
-        });
+        source, or_running);
 }
 
 std::optional<std::uint32_t> Lowerer::hir_declaration_class_specialization(
@@ -6204,23 +6202,9 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
     }
     if (accessed) {
         // The class of the generated scope or design element instance being
-        // lowered (6.22); its base specialization takes the instance's values
-        // for `extends` actuals that read the instance's parameters (`B::LW`
-        // with `class B extends C #(A + 1)` in a module, 8.25, 23.2.2).
+        // lowered (6.22), whose base has the instance's values too.
         if (const auto generated = hir_generate_class_specialization(*accessed)) {
             accessed = generated;
-            const auto* const declared = hir_class_with_declaration_identity(
-                specialized_hir_unit_->design(),
-                index.at(*accessed).declaration_identity, false);
-            if (declared != nullptr && declared->base
-                && semantic::sv::class_declaration_identity(*declared) != *owner) {
-                const auto base = semantic::sv::relation_class_type(
-                    specialized_hir_unit_->design().systemverilog_hir, *declared->base);
-                if (const auto bound = hir_instance_class_specialization(
-                        base, declared->base->source)) {
-                    accessed = bound;
-                }
-            }
         }
         specialization = index.ancestor(*accessed, *owner);
     }

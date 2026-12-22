@@ -234,122 +234,6 @@ frontend::TaskArgument task_argument(
         input.static_reference };
 }
 
-// The value of a class constant initializer made of decimal or based
-// integer literals joined by `+` (class enum literals, IEEE 1800-2017 6.19).
-std::optional<std::uint64_t> class_constant_value(
-    const frontend::Expression& expression)
-{
-    if (expression.kind == frontend::ExpressionKind::Binary
-        && expression.text == "+" && expression.operands.size() == 2U) {
-        const auto left = class_constant_value(expression.operands[0]);
-        const auto right = class_constant_value(expression.operands[1]);
-        if (!left || !right) {
-            return std::nullopt;
-        }
-        return *left + *right;
-    }
-    // A sized literal (`2'd1`) may be a logic literal; x and z digits
-    // still fail below.
-    if (expression.kind != frontend::ExpressionKind::IntegerLiteral
-        && expression.kind != frontend::ExpressionKind::LogicLiteral) {
-        return std::nullopt;
-    }
-    std::string digits;
-    unsigned base = 10U;
-    const auto quote = expression.text.find('\'');
-    auto text = std::string_view { expression.text };
-    if (quote != std::string_view::npos) {
-        text.remove_prefix(quote + 1U);
-        if (!text.empty() && (text.front() == 's' || text.front() == 'S')) {
-            text.remove_prefix(1U);
-        }
-        if (text.empty()) {
-            return std::nullopt;
-        }
-        switch (text.front()) {
-        case 'd': case 'D': base = 10U; break;
-        case 'h': case 'H': base = 16U; break;
-        case 'b': case 'B': base = 2U; break;
-        case 'o': case 'O': base = 8U; break;
-        default: return std::nullopt;
-        }
-        text.remove_prefix(1U);
-    }
-    std::uint64_t value { };
-    bool any { };
-    for (const auto character : text) {
-        if (character == '_') {
-            continue;
-        }
-        unsigned digit { };
-        if (character >= '0' && character <= '9') {
-            digit = static_cast<unsigned>(character - '0');
-        } else if (character >= 'a' && character <= 'f') {
-            digit = static_cast<unsigned>(character - 'a') + 10U;
-        } else if (character >= 'A' && character <= 'F') {
-            digit = static_cast<unsigned>(character - 'A') + 10U;
-        } else {
-            return std::nullopt;
-        }
-        if (digit >= base
-            || value > (std::numeric_limits<std::uint64_t>::max() - digit)
-                / base) {
-            return std::nullopt;
-        }
-        value = value * base + digit;
-        any = true;
-    }
-    if (!any) {
-        return std::nullopt;
-    }
-    return value;
-}
-
-
-// The values of an enumeration type's literals in declaration order; an
-// implicit value follows the previous one (IEEE 1800-2017 6.19). Empty
-// when the type is not an enumeration or a value is not a literal sum.
-std::vector<std::uint64_t> enumeration_values(const frontend::Type& type)
-{
-    std::vector<std::uint64_t> result;
-    std::uint64_t next { };
-    std::map<std::string, std::uint64_t, std::less<>> earlier;
-    const auto evaluate = [&](const auto& self,
-                              const frontend::Expression& expression)
-        -> std::optional<std::uint64_t> {
-        if (expression.kind == frontend::ExpressionKind::Identifier) {
-            const auto found = earlier.find(expression.text);
-            return found == earlier.end()
-                ? std::nullopt
-                : std::optional { found->second };
-        }
-        if (expression.kind == frontend::ExpressionKind::Binary
-            && expression.text == "+" && expression.operands.size() == 2U) {
-            const auto left = self(self, expression.operands[0]);
-            const auto right = self(self, expression.operands[1]);
-            return left && right
-                ? std::optional { *left + *right }
-                : std::nullopt;
-        }
-        return class_constant_value(expression);
-    };
-    for (std::size_t index = 0; index < type.enumeration_literals.size();
-         ++index) {
-        std::optional<std::uint64_t> value = next;
-        if (index < type.systemverilog_enumeration_values.size()) {
-            value = evaluate(evaluate,
-                type.systemverilog_enumeration_values[index]);
-        }
-        if (!value) {
-            return { };
-        }
-        earlier.insert_or_assign(type.enumeration_literals[index], *value);
-        result.push_back(*value);
-        next = *value + 1U;
-    }
-    return result;
-}
-
 } // namespace
 
 frontend::FunctionDeclaration class_function(
@@ -1034,13 +918,6 @@ void SystemVerilogHirBuilder::add_class(
         retained.constant = property.is_const;
         retained.uvm_role = property.uvm_role;
         retained.parameter = property.is_parameter;
-        // An enumeration's literal values; an implicit value follows the
-        // previous one (IEEE 1800-2017 6.19).
-        retained.enumeration_domain = enumeration_values(
-            property.declaration.type);
-        // An array of an enumeration, or an enumeration a type parameter
-        // gives, takes its values from the class specialization's type
-        // (ClassSpecializer).
         retained.source = retained_declaration.source;
         retained.origin = retained_declaration.origin;
         output.properties.push_back(std::move(retained));

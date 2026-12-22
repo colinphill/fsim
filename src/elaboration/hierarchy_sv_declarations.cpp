@@ -1473,15 +1473,12 @@ HierarchyBuilder::specialized_class_typespec(
     auto& classes = design_.class_specializations_;
     if (!classes) {
         classes = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-            compiled_->semantics, compiled_->systemverilog_hir);
+            *compiled_);
     }
     // Actuals that read the instance's parameters select the instance's
     // specialization (IEEE 1800-2023 8.25, 23.2.2).
     auto selected = semantic::sv::specialize_in_instance(*classes, instance,
-        *declaration.type, std::nullopt, declaration.source, false,
-        [&](const semantic::ExpressionId id) {
-            return evaluate_hir_systemverilog_real(instance, id);
-        });
+        *declaration.type, std::nullopt, declaration.source, false);
     if (!selected) {
         selected = classes->for_declaration(declaration.id);
     }

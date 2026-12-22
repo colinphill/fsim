@@ -85,8 +85,20 @@ evaluate_hir_systemverilog_value(
     const semantic::SpecializedHirUnit& specialization,
     semantic::ExpressionId expression);
 
-/// Evaluate an expression for a declared type, so a keyed assignment
-/// pattern takes the type's aggregate layout.
+/// The declaration a constant name selects. The result depends only on the
+/// specialization and the expression, so it is kept per specialization.
+[[nodiscard]] std::optional<semantic::DeclarationId>
+systemverilog_constant_name_declaration(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::Expression& expression);
+
+/// Give the semantic layer, which has no typed evaluator of its own, this one
+/// (hierarchy_sv_semantic_constants.cpp). Returns true.
+bool register_semantic_constant_evaluators();
+
+/// The value of an expression assigned to a declared type: evaluated in the
+/// context of the type and converted to it (IEEE 1800-2023 10.8), a keyed
+/// assignment pattern in its aggregate layout.
 [[nodiscard]] std::optional<HirSystemVerilogConstant>
 evaluate_hir_systemverilog_typed_constant(
     const semantic::SpecializedHirUnit& specialization,

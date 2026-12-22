@@ -1664,8 +1664,11 @@ std::optional<BuiltProject> load_design_artifact(
     const bool class_trace
         = support::trace_enabled(support::TraceChannel::sv_class_spec);
     if (!trusted || class_trace) {
-        const auto derived
-            = semantic::sv::specialize_classes(*semantics, *constraint_hir);
+        const auto derived = semantic::sv::specialize_classes(
+            *semantics, *constraint_hir, [&] {
+                return semantic::CompiledDesign { *semantics, *constraint_hir,
+                    vhdl_hir->get() };
+            });
         if (class_trace) {
             for (const auto& specialization : derived.specializations) {
                 support::trace(support::TraceChannel::sv_class_spec,

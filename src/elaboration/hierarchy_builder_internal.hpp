@@ -1824,7 +1824,7 @@ private:
         std::span<const hierarchy_sv_generate_detail::Occurrence>
             occurrences);
     void register_generated_class_specializations(std::string_view path,
-        semantic::UnitId unit,
+        const semantic::SpecializedHirUnit& unit,
         std::span<const hierarchy_sv_generate_detail::Occurrence>
             occurrences);
 

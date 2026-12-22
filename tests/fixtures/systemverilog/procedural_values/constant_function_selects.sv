@@ -12,7 +12,29 @@ function int identity(input int v);
   return v;
 endfunction
 
+// A constant function's result starts with x in every bit of its return
+// type, whose width a parameter gives (13.4.1, 6.8), and a loop writes them
+// all.
+module parameterized_result #(parameter int W = 40);
+  function automatic logic [W-1:0] alternating();
+    for (int i = 0; i < W; i++) alternating[i] = i[0];
+  endfunction
+  function automatic logic [W-1:0] untouched();
+    untouched[0] = 1'b1;
+  endfunction
+  localparam logic [W-1:0] P = alternating();
+  localparam logic [W-1:0] Q = untouched();
+  initial begin
+    if (P !== {W / 2 {2'b10}})
+      $fatal(1, "a constant function wrote a result of %0d bits as %h", W, P);
+    if (Q !== {{W - 1 {1'bx}}, 1'b1})
+      $fatal(1, "a constant function's result of %0d bits starts as %b", W, Q);
+  end
+endmodule
+
 module top;
+  parameterized_result r40();
+  parameterized_result #(72) r72();
   int arr[5];
   bit [4:0] a_in;
   bit [4:0] a_out;

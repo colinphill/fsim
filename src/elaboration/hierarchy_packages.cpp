@@ -20385,7 +20385,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
         deferred_statements;
     std::vector<DeferredGeneratedSystemVerilogItem> deferred_generated;
     register_generated_class_specializations(
-        path, specialized->unit(), generate_occurrences);
+        path, *specialized, generate_occurrences);
     occurrence_interface_tables_.environment_occurrences.insert_or_assign(
         path, instance_occurrence.value());
     // In a design with DPI exports the instance's processes wait for the
@@ -20965,8 +20965,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
                     if (!design_.class_specializations_) {
                         design_.class_specializations_ = std::make_shared<
                             semantic::sv::ClassSpecializationIndex>(
-                            compiled_->semantics,
-                            compiled_->systemverilog_hir);
+                            *compiled_);
                     }
                     for (const auto& vpi_class_specialization :
                         design_.class_specializations_->result()
@@ -21031,7 +21030,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
             if (!design_.class_specializations_) {
                 design_.class_specializations_
                     = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-                        compiled_->semantics, compiled_->systemverilog_hir);
+                        *compiled_);
             }
             for (const auto& vpi_class :
                 compiled_->systemverilog_hir.classes()) {
@@ -21096,7 +21095,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
             if (!design_.class_specializations_) {
                 design_.class_specializations_
                     = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-                        compiled_->semantics, compiled_->systemverilog_hir);
+                        *compiled_);
             }
             for (const auto& vpi_class :
                 compiled_->systemverilog_hir.classes()) {
@@ -28243,7 +28242,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
     if (!design_.class_specializations_) {
         design_.class_specializations_
             = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-                compiled_->semantics, compiled_->systemverilog_hir);
+                *compiled_);
     }
     auto& live_classes = *design_.class_specializations_;
     const std::deque<semantic::sv::ClassSpecialization> class_specializations {
@@ -41076,7 +41075,7 @@ HierarchyBuilder::take_instance_class_specializations()
         return nullptr;
     }
     // A specialization of a generate scope or instance class is rebuilt from
-    // its identity at run time, unless an instance chose its value actuals.
+    // its identity at run time, unless it has values an instance chose.
     auto result = std::make_shared<
         std::vector<semantic::sv::ClassSpecialization>>();
     const auto& index = *design_.class_specializations_;
@@ -41089,7 +41088,7 @@ HierarchyBuilder::take_instance_class_specializations()
 }
 
 void HierarchyBuilder::register_generated_class_specializations(
-    const std::string_view path, const semantic::UnitId unit,
+    const std::string_view path, const semantic::SpecializedHirUnit& unit,
     const std::span<const hierarchy_sv_generate_detail::Occurrence>
         occurrences)
 {
@@ -41112,7 +41111,7 @@ void HierarchyBuilder::register_generated_class_specializations(
             }
         }
     }
-    const auto classes = systemverilog_unit_classes_->find(unit.value());
+    const auto classes = systemverilog_unit_classes_->find(unit.unit().value());
     const auto generated = std::ranges::any_of(occurrences,
         [](const hierarchy_sv_generate_detail::Occurrence& occurrence) {
             return occurrence.region != nullptr
@@ -41125,7 +41124,7 @@ void HierarchyBuilder::register_generated_class_specializations(
     auto& cache = design_.class_specializations_;
     if (!cache) {
         cache = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-            compiled_->semantics, compiled_->systemverilog_hir);
+            *compiled_);
     }
     const std::pair<std::string, std::string> instance {
         std::string { semantic::sv::class_instance_environment },
@@ -41134,7 +41133,7 @@ void HierarchyBuilder::register_generated_class_specializations(
     if (classes != systemverilog_unit_classes_->end()) {
         for (const auto& declaration : classes->second) {
             (void)cache->specialize_generated(
-                declaration, std::span { &instance, 1U });
+                declaration, std::span { &instance, 1U }, { }, &unit);
         }
     }
     for (const auto& occurrence : occurrences) {
@@ -41196,15 +41195,14 @@ void HierarchyBuilder::register_generated_class_specializations(
                 "class '" + identity + "' has no specialization: " + reason,
                 compiled_source_span(*compiled_, declaration->source));
         }
-        std::vector<std::pair<std::string, std::string>> environment {
-            instance
-        };
+        std::vector environment { instance };
         for (const auto& named : occurrence.specialization->specialization()
                  .hierarchy_identities) {
             environment.emplace_back(named.name, named.identity);
         }
         for (const auto& declaration : occurrence.region->class_declarations) {
-            (void)cache->specialize_generated(declaration, environment);
+            (void)cache->specialize_generated(
+                declaration, environment, { }, &*occurrence.specialization);
         }
     }
 }

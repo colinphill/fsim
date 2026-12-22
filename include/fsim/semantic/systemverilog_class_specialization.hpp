@@ -308,21 +308,35 @@ struct ClassInstanceActual {
 };
 
 /// The value the name or constant expression `expression` of a design element
-/// has in the instance `unit`; none where it does not fold there.
+/// has in the instance `unit`, for a parameter of type `declared` converted to
+/// it (IEEE 1800-2023 6.20.2, 10.8); none where it does not fold there.
 [[nodiscard]] std::optional<ClassInstanceActual> class_instance_value(
     const SpecializedHirUnit& unit, ExpressionId expression,
-    const std::function<std::optional<double>(ExpressionId)>& real_value);
+    const TypeReference* declared);
+
+/// class_instance_value in the scope of a class of `unit` whose parameters
+/// `actuals` binds (IEEE 1800-2023 8.25).
+[[nodiscard]] std::optional<ClassInstanceActual> class_scope_value(
+    const SpecializedHirUnit& unit, ExpressionId expression,
+    std::span<const SpecializedHirActualIdentity> actuals,
+    const TypeReference* declared);
+
+/// The typed constant evaluator, which elaboration provides: the integral or
+/// real value of an expression, converted to `declared` when given.
+using SystemVerilogTypedConstant = std::optional<ClassInstanceActual> (*)(
+    const SpecializedHirUnit& unit, ExpressionId expression,
+    const TypeReference* declared);
+void set_systemverilog_typed_constant(
+    SystemVerilogTypedConstant evaluator) noexcept;
 
 /// The actuals of the class-handle type `type` (nested class-type actuals
-/// included) that read parameters of the design element instance `unit`,
-/// folded in that instance, and its type actuals named through a type
-/// parameter of the instance (ClassInstanceActual::type). Empty when no
-/// actual reads one. `real_value` folds an expression of real type (the
-/// caller owns the real evaluator).
+/// included) that read parameters of the design element instance `unit`, by
+/// their expression alone (the specializer asks class_values_in for the
+/// value, in the type of the parameter), and its type actuals named through a
+/// type parameter of the instance (ClassInstanceActual::type). Empty when no
+/// actual reads one.
 [[nodiscard]] std::vector<ClassInstanceActual> class_instance_actuals(
-    const SpecializedHirUnit& unit, const TypeReference& type,
-    const std::function<std::optional<double>(ExpressionId)>& real_value
-    = { });
+    const SpecializedHirUnit& unit, const TypeReference& type);
 
 /// `specializations` as they are saved: ids of pooled constants removed
 /// (the constant itself stays in each parameter), since such an id is valid
@@ -337,6 +351,25 @@ void reintern_class_constants(
 
 class ClassSpecializationIndex;
 
+/// Makes one compiled design of the records a loaded design keeps apart.
+using WholeDesign = std::function<CompiledDesign()>;
+
+/// The value a constant expression of a design element has in the instance
+/// whose code is elaborated (class_scope_value there), the parameters of the
+/// class that reads it bound to the actuals.
+using ClassInstanceValue
+    = std::function<std::optional<ClassInstanceActual>(ExpressionId,
+        std::span<const SpecializedHirActualIdentity>,
+        const TypeReference* declared)>;
+
+/// The values instance `unit`, which outlives the result, gives the constants
+/// its classes read (IEEE 1800-2023 23.10); with a class's identity, empty when
+/// `unit` does not declare it.
+[[nodiscard]] ClassInstanceValue class_values_in(
+    const SpecializedHirUnit& unit);
+[[nodiscard]] ClassInstanceValue class_values_in(
+    const SpecializedHirUnit& unit, std::string_view declaration_identity);
+
 /// The specialization class type `named` names in the design element instance
 /// `unit` (IEEE 1800-2023 6.18, 8.25, 23.10), its names read in running
 /// specialization `context`. Without `or_running`, none for a type that
@@ -344,8 +377,7 @@ class ClassSpecializationIndex;
 [[nodiscard]] std::optional<ClassSpecializationId> specialize_in_instance(
     ClassSpecializationIndex& index, const SpecializedHirUnit& unit,
     const TypeReference& named, std::optional<ClassSpecializationId> context,
-    SourceSpanId source, bool or_running,
-    const std::function<std::optional<double>(ExpressionId)>& real_value);
+    SourceSpanId source, bool or_running);
 
 /// Where a write on an analysis imp of the governed UVM library goes: its
 /// write calls `m_imp.write(t)` (IEEE 1800.2-2020 12.2.10.2.2), with m_imp
@@ -365,20 +397,17 @@ struct AnalysisImpDelivery {
     bool virtual_method { };
 };
 
-/// The value a name of a design element has in the instance whose code is
-/// elaborated (class_instance_value there).
-using ClassInstanceValue
-    = std::function<std::optional<ClassInstanceActual>(ExpressionId)>;
-
 /// One design's class specializations, computed once, with the lookups
 /// lowering needs: by identity, by declaration or static selection, the
 /// base chain and the derived set.
 class ClassSpecializationIndex final {
 public:
-    /// Specialize the classes of a compiled model; the model and HIR must
-    /// outlive the index, which materializes further specializations on
-    /// demand.
-    ClassSpecializationIndex(const Model& semantics, const Hir& hir);
+    /// Specialize the classes of a compiled design, which must outlive the
+    /// index: it materializes further specializations on demand.
+    explicit ClassSpecializationIndex(const CompiledDesign& design);
+    /// As above for a loaded design, which keeps the records apart.
+    ClassSpecializationIndex(
+        const Model& semantics, const Hir& hir, WholeDesign whole);
     explicit ClassSpecializationIndex(ClassSpecializationResult result);
     ~ClassSpecializationIndex();
     ClassSpecializationIndex(const ClassSpecializationIndex&) = delete;
@@ -433,12 +462,14 @@ public:
     /// `environment` names (the genvar values and instance path of the scope
     /// in which the class is used), made from `base_specialization` (the
     /// default specialization when empty); none when the class is not
-    /// scope-specific or the environment lacks one of its names.
-    /// Materialized when new.
+    /// scope-specific or the environment lacks one of its names, or it reads
+    /// parameters of the design element that declares it and `instance` is no
+    /// unit of that. Materialized when new.
     [[nodiscard]] std::optional<ClassSpecializationId> specialize_generated(
         std::string_view declaration_identity,
         std::span<const std::pair<std::string, std::string>> environment,
-        std::string_view base_specialization = { });
+        std::string_view base_specialization = { },
+        const SpecializedHirUnit* instance = nullptr);
     /// The specialization an identity made by specialize_generated names,
     /// rebuilt from the identity alone (a loaded design names it).
     [[nodiscard]] std::optional<ClassSpecializationId>
@@ -530,6 +561,10 @@ private:
     const CompiledDesign& design,
     std::span<const ClassSpecializationRequest> requests = { });
 
+/// specialize_classes for a loaded design, which keeps the records apart.
+[[nodiscard]] ClassSpecializationResult specialize_classes(
+    const Model& semantics, const Hir& hir, WholeDesign whole);
+
 /// specialize_classes(design) that also binds the names of every class
 /// constraint in each specialization deriving its class
 /// (ClassSpecializationResult::constraint_bindings): a property, a member
@@ -538,13 +573,5 @@ private:
 /// 18.5, 8.13, 8.25, 23.9, 26.3).
 [[nodiscard]] ClassSpecializationResult specialize_classes_binding_constraints(
     const CompiledDesign& design);
-
-/// Non-owning specialization entry point for consumers which already retain
-/// the semantic model and SystemVerilog HIR as separate fields. This has the
-/// same behavior as the CompiledDesign overload and never reconstructs syntax.
-[[nodiscard]] ClassSpecializationResult specialize_classes(
-    const Model& semantics,
-    const Hir& hir,
-    std::span<const ClassSpecializationRequest> requests = { });
 
 } // namespace fsim::semantic::sv

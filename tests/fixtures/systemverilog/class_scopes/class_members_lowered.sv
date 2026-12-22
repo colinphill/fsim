@@ -437,8 +437,190 @@ module sp_sub #(int A = 1);
   end
 endmodule
 
+// The value of a class parameter is its actual or default evaluated in the
+// parameter's type, in the specialization that writes it (IEEE 1800-2023
+// 6.20.2, 8.25, 10.8, 11.6.1).
+package AvPkg;
+  localparam bit [3:0] NARROW = 17;
+  parameter byte SIGNED = 8'hff;
+  localparam longint WIDE = 32'h7fffffff + 1;
+endpackage
+class AvInt #(int P = 0);
+  static function int f(); return P; endfunction
+endclass
+class AvLong #(longint P = 0);
+  static function longint f(); return P; endfunction
+endclass
+class AvTyped #(longint P = 1, byte B = 0, real R = 0, bit [3:0] N = 0);
+  static int cnt;
+  static function longint p(); return P; endfunction
+  static function int b(); return B; endfunction
+  static function real r(); return R; endfunction
+  static function int n(); return N; endfunction
+  static function int up(); cnt++; return cnt; endfunction
+endclass
+class AvPacked #(bit [3:0] N = 5, byte B = -1, bit [7:0] U = 200);
+  typedef AvInt #({N, N}) joined;
+  typedef AvInt #($bits(N)) bits;
+  typedef AvInt #(~N) inverted;
+  typedef AvInt #({1'b1, B}) mixed;
+  typedef AvInt #((U + 8'd100) >> 1) sum;
+  typedef AvInt #(N[2:1]) part;
+endclass
+class AvOverflow #(int A = 2147483647);
+  typedef AvTyped #(A + 1, A, A / 2, A) t;
+  typedef AvTyped #(.P(A + 64'd1), .B(8'hff), .N(-1)) u;
+endclass
+class AvContext #(int A = 8, longint P = A > 0 ? A + 2147483640 : 0, bit [63:0] T = ~4'd2,
+    int Q = (4'd2 + 4'd14) / 4'd2, longint H = -8 >> 1);
+  static function bit ok();
+    return P == 64'd2147483648 && T == 64'hffff_ffff_ffff_fffd && Q == 8 && H == 64'h7fff_ffff_ffff_fffc;
+  endfunction
+endclass
+class AvShift #(int P = -8 >> 1);
+  static function int f(); return P; endfunction
+endclass
+class AvCast #(int P = 4'(15));
+  static function int f(); return P; endfunction
+endclass
+class AvStatic;
+  static function int g(int a); return a * 3; endfunction
+  static function bit [3:0] n(int a); return a; endfunction
+endclass
+class AvCalled #(longint P = AvStatic::g(2) + 2147483647, int Z = {AvStatic::n(1), AvStatic::n(2)},
+    int W = AvStatic::n(15) + 1);
+  static function bit ok(); return P == 64'd2147483653 && Z == 18 && W == 16; endfunction
+endclass
+class AvText #(string A = "a", bit E = (A == "a"), bit G = (A > "aa"));
+  static function int f(); return E * 10 + G; endfunction
+endclass
+class AvReal #(real R = 1.5);
+  localparam real R2 = R * 2;
+  static function real r(); return R2; endfunction
+endclass
+class AvThrough #(real R = 2.0, string N = "w");
+  typedef AvReal #(R + 0.25) t;
+  typedef SpDefault #(1, {N, "x"}) text_t;
+endclass
+class AvOuter #(int V = 0);
+  class I;
+    class J #(int W = 1);
+      static function int f(); return V * 100 + W; endfunction
+    endclass
+    typedef J #(8) j8;
+    static function int own(); return J #(4)::f(); endfunction
+    static function int other(); return AvDerived::I::J #(4)::f(); endfunction
+  endclass
+endclass
+class AvDerived extends AvOuter #(5);
+endclass
+class AvGrand extends AvDerived;
+endclass
+class AvBase #(int B = 2);
+  int q = B;
+  function int r(); return B; endfunction
+  static function int s(); return B * 2; endfunction
+endclass
+
+// A random property of an enumeration type holds one of its members, negative
+// and 64-bit ones and an unnamed type's included (IEEE 1800-2023 18.4, 6.19).
+typedef enum int { AvNegative = -3, AvNext, AvAfter } av_negative_t;
+typedef enum longint { AvLowest = 64'h8000_0000_0000_0000, AvOne = 1 } av_long_t;
+typedef enum bit [63:0] { AvAllOnes = 64'hffff_ffff_ffff_ffff, AvFive = 5 } av_wide_t;
+class AvRandom #(type T = int);
+  rand T x;
+  rand T q[2];
+endclass
+class AvEnums;
+  rand av_negative_t e;
+  rand av_long_t l;
+  rand av_wide_t u;
+  rand enum { AvTwo = 2, AvThree } unnamed;
+  rand enum bit [3:0] { AvNine = 9, AvFour = 4 } narrow;
+endclass
+
+// A class of a module extends a class of the instance's parameters.
+module av_instance #(parameter int A = 1);
+  class H extends AvBase #(A * 2);
+    function int hr(); return B + A; endfunction
+  endclass
+  class M extends H;
+  endclass
+  H h = new;
+  M m = new;
+  initial begin
+    #A;
+    if (h.r() != A * 2 || h.q != A * 2 || h.hr() != A * 3 || h.s() != A * 4 || m.r() != A * 2 || H::s() != A * 4)
+      $fatal(1, "a base of instance %0d read %0d %0d %0d %0d %0d %0d", A, h.r(), h.q, h.hr(), h.s(), m.r(), H::s());
+  end
+endmodule
+
+module av_checks;
+  av_instance a1();
+  av_instance #(5) a5();
+  av_instance #(7) a7();
+  initial begin
+    if (AvLong#(AvPkg::NARROW)::f() != 1 || AvLong#(AvPkg::SIGNED)::f() != -1 || AvLong#(AvPkg::WIDE)::f() != 64'd2147483648)
+      $fatal(1, "a package constant as an actual read %0d %0d %0d", AvLong#(AvPkg::NARROW)::f(),
+          AvLong#(AvPkg::SIGNED)::f(), AvLong#(AvPkg::WIDE)::f());
+    if (AvPacked#()::joined::f() != 85 || AvPacked#()::bits::f() != 4 || AvPacked#()::inverted::f() != -6
+        || AvPacked#()::mixed::f() != 511 || AvPacked#()::sum::f() != 150 || AvPacked#()::part::f() != 2)
+      $fatal(1, "an actual of packed parameter defaults read %0d %0d %0d %0d %0d %0d", AvPacked#()::joined::f(),
+          AvPacked#()::bits::f(), AvPacked#()::inverted::f(), AvPacked#()::mixed::f(), AvPacked#()::sum::f(), AvPacked#()::part::f());
+    if (AvPacked#(7, 2, 100)::joined::f() != 119 || AvPacked#(7, 2, 100)::inverted::f() != -8
+        || AvPacked#(7, 2, 100)::mixed::f() != 258 || AvPacked#(7, 2, 100)::sum::f() != 100 || AvPacked#(7, 2, 100)::part::f() != 3)
+      $fatal(1, "an actual of packed parameters of three widths read %0d %0d %0d %0d %0d", AvPacked#(7, 2, 100)::joined::f(),
+          AvPacked#(7, 2, 100)::inverted::f(), AvPacked#(7, 2, 100)::mixed::f(), AvPacked#(7, 2, 100)::sum::f(), AvPacked#(7, 2, 100)::part::f());
+    if (AvOverflow#()::t::p() != 64'd2147483648 || AvOverflow#()::t::b() != -1 || AvOverflow#()::t::n() != 15)
+      $fatal(1, "an actual evaluated in its parameter's type read %0d %0d %0d", AvOverflow#()::t::p(),
+          AvOverflow#()::t::b(), AvOverflow#()::t::n());
+    if (AvOverflow#()::u::p() != 64'd2147483648 || AvOverflow#()::u::b() != -1 || AvOverflow#()::u::n() != 15)
+      $fatal(1, "a named actual evaluated in its parameter's type read %0d %0d %0d", AvOverflow#()::u::p(),
+          AvOverflow#()::u::b(), AvOverflow#()::u::n());
+    if (AvTyped#(.N(1))::up() != 1 || AvTyped#(.N(17))::up() != 2 || AvTyped#(.N(4'd1))::up() != 3 || AvTyped#(.N(2))::up() != 1)
+      $fatal(1, "actuals equal after conversion are not one specialization");
+    if (!AvContext#()::ok()) $fatal(1, "a default does not take the width of its parameter");
+    if (AvShift#()::f() != 2147483644 || AvCast#()::f() != -1)
+      $fatal(1, "a default of 32-bit operands read %0d %0d", AvShift#()::f(), AvCast#()::f());
+    if (!AvCalled#()::ok()) $fatal(1, "a class function call in a default has another width");
+    if (AvText#()::f() != 10 || AvText#("b")::f() != 1 || AvText#("ab")::f() != 1 || AvText#("aa")::f() != 0)
+      $fatal(1, "a string comparison in a default read %0d %0d %0d %0d", AvText#()::f(), AvText#("b")::f(),
+          AvText#("ab")::f(), AvText#("aa")::f());
+    if (AvThrough#()::t::r() != 4.5 || AvThrough#(3.0)::t::r() != 6.5 || AvThrough#(1.0, "k")::text_t::m() != "kxx")
+      $fatal(1, "a real or string actual through a typedef read %g %g %s", AvThrough#()::t::r(),
+          AvThrough#(3.0)::t::r(), AvThrough#(1.0, "k")::text_t::m());
+    if (AvDerived::I::J#(4)::f() != 504 || AvDerived::I::J#()::f() != 501 || AvGrand::I::J#(.W(6))::f() != 506
+        || AvDerived::I::j8::f() != 508)
+      $fatal(1, "an inherited nested class read %0d %0d %0d %0d", AvDerived::I::J#(4)::f(), AvDerived::I::J#()::f(),
+          AvGrand::I::J#(.W(6))::f(), AvDerived::I::j8::f());
+    if (AvOuter#(7)::I::own() != 704 || AvOuter#(7)::I::other() != 504)
+      $fatal(1, "a nested class named in a specialization read %0d %0d", AvOuter#(7)::I::own(), AvOuter#(7)::I::other());
+  end
+  initial begin : random_enumerations
+    automatic AvRandom #(av_negative_t) negative = new;
+    automatic AvRandom #(av_long_t) long = new;
+    automatic AvRandom #(av_wide_t) wide = new;
+    automatic AvEnums own = new;
+    automatic int outside[4];
+    repeat (40) begin
+      void'(negative.randomize());
+      void'(long.randomize());
+      void'(wide.randomize());
+      void'(own.randomize());
+      if (!(negative.x inside {AvNegative, AvNext, AvAfter}) || !(negative.q[1] inside {AvNegative, AvNext, AvAfter})) outside[0]++;
+      if (!(long.x inside {AvLowest, AvOne})) outside[1]++;
+      if (!(wide.x inside {AvAllOnes, AvFive}) || !(wide.q[0] inside {AvAllOnes, AvFive})) outside[2]++;
+      if (!(own.e inside {AvNegative, AvNext, AvAfter}) || !(own.l inside {AvLowest, AvOne}) || !(own.u inside {AvAllOnes, AvFive})
+          || !(int'(own.unnamed) inside {2, 3}) || !(int'(own.narrow) inside {9, 4})) outside[3]++;
+    end
+    if (outside[0] != 0 || outside[1] != 0 || outside[2] != 0 || outside[3] != 0)
+      $fatal(1, "random enumeration values outside the type: %0d %0d %0d %0d", outside[0], outside[1], outside[2], outside[3]);
+  end
+endmodule
+
 module top;
   import cm_k::*;
+  av_checks av();
   localparam int CmA = 30;
   localparam int iw = 60;
   typedef cm_u_t cm_mu_t;

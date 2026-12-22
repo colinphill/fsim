@@ -2269,8 +2269,8 @@ std::optional<std::uint32_t> Lowerer::hir_generate_class_specialization(
         environment.emplace_back(
             std::string { semantic::sv::class_instance_environment }, *path);
     }
-    const auto generated
-        = index.specialize_generated(identity, environment, base);
+    const auto generated = index.specialize_generated(
+        identity, environment, base, specialized_hir_unit_);
     if (generated) {
         // The lowered code depends on the scope being generated, so a
         // process template of another iteration cannot stand for it.

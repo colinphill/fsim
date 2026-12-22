@@ -202,6 +202,20 @@ bool VerilogParser::parse_class_property(
       literal.span = literal.declaration.span;
       declaration.properties.push_back(std::move(literal));
     }
+    // Its hidden typedef defines the properties' type, as a module's does.
+    std::vector<EnumLiteralDeclaration> literals;
+    for (std::size_t index = 0;
+         index < common_type.enumeration_literals.size(); ++index) {
+      const auto& value = common_type.systemverilog_enumeration_values[index];
+      literals.push_back(
+          {common_type.enumeration_literals[index], value, value.span});
+    }
+    if (!literals.empty()) {
+      declaration.type_aliases.push_back(
+          {anonymous_enumeration_type_name(literals.front().name),
+              common_type, span_from(start, previous()), std::move(literals),
+              TypeDeclarationKind::SystemVerilogTypedef, {}, {}, {}, false});
+    }
   }
   for (;;) {
     const auto name = expect_identifier("class property name");

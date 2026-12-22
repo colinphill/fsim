@@ -8,45 +8,81 @@
 #include "fsim/support/systemverilog_real_text.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace fsim::semantic::sv {
 
+namespace {
+
+std::atomic<SystemVerilogTypedConstant> shared_typed_constant { nullptr };
+
+} // namespace
+
+void set_systemverilog_typed_constant(
+    const SystemVerilogTypedConstant evaluator) noexcept
+{
+    shared_typed_constant.store(evaluator, std::memory_order_release);
+}
+
+std::optional<ClassInstanceActual> class_scope_value(
+    const SpecializedHirUnit& unit, const ExpressionId expression,
+    const std::span<const SpecializedHirActualIdentity> actuals,
+    const TypeReference* const declared)
+{
+    if (actuals.empty()) {
+        return class_instance_value(unit, expression, declared);
+    }
+    const auto scope = unit.with_class_scope_actuals(actuals);
+    return scope != nullptr
+        ? class_instance_value(*scope, expression, declared)
+        : std::nullopt;
+}
+
 std::optional<ClassInstanceActual> class_instance_value(
     const SpecializedHirUnit& unit, const ExpressionId expression,
-    const std::function<std::optional<double>(ExpressionId)>& real_value)
+    const TypeReference* const declared)
 {
-    // A real value, an integral value, a string, else a four-state one.
-    if (const auto real = real_value ? real_value(expression) : std::nullopt) {
-        return ClassInstanceActual { expression, false, false, true,
-            support::systemverilog_real_text(*real) };
-    }
-    if (const auto value = unit.evaluate_integral_expression(expression)) {
-        return ClassInstanceActual { expression, false, false, false,
-            std::to_string(*value) };
-    }
     if (const auto text = unit.evaluate_string_expression(expression)) {
         return ClassInstanceActual { expression, false, true, false, *text };
     }
-    if (const auto bits
-        = unit.evaluate_systemverilog_bits_expression(expression)) {
-        return ClassInstanceActual { expression, true, false, false,
-            std::to_string(bits->size()) + "'b" + *bits };
-    }
-    return std::nullopt;
+    const auto evaluate = shared_typed_constant.load(std::memory_order_acquire);
+    return evaluate != nullptr ? evaluate(unit, expression, declared)
+                               : std::nullopt;
+}
+
+ClassInstanceValue class_values_in(const SpecializedHirUnit& unit)
+{
+    return [&unit](const ExpressionId expression,
+               const std::span<const SpecializedHirActualIdentity> actuals,
+               const TypeReference* const declared) {
+        return class_scope_value(unit, expression, actuals, declared);
+    };
+}
+
+ClassInstanceValue class_values_in(const SpecializedHirUnit& unit,
+    const std::string_view declaration_identity)
+{
+    const auto* const declaration
+        = unit.design().systemverilog_class_with_declaration_identity(
+            declaration_identity);
+    const auto* const scope = declaration != nullptr
+        ? unit.design().find_scope(declaration->scope) : nullptr;
+    return scope != nullptr && scope->unit == unit.unit()
+        ? class_values_in(unit) : ClassInstanceValue { };
 }
 
 std::optional<ClassSpecializationId> specialize_in_instance(
     ClassSpecializationIndex& index, const SpecializedHirUnit& unit,
     const TypeReference& named,
     const std::optional<ClassSpecializationId> context,
-    const SourceSpanId source, const bool or_running,
-    const std::function<std::optional<double>(ExpressionId)>& real_value)
+    const SourceSpanId source, const bool or_running)
 {
     const bool from_class = selected_from_class(named);
     if (named.class_identity.empty() && !from_class) {
@@ -55,21 +91,18 @@ std::optional<ClassSpecializationId> specialize_in_instance(
     // A typedef's own type is specialized as written (a qualified `p::k_t h`
     // whose actuals read the package's names, 26.3).
     const auto& type = named_class_type(unit.design().systemverilog_hir, named);
-    const auto values = class_instance_actuals(unit, type, real_value);
+    const auto values = class_instance_actuals(unit, type);
     if (values.empty() && !or_running && &type == &named && !from_class
         && type.class_owner.empty()
         && index.generate_iterators(type.class_identity).empty()) {
         return std::nullopt;
     }
-    return index.specialize(type, context, source, values,
-        [&](const ExpressionId expression) {
-            return class_instance_value(unit, expression, real_value);
-        });
+    return index.specialize(
+        type, context, source, values, class_values_in(unit));
 }
 
 std::vector<ClassInstanceActual> class_instance_actuals(
-    const SpecializedHirUnit& unit, const TypeReference& written,
-    const std::function<std::optional<double>(ExpressionId)>& real_value)
+    const SpecializedHirUnit& unit, const TypeReference& written)
 {
     std::vector<ClassInstanceActual> values;
     // A typedef's actuals are read where it declares them (6.18).
@@ -77,8 +110,7 @@ std::vector<ClassInstanceActual> class_instance_actuals(
         = named_class_type(unit.design().systemverilog_hir, written);
     // Those of the class it is selected from, then its own.
     if (!type.class_owner.empty()) {
-        values = class_instance_actuals(
-            unit, type.class_owner.front(), real_value);
+        values = class_instance_actuals(unit, type.class_owner.front());
     }
     if (selected_from_class(type)) {
         if (!type.class_owner.empty()) {
@@ -87,7 +119,7 @@ std::vector<ClassInstanceActual> class_instance_actuals(
         const auto* const named
             = unit.design().systemverilog_hir.find_type(type.target.target);
         return named != nullptr
-            ? class_instance_actuals(unit, named->base, real_value) : values;
+            ? class_instance_actuals(unit, named->base) : values;
     }
     if (type.class_identity.empty()
         || type.interface_parameter_actuals.empty()) {
@@ -276,13 +308,8 @@ std::vector<ClassInstanceActual> class_instance_actuals(
                 continue;
             }
             visited.clear();
-            if (!reads_instance_parameter(*actual.expression)) {
-                continue;
-            }
-            // The whole actual folds in this instance.
-            if (auto value = class_instance_value(
-                    unit, *actual.expression, real_value)) {
-                values.push_back(std::move(*value));
+            if (reads_instance_parameter(*actual.expression)) {
+                values.emplace_back().expression = *actual.expression;
             }
         }
     };

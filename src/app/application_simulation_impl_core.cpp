@@ -79,6 +79,24 @@ namespace fsim::app {
 
 namespace {
 
+// The values a random variable of an enumeration of `width` bits, at most
+// 64, takes, each once (IEEE 1800-2023 18.4, 6.19).
+[[nodiscard]] std::vector<runtime::PackedLogic4> enumeration_domain(
+    const std::span<const std::uint64_t> values, const std::size_t width)
+{
+    const auto mask = width >= 64U ? ~std::uint64_t { }
+                                   : (std::uint64_t { 1 } << width) - 1U;
+    std::vector<runtime::PackedLogic4> domain;
+    for (const auto value : values) {
+        const auto encoded
+            = runtime::PackedLogic4::from_aval_bval(width, value & mask, 0U);
+        if (std::ranges::find(domain, encoded) == domain.end()) {
+            domain.push_back(encoded);
+        }
+    }
+    return domain;
+}
+
 // The random state of a container element in a solve: a built-in element
 // type is its kind, a user type keeps its name, as the constraint profile
 // of a binding gives them (systemverilog_constraint_profile).
@@ -424,7 +442,10 @@ Simulation::Impl::runtime_class_index() const
     if (!generated_class_index) {
         generated_class_index
             = std::make_unique<semantic::sv::ClassSpecializationIndex>(
-                built.semantics, built.systemverilog_hir);
+                built.semantics, built.systemverilog_hir, [this] {
+                    return semantic::CompiledDesign { built.semantics,
+                        built.systemverilog_hir, built.vhdl_hir.get() };
+                });
         // The index starts from the specializations the design was
         // elaborated with; only those it makes later are new.
         generated_class_index_published = generated_class_index->size();
@@ -1247,19 +1268,8 @@ void Simulation::Impl::add_constraint_state_variables(
                 || property.bit_width == 0U || property.bit_width > 64U) {
                 continue;
             }
-            auto& domain = domains[property.canonical_identity];
-            domain.clear();
-            for (const auto value : property.enumeration_domain) {
-                const auto masked = property.bit_width == 64U
-                    ? value
-                    : value
-                        & ((std::uint64_t { 1 } << property.bit_width) - 1U);
-                const auto encoded = runtime::PackedLogic4::from_aval_bval(
-                    property.bit_width, masked, 0U);
-                if (std::ranges::find(domain, encoded) == domain.end()) {
-                    domain.push_back(encoded);
-                }
-            }
+            domains[property.canonical_identity] = enumeration_domain(
+                property.enumeration_domain, property.bit_width);
         }
         return domains;
     };
@@ -1804,29 +1814,13 @@ void Simulation::Impl::add_constraint_state_variables(
                         auto& domains = node == 0U
                             ? request.property_domains
                             : members[node - 1U].property_domains;
-                        auto& domain = domains[property.canonical_identity
-                            + leaf.path];
-                        domain.clear();
-                        for (const auto literal :
+                        auto domain = enumeration_domain(
                             semantic::sv::systemverilog_enumeration_values(
-                                built.systemverilog_hir, *enumeration)) {
-                            const auto encoded
-                                = runtime::PackedLogic4::from_aval_bval(
-                                    leaf.width,
-                                    leaf.width == 64U ? literal
-                                        : literal
-                                            & ((std::uint64_t { 1 }
-                                                   << leaf.width)
-                                                - 1U),
-                                    0U);
-                            if (std::ranges::find(domain, encoded)
-                                == domain.end()) {
-                                domain.push_back(encoded);
-                            }
-                        }
-                        if (domain.empty()) {
-                            domains.erase(
-                                property.canonical_identity + leaf.path);
+                                built.systemverilog_hir, *enumeration),
+                            leaf.width);
+                        if (!domain.empty()) {
+                            domains[property.canonical_identity + leaf.path]
+                                = std::move(domain);
                         }
                     }
                     container.element_paths.push_back(leaf.path);
@@ -2043,17 +2037,8 @@ void Simulation::Impl::add_constraint_state_variables(
                 auto& domains = node == 0U
                     ? request.property_domains
                     : members[node - 1U].property_domains;
-                auto& domain = domains[property.canonical_identity];
-                domain.clear();
-                for (const auto value : property.enumeration_domain) {
-                    const auto masked = width == 64U ? value
-                        : value & ((std::uint64_t { 1 } << width) - 1U);
-                    const auto encoded = runtime::PackedLogic4::from_aval_bval(
-                        width, masked, 0U);
-                    if (std::ranges::find(domain, encoded) == domain.end()) {
-                        domain.push_back(encoded);
-                    }
-                }
+                domains[property.canonical_identity]
+                    = enumeration_domain(property.enumeration_domain, width);
             }
             std::optional<runtime::simir::ContainerValue> shaped;
             if (const auto& stored = class_heap.property(

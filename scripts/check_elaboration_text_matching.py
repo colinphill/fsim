@@ -222,7 +222,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/app/application_simulation_internal.hpp": {"string_keyed": 17},
     "src/app/application_standard_library.cpp": {"split": 5, "string_keyed": 3, "prefix": 2, "literal_eq": 24},
     "src/app/application_standard_library_load.cpp": {"string_keyed": 3, "prefix": 1},
-    "src/app/application_systemverilog_class_hir.cpp": {"split": 1, "string_keyed": 5, "prefix": 1, "literal_eq": 6},
+    "src/app/application_systemverilog_class_hir.cpp": {"split": 1, "string_keyed": 4, "prefix": 1, "literal_eq": 4},
     "src/app/application_systemverilog_coverage_hir.cpp": {"string_keyed": 4},
     "src/app/application_systemverilog_executable_hir.cpp": {"split": 7, "string_keyed": 1, "literal_eq": 1},
     "src/app/application_systemverilog_hir.cpp": {"string_keyed": 1},

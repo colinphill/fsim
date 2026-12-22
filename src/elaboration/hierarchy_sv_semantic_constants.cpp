@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "hierarchy_sv_constant_evaluator.hpp"
+
+#include "fsim/semantic/compiled_design_specialization.hpp"
+#include "fsim/semantic/systemverilog_constant_array.hpp"
+#include "fsim/semantic/systemverilog_class_specialization.hpp"
+#include "fsim/support/systemverilog_real_text.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+// The typed constant evaluator as the semantic layer asks it. This is part of
+// the library that is always loaded: analysis evaluates class parameters, and
+// the elaborator's own library is loaded only to elaborate.
+
+namespace fsim::elaboration {
+
+using semantic::sv::ExpressionKind;
+
+namespace {
+
+// The value of `expression`, for a parameter of type `declared` in the
+// context of that type and converted to it (IEEE 1800-2023 6.20.2, 10.8).
+std::optional<HirSystemVerilogConstant>
+typed_parameter_value(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression,
+    const semantic::sv::TypeReference* const declared, std::string& error)
+{
+    const auto kind = declared != nullptr
+        ? hir_systemverilog_declared_scalar_kind(
+              specialization, *declared, specialization.scope())
+        : frontend::SystemVerilogScalarKind::None;
+    if (declared == nullptr || kind != frontend::SystemVerilogScalarKind::None) {
+        auto value = evaluate_hir_systemverilog_value(
+            specialization, expression, error);
+        return value && kind != frontend::SystemVerilogScalarKind::None
+            ? convert_hir_systemverilog_value_kind(
+                  std::move(*value), kind, error)
+            : value;
+    }
+    return evaluate_hir_systemverilog_typed_constant(
+        specialization, expression, *declared, error);
+}
+
+} // namespace
+
+bool register_semantic_constant_evaluators()
+{
+    // Generate selection in a specialization reaches this evaluator where its
+    // integral fast path stops (IEEE 1800-2017 27.5).
+    semantic::set_systemverilog_constant_integral(
+        [](const semantic::SpecializedHirUnit& unit,
+            const semantic::ExpressionId expression)
+            -> std::optional<std::int64_t> {
+            std::string error;
+            const auto value = evaluate_hir_systemverilog_constant(
+                unit, expression, error);
+            return value ? value->integer_value() : std::nullopt;
+        });
+
+    // An element of an unpacked array parameter actual whose elements are not
+    // all 64-bit integers: a string, a real-family value, or a pattern in the
+    // formal's element type (IEEE 1800-2017 6.20.2, 10.9).
+    semantic::set_systemverilog_constant_element(
+        [](const semantic::SpecializedHirUnit& unit,
+            const semantic::ExpressionId expression,
+            const semantic::sv::TypeReference& element_type)
+            -> std::optional<std::string> {
+            if (element_type.value_form == semantic::sv::TypeForm::string
+                || element_type.builtin
+                    == support::SystemVerilogBuiltinType::string) {
+                const auto text = unit.evaluate_string_expression(expression);
+                return text ? std::optional {
+                                  semantic::systemverilog_string_identity(
+                                      *text) }
+                            : std::nullopt;
+            }
+            std::string error;
+            const auto view = unit.find_expression(expression);
+            const auto value = view && view->systemverilog != nullptr
+                    && view->systemverilog->kind
+                        == ExpressionKind::assignment_pattern
+                ? evaluate_hir_systemverilog_typed_constant(
+                      unit, expression, element_type, error)
+                : evaluate_hir_systemverilog_value(unit, expression, error);
+            return value ? std::optional { value->canonical() }
+                         : std::nullopt;
+        });
+
+    // A constant function call as an unpacked array parameter actual
+    // (IEEE 1800-2017 13.4.3, 23.10).
+    semantic::set_systemverilog_constant_array(
+        [](const semantic::SpecializedHirUnit& unit,
+            const semantic::ExpressionId expression)
+            -> std::optional<std::vector<std::int64_t>> {
+            std::string error;
+            const auto array = evaluate_hir_systemverilog_array_constant(
+                unit, expression, error);
+            if (!array) {
+                return std::nullopt;
+            }
+            std::vector<std::int64_t> values;
+            values.reserve(array->elements.size());
+            for (const auto& element : array->elements) {
+                const auto value = element.integer_value();
+                if (!value) {
+                    return std::nullopt;
+                }
+                values.push_back(*value);
+            }
+            return values;
+        });
+
+    // The value of a class parameter or actual (IEEE 1800-2023 6.20.2, 8.25).
+    semantic::sv::set_systemverilog_typed_constant(
+        [](const semantic::SpecializedHirUnit& unit,
+            const semantic::ExpressionId expression,
+            const semantic::sv::TypeReference* const declared)
+            -> std::optional<semantic::sv::ClassInstanceActual> {
+            std::string error;
+            const auto value = typed_parameter_value(
+                unit, expression, declared, error);
+            if (!value) {
+                return std::nullopt;
+            }
+            semantic::sv::ClassInstanceActual result;
+            result.expression = expression;
+            if (value->scalar) {
+                if (!frontend::is_real_scalar_kind(value->scalar->kind)) {
+                    return std::nullopt;
+                }
+                result.real = true;
+                result.text = support::systemverilog_real_text(
+                    value->scalar->real().value_or(0.0));
+                return result;
+            }
+            result.text = value->display();
+            result.logic = result.text.find('\'') != std::string::npos;
+            return result;
+        });
+    return true;
+}
+
+} // namespace fsim::elaboration

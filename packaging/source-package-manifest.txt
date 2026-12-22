@@ -1002,6 +1002,8 @@ src/elaboration/hierarchy_sv_aliases.cpp
 src/elaboration/hierarchy_sv_configuration.cpp
 src/elaboration/hierarchy_sv_constant_evaluator.cpp
 src/elaboration/hierarchy_sv_constant_evaluator.hpp
+src/elaboration/hierarchy_sv_constant_operands.cpp
+src/elaboration/hierarchy_sv_constant_operands.hpp
 src/elaboration/hierarchy_sv_constant_program.cpp
 src/elaboration/hierarchy_sv_constant_program.hpp
 src/elaboration/hierarchy_sv_declarations.cpp
@@ -1016,6 +1018,7 @@ src/elaboration/hierarchy_sv_parameters_internal.hpp
 src/elaboration/hierarchy_sv_ports.cpp
 src/elaboration/hierarchy_sv_ports_internal.hpp
 src/elaboration/hierarchy_sv_processes.cpp
+src/elaboration/hierarchy_sv_semantic_constants.cpp
 src/elaboration/hierarchy_sv_strings.cpp
 src/elaboration/hierarchy_sv_type_layout.cpp
 src/elaboration/hierarchy_sv_type_layout_internal.hpp
@@ -1487,8 +1490,10 @@ src/semantic/integral_identity_memo.hpp
 src/semantic/model.cpp
 src/semantic/resolution_memo.hpp
 src/semantic/sva_plan.cpp
-src/semantic/systemverilog_class_constant_arithmetic.cpp
-src/semantic/systemverilog_class_constant_arithmetic.hpp
+src/semantic/systemverilog_class_bindings.cpp
+src/semantic/systemverilog_class_bindings.hpp
+src/semantic/systemverilog_class_constant_evaluator.cpp
+src/semantic/systemverilog_class_constant_evaluator.hpp
 src/semantic/systemverilog_class_instance_actuals.cpp
 src/semantic/systemverilog_class_specialization.cpp
 src/semantic/systemverilog_generated_class_identity.cpp

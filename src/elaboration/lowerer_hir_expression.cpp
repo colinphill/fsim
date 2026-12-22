@@ -37657,9 +37657,8 @@ Lowerer::class_specializations() const
 {
     auto& cache = design_.class_specializations_;
     if (!cache) {
-        const auto& design = specialized_hir_unit_->design();
         cache = std::make_shared<semantic::sv::ClassSpecializationIndex>(
-            design.semantics, design.systemverilog_hir);
+            specialized_hir_unit_->design());
     }
     return *cache;
 }
