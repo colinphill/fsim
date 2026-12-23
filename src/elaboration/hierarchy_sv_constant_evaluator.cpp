@@ -115,6 +115,27 @@ void sv_const_printf(const char* const format, ...)
     return enabled;
 }
 
+using DeclaredBounds = std::pair<std::int64_t, std::int64_t>;
+
+/// The bounds of a declared range. In a class (`in_class`) they read the
+/// parameters of the specialization being evaluated (IEEE 1800-2023 8.25),
+/// where a bound already folded holds the parameters' defaults.
+template <typename Evaluate>
+[[nodiscard]] std::optional<DeclaredBounds> declared_bounds(
+    const semantic::sv::PackedRange& range, const bool in_class,
+    const Evaluate& evaluate)
+{
+    const auto bound = [&](const std::optional<std::int64_t> folded,
+                           const std::optional<semantic::ExpressionId> written)
+        -> std::optional<std::int64_t> {
+        return written && (in_class || !folded) ? evaluate(*written) : folded;
+    };
+    const auto left = bound(range.left, range.left_expression);
+    const auto right = bound(range.right, range.right_expression);
+    return left && right ? std::optional { DeclaredBounds { *left, *right } }
+                         : std::nullopt;
+}
+
 [[nodiscard]] std::optional<std::uint64_t> resolved_type_width(
     const semantic::sv::TypeReference& type,
     const semantic::SpecializedHirUnit* const specialization,
@@ -128,6 +149,14 @@ void sv_const_printf(const char* const format, ...)
         return bound != nullptr
             ? (*bound)(expression)
             : specialization->evaluate_integral_expression(expression);
+    };
+    const auto bounds = [&](const semantic::sv::PackedRange& range) {
+        return declared_bounds(range, bound != nullptr,
+            [&](const semantic::ExpressionId expression)
+                -> std::optional<std::int64_t> {
+                return specialization != nullptr
+                    ? bound_value(expression) : std::nullopt;
+            });
     };
     // A fixed-size unpacked array has the bits of all its elements; other
     // unpacked containers have no fixed width (IEEE 1800-2017 20.6.2).
@@ -159,22 +188,12 @@ void sv_const_printf(const char* const format, ...)
         auto width = resolved_type_width(
             element, specialization, visiting, bound);
         for (const auto& dimension : type.unpacked_dimensions) {
-            auto left = dimension.left;
-            auto right = dimension.right;
-            if (specialization != nullptr) {
-                if (!left && dimension.left_expression) {
-                    left = bound_value(
-                        *dimension.left_expression);
-                }
-                if (!right && dimension.right_expression) {
-                    right = bound_value(
-                        *dimension.right_expression);
-                }
-            }
-            if (!width || !left || !right) {
+            const auto range = bounds(dimension);
+            if (!width || !range) {
                 return std::nullopt;
             }
-            const auto count = support::index_distance(*left, *right) + 1U;
+            const auto count
+                = support::index_distance(range->first, range->second) + 1U;
             if (count == 0U
                 || *width > std::numeric_limits<std::uint64_t>::max() / count) {
                 return std::nullopt;
@@ -184,22 +203,12 @@ void sv_const_printf(const char* const format, ...)
         return width;
     }
     if (type.packed_range) {
-        auto left = type.packed_range->left;
-        auto right = type.packed_range->right;
-        if (specialization != nullptr) {
-            if (!left && type.packed_range->left_expression) {
-                left = bound_value(
-                    *type.packed_range->left_expression);
-            }
-            if (!right && type.packed_range->right_expression) {
-                right = bound_value(
-                    *type.packed_range->right_expression);
-            }
-        }
-        if (!left || !right) {
+        const auto range = bounds(*type.packed_range);
+        if (!range) {
             return std::nullopt;
         }
-        const auto distance = support::index_distance(*left, *right);
+        const auto distance
+            = support::index_distance(range->first, range->second);
         if (distance == std::numeric_limits<std::uint64_t>::max()) {
             return std::nullopt;
         }
@@ -245,21 +254,8 @@ void sv_const_printf(const char* const format, ...)
                       element, specialization->scope());
         // A reference that repeats its typedef's own range denotes the
         // typedef itself.
-        const auto boundary = [&](const std::optional<std::int64_t> value,
-                                  const std::optional<semantic::ExpressionId>
-                                      expression) {
-            return value ? value
-                : expression
-                ? bound_value(*expression)
-                : std::nullopt;
-        };
         if (effective && effective->packed_range
-            && boundary(effective->packed_range->left,
-                   effective->packed_range->left_expression)
-                == left
-            && boundary(effective->packed_range->right,
-                   effective->packed_range->right_expression)
-                == right) {
+            && bounds(*effective->packed_range) == range) {
             return element_width.value_or(extent);
         }
         if (!element_width || *element_width <= 1U
@@ -578,8 +574,12 @@ public:
             ? evaluate_typed(expression, type)
             : evaluate_assigned(expression, width);
         if (result && integral) {
-            result = convert_constant_to_type(std::move(*result), type, error_,
-                &owner, width, semantic::systemverilog_type_signed(owner, type));
+            const bool signed_value
+                = semantic::systemverilog_type_signed(owner, type);
+            result = &owner == &specialization_
+                ? value_of_type(std::move(*result), type, width, signed_value)
+                : convert_constant_to_type(std::move(*result), type, error_,
+                      &owner, width, signed_value);
         }
         if (result && hir_systemverilog_string_type(type)) {
             if (!result->text && !hir_systemverilog_text_expression(
@@ -762,7 +762,8 @@ private:
     {
         auto& constants = *specialization_cache(specialization_).constants;
         std::optional<std::pair<std::optional<std::uint64_t>, bool>> shape;
-        {
+        const bool in_class = active_class_frame() != frames_.rend();
+        if (!in_class) {
             SharedCacheLock lock { constants.mutex };
             if (const auto found = constants.record_type_shapes.find(&type);
                 found != constants.record_type_shapes.end()) {
@@ -770,14 +771,15 @@ private:
             }
         }
         if (!shape) {
-            std::unordered_set<std::uint32_t> visiting;
-            shape = { resolved_type_width(type, &specialization_, visiting),
+            shape = { type_width(type),
                 semantic::systemverilog_type_signed(specialization_, type) };
-            SharedCacheLock lock { constants.mutex };
-            constants.record_type_shapes.emplace(&type, *shape);
+            // A class's parameters are those of the specialization read now.
+            if (!in_class) {
+                SharedCacheLock lock { constants.mutex };
+                constants.record_type_shapes.emplace(&type, *shape);
+            }
         }
-        return convert_constant_to_type(std::move(value), type, error_,
-            &specialization_, shape->first, shape->second);
+        return value_of_type(std::move(value), type, shape->first, shape->second);
     }
 
     // Hierarchy identities read so far, including through cached values
@@ -835,6 +837,87 @@ private:
     {
         return std::ranges::find_if(frames_.rbegin(), frames_.rend(),
             [](const Frame& frame) { return frame.class_owner != nullptr; });
+    }
+
+    /// The bits of a type read here: inside a class its ranges read the
+    /// parameters of the specialization being evaluated (8.25).
+    [[nodiscard]] std::optional<std::uint64_t> type_width(
+        const semantic::sv::TypeReference& type)
+    {
+        std::unordered_set<std::uint32_t> visiting;
+        if (active_class_frame() == frames_.rend()) {
+            return resolved_type_width(type, &specialization_, visiting);
+        }
+        const std::function<std::optional<std::int64_t>(semantic::ExpressionId)>
+            bound = [this](const semantic::ExpressionId id) {
+            return bound_value(id);
+        };
+        return resolved_type_width(type, &specialization_, visiting, &bound);
+    }
+
+    /// A bound of a declared range is a constant expression (7.4): it reads
+    /// class parameters, never the arguments and variables of the functions
+    /// being evaluated. `logic [w-1:0] w;` names the constant w.
+    [[nodiscard]] std::optional<std::int64_t> bound_value(
+        const semantic::ExpressionId bound)
+    {
+        auto hidden = std::exchange(frames_, { });
+        for (auto& frame : hidden) {
+            if (frame.class_owner != nullptr) {
+                frames_.push_back(std::move(frame));
+            }
+        }
+        const auto value = evaluate(bound);
+        auto kept = frames_.begin();
+        for (auto& frame : hidden) {
+            if (frame.class_owner != nullptr) {
+                frame = std::move(*kept++);
+            }
+        }
+        frames_ = std::move(hidden);
+        return value ? value->integer_value() : std::nullopt;
+    }
+
+    /// The bounds of a declared range read here.
+    [[nodiscard]] std::optional<DeclaredBounds> range_bounds(
+        const semantic::sv::PackedRange& range)
+    {
+        return declared_bounds(range, active_class_frame() != frames_.rend(),
+            [this](const semantic::ExpressionId bound) {
+                return bound_value(bound);
+            });
+    }
+
+    /// A declared range with the bounds it has here.
+    [[nodiscard]] std::optional<semantic::sv::PackedRange> bounded_range(
+        std::optional<semantic::sv::PackedRange> range)
+    {
+        if (range && (range->left_expression || range->right_expression)) {
+            const auto bounds = range_bounds(*range);
+            range->left = bounds ? std::optional { bounds->first } : std::nullopt;
+            range->right = bounds ? std::optional { bounds->second } : std::nullopt;
+        }
+        return range;
+    }
+
+    /// A value of `type`, with the width and the range the type has here.
+    [[nodiscard]] std::optional<Value> value_of_type(Value value,
+        const semantic::sv::TypeReference& type,
+        const std::optional<std::uint64_t> width, const bool signed_value)
+    {
+        auto result = convert_constant_to_type(std::move(value), type, error_,
+            &specialization_, width, signed_value);
+        if (result && result->packed_range) {
+            result->packed_range = bounded_range(result->packed_range);
+        }
+        return result;
+    }
+    [[nodiscard]] std::optional<Value> value_of_type(
+        Value value, const semantic::sv::TypeReference& type)
+    {
+        const auto width = type_width(type);
+        return value_of_type(std::move(value), type, width,
+            semantic::systemverilog_type_signed(specialization_, type));
     }
 
     /// The bits a member path selects in a structure's value.
@@ -941,8 +1024,8 @@ private:
             if (!element) {
                 return false;
             }
-            auto converted = convert_hir_systemverilog_constant(
-                std::move(*element), element_type, error_, &specialization_);
+            auto converted = value_of_type(
+                std::move(*element), element_type);
             if (!converted) {
                 return false;
             }
@@ -1028,28 +1111,13 @@ private:
         const semantic::sv::TypeReference& declared_type)
     {
         const auto& dimension = declared_type.unpacked_dimensions.front();
-        const auto resolve_bound = [&](
-            const std::optional<std::int64_t> value,
-            const std::optional<semantic::ExpressionId> expression)
-            -> std::optional<std::int64_t> {
-            if (value) {
-                return value;
-            }
-            if (!expression) {
-                return std::nullopt;
-            }
-            const auto evaluated = evaluate(*expression);
-            return evaluated ? evaluated->integer_value() : std::nullopt;
-        };
-        const auto left = resolve_bound(
-            dimension.left, dimension.left_expression);
-        const auto right = resolve_bound(
-            dimension.right, dimension.right_expression);
-        if (!left || !right) {
+        const auto bounds = range_bounds(dimension);
+        if (!bounds) {
             error_ = "constant function array bounds must be known integers";
             return false;
         }
-        const auto distance = support::index_distance(*left, *right);
+        const auto [left, right] = *bounds;
+        const auto distance = support::index_distance(left, right);
         if (distance >= maximum_constant_local_array_elements) {
             error_ = "constant function local array exceeds the element limit";
             return false;
@@ -1077,9 +1145,7 @@ private:
         element_type.container_element_types.clear();
         element_type.associative_index.reset();
         element_type.queue_maximum.reset();
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(
-            element_type, &specialization_, visiting);
+        const auto width = type_width(element_type);
         if (!width || *width == 0U || *width > maximum_constant_width) {
             error_ = "constant function array element width is unresolved";
             return false;
@@ -1112,11 +1178,11 @@ private:
             PackedLogic4 { static_cast<std::uint32_t>(*width),
                 two_state ? Logic4::zero : Logic4::x },
             element_type.signed_value, false, element_domain);
-        default_value.packed_range = element_type.packed_range;
+        default_value.packed_range = bounded_range(element_type.packed_range);
 
         LocalUnpackedArray array;
-        array.left = *left;
-        array.right = *right;
+        array.left = left;
+        array.right = right;
         array.element_type = std::move(element_type);
         array.default_value = default_value;
         array.elements.resize(element_count, array.default_value);
@@ -1147,8 +1213,7 @@ private:
                 static_cast<std::uint32_t>(*width), signed_value };
         };
         const auto declared = [&](const semantic::sv::TypeReference& type) {
-            std::unordered_set<std::uint32_t> visiting;
-            return typed(resolved_type_width(type, &specialization_, visiting),
+            return typed(type_width(type),
                 semantic::systemverilog_type_signed(specialization_, type));
         };
         const auto of_value = [&]() -> std::optional<ExpressionType> {
@@ -1939,22 +2004,10 @@ private:
                 *selected);
             if (declaration && declaration->systemverilog != nullptr
                 && declaration->systemverilog->type) {
-                result->packed_range
-                    = declaration->systemverilog->type->packed_range;
                 // Bounds written as constant expressions (`[base+15:base]`)
                 // still number the parameter's bits (IEEE 1800-2017 6.20.2).
-                if (auto& range = result->packed_range) {
-                    if (!range->left && range->left_expression) {
-                        range->left = specialization_
-                            .evaluate_integral_expression(
-                                *range->left_expression);
-                    }
-                    if (!range->right && range->right_expression) {
-                        range->right = specialization_
-                            .evaluate_integral_expression(
-                                *range->right_expression);
-                    }
-                }
+                result->packed_range = bounded_range(
+                    declaration->systemverilog->type->packed_range);
             }
         }
         return result;
@@ -2684,34 +2737,22 @@ private:
         }
         const auto& declared_type = *declaration->systemverilog->type;
         const auto& dimension = declared_type.unpacked_dimensions.front();
-        const auto bound = [&](const std::optional<std::int64_t> value,
-                               const std::optional<semantic::ExpressionId>
-                                   expression) -> std::optional<std::int64_t> {
-            if (value) {
-                return value;
-            }
-            const auto evaluated = expression ? evaluate(*expression)
-                                              : std::nullopt;
-            return evaluated ? evaluated->integer_value() : std::nullopt;
-        };
-        const auto left = bound(dimension.left, dimension.left_expression);
-        const auto right = bound(dimension.right, dimension.right_expression);
+        const auto bounds = range_bounds(dimension);
         auto element_type = declared_type;
         element_type.container_form.reset();
         element_type.unpacked_dimensions.clear();
         element_type.container_element_types.clear();
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(
-            element_type, &specialization_, visiting);
-        if (!left || !right || !width || *width == 0U) {
+        const auto width = type_width(element_type);
+        if (!bounds || !width || *width == 0U) {
             return std::nullopt;
         }
+        const auto [left, right] = *bounds;
         const auto pattern = declaration->systemverilog->initializer
             ? specialization_.find_expression(
                   *declaration->systemverilog->initializer)
             : std::nullopt;
         const auto count = static_cast<std::uint64_t>(
-            *left >= *right ? *left - *right : *right - *left) + 1U;
+            left >= right ? left - right : right - left) + 1U;
         // An instance's value for the parameter replaces its default.
         const auto actual = declaration->systemverilog->array_parameter
             ? specialization_.systemverilog_array_elements(
@@ -2728,7 +2769,7 @@ private:
         if (!actual && pattern->systemverilog != nullptr
             && pattern->systemverilog->kind
                 == ExpressionKind::assignment_pattern) {
-            items = array_pattern_items(*pattern->systemverilog, *left, *right);
+            items = array_pattern_items(*pattern->systemverilog, left, right);
             if (!items) {
                 return std::nullopt;
             }
@@ -2747,27 +2788,27 @@ private:
             return std::nullopt;
         }
         const auto integer = index->integer_value();
-        if (!integer || *integer < std::min(*left, *right)
-            || *integer > std::max(*left, *right)) {
+        if (!integer || *integer < std::min(left, right)
+            || *integer > std::max(left, right)) {
             // An out-of-range element reads the element type's default.
-            return convert_hir_systemverilog_constant(
+            return value_of_type(
                 make_value(PackedLogic4 { static_cast<std::uint32_t>(*width),
                                hir_systemverilog_type_domain(element_type)
                                        == frontend::ValueDomain::Bit2
                                    ? Logic4::zero : Logic4::x },
                     false, false, hir_systemverilog_type_domain(element_type)),
-                element_type, error_, &specialization_);
+                element_type);
         }
         const auto ordinal = static_cast<std::size_t>(
-            *integer >= *left ? *integer - *left : *left - *integer);
+            *integer >= left ? *integer - left : left - *integer);
         if (actual) {
             auto element = array_element_value((*actual)[ordinal]);
             if (!element) {
                 error_ = "array parameter element is not a constant value";
                 return std::nullopt;
             }
-            return convert_hir_systemverilog_constant(
-                std::move(*element), element_type, error_, &specialization_);
+            return value_of_type(
+                std::move(*element), element_type);
         }
         if (source) {
             return source->elements[ordinal];
@@ -2776,8 +2817,8 @@ private:
         if (!element) {
             return std::nullopt;
         }
-        return convert_hir_systemverilog_constant(
-            std::move(*element), element_type, error_, &specialization_);
+        return value_of_type(
+            std::move(*element), element_type);
     }
 
     /// The packed dimensions of a name or of an element of one, outermost
@@ -2822,23 +2863,11 @@ private:
         }
         std::vector<std::pair<std::int64_t, std::int64_t>> shape;
         for (const auto& range : type->packed_dimensions) {
-            const auto bound = [&](const std::optional<std::int64_t> value,
-                                   const std::optional<semantic::ExpressionId>
-                                       bound_expression)
-                -> std::optional<std::int64_t> {
-                if (bound_expression) {
-                    const auto evaluated = evaluate(*bound_expression);
-                    return evaluated ? evaluated->integer_value()
-                                     : std::nullopt;
-                }
-                return value;
-            };
-            const auto left = bound(range.left, range.left_expression);
-            const auto right = bound(range.right, range.right_expression);
-            if (!left || !right) {
+            const auto bounds = range_bounds(range);
+            if (!bounds) {
                 return std::nullopt;
             }
-            shape.emplace_back(*left, *right);
+            shape.push_back(*bounds);
         }
         return shape;
     }
@@ -3259,23 +3288,13 @@ private:
     [[nodiscard]] std::optional<ArrayQueryDimensions> type_query_dimensions(
         const semantic::sv::TypeReference& type)
     {
-        const auto bound = [&](const std::optional<std::int64_t> value,
-                               const std::optional<semantic::ExpressionId>
-                                   expression) -> std::optional<std::int64_t> {
-            if (value || !expression) {
-                return value;
-            }
-            const auto evaluated = evaluate(*expression);
-            return evaluated ? evaluated->integer_value() : std::nullopt;
-        };
         ArrayQueryDimensions result;
         const auto append = [&](const semantic::sv::PackedRange& range) {
-            const auto left = bound(range.left, range.left_expression);
-            const auto right = bound(range.right, range.right_expression);
-            if (!left || !right) {
+            const auto bounds = range_bounds(range);
+            if (!bounds) {
                 return false;
             }
-            result.ranges.emplace_back(*left, *right);
+            result.ranges.push_back(*bounds);
             return true;
         };
         for (const auto& range : type.unpacked_dimensions) {
@@ -3300,9 +3319,8 @@ private:
         } else {
             // An integral element without declared ranges (`int`, a packed
             // structure) is one dimension of its width (7.4.1).
-            std::unordered_set<std::uint32_t> visiting;
             const auto width
-                = resolved_type_width(element, &specialization_, visiting);
+                = type_width(element);
             const auto form = element.value_form;
             if (width && *width != 0U
                 && (form == semantic::sv::TypeForm::packed_integral
@@ -3399,9 +3417,7 @@ private:
                     ? actual->systemverilog_type
                     : declaration->systemverilog->type;
                 if (type) {
-                    std::unordered_set<std::uint32_t> visiting;
-                    if (const auto width = resolved_type_width(
-                            *type, &specialization_, visiting);
+                    if (const auto width = type_width(*type);
                         width && *width != 0U) {
                         return make_known(*width, 32U, true, false,
                             frontend::ValueDomain::Integer);
@@ -3440,17 +3456,8 @@ private:
                 && typedef_declaration->systemverilog->form
                     == semantic::sv::DeclarationForm::typedef_declaration
                 && typedef_declaration->systemverilog->type) {
-                const std::function<std::optional<std::int64_t>(
-                    semantic::ExpressionId)>
-                    bound = [this](const semantic::ExpressionId id)
-                    -> std::optional<std::int64_t> {
-                    const auto value = evaluate(id);
-                    return value ? value->integer_value() : std::nullopt;
-                };
-                std::unordered_set<std::uint32_t> visiting;
-                if (const auto width = resolved_type_width(
-                        *typedef_declaration->systemverilog->type,
-                        &specialization_, visiting, &bound);
+                if (const auto width
+                    = type_width(*typedef_declaration->systemverilog->type);
                     width && *width != 0U) {
                     return make_known(*width, 32U, true, false,
                         frontend::ValueDomain::Integer);
@@ -3862,8 +3869,8 @@ private:
                 type.four_state
                     = result->domain != frontend::ValueDomain::Bit2;
             }
-            return convert_hir_systemverilog_constant(
-                std::move(*result), type, error_, &specialization_);
+            return value_of_type(
+                std::move(*result), type);
         }
         if ((record.system_tf == support::SystemTf::isunknown
                 || record.system_tf == support::SystemTf::isunbounded)
@@ -4487,9 +4494,14 @@ private:
             const auto* const type = formal && formal->systemverilog != nullptr
                     && formal->systemverilog->type
                 ? &*formal->systemverilog->type : nullptr;
+            // The formal's width reads the parameters of its class, the
+            // actual those of the class that calls (8.25).
+            const auto width = type != nullptr
+                ? assigned_width(*type, specialization_) : std::nullopt;
             const auto read = [&]() -> std::optional<Value> {
-                return type != nullptr ? evaluate_typed(*argument, *type)
-                            : evaluate(*argument);
+                return type == nullptr ? evaluate(*argument)
+                    : context_typed(*argument) ? evaluate_typed(*argument, *type)
+                                               : evaluate_assigned(*argument, width);
             };
             auto value = !argument ? std::nullopt
                 : actuals[index] ? in_caller(read) : read();
@@ -4723,9 +4735,8 @@ private:
             return false;
         }
         for (std::size_t index = 0; index < source.elements.size(); ++index) {
-            auto converted = convert_hir_systemverilog_constant(
-                source.elements[index], target.element_type, error_,
-                &specialization_);
+            auto converted = value_of_type(
+                source.elements[index], target.element_type);
             if (!converted) {
                 return false;
             }
@@ -4880,9 +4891,8 @@ private:
                 if (!value) {
                     return std::nullopt;
                 }
-                auto element = convert_hir_systemverilog_constant(
-                    std::move(*value), result->element_type, error_,
-                    &specialization_);
+                auto element = value_of_type(
+                    std::move(*value), result->element_type);
                 if (!element) {
                     return std::nullopt;
                 }
@@ -4910,9 +4920,8 @@ private:
                 if (!element) {
                     return std::nullopt;
                 }
-                auto converted = convert_hir_systemverilog_constant(
-                    std::move(*element), result->element_type, error_,
-                    &specialization_);
+                auto converted = value_of_type(
+                    std::move(*element), result->element_type);
                 if (!converted) {
                     return std::nullopt;
                 }
@@ -4947,18 +4956,15 @@ private:
     [[nodiscard]] std::uint64_t packed_member_offset(
         const semantic::sv::TypeReference& aggregate,
         const std::vector<semantic::sv::PackedMember>& members,
-        const std::size_t index, const bool union_form) const
+        const std::size_t index, const bool union_form)
     {
         if (union_form) {
             return 0U;
         }
         std::uint64_t offset { };
         for (auto later = index + 1U; later < members.size(); ++later) {
-            std::unordered_set<std::uint32_t> visiting;
-            const auto width = resolved_type_width(
-                *semantic::SystemVerilogMemberType {
-                    aggregate, members[later].type },
-                &specialization_, visiting);
+            const auto width = type_width(*semantic::SystemVerilogMemberType {
+                    aggregate, members[later].type });
             if (!width) {
                 return members[index].lsb_offset;
             }
@@ -5084,24 +5090,6 @@ private:
         return &definition->systemverilog->members;
     }
 
-    [[nodiscard]] std::optional<std::int64_t> dimension_bound(
-        const std::optional<std::int64_t> value,
-        const std::optional<semantic::ExpressionId> expression)
-    {
-        if (value) {
-            return value;
-        }
-        if (!expression) {
-            return std::nullopt;
-        }
-        if (const auto known
-            = specialization_.evaluate_integral_expression(*expression)) {
-            return known;
-        }
-        const auto evaluated = evaluate(*expression);
-        return evaluated ? evaluated->integer_value() : std::nullopt;
-    }
-
     /// The fixed unpacked dimensions of a type, outermost first.
     [[nodiscard]] std::optional<std::vector<std::pair<std::int64_t,
         std::int64_t>>>
@@ -5113,14 +5101,11 @@ private:
         }
         std::vector<std::pair<std::int64_t, std::int64_t>> bounds;
         for (const auto& dimension : type.unpacked_dimensions) {
-            const auto left
-                = dimension_bound(dimension.left, dimension.left_expression);
-            const auto right
-                = dimension_bound(dimension.right, dimension.right_expression);
-            if (!left || !right) {
+            const auto range = range_bounds(dimension);
+            if (!range) {
                 return std::nullopt;
             }
-            bounds.emplace_back(*left, *right);
+            bounds.push_back(*range);
         }
         return bounds;
     }
@@ -5187,8 +5172,7 @@ private:
             }
             return total;
         }
-        std::unordered_set<std::uint32_t> visiting;
-        return resolved_type_width(type, &specialization_, visiting);
+        return type_width(type);
     }
 
     /// The offset of `members[index]` in its aggregate's bit stream: later
@@ -5477,18 +5461,11 @@ private:
         const bool nested = type.packed_dimensions.size() == 2U;
         const auto outer = nested ? type.packed_dimensions.front()
                                   : *type.packed_range;
-        const auto range_bound = [&](const std::optional<std::int64_t> value,
-                                     const std::optional<
-                                         semantic::ExpressionId> bound) {
-            if (value || !bound) return value;
-            const auto folded = evaluate(*bound);
-            return folded ? folded->integer_value() : std::nullopt;
-        };
-        const auto left = range_bound(outer.left, outer.left_expression);
-        const auto right = range_bound(outer.right, outer.right_expression);
-        if (!left || !right || packed_members(element) == nullptr) {
+        const auto bounds = range_bounds(outer);
+        if (!bounds || packed_members(element) == nullptr) {
             return std::nullopt;
         }
+        const auto [left, right] = *bounds;
         // A reference repeating its typedef's own range denotes the
         // structure itself, not an array of it.
         if (!nested) {
@@ -5497,25 +5474,19 @@ private:
                       .effective_systemverilog_type(
                           element, specialization_.scope());
             if (effective && effective->packed_range
-                && range_bound(effective->packed_range->left,
-                       effective->packed_range->left_expression)
-                    == left
-                && range_bound(effective->packed_range->right,
-                       effective->packed_range->right_expression)
-                    == right) {
+                && range_bounds(*effective->packed_range) == bounds) {
                 return std::nullopt;
             }
         }
-        std::unordered_set<std::uint32_t> visiting;
         const auto element_width
-            = resolved_type_width(element, &specialization_, visiting);
-        const auto count = support::index_distance(*left, *right) + 1U;
+            = type_width(element);
+        const auto count = support::index_distance(left, right) + 1U;
         if (!element_width || *element_width == 0U || count == 0U
             || *element_width > (1U << 20U) / count) {
             return std::nullopt;
         }
         return PackedStructureArray {
-            std::move(element), *left, *right, *element_width };
+            std::move(element), left, right, *element_width };
     }
 
     /// Whether the type of the named base `name` can be a packed array of
@@ -5713,9 +5684,8 @@ private:
             return PackedElements { std::move(array->element), array->left,
                 array->right, array->element_width };
         }
-        std::unordered_set<std::uint32_t> visiting;
         const auto width
-            = resolved_type_width(input, &specialization_, visiting);
+            = type_width(input);
         if (!width || *width == 0U || *width > (1U << 20U)) {
             return std::nullopt;
         }
@@ -5729,20 +5699,11 @@ private:
                 static_cast<std::int64_t>(*width) - 1, 0, 1U };
         }
         const auto outer = type.packed_dimensions.front();
-        const auto bound = [&](const std::optional<std::int64_t> value,
-                               const std::optional<semantic::ExpressionId>
-                                   expression) {
-            if (value || !expression) {
-                return value;
-            }
-            const auto folded = evaluate(*expression);
-            return folded ? folded->integer_value() : std::nullopt;
-        };
-        const auto left = bound(outer.left, outer.left_expression);
-        const auto right = bound(outer.right, outer.right_expression);
-        if (!left || !right) {
+        const auto bounds = range_bounds(outer);
+        if (!bounds) {
             return std::nullopt;
         }
+        const auto [left, right] = *bounds;
         type.packed_dimensions.erase(type.packed_dimensions.begin());
         if (type.packed_dimensions.size() == 1U) {
             type.packed_range = type.packed_dimensions.front();
@@ -5752,11 +5713,11 @@ private:
         }
         type.executable_width.reset();
         type.signed_value = false;
-        const auto count = support::index_distance(*left, *right) + 1U;
+        const auto count = support::index_distance(left, right) + 1U;
         if (count == 0U || *width % count != 0U) {
             return std::nullopt;
         }
-        return PackedElements { std::move(type), *left, *right,
+        return PackedElements { std::move(type), left, right,
             *width / count };
     }
 
@@ -5868,14 +5829,17 @@ private:
     }
 
     /// The bits an object of an integral type has; none for another type.
-    [[nodiscard]] static std::optional<std::uint64_t> assigned_width(
+    [[nodiscard]] std::optional<std::uint64_t> assigned_width(
         const semantic::sv::TypeReference& type,
         const semantic::SpecializedHirUnit& owner)
     {
+        if (!hir_systemverilog_explicit_integral_type(type)
+            || typedef_real_kind(type, &owner) != ScalarKind::None) {
+            return std::nullopt;
+        }
         std::unordered_set<std::uint32_t> visiting;
-        return hir_systemverilog_explicit_integral_type(type)
-                && typedef_real_kind(type, &owner) == ScalarKind::None
-            ? resolved_type_width(type, &owner, visiting) : std::nullopt;
+        return &owner == &specialization_
+            ? type_width(type) : resolved_type_width(type, &owner, visiting);
     }
 
     /// An expression assigned to an object of a type: the items of an
@@ -5947,9 +5911,7 @@ private:
                 + " structure members (IEEE 1800-2023 10.9.2)";
             return std::nullopt;
         }
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(
-            type, &specialization_, visiting);
+        const auto width = type_width(type);
         if (!width || *width == 0U || *width > (1U << 20U)) {
             error_ = "keyed assignment pattern requires resolved aggregate layout";
             return std::nullopt;
@@ -5978,11 +5940,9 @@ private:
         };
         const auto place = [&](const semantic::sv::PackedMember& member,
                                const semantic::ExpressionId value_id) -> bool {
-            std::unordered_set<std::uint32_t> member_visiting;
             const semantic::SystemVerilogMemberType member_type {
                 aggregate, member.type };
-            const auto member_width = resolved_type_width(
-                *member_type, &specialization_, member_visiting);
+            const auto member_width = type_width(*member_type);
             auto value = evaluate_for_type(value_id, *member_type);
             if (!value || !member_width) {
                 if (sv_const_trace()) {
@@ -6097,7 +6057,7 @@ private:
     [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>>
     packed_member_slice(
         semantic::sv::TypeReference type, std::string_view path,
-        semantic::sv::TypeReference* const member_type = nullptr) const
+        semantic::sv::TypeReference* const member_type = nullptr)
     {
         std::uint64_t offset { };
         while (!path.empty()) {
@@ -6167,9 +6127,7 @@ private:
                 ? std::string_view { }
                 : path.substr(separator + 1U);
         }
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(
-            type, &specialization_, visiting);
+        const auto width = type_width(type);
         if (!width || *width == 0U) {
             return std::nullopt;
         }
@@ -6240,9 +6198,7 @@ private:
             }
             const auto& type = *declaration->systemverilog->type;
             const auto slice = member_slice(type, dotted->path);
-            std::unordered_set<std::uint32_t> visiting;
-            auto root_width = resolved_type_width(
-                type, &specialization_, visiting);
+            auto root_width = type_width(type);
             if (!root_width && unpacked_aggregate(type)) {
                 root_width = aggregate_width(type);
             }
@@ -6361,14 +6317,11 @@ private:
                     if (!offset) {
                         return true;
                     }
-                    auto converted = convert_hir_systemverilog_constant(
-                        std::move(value), array->element_type, error_,
-                        &specialization_);
+                    auto converted = value_of_type(
+                        std::move(value), array->element_type);
                     if (!converted) {
                         return false;
                     }
-                    converted->packed_range
-                        = array->element_type.packed_range;
                     array->elements[*offset] = std::move(*converted);
                     return true;
                 }
@@ -6686,18 +6639,17 @@ private:
     {
         if (typedef_real_kind(type, &specialization_) != ScalarKind::None
             || hir_systemverilog_string_type(type)) {
-            return convert_constant_to_type(make_known(0U, 32U, true, false),
-                type, error_, &specialization_, std::nullopt, true);
+            return value_of_type(make_known(0U, 32U, true, false),
+                type, std::nullopt, true);
         }
-        std::unordered_set<std::uint32_t> visiting;
-        const auto width = resolved_type_width(type, &specialization_, visiting);
+        const auto width = type_width(type);
         if (!width || *width == 0U || *width > maximum_constant_width) {
             return std::nullopt;
         }
-        return convert_constant_to_type(make_value(
+        return value_of_type(make_value(
                 PackedLogic4 { static_cast<std::size_t>(*width),
                     type.four_state ? Logic4::x : Logic4::zero }, false, false),
-            type, error_, &specialization_, width,
+            type, width,
             semantic::systemverilog_type_signed(specialization_, type));
     }
 
@@ -9477,9 +9429,8 @@ private:
                     }
                     for (std::size_t item { };
                         assigned && item < items->size(); ++item) {
-                        auto element = convert_hir_systemverilog_constant(
-                            std::move((*items)[item]), array.element_type,
-                            error_, &specialization_);
+                        auto element = value_of_type(
+                            std::move((*items)[item]), array.element_type);
                         assigned = element.has_value();
                         if (assigned) {
                             array.elements[item] = std::move(*element);

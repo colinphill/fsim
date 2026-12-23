@@ -414,8 +414,187 @@ module hiding_declarations;
   end
 endmodule
 
+// The ranges and widths of a class's types read the parameters of its
+// specialization (8.25), in constants, functions, selects, casts and queries.
+class ranged_types #(parameter int N = 1);
+  typedef logic [N-1:0] vec;
+  typedef struct packed { logic [N-1:0] hi; logic [2:0] lo; } pair;
+  localparam logic [N-1:0] ONES = '1;
+  localparam vec TV = '1;
+  localparam pair PR = '{hi: '1, lo: 0};
+  localparam int BV = $bits(vec);
+  localparam int BP = $bits(pair);
+  localparam logic [N-1:0] ARR [2] = '{'1, 1};
+  localparam logic signed [N-1:0] NEG = -1;
+  static function automatic int fa(bit [N-1:0] x); return x; endfunction
+  static function automatic logic [N-1:0] fr(int x); return x; endfunction
+  static function automatic int fl(int x); logic [N-1:0] l; l = x; return l; endfunction
+  static function automatic int fv(vec x); return x + 1; endfunction
+  static function automatic int fc(int x); return vec'(x); endfunction
+  static function automatic int fb(); vec v; return $bits(v); endfunction
+  static function automatic int ff(); logic [N-1:0] v; v = '1; v += 1; return v; endfunction
+  static function automatic int fs(); logic signed [N-1:0] v; v = '1; return v; endfunction
+  static function automatic int fh(int x); logic [1:0][N-1:0] m; m = x; return m[1]; endfunction
+endclass
+
+class ranged_user #(parameter int M = 2); localparam int V = ranged_types#(M+1)::fa(255); localparam int U = ranged_types#(M)::fa(ranged_types#(M+3)::ONES); static function automatic int g(bit [M-1:0] a); return ranged_types#(M+2)::fa(a) + a; endfunction endclass
+
+module class_type_widths;
+  localparam int A5 = ranged_types#(5)::ONES; localparam int B5 = ranged_types#(5)::TV; localparam int C5 = ranged_types#(5)::PR; localparam int D5 = ranged_types#(5)::BV; localparam int E5 = ranged_types#(5)::BP;
+  localparam int G5 = ranged_types#(5)::NEG;
+  localparam int H5 = ranged_types#(5)::fa(255); localparam int I5 = ranged_types#(5)::fr(255); localparam int J5 = ranged_types#(5)::fl(255); localparam int K5 = ranged_types#(5)::fv(255); localparam int L5 = ranged_types#(5)::fc(255);
+  localparam int M5 = ranged_types#(5)::fb(); localparam int N5 = ranged_types#(5)::ff(); localparam int O5 = ranged_types#(5)::fs(); localparam int P5 = ranged_types#(5)::fh(1023);
+  localparam int Q = ranged_user#(4)::V; localparam int R = ranged_user#(4)::U; localparam int W = ranged_user#(3)::g(255);
+  localparam int H9 = ranged_types#(9)::fa(1023); localparam int H1 = ranged_types#()::fa(255);
+  initial begin
+   
+    `CK("ones",A5,31)
+    `CK("typedef",B5,31)
+    `CK("struct",C5,248)
+    `CK("bits",D5,5)
+    `CK("bits struct",E5,8)
+    `CK("signed",G5,-1)
+   
+    `CK("formal",H5,31)
+    `CK("return",I5,31)
+    `CK("local",J5,31)
+    `CK("typedef formal",K5,32)
+    `CK("cast",L5,31)
+    `CK("bits local",M5,5)
+    `CK("wrap",N5,0)
+    `CK("signed local",O5,-1)
+    `CK("packed array",P5,31)
+   
+    `CK("through another class",Q,31)
+    `CK("mixed",R,15)
+    `CK("nested call",W,14)
+    `CK("other width",H9,511)
+    `CK("default",H1,1)
+   
+    `CK("run formal",ranged_types#(5)::fa(255),31)
+    `CK("run ones",ranged_types#(5)::ONES,5'd31)
+    `CK("run return",ranged_types#(5)::fr(255),5'd31)
+    `CK("run local",ranged_types#(5)::fl(255),31)
+    `CK("run cast",ranged_types#(5)::fc(255),31)
+    `CK("run nested",ranged_user#(3)::g(255),14)
+    `CK("run struct",ranged_types#(5)::PR,8'd248)
+    `CK("run packed array",ranged_types#(5)::fh(1023),31)
+  end
+endmodule
+
+class ranged_selects #(parameter int N = 1);
+  typedef logic [N-1:0] vec;
+  typedef struct packed { logic [N-1:0] hi; logic [2:0] lo; } pair;
+  localparam logic [N-1:0] V = 'h15;
+  localparam logic [0:N-1] UP = 'h15;
+  localparam int TOP = V[N-1]; localparam int LEFT = $left(V); localparam int SZ = $size(vec); localparam int HI = $high(UP); localparam int INC = $increment(UP);
+  localparam int PS = V[N-1 -: 2]; localparam int UPB = UP[N-1]; localparam int FD = pair'(8'hAD) >> 3;
+  static function automatic int sel(int x); logic [N-1:0] l; l = x; return l[N-1]; endfunction
+  static function automatic int set(int i); logic [N-1:0] l; l = 0; l[i] = 1; return l; endfunction
+  static function automatic int up(int i); logic [0:N-1] l; l = 0; l[i] = 1; return l; endfunction
+  static function automatic int part(int x); logic [N-1:0] l; l = x; return l[N-1 -: 2]; endfunction
+  static function automatic int lft(); logic [N-1:0] l; return $left(l); endfunction
+  static function automatic int mem(int x); pair p; p = x; return p.hi; endfunction
+  static function automatic int memw(int x); pair p; p = 0; p.hi = x; return p; endfunction
+  static function automatic int arr(int x); logic [3:0] a [N]; foreach (a[i]) a[i] = x + i; return a[N-1]; endfunction
+  static function automatic int size(); logic [3:0] a [N]; return $size(a); endfunction
+  static function automatic int two(int x); logic [N-1:0][3:0] m; m = x; return m[N-1]; endfunction
+  static function automatic int cast(int x); return vec'(x); endfunction
+  static function automatic int castp(int x); pair p; p = pair'(x); return p.hi; endfunction
+  static function automatic int cat(int x); logic [N-1:0] l; l = x; return {l, 1'b1}; endfunction
+  static function automatic int inv(int x); logic [N-1:0] l; l = x; return ~l; endfunction
+  static function automatic int ret(); return $bits(pair) + $size(vec); endfunction
+endclass
+
+module class_type_selects;
+  typedef ranged_selects#(5) K;
+  localparam int a = K::TOP, b = K::LEFT, c = K::SZ, d = K::HI, e = K::INC, f = K::PS, g = K::UPB, h = K::FD;
+  localparam int i = K::sel(16), j = K::set(4), k = K::up(4), l = K::part(24), m = K::lft(), n = K::mem(255), o = K::memw(255), p = K::arr(1), q = K::size(), r = K::two('hABCDE), s = K::cast(255), u = K::castp(255), v = K::cat(255), w = K::inv(0), x = K::ret();
+  initial begin
+   
+    `CK("bit",a,1)
+    `CK("left",b,4)
+    `CK("size",c,5)
+    `CK("high",d,4)
+    `CK("increment",e,-1)
+    `CK("part",f,2)
+    `CK("ascending bit",g,1)
+    `CK("cast struct",h,21)
+   
+    `CK("f bit",i,1)
+    `CK("f set",j,16)
+    `CK("f ascending",k,1)
+    `CK("f part",l,3)
+    `CK("f left",m,4)
+    `CK("f member",n,31)
+    `CK("f member write",o,248)
+    `CK("f array",p,5)
+    `CK("f array size",q,5)
+    `CK("f two dims",r,10)
+    `CK("f cast",s,31)
+    `CK("f cast struct",u,31)
+    `CK("f concat",v,63)
+    `CK("f invert",w,-1)
+    `CK("f bits",x,13)
+  end
+endmodule
+
+class ranged_values #(parameter int N = 1); localparam logic [N-1:0] V = 'h15; localparam logic [0:N-1] UP = 'h15; localparam logic signed [N-1:0] SG = 'h1f; endclass
+
+class ranged_derived extends ranged_values#(5); localparam int BB = V[4]; endclass
+
+module class_value_ranges; typedef ranged_values#(5) K; localparam int a = K::V[4], b = K::UP[4], c = ranged_derived::BB, e = $left(K::V), f = $bits(K::UP), g = K::SG, h = ranged_values#(3)::V, i = K::V[4:2], j = $high(K::UP); int z = 4;
+initial begin
+    `CK("select outside",a,1)
+    `CK("ascending outside",b,1)
+    `CK("inherited",c,1)
+    `CK("left outside",e,4)
+    `CK("bits outside",f,5)
+    `CK("signed",g,-1)
+    `CK("other",h,5)
+    `CK("part outside",i,5)
+    `CK("high outside",j,4)
+`CK("run select",K::V[z],1'b1)
+    `CK("run ascending",K::UP[z],1'b1)
+    `CK("run left",$left(K::V),4)
+    `CK("run signed",K::SG < 0,1'b1) end endmodule
+
+// A range is a constant expression: it never reads a local of the function,
+// also when the local has the name of the constant (7.4, 23.9).
+class ranged_locals #(parameter int w = 3); static function automatic int f(input logic [w-1:0] a); logic [w-1:0] w; int k; w = a; w = w + 1; k = w; return k * 100 + $bits(w); endfunction
+static function automatic logic [w:0] g(int x); int w; w = 2; return x + w; endfunction endclass
+
+module class_local_ranges; localparam int w = 5;
+  localparam int b = 200;
+  function automatic int selected(int x);
+    logic [(b & 15):0] b;
+    b = 0;
+    b = x;
+    b[3] = 1;
+    return b;
+  endfunction
+  localparam int SELECTED = selected(1);
+ function automatic int f(input logic [w-1:0] a); logic [w-1:0] w; w = a; w = w + 1; return w * 100 + $bits(w); endfunction
+function automatic int h(int x); localparam int L = 4; logic [L-1:0] v; logic [0:L] q; v = x; q = x; return v * 1000 + q[L] * 100 + $bits(q); endfunction
+localparam int A = f(12), B = ranged_locals#(6)::f(40), D = ranged_locals#(6)::g(127), E = h(255);
+  initial begin
+    `CK("bit of a local hiding the constant of its range", SELECTED, 9)
+    `CK("such a bit at run time", selected(1), 9)
+    `CK("local hiding the constant of its range", A, 1305)
+    `CK("local hiding the class parameter of its range", B, 4106)
+    `CK("return range beside such a local", D, 1)
+    `CK("range of a function's own parameter", E, 15105)
+    `CK("local hiding the constant of its range at run time", f(12), 1305)
+    `CK("local hiding the class parameter at run time", ranged_locals#(6)::f(40), 4106)
+  end
+endmodule
+
 module top;
   constant_values values();
+  class_local_ranges locals();
+  class_type_widths widths();
+  class_type_selects selects();
+  class_value_ranges ranges();
   hiding_declarations hiding();
   parameterized_result r40();
   parameterized_result #(72) r72();
