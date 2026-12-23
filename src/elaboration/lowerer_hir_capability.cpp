@@ -7015,10 +7015,10 @@ Lowerer::hir_vhdl_indicated_index_constraint(
     return nullptr;
 }
 
-Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
+VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
     const std::optional<semantic::vhdl::SubtypeIndication>& subtype) const
 {
-    HirVhdlRuntimeStringBounds bounds;
+    VhdlStringRangeSource bounds;
     bounds.left = 1;
     if (!subtype) {
         return bounds;
@@ -7030,6 +7030,8 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
     bounds.constrained = true;
     bounds.left = hir_range_left(*constraint);
     bounds.left_expression = constraint->left_expression;
+    bounds.right = hir_range_right(*constraint);
+    bounds.right_expression = constraint->right_expression;
     // `string(s'range)` takes its direction from the bounds of `s`
     // (5.2.1).
     bounds.descending = constraint->direction_from_bounds
@@ -7041,6 +7043,9 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
     if (const auto* const captured = hir_vhdl_captured_scalar_range(constraint->source)) {
         if (!bounds.left) {
             bounds.left_register = captured->left;
+        }
+        if (!bounds.right) {
+            bounds.right_register = captured->right;
         }
         if (captured->descending_register) {
             bounds.descending_register = captured->descending_register;
@@ -7081,16 +7086,13 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
     return bounds;
 }
 
-Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
+VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
     const semantic::ExpressionId prefix) const
 {
     // A STD.TEXTIO.LINE designates an object with its own index range
     // (9.3.7), held in the LINE's bounds registers.
     if (const auto* line = hir_vhdl_line_bounds(prefix)) {
-        HirVhdlRuntimeStringBounds bounds;
-        bounds.constrained = true;
-        bounds.left_register = line->left;
-        bounds.descending_register = line->descending;
+        auto bounds = line->source();
         bounds.line_prefix = prefix;
         return bounds;
     }
@@ -7135,11 +7137,7 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             if (const auto stored
                 = hir_vhdl_object_shape(*generic_id, hir_process_scope_);
                 stored && stored->complete() && stored->ranges.size() == 1U) {
-                HirVhdlRuntimeStringBounds bounds;
-                bounds.constrained = true;
-                bounds.left = stored->ranges.front()->left;
-                bounds.descending = stored->ranges.front()->descending;
-                return bounds;
+                return VhdlStringRangeSource::of_range(*stored->ranges.front());
             }
         }
     }
@@ -7160,19 +7158,11 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             *specialized_hir_unit_, *declaration)
                                 .value_or(*declaration);
         if (const auto* registers = hir_vhdl_string_formal_bounds(formal)) {
-            HirVhdlRuntimeStringBounds bounds;
-            bounds.constrained = true;
-            bounds.left_register = registers->left;
-            bounds.descending_register = registers->descending;
-            return bounds;
+            return registers->source();
         }
         if (const auto range = hir_vhdl_callable_formal_range(formal, 0U)
                                    .value_or(std::nullopt)) {
-            HirVhdlRuntimeStringBounds bounds;
-            bounds.constrained = true;
-            bounds.left = range->left;
-            bounds.descending = range->descending;
-            return bounds;
+            return VhdlStringRangeSource::of_range(*range);
         }
         // A constant whose value was computed when its declaration was
         // elaborated (14.4.2.1) has the range stored with that value.
@@ -7181,11 +7171,7 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             && constant->vhdl->form == semantic::vhdl::DeclarationForm::constant) {
             if (const auto stored = hir_vhdl_object_facts(formal, 1U);
                 stored && stored->complete() && stored->ranges.size() == 1U) {
-                HirVhdlRuntimeStringBounds bounds;
-                bounds.constrained = true;
-                bounds.left = stored->ranges.front()->left;
-                bounds.descending = stored->ranges.front()->descending;
-                return bounds;
+                return VhdlStringRangeSource::of_range(*stored->ranges.front());
             }
         }
         // A constant or variable of an unconstrained STRING subtype has the
@@ -7259,11 +7245,7 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             if (const auto found = hir_vhdl_string_constant_bounds_.find(formal.value());
                 found != hir_vhdl_string_constant_bounds_.end()
                 && initialized_here(found->second.activation)) {
-                HirVhdlRuntimeStringBounds bounds;
-                bounds.constrained = true;
-                bounds.left_register = found->second.bounds.left;
-                bounds.descending_register = found->second.bounds.descending;
-                return bounds;
+                return found->second.bounds.source();
             }
             // A slice of such a value by its own range, `x(x'range)`, has
             // that range (8.5; KF-1217-1: taken as 1 ascending).
@@ -7337,11 +7319,7 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                     ? aggregate_range
                     : hir_expression_range(
                           *object->vhdl->initializer, object_scope)) {
-                HirVhdlRuntimeStringBounds bounds;
-                bounds.constrained = true;
-                bounds.left = range->left;
-                bounds.descending = range->descending;
-                return bounds;
+                return VhdlStringRangeSource::of_range(*range);
             }
         }
     }

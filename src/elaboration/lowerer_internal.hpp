@@ -5,6 +5,7 @@
 #include "elaborator_internal.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "scoped_bindings.hpp"
+#include "vhdl_string_bounds.hpp"
 #include "virtual_interface_definition.hpp"
 #include "systemverilog_template_bindings.hpp"
 #include "vhdl_lowering_index.hpp"
@@ -2666,16 +2667,11 @@ private:
     // literal, a positional aggregate, or a static width (9.3.2, 9.3.3.3).
     [[nodiscard]] bool hir_vhdl_shaped_sized_value(
         semantic::ExpressionId value) const;
-    // A shaped STRING of the characters of `text`, left to
-    // left + length - 1, ascending (9.2.5, 16.3).
+    // A shaped STRING of the characters of `text` with the index range
+    // `bounds` (its gap included, 8.5, 9.2.5, 16.3).
     [[nodiscard]] ContainerRegisterId lower_hir_vhdl_shaped_text(
         const HirVhdlShapedProfile& profile, StringRegisterId text,
-        std::int64_t left);
-    // The same from the run-time bound `left`, ascending or descending
-    // (8.5): left to left + length - 1, or left downto left - length + 1.
-    [[nodiscard]] ContainerRegisterId lower_hir_vhdl_shaped_text(
-        const HirVhdlShapedProfile& profile, StringRegisterId text,
-        RegisterId left, bool descending);
+        const VhdlStringBounds& bounds);
     // Fails the run unless a non-null STRING index range lies in POSITIVE
     // (5.3.2.2, 16.3).
     void check_hir_vhdl_shaped_string_bounds(
@@ -3611,109 +3607,40 @@ private:
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_vhdl_dynamic_slice_attribute(
         semantic::ExpressionId expression, std::size_t expected_width);
-    // The left bound and direction of a STRING held as a runtime string
-    // (hir_vhdl_runtime_string_prefix): the one model every reader of its
-    // index range uses ('LEFT, 'RIGHT, 'LOW, 'HIGH, 'ASCENDING, 'RANGE
-    // iteration, an element's offset).
-    struct HirVhdlRuntimeStringBounds {
-        // The static left bound; none when only run time gives it
-        // (`left_expression`, `string(s'range)` of a runtime string `s`).
-        std::optional<std::int64_t> left;
-        std::optional<semantic::ExpressionId> left_expression;
-        bool descending { };
-        // The prefix's subtype has an index constraint (else 1, ascending).
-        bool constrained { };
-        // An unconstrained STRING formal whose actual's index range the
-        // call gives only at run time (IEEE 1076-2008 4.2.2.2): the left
-        // bound (signed 32-bit) and direction (1 bit, 1 when descending)
-        // the call stores in the frame (HirVhdlStringFormalBounds).
-        std::optional<RegisterId> left_register;
-        std::optional<RegisterId> descending_register;
-        // The LINE whose designated object these bounds are (a LINE name or
-        // its `.all`): reading them dereferences it, so a null or
-        // deallocated LINE is a run-time error (IEEE 1076-2008 5.4.1, 8.3).
-        std::optional<semantic::ExpressionId> line_prefix;
-        // `string(X'range)` (or 'REVERSE_RANGE) of an X whose direction only
-        // run time gives, with no captured direction (an alias's subtype,
-        // 6.6.2): the range, whose direction is read from X when the bounds
-        // are lowered (lower_hir_vhdl_string_index_base, 16.2.3).
-        std::optional<semantic::vhdl::RangeConstraint> runtime_direction;
-    };
-    // The frame registers that hold such a formal's left bound and
-    // direction for the running activation (HirCallableFrame). For a LINE
-    // object (hir_vhdl_line_bounds_), `handle` holds its access value: 0 for
-    // null, else the key of its designated object in the process's LINE heap
-    // (hir_vhdl_line_heap).
-    struct HirVhdlStringFormalBounds {
-        RegisterId left { };
-        RegisterId descending { };
-        std::optional<RegisterId> handle;
-    };
-    // The run-time left bound and direction of a runtime string's index
-    // range, ready for arithmetic: `left` a signed 32-bit register;
-    // `descending_register` (1 bit, 1 = descending) when only run time
-    // gives the direction, else `descending`.
-    struct HirVhdlStringIndexBase {
-        RegisterId left { };
-        std::optional<RegisterId> descending_register;
-        bool descending { };
-    };
     // Lowers `bounds` (hir_vhdl_runtime_string_bounds) to registers; none
     // when its left bound is an expression that may change during the
-    // activation (hir_vhdl_activation_invariant).
-    [[nodiscard]] std::optional<HirVhdlStringIndexBase>
-    lower_hir_vhdl_string_index_base(const HirVhdlRuntimeStringBounds& bounds);
-    // The zero-based position, counted from the left end, of `index` (a
-    // signed 32-bit register) in a range with this left bound and
-    // direction; and the index at such a position.
+    // activation (hir_vhdl_activation_invariant). `with_right`: for a reader
+    // of the right bound or of the whole range.
+    [[nodiscard]] std::optional<VhdlStringBounds>
+    lower_hir_vhdl_string_index_base(
+        const VhdlStringRangeSource& bounds, bool with_right);
     /// The position from the left of the array that an element of a view
     /// of the whole array reads (support::ExpressionMarker::vhdl_view_index_to,
     /// _downto on its index): i - view'LEFT or view'LEFT - i; none for any other
     /// index.
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_view_position(
         semantic::ExpressionId index);
-    [[nodiscard]] RegisterId lower_hir_vhdl_string_position(
-        const HirVhdlStringIndexBase& base, RegisterId index);
-    [[nodiscard]] RegisterId lower_hir_vhdl_string_index_at(
-        const HirVhdlStringIndexBase& base, RegisterId position);
-    // A slice of a STRING (IEEE 1076-2008 8.5) lowered once: its characters
-    // and the slice's own index range, the left bound (a signed 32-bit
-    // register) and the direction written. A slice that is not null has
-    // bounds in the prefix's index range, checked at run time.
-    struct HirVhdlStringSlice {
-        StringRegisterId text { };
-        RegisterId left { };
-        bool descending { };
-        // The direction known only at run time (1 when descending): that of
-        // a range-attribute selector's prefix whose index range its actual
-        // gives (`s(f'RANGE)`, 4.2.2.2, 8.5).
-        std::optional<RegisterId> descending_register;
-    };
-    [[nodiscard]] std::optional<HirVhdlStringSlice> lower_hir_vhdl_string_slice(
+    // A slice of a STRING (IEEE 1076-2008 8.5) lowered once. A slice that is
+    // not null has bounds in the prefix's index range, checked at run time.
+    [[nodiscard]] std::optional<VhdlStringSlice> lower_hir_vhdl_string_slice(
         semantic::ExpressionId slice);
     // A VHDL slice's bounds as signed 32-bit registers and its direction: a
     // written slice's, or those of the range a range-attribute selector
     // denotes (`s(r'RANGE)`, 8.5), static or of a run-time STRING prefix.
-    struct HirVhdlSliceBounds {
-        RegisterId left { };
-        RegisterId right { };
-        bool descending { };
-        // The direction known only at run time (1 when descending).
-        std::optional<RegisterId> descending_register;
-    };
-    [[nodiscard]] std::optional<HirVhdlSliceBounds> lower_hir_vhdl_slice_bounds(
+    [[nodiscard]] std::optional<VhdlSliceBounds> lower_hir_vhdl_slice_bounds(
         semantic::ExpressionId slice);
     // The left bound and direction of the index range of a STRING actual
     // (IEEE 1076-2008 4.2.2.2): a slice's own, a runtime string's
     // (hir_vhdl_runtime_string_bounds), a static range, else 1 ascending
     // (a concatenation, 9.2.5; 'IMAGE and the other values whose range the
     // standard leaves to the implementation, held from 1).
-    [[nodiscard]] std::optional<HirVhdlStringIndexBase>
+    [[nodiscard]] std::optional<VhdlStringBounds>
     lower_hir_vhdl_string_actual_base(semantic::ExpressionId actual);
     // A shaped object's left bound and direction, queried from its
     // container's shape at run time.
-    [[nodiscard]] std::optional<HirVhdlStringIndexBase> lower_hir_vhdl_shaped_string_base(
-        const HirVhdlShapedLocal& local, const frontend::SourceSpan& span);
+    [[nodiscard]] std::optional<VhdlStringBounds> lower_hir_vhdl_shaped_string_base(
+        const HirVhdlShapedLocal& local, const frontend::SourceSpan& span,
+        bool with_right);
     // Whether `expression` has one value for the whole activation: built
     // from literals, constants, generics and constant formals, their
     // predefined attributes and predefined operators (IEEE 1076-2008
@@ -3722,7 +3649,7 @@ private:
         semantic::ExpressionId expression) const;
     // The run-time bounds registers of an unconstrained STRING formal of
     // the active frame (or of an enclosing one, 12.1), or nullptr.
-    [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_string_formal_bounds(
+    [[nodiscard]] const VhdlStringBoundsRegisters* hir_vhdl_string_formal_bounds(
         semantic::DeclarationId formal) const;
     // Gives each unconstrained STRING formal of mode in held in a dynamic
     // string register, whose index range the frame does not prove
@@ -3730,18 +3657,10 @@ private:
     struct HirCallableFrame;
     void allocate_hir_vhdl_string_formal_bounds(HirCallableFrame& frame);
     // A call's actual bounds for those registers: evaluated before the
-    // frame is pushed, stored after (store_hir_vhdl_string_formal_bounds).
-    struct HirVhdlStringFormalBoundsCopy {
-        HirVhdlStringFormalBounds target;
-        RegisterId left { };
-        RegisterId descending { };
-        std::optional<RegisterId> handle;
-    };
-    [[nodiscard]] std::optional<std::vector<HirVhdlStringFormalBoundsCopy>>
+    // frame is pushed, stored after.
+    [[nodiscard]] std::optional<std::vector<VhdlStringBoundsCopy>>
     lower_hir_vhdl_string_formal_bounds(std::size_t frame_index,
         std::span<const semantic::ExpressionId> actuals);
-    void store_hir_vhdl_string_formal_bounds(
-        std::span<const HirVhdlStringFormalBoundsCopy> copies);
     // A STD.TEXTIO.LINE is held as the STRING it designates (16.4); the
     // designated object keeps its own index range (IEEE 1076-2008 9.3.7,
     // 5.3.2.2: an allocator's object has the bounds of its qualified
@@ -3749,18 +3668,18 @@ private:
     // left bound (signed 32-bit) and the direction (1 bit, 1 when
     // descending), by the string register of the LINE object (a process or
     // subprogram variable, a formal) or of a call's LINE result.
-    std::unordered_map<StringRegisterId, HirVhdlStringFormalBounds>
+    std::unordered_map<StringRegisterId, VhdlStringBoundsRegisters>
         hir_vhdl_line_bounds_;
     // The bounds a LINE value expression of the statement being lowered
     // gave its designated object (an allocator, a call of a function
     // returning LINE), by expression; read by the store of that value.
-    std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
+    std::unordered_map<std::uint32_t, VhdlStringBoundsRegisters>
         hir_vhdl_line_value_bounds_;
     // The bounds a call of a function returning an unconstrained STRING gave
     // its result, by the call's expression (KF-1217-3), for the process
     // being lowered: read by an actual's bounds and by a constant it
     // initializes.
-    std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
+    std::unordered_map<std::uint32_t, VhdlStringBoundsRegisters>
         hir_vhdl_string_value_bounds_;
     // The bounds a constant of the unconstrained STRING got from the
     // function call initializing it, by declaration, with the activation
@@ -3770,32 +3689,17 @@ private:
     // call is lowered where its value is used, not before its bounds).
     struct HirVhdlStringConstantBounds {
         std::optional<std::size_t> activation;
-        HirVhdlStringFormalBounds bounds;
+        VhdlStringBoundsRegisters bounds;
     };
     std::unordered_map<std::uint32_t, HirVhdlStringConstantBounds>
         hir_vhdl_string_constant_bounds_;
     void note_hir_vhdl_string_constant_bounds(semantic::DeclarationId declaration,
         std::uint64_t slices_before);
-    // Each run-time string slice's bounds as lower_hir_vhdl_string_slice
-    // evaluated them, with the record's serial: a
-    // constant takes only those its own initialization made (a slice
+    // Each run-time string slice's bounds as its evaluation computed them.
+    // A constant takes only those its own initialization made (a slice
     // expression lowered again elsewhere, at another call site, keeps
     // another activation's registers).
-    std::uint64_t hir_vhdl_string_slice_serial_ { };
-    // Declarations whose initial value is being lowered: slices record
-    // their bounds only then.
-    std::uint32_t hir_vhdl_declarations_initializing_ { };
-    // Records a slice's bounds as just evaluated (copies: `left` a signed
-    // 32-bit register, the direction `descending_register` when only run
-    // time gives it) for a constant the slice initializes.
-    void record_hir_vhdl_string_slice_bounds(semantic::ExpressionId slice,
-        RegisterId left, bool descending,
-        std::optional<RegisterId> descending_register);
-    struct HirVhdlStringSliceBounds {
-        HirVhdlStringFormalBounds bounds;
-        std::uint64_t serial { };
-    };
-    std::unordered_map<std::uint32_t, HirVhdlStringSliceBounds> hir_vhdl_string_slice_bounds_;
+    VhdlStringSliceRecords hir_vhdl_string_slices_;
     // Whether a function returning the unconstrained STRING may return a
     // value whose index range is not 1 to its length, ascending: then its
     // frame carries the result's bounds (KF-1217-3); a function whose every
@@ -3806,31 +3710,32 @@ private:
         const semantic::vhdl::Declaration& callable) const;
     // The bounds registers of the LINE object `prefix` (a name, or its
     // `.all`) denotes, or null.
-    [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_line_bounds(
+    [[nodiscard]] const VhdlStringBoundsRegisters* hir_vhdl_line_bounds(
         semantic::ExpressionId prefix) const;
     // Allocates the bounds and handle registers of a LINE held in `line`
     // (a view of its designated object), owned by the activation of frame
     // `owner`, or by the process.
-    HirVhdlStringFormalBounds allocate_hir_vhdl_line_bounds(
+    VhdlStringBoundsRegisters allocate_hir_vhdl_line_bounds(
         StringRegisterId line, std::optional<std::size_t> owner);
     // Writes `target` (the LINE whose designated object `text` holds) from
     // the LINE value `value`: its access value and bounds, an allocator's or
     // call's (hir_vhdl_line_value_bounds_) or a LINE object's; null (no
     // value, `null`) is handle 0, 1, ascending.
-    void store_hir_vhdl_line_bounds(const HirVhdlStringFormalBounds& target,
+    void store_hir_vhdl_line_bounds(const VhdlStringBoundsRegisters& target,
         std::optional<semantic::ExpressionId> value, StringRegisterId text);
     // A STD.TEXTIO.LINE has true access semantics (IEEE 1076-2008 5.4.1,
     // 16.4; owner 12-03): LINE objects copy access values, and every LINE
     // designating one object sees its changes. The designated objects live
     // in the process's LINE heap, keyed by handle (never reused, 0 = null):
-    // texts, left bounds (signed 32-bit) and directions (1 = descending).
+    // texts, left bounds (signed 32-bit), directions (1 = descending) and
+    // gaps (VhdlStringBoundsRegisters).
     // A LINE object's string register is a view of heap[handle] that is
     // reloaded whenever another path may have changed that object.
     struct HirVhdlLineHeap {
         ContainerRegisterId texts { };
         ContainerRegisterId lefts { };
         ContainerRegisterId descendings { };
-        ContainerRegisterId issued { };
+        ContainerRegisterId gaps { };
     };
     std::optional<HirVhdlLineHeap> hir_vhdl_line_heap_;
     [[nodiscard]] const HirVhdlLineHeap& hir_vhdl_line_heap();
@@ -3842,8 +3747,8 @@ private:
     // A new designated object holding `text` with the given bounds
     // (an allocator, 9.3.7; a TEXTIO procedure's new line, 16.4): its
     // handle.
-    [[nodiscard]] RegisterId issue_hir_vhdl_line_object(StringRegisterId text,
-        RegisterId left, RegisterId descending);
+    [[nodiscard]] RegisterId issue_hir_vhdl_line_object(
+        StringRegisterId text, const VhdlStringBoundsRegisters& bounds);
     // The designated object of `handle` ceases to exist (5.4.3); nothing
     // for null.
     void erase_hir_vhdl_line_object(RegisterId handle);
@@ -3877,7 +3782,7 @@ private:
     // `l.all`, a slice) is published to the heap; a TEXTIO procedure's LINE
     // actuals designate new objects (16.4).
     void finish_hir_vhdl_line_bounds(semantic::StatementId statement);
-    [[nodiscard]] HirVhdlRuntimeStringBounds hir_vhdl_runtime_string_bounds(
+    [[nodiscard]] VhdlStringRangeSource hir_vhdl_runtime_string_bounds(
         semantic::ExpressionId prefix) const;
     // A type conversion to STD.STANDARD's STRING, or a subtype of it, of a
     // one-dimensional array of CHARACTER that is not held as a STRING (IEEE
@@ -3914,7 +3819,7 @@ private:
     // read from hir_vhdl_runtime_string_bounds.
     [[nodiscard]] bool hir_vhdl_runtime_string_ascending(
         semantic::ExpressionId expression) const;
-    [[nodiscard]] HirVhdlRuntimeStringBounds hir_vhdl_runtime_string_bounds(
+    [[nodiscard]] VhdlStringRangeSource hir_vhdl_runtime_string_bounds(
         const std::optional<semantic::vhdl::SubtypeIndication>& subtype) const;
     // Whether a VHDL STRING subtype resolves through aliases/subtypes to the
     // predefined STD.STANDARD.STRING declaration (or an unshadowed builtin).
@@ -6280,10 +6185,12 @@ private:
     // beyond a 32-bit count. With
     // `minimum_bound`, a run-time bound of a non-null range below it fails
     // the run at `span`: STRING is indexed by POSITIVE (16.3, 5.3.2.2).
+    // `evaluated` receives the bounds and direction as evaluated here.
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_range_length(
         const semantic::vhdl::RangeConstraint& range,
         std::optional<std::int64_t> minimum_bound = std::nullopt,
-        const frontend::SourceSpan* span = nullptr);
+        const frontend::SourceSpan* span = nullptr,
+        VhdlSliceBounds* evaluated = nullptr);
     // A string operand, or a packed one's bytes with zero bytes dropped
     // (IEEE 1800-2017 6.16, 6.24.1).
     [[nodiscard]] std::optional<StringRegisterId> lower_hir_text_value(
@@ -9353,6 +9260,8 @@ private:
     RegisterId allocate_register(
         std::size_t width,
         frontend::ValueDomain domain);
+    /// The registers and operations of process_, for a component.
+    [[nodiscard]] RegisterCode register_code();
     // A format_packed string method appending `value`, `width` bits wide,
     // to `target` in `format`; the caller sets any other options.
     // A file name operand: a string, or an integral value holding its
@@ -10428,16 +10337,16 @@ private:
         // actuals' index ranges each call gives at run time
         // (allocate_hir_vhdl_string_formal_bounds), keyed like
         // vhdl_formal_ranges.
-        std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
+        std::unordered_map<std::uint32_t, VhdlStringBoundsRegisters>
             vhdl_string_formal_bounds;
         // The bounds registers of a LINE result (allocate_hir_vhdl_line_
         // frame_bounds); a LINE formal's are keyed by its string register.
-        std::optional<HirVhdlStringFormalBounds> vhdl_line_result_bounds;
+        std::optional<VhdlStringBoundsRegisters> vhdl_line_result_bounds;
         // The left bound and direction of an unconstrained STRING result
         // (IEEE 1076-2008 6.4.2.2, 16.2: the returned value's, not 1 to its
         // length; KF-1217-3), which each return stores and a shared
         // program's invocation copies out (hir_shared_frame_interface).
-        std::optional<HirVhdlStringFormalBounds> vhdl_string_result_bounds;
+        std::optional<VhdlStringBoundsRegisters> vhdl_string_result_bounds;
         // The result subtype an open VHDL result type takes from the call's
         // context; part of the frame key.
         std::optional<semantic::vhdl::SubtypeIndication> vhdl_result_subtype;
@@ -10632,11 +10541,11 @@ private:
             std::vector<std::pair<std::uint32_t, RegisterId>> packed;
             std::vector<std::pair<std::uint32_t, StringRegisterId>> strings;
             std::vector<std::pair<std::uint32_t, ContainerRegisterId>> shaped;
-            std::vector<std::pair<std::uint32_t, HirVhdlStringFormalBounds>>
+            std::vector<std::pair<std::uint32_t, VhdlStringBoundsRegisters>>
                 string_bounds;
             // A LINE variable's designated object's bounds and access
             // value (hir_vhdl_line_bounds_), by its string register.
-            std::vector<std::pair<StringRegisterId, HirVhdlStringFormalBounds>>
+            std::vector<std::pair<StringRegisterId, VhdlStringBoundsRegisters>>
                 line_bounds;
         };
         std::vector<std::size_t> ancestors;

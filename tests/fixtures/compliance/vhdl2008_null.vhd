@@ -997,6 +997,8 @@ end architecture;
 -- taken. Its range runs the prefix's way: one running the other way is an
 -- error, a null slice too (8.5; owner Q-R31-1, runtime_errors/
 -- bf_vhdl_null_slice_direction_*).
+use std.textio.all;
+
 entity bf_vhdl_null_slice_other_direction is
 end entity;
 
@@ -1005,6 +1007,16 @@ architecture sim of bf_vhdl_null_slice_other_direction is
     variable r : string(n to n + l - 1) := (others => 'z');
   begin
     return r;
+  end function;
+  -- A null range may end anywhere past its left bound (5.2.1): its bounds
+  -- are the ones written, in every place that holds the string.
+  function part(s : string; l, r : integer) return string is
+  begin
+    return s(l to r);
+  end function;
+  function part_down(s : string; l, r : integer) return string is
+  begin
+    return s(l downto r);
   end function;
   -- 9.3.2: a null literal ends left of its index subtype's left bound; with
   -- no value there, it runs from the next value to that bound.
@@ -1046,12 +1058,85 @@ begin
       expect(tag & " concatenated", bigd(x'range) & "", 1, 0);
     end procedure;
     variable vn : string(5 to 4);
+    -- The bounds a string is held with: 'LEFT, 'RIGHT, 'LOW, 'HIGH,
+    -- 'REVERSE_RANGE.
+    procedure held(tag : string; s : string; left, right : integer) is
+      variable low : integer := left;
+      variable high : integer := right;
+      variable first : integer := right;
+      constant copy : string := s;
+      constant same : string := string'(s);
+    begin
+      if s'ascending = false then
+        low := right;
+        high := left;
+      end if;
+      for i in s'reverse_range loop
+        first := i;
+        exit;
+      end loop;
+      if s'left /= left or s'right /= right or s'low /= low
+        or s'high /= high or first /= right
+        or copy'left /= left or copy'right /= right
+        or same'left /= left or same'right /= right then
+        report tag & ": got " & integer'image(s'left) & ","
+          & integer'image(s'right) & ", low " & integer'image(s'low)
+          & ", high " & integer'image(s'high) & ", constants "
+          & integer'image(copy'left) & "," & integer'image(copy'right) & " "
+          & integer'image(same'left) & "," & integer'image(same'right)
+          & ", expected " & integer'image(left) & ","
+          & integer'image(right) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
+    variable up : string(1 to 9) := "abcdefghi";
+    variable down : string(9 downto 1) := "abcdefghi";
+    variable l : line;
+    variable two : integer := 2;
+    variable calls : integer := 0;
+    impure function next_bound(b : integer) return integer is
+    begin
+      calls := calls + 1;
+      return b;
+    end function;
+    procedure right_bounds is
+      constant qualified : string := string'(part(up, 4, 6));
+      constant qualified_down : string := string'(part_down(down, 6, 4));
+      constant qualified_null : string := string'(part(up, 6, two));
+    begin
+      held("qualified constant", qualified, 4, 6);
+      held("qualified descending constant", qualified_down, 6, 4);
+      held("qualified null constant", qualified_null, 6, 2);
+      held("null slice", up(6 to two), 6, 2);
+      held("null descending slice", down(two downto 7), 2, 7);
+      held("null result", part(up, 6, two), 6, 2);
+      held("null descending result", part_down(down, two, 7), 2, 7);
+      held("slice", up(two to 5), 2, 5);
+      held("descending slice", down(5 downto two), 5, 2);
+      held("null minimum", minimum(part(up, 6, two), up(1 to 3)), 6, 2);
+      l := new string'(up(6 to two));
+      held("null designated string", l.all, 6, 2);
+      deallocate(l);
+      l := new string(7 to two);
+      held("null allocated subtype", l.all, 7, 2);
+      deallocate(l);
+      l := new string'(part_down(down, 5, two));
+      held("designated string", l.all, 5, 2);
+      deallocate(l);
+      held("bounds with a call", up(next_bound(3) to next_bound(5)), 3, 5);
+      if calls /= 2 then
+        report "a slice's bounds were evaluated " & integer'image(calls)
+          & " times in all, expected 2" severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
   begin
     null_color("");
     null_down("");
     p("function result", mkn(5, 0));
     p("variable", vn);
     p("function result again", mkn(30, 0));
+    right_bounds;
     assert failures = 0 report "FAIL" severity failure;
     report "PASS";
     wait;

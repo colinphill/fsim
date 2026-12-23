@@ -131,7 +131,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/lowerer_hir_file.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 1, "raw:verify-branch": 2},
     "src/elaboration/lowerer_hir_file_image.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 1},
     "src/elaboration/lowerer_hir_let.cpp": {"raw:sv-resolver": 1},
-    "src/elaboration/lowerer_hir_process.cpp": {"clause:4.2.2.2": 1, "def:vhdl-range": 3, "raw:range-kind-read": 10, "raw:sv-resolver": 3, "raw:verify-branch": 3},
+    "src/elaboration/lowerer_hir_process.cpp": {"clause:4.2.2.2": 1, "def:vhdl-range": 3, "raw:range-kind-read": 9, "raw:sv-resolver": 3, "raw:verify-branch": 3},
     "src/elaboration/lowerer_hir_shared_subprogram.cpp": {"clause:4.2.2.2": 1, "def:constant-eval": 2},
     "src/elaboration/lowerer_hir_statement.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 5, "def:sv-layout": 1, "def:vhdl-range": 7, "raw:range-kind-read": 23, "raw:sv-resolver": 12, "raw:verify-branch": 10},
     "src/elaboration/lowerer_hir_synchronization.cpp": {"raw:sv-resolver": 3},

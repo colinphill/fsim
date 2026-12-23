@@ -2241,26 +2241,6 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
         std::nullopt, expression_id };
 }
 
-void Lowerer::record_hir_vhdl_string_slice_bounds(
-    const semantic::ExpressionId slice, const RegisterId left,
-    const bool descending, const std::optional<RegisterId> descending_register)
-{
-    if (hir_vhdl_declarations_initializing_ == 0U) {
-        return;
-    }
-    HirVhdlStringFormalBounds kept;
-    kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
-    kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(CopyRegister { kept.left,
-        register_width(left) == 32U ? left : resize_register(left, 32U, true) });
-    process_.operations.emplace_back(CopyRegister { kept.descending,
-        descending_register
-            ? *descending_register
-            : load_integer(descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
-    hir_vhdl_string_slice_bounds_.insert_or_assign(slice.value(),
-        HirVhdlStringSliceBounds { kept, ++hir_vhdl_string_slice_serial_ });
-}
-
 std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
     const HirVhdlShapedSlice& slice, const VhdlShapedOperation operation)
 {
@@ -2268,6 +2248,11 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
     result.operation = operation;
     result.target = slice.local->container;
     result.source = slice.local->container;
+    const auto signed32 = [&](const RegisterId value) {
+        return register_width(value) == 32U
+            ? value
+            : resize_register(value, 32U, true);
+    };
     if (slice.range) {
         const auto selector = specialized_hir_unit_->find_expression(*slice.range);
         if (!selector || selector->vhdl == nullptr
@@ -2290,9 +2275,9 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
             result.directions.push_back(
                 attribute->discrete_range->descending ? 1U : 0U);
             if (slice.expression) {
-                record_hir_vhdl_string_slice_bounds(*slice.expression,
-                    result.operands[0], attribute->discrete_range->descending,
-                    std::nullopt);
+                hir_vhdl_string_slices_.record(register_code(), *slice.expression,
+                    { result.operands[0], result.operands[1],
+                        attribute->discrete_range->descending, std::nullopt });
             }
             return result;
         }
@@ -2346,8 +2331,9 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
             descending };
         result.directions.push_back(0U);
         if (slice.expression) {
-            record_hir_vhdl_string_slice_bounds(
-                *slice.expression, result.operands[0], false, descending);
+            hir_vhdl_string_slices_.record(register_code(), *slice.expression,
+                { signed32(result.operands[0]), signed32(result.operands[1]),
+                    false, descending });
         }
         return result;
     }
@@ -2363,8 +2349,9 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
     // The bounds as evaluated here, once (an impure function in a bound runs
     // once), for a constant the slice initializes (6.4.2.2; audit r29 G1/G2).
     if (slice.expression) {
-        record_hir_vhdl_string_slice_bounds(*slice.expression,
-            result.operands[0], slice.descending, std::nullopt);
+        hir_vhdl_string_slices_.record(register_code(), *slice.expression,
+            { signed32(result.operands[0]), signed32(result.operands[1]),
+                slice.descending, std::nullopt });
     }
     return result;
 }
@@ -3542,7 +3529,8 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
         if (!text) {
             return false;
         }
-        const auto source = lower_hir_vhdl_shaped_text(profile, *text, 1);
+        const auto source = lower_hir_vhdl_shaped_text(profile, *text,
+            VhdlStringBoundsCode { register_code() }.from_one());
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::assign,
             target,
@@ -4331,45 +4319,52 @@ void Lowerer::lower_hir_vhdl_shaped_row_copy(const VhdlShaped& row,
 
 ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_text(
     const HirVhdlShapedProfile& profile, const StringRegisterId text,
-    const std::int64_t left)
-{
-    return lower_hir_vhdl_shaped_text(profile, text,
-        load_integer(left, 64U, frontend::ValueDomain::Integer), false);
-}
-
-ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_text(
-    const HirVhdlShapedProfile& profile, const StringRegisterId text,
-    const RegisterId left_bound, const bool descending)
+    const VhdlStringBounds& bounds)
 {
     using frontend::ValueDomain;
-    // The characters of `text` from the index `left` on: left to
-    // left + length - 1, or left downto left - length + 1.
-    const auto left = resize_register(left_bound, 64U, true);
+    const auto left = resize_register(bounds.left, 64U, true);
     const auto length = allocate_register(32U, ValueDomain::Bit2);
     process_.operations.emplace_back(StringLength { length, text });
-    const auto span_less_one = allocate_register(64U, ValueDomain::Integer);
-    process_.operations.emplace_back(Binary { BinaryOperator::subtract_signed,
-        span_less_one, resize_register(length, 64U, false),
-        load_integer(1, 64U, ValueDomain::Integer) });
-    const auto right = allocate_register(64U, ValueDomain::Integer);
-    process_.operations.emplace_back(Binary {
-        descending ? BinaryOperator::subtract_signed
-                   : BinaryOperator::add_signed,
-        right, left, span_less_one });
+    const auto right = resize_register(
+        VhdlStringBoundsCode { register_code() }.right(bounds, length), 64U, true);
     const auto container = allocate_container_register(profile.type);
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::create,
-        container,
-        { },
-        load_hir_vhdl_shaped_element_default(profile),
-        { left, right },
-        { descending ? std::uint8_t { 1U } : std::uint8_t { 0U } },
-        profile.type,
-        0U,
-        VhdlShapedAttribute::length,
-        0U,
-        { },
-    });
+    const auto element_default = load_hir_vhdl_shaped_element_default(profile);
+    const auto create = [&](const bool descending) {
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::create,
+            container,
+            { },
+            element_default,
+            { left, right },
+            { descending ? std::uint8_t { 1U } : std::uint8_t { 0U } },
+            profile.type,
+            0U,
+            VhdlShapedAttribute::length,
+            0U,
+            { },
+        });
+    };
+    auto step = load_integer(
+        bounds.descending ? -1 : 1, 64U, ValueDomain::Integer);
+    if (bounds.descending_register) {
+        // The direction only run time gives.
+        const auto branch = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations.emplace_back(Branch { *bounds.descending_register,
+            branch + 1U, branch + 3U, UnknownBranchPolicy::when_false });
+        create(true);
+        process_.operations.emplace_back(Jump { branch + 4U });
+        create(false);
+        const auto leftward = load_integer(-1, 64U, ValueDomain::Integer);
+        const auto chosen = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(ConditionalSelect {
+            chosen, *bounds.descending_register, leftward, step });
+        step = chosen;
+    } else {
+        create(bounds.descending);
+    }
+    const auto index = allocate_register(64U, ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister { index, left });
     // Each character in turn, from the leftmost: the length is known only
     // at run time.
     const auto position = allocate_register(32U, ValueDomain::Bit2);
@@ -4392,11 +4387,9 @@ ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_text(
     const auto next = allocate_register(32U, ValueDomain::Bit2);
     process_.operations.emplace_back(Binary {
         BinaryOperator::add_unsigned, next, position, one });
-    const auto index = allocate_register(64U, ValueDomain::Integer);
+    const auto next_index = allocate_register(64U, ValueDomain::Integer);
     process_.operations.emplace_back(Binary {
-        descending ? BinaryOperator::subtract_signed
-                   : BinaryOperator::add_signed,
-        index, left, resize_register(position, 64U, false) });
+        BinaryOperator::add_signed, next_index, index, step });
     process_.operations.emplace_back(VhdlShaped {
         VhdlShapedOperation::element_write,
         container,
@@ -4410,6 +4403,7 @@ ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_text(
         0U,
         { },
     });
+    process_.operations.emplace_back(CopyRegister { index, next_index });
     process_.operations.emplace_back(CopyRegister { position, next });
     process_.operations.emplace_back(Jump { head });
     process_.operations[branch] = Branch {
@@ -4734,7 +4728,9 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                 return Result { std::optional<ContainerRegisterId> { } };
             }
             const auto container = lower_hir_vhdl_shaped_text(profile, *text,
-                std::min(bounds->left, bounds->right));
+                VhdlStringBoundsCode { register_code() }.of(
+                    std::min(bounds->left, bounds->right),
+                    std::max(bounds->left, bounds->right), false));
             check_hir_vhdl_shaped_string_bounds(container, span);
             return Result { container };
         }
@@ -4868,8 +4864,8 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                 return Result { std::optional<ContainerRegisterId> { } };
             }
             return Result { lower_hir_vhdl_shaped_text(profile, *text,
-                load_integer(range->left, 64U, ValueDomain::Integer),
-                range->descending) };
+                VhdlStringBoundsCode { register_code() }.of(
+                    range->left, range->right, range->descending)) };
         }
     }
     // A literal or positional aggregate is packed with its own length; a
@@ -4885,71 +4881,25 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
         call && call->type == profile.type) {
         return Result { lower_hir_vhdl_shaped_call(value_id, *call) };
     }
-    // A slice has the bounds and direction of its discrete range (8.5).
-    if (source.kind == semantic::vhdl::ExpressionKind::slice
-        && source.operands.size() == 3U
-        && (source.range_direction != semantic::vhdl::WrittenRangeDirection::none)) {
+    // A slice, written or by a range attribute (8.5), has the range its
+    // evaluation gives, one of a name whose range only run time gives too
+    // (audit r33 L1, r34 L3/L4). MINIMUM and MAXIMUM return one of their
+    // operands with its own range (5.3.2.4), recorded likewise.
+    const bool extremum = !concatenation && hir_vhdl_string_extremum(value_id);
+    if (extremum || hir_vhdl_slice_form(value_id)) {
         const auto text = lower_hir_string_expression(value_id);
-        const auto first = source.operands[1];
-        const auto left = text
-            ? lower_hir_expression(first,
-                  hir_expression_width(first, hir_process_scope_)
-                      .value_or(32U))
-            : std::nullopt;
-        if (!left) {
+        const auto bounds = text ? lower_hir_vhdl_string_actual_base(value_id)
+                                 : std::nullopt;
+        if (!bounds) {
             return Result { std::optional<ContainerRegisterId> { } };
         }
-        const auto container = lower_hir_vhdl_shaped_text(
-            profile, *text, *left, source.range_direction == semantic::vhdl::WrittenRangeDirection::downto);
-        check_hir_vhdl_shaped_string_bounds(container, span);
+        const auto container
+            = lower_hir_vhdl_shaped_text(profile, *text, *bounds);
+        if (!extremum) {
+            check_hir_vhdl_shaped_string_bounds(container, span);
+        }
         return Result { container };
     }
-    // The characters of `text` from the run-time bound `left_bound`, in the
-    // direction the one-bit `ascending` holds when it is evaluated.
-    const auto text_in_direction = [&](const StringRegisterId text,
-                                       const RegisterId left_bound,
-                                       const RegisterId ascending) {
-        const auto result = allocate_container_register(profile.type);
-        const auto branch = static_cast<InstructionIndex>(
-            process_.operations.size());
-        process_.operations.emplace_back(Jump { });
-        const auto ascending_arm = static_cast<InstructionIndex>(
-            process_.operations.size());
-        process_.operations.emplace_back(CopyContainerRegister { result,
-            lower_hir_vhdl_shaped_text(profile, text, left_bound, false) });
-        const auto join = static_cast<InstructionIndex>(
-            process_.operations.size());
-        process_.operations.emplace_back(Jump { });
-        const auto descending_arm = static_cast<InstructionIndex>(
-            process_.operations.size());
-        process_.operations.emplace_back(CopyContainerRegister { result,
-            lower_hir_vhdl_shaped_text(profile, text, left_bound, true) });
-        const auto end = static_cast<InstructionIndex>(
-            process_.operations.size());
-        process_.operations[branch] = Branch { ascending, ascending_arm,
-            descending_arm, UnknownBranchPolicy::when_false };
-        process_.operations[join] = Jump { end };
-        return result;
-    };
-    const auto query = [&](const ContainerRegisterId shaped,
-                           const VhdlShapedAttribute attribute,
-                           const std::size_t width, const ValueDomain domain) {
-        const auto destination = allocate_register(width, domain);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::query,
-            { },
-            shaped,
-            destination,
-            { },
-            { },
-            { },
-            0U,
-            attribute,
-            static_cast<std::uint32_t>(width),
-            { },
-        });
-        return destination;
-    };
     if (source.kind == semantic::vhdl::ExpressionKind::name) {
         const auto declaration_id = hir_referenced_declaration(value_id);
         // An object held as text whose initial value's bounds were known
@@ -4965,14 +4915,12 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
             if (!text) {
                 return Result { std::optional<ContainerRegisterId> { } };
             }
-            return Result { text_in_direction(*text,
-                query(initial, VhdlShapedAttribute::left, 64U,
-                    ValueDomain::Integer),
-                query(initial, VhdlShapedAttribute::ascending, 1U,
-                    ValueDomain::Boolean)) };
+            return Result { lower_hir_vhdl_shaped_text(profile, *text,
+                VhdlStringBoundsCode { register_code() }.of_shaped(
+                    initial, true)) };
         }
     }
-    // The left bound of the remaining STRING values held as text:
+    // The range of the remaining STRING values held as text:
     // - a concatenation's is POSITIVE'LEFT (9.2.5);
     // - an object whose declared range has a static left bound and is
     //   ascending keeps that bound (5.3.2.2);
@@ -4984,12 +4932,14 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
     //   operations, 'IMAGE) has an index range this standard leaves
     //   unspecified (5.7), here 1 to its length.
     // - an object of an unconstrained STRING subtype held as text has the
-    //   index range of its initial value (6.4.2.4), so that value's left
-    //   bound by these rules.
+    //   index range of its initial value (6.4.2.4), so that value's range
+    //   by these rules.
     // Any other value has lost its bounds and cannot be shaped.
-    const auto left_of = [&](const auto& self, const semantic::ExpressionId id,
-                             const std::size_t depth)
-        -> std::optional<std::int64_t> {
+    VhdlStringRangeSource from_one;
+    from_one.left = 1;
+    const auto range_of = [&](const auto& self, const semantic::ExpressionId id,
+                              const std::size_t depth)
+        -> std::optional<VhdlStringRangeSource> {
         constexpr std::size_t max_initial_values = 64U;
         const auto found = specialized_hir_unit_->find_expression(id);
         if (!found || found->vhdl == nullptr || depth > max_initial_values) {
@@ -5004,7 +4954,7 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                       && !node.operands.empty()))
             && !node.resolved_declaration;
         if (joined) {
-            return 1;
+            return from_one;
         }
         // MINIMUM and MAXIMUM return one of their operands (5.3.2.4), with
         // its own index range: read at run time below.
@@ -5018,8 +4968,11 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                         == semantic::vhdl::RangeKind::array_index;
                 });
             if (range != subtype->constraints.end() && !range->descending) {
-                if (const auto bound = hir_range_left(*range)) {
-                    return bound;
+                VhdlStringRangeSource declared;
+                declared.left = hir_range_left(*range);
+                declared.right = hir_range_right(*range);
+                if (declared.left) {
+                    return declared;
                 }
             }
         }
@@ -5034,7 +4987,7 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                 access && hir_vhdl_textio_line_subtype(*access, node.scope)) {
                 return hir_vhdl_line_bounds(id) != nullptr
                     ? std::nullopt
-                    : std::optional<std::int64_t> { 1 };
+                    : std::optional { from_one };
             }
         }
         if (node.kind == semantic::vhdl::ExpressionKind::call
@@ -5050,7 +5003,7 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                 && declaration->vhdl->callable
                 && declaration->vhdl->callable->defined;
             if (attribute || !body) {
-                return 1;
+                return from_one;
             }
             return std::nullopt;
         }
@@ -5077,81 +5030,25 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
         }
         return std::nullopt;
     };
-    const std::optional<std::int64_t> left = concatenation
-        ? std::optional<std::int64_t> { 1 }
-        : left_of(left_of, value_id, 0U);
+    auto range = concatenation ? std::optional { from_one }
+                               : range_of(range_of, value_id, 0U);
     // An object held as text whose index range is known only at run time:
     // a declared range whose bounds its elaboration evaluated (5.3.2.2,
     // 14.4.2.1), or an unconstrained formal's actual's (4.2.2.2), as the
     // readers of its 'LEFT and elements take it
     // (hir_vhdl_runtime_string_bounds).
-    if (!left && !concatenation
+    if (!range
         && (source.kind == semantic::vhdl::ExpressionKind::name
             || hir_vhdl_line_bounds(value_id) != nullptr)
         && hir_vhdl_runtime_string_prefix(value_id)) {
-        const auto bounds = hir_vhdl_runtime_string_bounds(value_id);
-        const auto base = bounds.constrained
-            ? lower_hir_vhdl_string_index_base(bounds)
-            : std::nullopt;
-        if (base) {
-            const auto text = lower_hir_string_expression(value_id);
-            if (!text) {
-                return Result { std::optional<ContainerRegisterId> { } };
-            }
-            if (!base->descending_register) {
-                return Result { lower_hir_vhdl_shaped_text(
-                    profile, *text, base->left, base->descending) };
-            }
-            const auto ascending = allocate_register(1U, ValueDomain::Boolean);
-            process_.operations.emplace_back(
-                UnaryNot { ascending, *base->descending_register });
-            return Result { text_in_direction(*text, base->left, ascending) };
+        auto bounds = hir_vhdl_runtime_string_bounds(value_id);
+        if (bounds.constrained) {
+            range = std::move(bounds);
         }
     }
-    // The result of MINIMUM or MAXIMUM: its evaluation records the chosen
-    // operand's bounds (5.3.2.4).
-    if (!left && !concatenation && hir_vhdl_string_extremum(value_id)) {
-        const auto text = lower_hir_string_expression(value_id);
-        const auto base = text ? lower_hir_vhdl_string_actual_base(value_id)
-                               : std::nullopt;
-        if (!base) {
-            return Result { std::optional<ContainerRegisterId> { } };
-        }
-        if (!base->descending_register) {
-            return Result { lower_hir_vhdl_shaped_text(
-                profile, *text, base->left, base->descending) };
-        }
-        const auto ascending = allocate_register(1U, ValueDomain::Boolean);
-        process_.operations.emplace_back(
-            UnaryNot { ascending, *base->descending_register });
-        return Result { text_in_direction(*text, base->left, ascending) };
-    }
-    // A slice, written or by a range attribute (8.5), of a STRING whose
-    // range only run time gives (a formal's, a shaped formal's, a slice's):
-    // the bounds its evaluation gives (audit r33 L1: `string(s(x'range))`;
-    // r34 L3/L4: with s a function result's formal, of a slice of a slice).
-    if (!left && !concatenation
-        && (source.kind == semantic::vhdl::ExpressionKind::slice
-            || (source.kind == semantic::vhdl::ExpressionKind::index
-                && source.operands.size() == 2U
-                && source.interpretation
-                    == semantic::vhdl::Interpretation::slice))) {
-        if (const auto base = lower_hir_vhdl_string_actual_base(value_id)) {
-            const auto text = lower_hir_string_expression(value_id);
-            if (!text) {
-                return Result { std::optional<ContainerRegisterId> { } };
-            }
-            if (!base->descending_register) {
-                return Result { lower_hir_vhdl_shaped_text(
-                    profile, *text, base->left, base->descending) };
-            }
-            const auto ascending = allocate_register(1U, ValueDomain::Boolean);
-            process_.operations.emplace_back(
-                UnaryNot { ascending, *base->descending_register });
-            return Result { text_in_direction(*text, base->left, ascending) };
-        }
-    }
-    if (!left) {
+    const auto bounds = range ? lower_hir_vhdl_string_index_base(*range, true)
+                              : std::nullopt;
+    if (!bounds) {
         return (shaped_rejected("STRING value without its bounds"),
             Result { std::optional<ContainerRegisterId> { } });
     }
@@ -5164,7 +5061,7 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
     if (!text) {
         return Result { std::optional<ContainerRegisterId> { } };
     }
-    return Result { lower_hir_vhdl_shaped_text(profile, *text, *left) };
+    return Result { lower_hir_vhdl_shaped_text(profile, *text, *bounds) };
 }
 
 std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_open_rows(

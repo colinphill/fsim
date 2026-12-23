@@ -936,21 +936,16 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
         for (const auto& [key, reg] : level.shaped) {
             add_window(SubprogramRegisterKind::container, reg);
         }
+        const auto packed_window = [&](const RegisterId reg) {
+            add_window(SubprogramRegisterKind::packed, reg);
+        };
         for (const auto& [key, bounds] : level.string_bounds) {
-            add_window(SubprogramRegisterKind::packed, bounds.left);
-            add_window(SubprogramRegisterKind::packed, bounds.descending);
-            if (bounds.handle) {
-                add_window(SubprogramRegisterKind::packed, *bounds.handle);
-            }
+            bounds.each(packed_window);
         }
         std::ranges::sort(level.line_bounds, { },
             [](const auto& entry) { return entry.first; });
         for (const auto& [reg, bounds] : level.line_bounds) {
-            add_window(SubprogramRegisterKind::packed, bounds.left);
-            add_window(SubprogramRegisterKind::packed, bounds.descending);
-            if (bounds.handle) {
-                add_window(SubprogramRegisterKind::packed, *bounds.handle);
-            }
+            bounds.each(packed_window);
         }
         plan.levels.push_back(std::move(level));
     }
@@ -1316,6 +1311,7 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
             for (const auto& [declaration, bounds] : entries.string_bounds) {
                 packed_window(level, declaration, 1U, bounds.left);
                 packed_window(level, declaration, 2U, bounds.descending);
+                packed_window(level, declaration, 7U, bounds.gap);
                 if (bounds.handle) {
                     packed_window(level, declaration, 6U, *bounds.handle);
                 }
@@ -1326,6 +1322,7 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
                     = window_index(SubprogramRegisterKind::string, reg);
                 packed_window(level, line, 3U, bounds.left);
                 packed_window(level, line, 4U, bounds.descending);
+                packed_window(level, line, 8U, bounds.gap);
                 if (bounds.handle) {
                     packed_window(level, line, 5U, *bounds.handle);
                 }
@@ -1415,10 +1412,10 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
         // An unconstrained STRING result's left bound and direction
         // (KF-1217-3), copied out with it.
         if (frame.vhdl_string_result_bounds) {
-            interface.push_back({ SubprogramRegisterKind::packed, true, 0U,
-                frame.vhdl_string_result_bounds->left });
-            interface.push_back({ SubprogramRegisterKind::packed, true, 0U,
-                frame.vhdl_string_result_bounds->descending });
+            frame.vhdl_string_result_bounds->each([&](const RegisterId part) {
+                interface.push_back(
+                    { SubprogramRegisterKind::packed, true, 0U, part });
+            });
         }
     } else {
         interface.push_back(
@@ -1503,11 +1500,10 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
     }
     std::ranges::sort(bounded);
     for (const auto formal : bounded) {
-        const auto& bounds = frame.vhdl_string_formal_bounds.at(formal);
-        interface.push_back(
-            { SubprogramRegisterKind::packed, false, 0U, bounds.left });
-        interface.push_back(
-            { SubprogramRegisterKind::packed, false, 0U, bounds.descending });
+        frame.vhdl_string_formal_bounds.at(formal).each([&](const RegisterId part) {
+            interface.push_back(
+                { SubprogramRegisterKind::packed, false, 0U, part });
+        });
     }
     // Each LINE formal's access value and its designated object's bounds
     // (IEEE 1076-2008 4.2.2.1, 5.4.1), in formal order; one of mode out or
@@ -1530,12 +1526,10 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
             = specialized_hir_unit_->find_declaration(frame.formals[index]);
         const bool out = declared && declared->vhdl != nullptr
             && declared->vhdl->direction != semantic::vhdl::Direction::input;
-        interface.push_back(
-            { SubprogramRegisterKind::packed, out, 0U, line->second.left });
-        interface.push_back(
-            { SubprogramRegisterKind::packed, out, 0U, line->second.descending });
-        interface.push_back(
-            { SubprogramRegisterKind::packed, out, 0U, *line->second.handle });
+        line->second.each([&](const RegisterId part) {
+            interface.push_back(
+                { SubprogramRegisterKind::packed, out, 0U, part });
+        });
     }
     // Each shaped formal's value (its actual's index ranges with it), in
     // container order (a formal of the subprogram declaration and of its
@@ -2251,6 +2245,9 @@ Lowerer::lower_hir_shared_subprogram(
         }
         return id;
     };
+    const auto adopt_packed = [&](const RegisterId id) {
+        return adopt(SubprogramRegisterKind::packed, id);
+    };
     std::vector<SubprogramCopy> interface;
     for (const auto& entry : *caller_interface) {
         interface.push_back({ entry.kind, entry.out, 0U,
@@ -2268,12 +2265,8 @@ Lowerer::lower_hir_shared_subprogram(
         adopted.string_result
             = adopt(SubprogramRegisterKind::string, frame.string_result);
         if (frame.vhdl_string_result_bounds) {
-            adopted.vhdl_string_result_bounds = HirVhdlStringFormalBounds {
-                adopt(SubprogramRegisterKind::packed,
-                    frame.vhdl_string_result_bounds->left),
-                adopt(SubprogramRegisterKind::packed,
-                    frame.vhdl_string_result_bounds->descending),
-                std::nullopt };
+            adopted.vhdl_string_result_bounds
+                = frame.vhdl_string_result_bounds->mapped(adopt_packed);
         }
     } else if (frame.function) {
         adopted.result = adopt(SubprogramRegisterKind::packed, frame.result);
@@ -2342,11 +2335,7 @@ Lowerer::lower_hir_shared_subprogram(
         }
         const auto view = adopted.string_arguments[index];
         child.hir_vhdl_line_bounds_.insert_or_assign(view,
-            HirVhdlStringFormalBounds {
-                adopt(SubprogramRegisterKind::packed, line->second.left),
-                adopt(SubprogramRegisterKind::packed, line->second.descending),
-                adopt(SubprogramRegisterKind::packed, *line->second.handle),
-            });
+            line->second.mapped(adopt_packed));
         child.hir_vhdl_line_view_owners_.insert_or_assign(view, std::size_t { 0U });
     }
     // A shaped formal's value is the program's interface container.
@@ -2355,9 +2344,7 @@ Lowerer::lower_hir_shared_subprogram(
             = adopt(SubprogramRegisterKind::container, local.container);
     }
     for (auto& [formal, bounds] : adopted.vhdl_string_formal_bounds) {
-        bounds.left = adopt(SubprogramRegisterKind::packed, bounds.left);
-        bounds.descending
-            = adopt(SubprogramRegisterKind::packed, bounds.descending);
+        bounds = bounds.mapped(adopt_packed);
     }
     // Every invocation register is part of the interface: a frame with
     // others (statics, shaped formals) is no frame to share.
@@ -2468,6 +2455,9 @@ Lowerer::lower_hir_shared_subprogram(
             return window_registers[plan->window_of.at(
                 HirWindowPlan::slot(kind, reg))];
         };
+        const auto mapped_packed = [&](const RegisterId reg) {
+            return mapped(SubprogramRegisterKind::packed, reg);
+        };
         for (std::size_t level { }; level < plan->ancestors.size(); ++level) {
             const auto& entries = plan->levels[level];
             HirCallableFrame copy = hir_callable_frames_[plan->ancestors[level]];
@@ -2486,28 +2476,15 @@ Lowerer::lower_hir_shared_subprogram(
                     = mapped(SubprogramRegisterKind::container, reg);
             }
             for (const auto& [declaration, bounds] : entries.string_bounds) {
-                auto& own = copy.vhdl_string_formal_bounds.at(declaration);
-                own.left = mapped(SubprogramRegisterKind::packed, bounds.left);
-                own.descending
-                    = mapped(SubprogramRegisterKind::packed, bounds.descending);
-                if (bounds.handle) {
-                    own.handle
-                        = mapped(SubprogramRegisterKind::packed, *bounds.handle);
-                }
+                copy.vhdl_string_formal_bounds.at(declaration)
+                    = bounds.mapped(mapped_packed);
             }
             // The program's LINE windows designate through its own window
             // registers.
             for (const auto& [reg, bounds] : entries.line_bounds) {
-                HirVhdlStringFormalBounds own;
-                own.left = mapped(SubprogramRegisterKind::packed, bounds.left);
-                own.descending
-                    = mapped(SubprogramRegisterKind::packed, bounds.descending);
-                if (bounds.handle) {
-                    own.handle
-                        = mapped(SubprogramRegisterKind::packed, *bounds.handle);
-                }
                 child.hir_vhdl_line_bounds_.insert_or_assign(
-                    mapped(SubprogramRegisterKind::string, reg), own);
+                    mapped(SubprogramRegisterKind::string, reg),
+                    bounds.mapped(mapped_packed));
             }
             // Its interface registers are the enclosing lowering's: none of
             // this program's.

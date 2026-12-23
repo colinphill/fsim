@@ -304,18 +304,19 @@ RegisterId Lowerer::allocate_register(
     const std::size_t width,
     const frontend::ValueDomain domain)
 {
-    const auto id = next_register_++;
-    register_widths_.push_back(width);
-    register_domains_.push_back(domain);
-    return id;
+    return register_code().allocate(width, domain);
+}
+
+RegisterCode Lowerer::register_code()
+{
+    return { next_register_, register_widths_, register_domains_,
+        process_.operations };
 }
 
 RegisterId Lowerer::load_constant(
     PackedLogic4 value, const frontend::ValueDomain domain)
 {
-    const auto target = allocate_register(value.width(), domain);
-    process_.operations.emplace_back(LoadConstant { target, std::move(value) });
-    return target;
+    return register_code().constant(std::move(value), domain);
 }
 
 RegisterId Lowerer::load_integer(const std::int64_t value,
@@ -2343,18 +2344,18 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
         // (Copies made here: the constant keeps the range its declaration
         // gave, whatever later changes the registers it came from, audit
         // r28 F1.)
-        const auto record = [&](const HirVhdlStringIndexBase& base) {
-            HirVhdlStringFormalBounds kept;
-            kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
-            kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
-            process_.operations.emplace_back(CopyRegister { kept.left, base.left });
-            process_.operations.emplace_back(CopyRegister { kept.descending,
-                base.descending_register
-                    ? *base.descending_register
-                    : load_integer(base.descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
+        const auto record = [&](const VhdlStringBounds& base) {
             hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
-                HirVhdlStringConstantBounds { active_hir_callable_, kept });
+                HirVhdlStringConstantBounds { active_hir_callable_,
+                    VhdlStringBoundsCode { register_code() }.keep(base) });
         };
+        // A function result has the bounds its return gave (KF-1217-3),
+        // through a qualified expression or a conversion too.
+        if (const auto found = hir_vhdl_string_value_bounds_.find(value.value());
+            found != hir_vhdl_string_value_bounds_.end()) {
+            record(found->second.bounds());
+            return;
+        }
         // The object a LINE designates (`l.all`) has the range its
         // allocation gave (9.3.7), held in the LINE's bounds registers when
         // it has them (KF-1217-69); copied now, as a later DEALLOCATE or
@@ -2363,12 +2364,7 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             && node->vhdl->kind == semantic::vhdl::ExpressionKind::call
             && node->vhdl->marker == support::ExpressionMarker::vhdl_dereference) {
             if (const auto* const line = hir_vhdl_line_bounds(value)) {
-                HirVhdlStringIndexBase base;
-                base.left = register_width(line->left) == 32U
-                    ? line->left
-                    : resize_register(line->left, 32U, true);
-                base.descending_register = line->descending;
-                record(base);
+                record(line->bounds());
                 return;
             }
         }
@@ -2376,7 +2372,7 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             && node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
             if (const auto* const local = hir_vhdl_shaped_prefix(value)) {
                 if (const auto base = lower_hir_vhdl_shaped_string_base(
-                        *local, hir_source_span(node->vhdl->source))) {
+                        *local, hir_source_span(node->vhdl->source), true)) {
                     record(*base);
                 }
                 return;
@@ -2415,13 +2411,9 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
         // constant formals, their attributes, predefined operators) or the
         // range of a name's range attribute.
         if (runtime_slice) {
-            if (const auto found = hir_vhdl_string_slice_bounds_.find(value.value());
-                found != hir_vhdl_string_slice_bounds_.end()
-                && found->second.serial > slices_before) {
-                // Already copies the slice made at this declaration.
-                hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
-                    HirVhdlStringConstantBounds { active_hir_callable_,
-                        found->second.bounds });
+            if (const auto* const evaluated = hir_vhdl_string_slices_.find(
+                    register_code(), value, slices_before)) {
+                record(VhdlStringBoundsCode { register_code() }.of(*evaluated));
                 return;
             }
             // (Right after the initial value's evaluation, with no function
@@ -2485,16 +2477,6 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             }
         }
     }
-    if (hir_vhdl_string_value_bounds_.empty()) {
-        return;
-    }
-    const auto found = hir_vhdl_string_value_bounds_.find(
-        declaration->vhdl->initializer->value());
-    if (found == hir_vhdl_string_value_bounds_.end()) {
-        return;
-    }
-    hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
-        HirVhdlStringConstantBounds { active_hir_callable_, found->second });
 }
 
 bool Lowerer::initialize_hir_declarations(
@@ -3162,38 +3144,8 @@ bool Lowerer::initialize_hir_declarations(
                 lowerer.note_hir_vhdl_string_constant_bounds(declaration, slices_before);
             }
         };
-        // Only an object whose subtype leaves an index range to its initial
-        // value reads a slice's bounds record (6.4.2.2, 6.4.2.4); a counter
-        // the note undoes either way.
-        const bool takes_initial_range = [&] {
-            const auto object = specialized_hir_unit_->find_declaration(declaration_id);
-            return object && object->vhdl != nullptr && object->vhdl->subtype
-                && object->vhdl->initializer
-                && (object->vhdl->form == semantic::vhdl::DeclarationForm::constant
-                    || object->vhdl->form == semantic::vhdl::DeclarationForm::variable)
-                && std::ranges::none_of(object->vhdl->subtype->constraints,
-                    [](const semantic::vhdl::RangeConstraint& constraint) {
-                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                    });
-        }();
-        if (takes_initial_range) {
-            ++hir_vhdl_declarations_initializing_;
-        }
-        struct InitializingCount {
-            std::uint32_t& count;
-            bool counted;
-            ~InitializingCount()
-            {
-                if (counted) {
-                    --count;
-                }
-            }
-        };
-        // Destroyed in reverse: the count drops before the note runs.
         const ConstantBoundsNote constant_bounds_note { *this, declaration_id,
-            hir_vhdl_string_slice_serial_ };
-        const InitializingCount initializing_count {
-            hir_vhdl_declarations_initializing_, takes_initial_range };
+            hir_vhdl_string_slices_.serial() };
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {
@@ -8152,6 +8104,7 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_line_bounds_.clear();
     hir_vhdl_line_value_bounds_.clear();
     hir_vhdl_string_value_bounds_.clear();
+    hir_vhdl_string_slices_.clear();
     hir_vhdl_string_constant_bounds_.clear();
     hir_vhdl_line_view_owners_.clear();
     hir_vhdl_line_heap_.reset();

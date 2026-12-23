@@ -1084,6 +1084,7 @@ src/elaboration/lowerer_vhdl_vital_names.hpp
 src/elaboration/operation_signal_remap.cpp
 src/elaboration/persisted_callable_key.cpp
 src/elaboration/persisted_callable_key.hpp
+src/elaboration/register_code.hpp
 src/elaboration/scoped_bindings.hpp
 src/elaboration/sdf_net_delay_dual_write.cpp
 src/elaboration/sdf_net_delay_dual_write.hpp
@@ -1102,6 +1103,8 @@ src/elaboration/vhdl_hir_type_validation.hpp
 src/elaboration/vhdl_lowering_index.hpp
 src/elaboration/vhdl_scalar_elements.cpp
 src/elaboration/vhdl_scalar_elements.hpp
+src/elaboration/vhdl_string_bounds.cpp
+src/elaboration/vhdl_string_bounds.hpp
 src/elaboration/virtual_interface_definition.cpp
 src/elaboration/virtual_interface_definition.hpp
 src/elaboration/vital_wire_sources.cpp

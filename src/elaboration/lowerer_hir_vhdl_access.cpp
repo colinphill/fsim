@@ -2998,7 +2998,7 @@ bool Lowerer::hir_vhdl_textio_line_subtype(
         *specialized_hir_unit_, subtype, use_scope, type);
 }
 
-const Lowerer::HirVhdlStringFormalBounds* Lowerer::hir_vhdl_line_bounds(
+const VhdlStringBoundsRegisters* Lowerer::hir_vhdl_line_bounds(
     const semantic::ExpressionId prefix) const
 {
     if (hir_vhdl_line_bounds_.empty() || specialized_hir_unit_ == nullptr) {
@@ -3031,16 +3031,14 @@ const Lowerer::HirVhdlStringFormalBounds* Lowerer::hir_vhdl_line_bounds(
     return found != hir_vhdl_line_bounds_.end() ? &found->second : nullptr;
 }
 
-Lowerer::HirVhdlStringFormalBounds Lowerer::allocate_hir_vhdl_line_bounds(
+VhdlStringBoundsRegisters Lowerer::allocate_hir_vhdl_line_bounds(
     const StringRegisterId line, const std::optional<std::size_t> owner)
 {
     if (const auto found = hir_vhdl_line_bounds_.find(line);
         found != hir_vhdl_line_bounds_.end()) {
         return found->second;
     }
-    HirVhdlStringFormalBounds bounds;
-    bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
-    bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+    auto bounds = VhdlStringBoundsCode { register_code() }.allocate();
     bounds.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
     hir_vhdl_line_bounds_.emplace(line, bounds);
     hir_vhdl_line_view_owners_.insert_or_assign(line, owner);
@@ -3070,6 +3068,7 @@ const Lowerer::HirVhdlLineHeap& Lowerer::hir_vhdl_line_heap()
         descendings.two_state = true;
         HirVhdlLineHeap heap;
         heap.texts = keyed(std::move(texts));
+        heap.gaps = keyed(lefts);
         heap.lefts = keyed(std::move(lefts));
         heap.descendings = keyed(std::move(descendings));
         hir_vhdl_line_heap_ = heap;
@@ -3083,11 +3082,12 @@ bool Lowerer::hir_vhdl_line_heap_container(
     return hir_vhdl_line_heap_
         && (container == hir_vhdl_line_heap_->texts
             || container == hir_vhdl_line_heap_->lefts
+            || container == hir_vhdl_line_heap_->gaps
             || container == hir_vhdl_line_heap_->descendings);
 }
 
-RegisterId Lowerer::issue_hir_vhdl_line_object(const StringRegisterId text,
-    const RegisterId left, const RegisterId descending)
+RegisterId Lowerer::issue_hir_vhdl_line_object(
+    const StringRegisterId text, const VhdlStringBoundsRegisters& bounds)
 {
     const auto heap = hir_vhdl_line_heap();
     // One past the greatest live handle: a new object never takes the
@@ -3107,12 +3107,12 @@ RegisterId Lowerer::issue_hir_vhdl_line_object(const StringRegisterId text,
         BinaryOperator::add_unsigned, handle, last, one });
     process_.operations.emplace_back(ContainerStringWrite {
         heap.texts, handle, text, false, false, false, { } });
-    const auto signed32 = register_width(left) == 32U
-        ? left : resize_register(left, 32U, true);
     process_.operations.emplace_back(ContainerWrite {
-        heap.lefts, handle, signed32, false });
+        heap.lefts, handle, bounds.left, false });
     process_.operations.emplace_back(ContainerWrite {
-        heap.descendings, handle, descending, false });
+        heap.descendings, handle, bounds.descending, false });
+    process_.operations.emplace_back(ContainerWrite {
+        heap.gaps, handle, bounds.gap, false });
     return handle;
 }
 
@@ -3127,6 +3127,8 @@ void Lowerer::erase_hir_vhdl_line_object(const RegisterId handle)
         heap.lefts, handle, false });
     process_.operations.emplace_back(DeleteContainer {
         heap.descendings, handle, false });
+    process_.operations.emplace_back(DeleteContainer {
+        heap.gaps, handle, false });
 }
 
 void Lowerer::publish_hir_vhdl_line_view(const StringRegisterId line)
@@ -3191,7 +3193,7 @@ void Lowerer::reload_hir_vhdl_line_views(
         }
     }
     // A stable order: the map's iteration order is not.
-    std::vector<std::pair<StringRegisterId, HirVhdlStringFormalBounds>> views;
+    std::vector<std::pair<StringRegisterId, VhdlStringBoundsRegisters>> views;
     for (const auto& [view, bounds] : hir_vhdl_line_bounds_) {
         if (!bounds.handle || (except && view == *except)) {
             continue;
@@ -3227,6 +3229,8 @@ void Lowerer::reload_hir_vhdl_line_views(
             bounds.left, heap.lefts, *bounds.handle, false });
         process_.operations.emplace_back(ContainerRead {
             bounds.descending, heap.descendings, *bounds.handle, false });
+        process_.operations.emplace_back(ContainerRead {
+            bounds.gap, heap.gaps, *bounds.handle, false });
         const auto finish = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations[branch] = Branch {
@@ -3334,11 +3338,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_line_handle(
 }
 
 void Lowerer::store_hir_vhdl_line_bounds(
-    const HirVhdlStringFormalBounds& target,
+    const VhdlStringBoundsRegisters& target,
     const std::optional<semantic::ExpressionId> value,
     const StringRegisterId text)
 {
-    std::optional<HirVhdlStringFormalBounds> source;
+    std::optional<VhdlStringBoundsRegisters> source;
     const auto null_value = [&] {
         const auto expression = value
             ? specialized_hir_unit_->find_expression(*value)
@@ -3357,19 +3361,8 @@ void Lowerer::store_hir_vhdl_line_bounds(
             source = *line;
         }
     }
-    const auto left = source
-        ? source->left
-        : load_integer(1, 32U, frontend::ValueDomain::Integer);
-    const auto descending = source
-        ? source->descending
-        : load_integer(0, 1U, frontend::ValueDomain::Bit2);
-    if (left != target.left) {
-        process_.operations.emplace_back(CopyRegister { target.left, left });
-    }
-    if (descending != target.descending) {
-        process_.operations.emplace_back(
-            CopyRegister { target.descending, descending });
-    }
+    const VhdlStringBoundsCode code { register_code() };
+    code.store(target, source ? source->bounds() : code.from_one());
     if (!target.handle) {
         return;
     }
@@ -3379,7 +3372,7 @@ void Lowerer::store_hir_vhdl_line_bounds(
     const auto handle = source && source->handle ? *source->handle
         : null_value
         ? load_constant(unsigned_value(0U, 32U), frontend::ValueDomain::Bit2)
-        : issue_hir_vhdl_line_object(text, target.left, target.descending);
+        : issue_hir_vhdl_line_object(text, target);
     if (handle != *target.handle) {
         process_.operations.emplace_back(
             CopyRegister { *target.handle, handle });
@@ -3392,6 +3385,9 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
     if (specialized_hir_unit_ == nullptr) {
         return;
     }
+    const auto own_register = [&](const RegisterId part) {
+        frame.invocation_registers.push_back(part);
+    };
     for (std::size_t index { }; index < frame.formals.size()
          && index < frame.argument_is_string.size()
          && index < frame.string_arguments.size(); ++index) {
@@ -3410,9 +3406,7 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
         // stored at `frame_index` once allocated).
         const auto bounds = allocate_hir_vhdl_line_bounds(
             frame.string_arguments[index], frame_index);
-        frame.invocation_registers.push_back(bounds.left);
-        frame.invocation_registers.push_back(bounds.descending);
-        frame.invocation_registers.push_back(*bounds.handle);
+        bounds.each(own_register);
     }
     const auto callable = specialized_hir_unit_->find_declaration(
         frame.declaration);
@@ -3422,14 +3416,9 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
         && callable->vhdl->callable->return_type
         && hir_vhdl_textio_line_subtype(
             *callable->vhdl->callable->return_type, callable->vhdl->scope)) {
-        HirVhdlStringFormalBounds bounds;
-        bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
-        bounds.descending
-            = allocate_register(1U, frontend::ValueDomain::Bit2);
+        auto bounds = VhdlStringBoundsCode { register_code() }.allocate();
         bounds.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
-        frame.invocation_registers.push_back(bounds.left);
-        frame.invocation_registers.push_back(bounds.descending);
-        frame.invocation_registers.push_back(*bounds.handle);
+        bounds.each(own_register);
         frame.vhdl_line_result_bounds = bounds;
     }
     // An unconstrained STRING result has the returned value's index range
@@ -3445,12 +3434,9 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
                     return constraint.kind == semantic::vhdl::RangeKind::array_index;
                 })
             && hir_vhdl_string_result_needs_bounds(*callable->vhdl)) {
-            HirVhdlStringFormalBounds bounds;
-            bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
-            bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
-            frame.invocation_registers.push_back(bounds.left);
-            frame.invocation_registers.push_back(bounds.descending);
-            frame.vhdl_string_result_bounds = bounds;
+            frame.vhdl_string_result_bounds
+                = VhdlStringBoundsCode { register_code() }.allocate();
+            frame.vhdl_string_result_bounds->each(own_register);
         }
     }
 }
@@ -3637,12 +3623,9 @@ void Lowerer::finish_hir_vhdl_line_bounds(
             continue;
         }
         const auto bounds = hir_vhdl_line_bounds_.at(*line);
-        process_.operations.emplace_back(CopyRegister { bounds.left,
-            load_integer(1, 32U, frontend::ValueDomain::Integer) });
-        process_.operations.emplace_back(CopyRegister { bounds.descending,
-            load_integer(0, 1U, frontend::ValueDomain::Bit2) });
-        const auto renewed = issue_hir_vhdl_line_object(
-            *line, bounds.left, bounds.descending);
+        const VhdlStringBoundsCode code { register_code() };
+        code.store(bounds, code.from_one());
+        const auto renewed = issue_hir_vhdl_line_object(*line, bounds);
         erase_hir_vhdl_line_object(*bounds.handle);
         process_.operations.emplace_back(
             CopyRegister { *bounds.handle, renewed });
@@ -3682,9 +3665,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
                     return constraint.kind
                         == semantic::vhdl::RangeKind::array_index;
                 });
-        HirVhdlStringFormalBounds bounds;
-        bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
-        bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+        const VhdlStringBoundsCode code { register_code() };
+        auto bounds = code.allocate();
         std::optional<StringRegisterId> text;
         // A call whose result's bounds only its evaluation gives (4.2.1)
         // is evaluated once, as a shaped value.
@@ -3698,42 +3680,25 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
             text = allocate_string_register();
             process_.operations.emplace_back(
                 FormatContainerPattern { *text, *shaped });
-            const auto query = [&](const VhdlShapedAttribute attribute,
-                                   const RegisterId destination) {
-                process_.operations.emplace_back(VhdlShaped {
-                    VhdlShapedOperation::query, { }, *shaped, destination,
-                    { }, { }, { }, 0U, attribute,
-                    static_cast<std::uint32_t>(register_width(destination)),
-                    { } });
-            };
-            query(VhdlShapedAttribute::left, bounds.left);
-            const auto ascending
-                = allocate_register(1U, frontend::ValueDomain::Boolean);
-            query(VhdlShapedAttribute::ascending, ascending);
-            process_.operations.emplace_back(
-                UnaryNot { bounds.descending, ascending });
+            code.store(bounds, code.of_shaped(*shaped, true));
         } else {
-            const auto base = constrained_context
+            // The value first: its evaluation gives the range of a slice or
+            // of a call's result.
+            text = lower_hir_string_expression(
+                operand, context ? &*context : nullptr);
+            const auto base = !text ? std::nullopt
+                : constrained_context
                 ? lower_hir_vhdl_string_index_base(
-                      hir_vhdl_runtime_string_bounds(context))
+                      hir_vhdl_runtime_string_bounds(context), true)
                 : lower_hir_vhdl_string_actual_base(operand);
             if (!base) {
                 return std::nullopt;
             }
-            process_.operations.emplace_back(
-                CopyRegister { bounds.left, base->left });
-            process_.operations.emplace_back(CopyRegister { bounds.descending,
-                base->descending_register
-                    ? *base->descending_register
-                    : load_integer(base->descending ? 1 : 0, 1U,
-                          frontend::ValueDomain::Bit2) });
-            text = lower_hir_string_expression(
-                operand, context ? &*context : nullptr);
+            code.store(bounds, *base);
         }
         if (text) {
             // The allocator creates the designated object (9.3.7).
-            bounds.handle = issue_hir_vhdl_line_object(
-                *text, bounds.left, bounds.descending);
+            bounds.handle = issue_hir_vhdl_line_object(*text, bounds);
             hir_vhdl_line_value_bounds_.insert_or_assign(
                 expression_id.value(), bounds);
         }
@@ -3747,32 +3712,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
     }
     const auto range = hir_vhdl_line_allocator_range(expression_id);
     const auto span = hir_source_span(source.source);
-    const auto count = range ? lower_hir_vhdl_range_length(*range, 1, &span)
-                             : std::nullopt;
+    // The designated object has the subtype indication's index range
+    // (9.3.7), whose bounds are evaluated once, for its length too.
+    VhdlSliceBounds evaluated;
+    const auto count = range
+        ? lower_hir_vhdl_range_length(*range, 1, &span, &evaluated)
+        : std::nullopt;
     if (!count) {
         return std::nullopt;
     }
-    // The designated object has the subtype indication's index range
-    // (9.3.7): its left bound and direction.
-    auto left = range->left
-        ? std::optional { load_integer(
-              *range->left, 32U, frontend::ValueDomain::Integer) }
-        : range->left_expression
-        ? lower_hir_expression(*range->left_expression, 32U)
-        : std::nullopt;
-    if (!left) {
-        return std::nullopt;
-    }
-    if (register_width(*left) != 32U) {
-        left = resize_register(*left, 32U, true);
-    }
-    HirVhdlStringFormalBounds bounds;
-    bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
-    bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(CopyRegister { bounds.left, *left });
-    process_.operations.emplace_back(CopyRegister { bounds.descending,
-        load_integer(range->descending ? 1 : 0, 1U,
-            frontend::ValueDomain::Bit2) });
+    const VhdlStringBoundsCode code { register_code() };
+    auto bounds = code.keep(code.of(evaluated));
     StringMethod fill;
     fill.operation = runtime::simir::StringMethodOperator::vhdl_string_fill;
     fill.string_destination = allocate_string_register();
@@ -3781,7 +3731,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
     fill.second = load_integer(0, 32U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(fill);
     bounds.handle = issue_hir_vhdl_line_object(
-        fill.string_destination, bounds.left, bounds.descending);
+        fill.string_destination, bounds);
     hir_vhdl_line_value_bounds_.insert_or_assign(
         expression_id.value(), bounds);
     return fill.string_destination;
@@ -3879,7 +3829,7 @@ std::optional<semantic::vhdl::RangeConstraint> Lowerer::hir_vhdl_range_choice(
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
     const semantic::vhdl::RangeConstraint& range,
     const std::optional<std::int64_t> minimum_bound,
-    const frontend::SourceSpan* const span)
+    const frontend::SourceSpan* const span, VhdlSliceBounds* const evaluated)
 {
     using frontend::ValueDomain;
     const auto static_left = range.left ? range.left : hir_range_left(range);
@@ -3893,6 +3843,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
             : range.descending;
         const bool null_range = descending ? *static_left < *static_right
                                            : *static_left > *static_right;
+        if (evaluated != nullptr) {
+            *evaluated = { load_integer(*static_left, 32U, ValueDomain::Integer),
+                load_integer(*static_right, 32U, ValueDomain::Integer),
+                descending, std::nullopt };
+        }
         const auto distance = null_range
             ? std::uint64_t { }
             : index_distance(*static_left, *static_right) + 1U;
@@ -3962,6 +3917,15 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
             // direction is static: its direction (audit r20 R9: the
             // placeholder direction gave a negative length).
             descending = *prefix_direction;
+        }
+    }
+    if (evaluated != nullptr) {
+        *evaluated = { resize_register(*left, 32U, true),
+            resize_register(*right, 32U, true), descending, std::nullopt };
+        if (runtime_ascending) {
+            evaluated->descending_register = condition();
+            process_.operations.emplace_back(UnaryNot {
+                *evaluated->descending_register, *runtime_ascending });
         }
     }
     auto distance = binary(BinaryOperator::subtract_signed, integer(),

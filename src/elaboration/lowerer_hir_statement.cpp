@@ -24902,7 +24902,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : std::vector<semantic::vhdl::RangeConstraint> { };
                 const auto bounds = prefix
                     ? hir_vhdl_runtime_string_bounds(*prefix)
-                    : HirVhdlRuntimeStringBounds { };
+                    : VhdlStringRangeSource { };
                 const auto static_right = constraints.empty()
                     ? std::nullopt
                     : hir_range_right(constraints.front());
@@ -24924,7 +24924,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         == frontend::ValueDomain::Integer) {
                     const auto string = lower_hir_string_expression(*prefix);
                     const auto base = string
-                        ? lower_hir_vhdl_string_index_base(bounds)
+                        ? lower_hir_vhdl_string_index_base(bounds, reverse)
                         : std::nullopt;
                     if (!string || !base) {
                         restore_scope();
@@ -24946,19 +24946,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             ? value
                             : resize_register(value, width, true);
                     };
-                    // 'REVERSE_RANGE starts at the right bound, the index
-                    // at the last position, and steps the other way.
+                    // 'REVERSE_RANGE starts at the right bound and steps the
+                    // other way.
                     auto first = base->left;
                     if (reverse) {
-                        const auto one = load_integer(
-                            1, 32U, frontend::ValueDomain::Integer);
-                        const auto last_position = allocate_register(
-                            32U, frontend::ValueDomain::Integer);
-                        process_.operations.emplace_back(IntegerBinary {
-                            IntegerBinaryOperator::subtract, last_position,
-                            length32, one });
-                        first = lower_hir_vhdl_string_index_at(
-                            *base, last_position);
+                        first = VhdlStringBoundsCode { register_code() }.right(
+                            *base, length32);
                     }
                     process_.operations.emplace_back(CopyRegister {
                         parameter_register, at_width(first) });
@@ -34606,7 +34599,7 @@ std::optional<bool> Lowerer::lower_hir_vhdl_string_element_write(
                 || !declared_range
             ? hir_vhdl_runtime_string_bounds(
                   target_expression->vhdl->operands[0])
-            : hir_vhdl_runtime_string_bounds(declared));
+            : hir_vhdl_runtime_string_bounds(declared), false);
     if (!base) {
         return false;
     }
@@ -34617,7 +34610,8 @@ std::optional<bool> Lowerer::lower_hir_vhdl_string_element_write(
     if (register_width(*index) != 32U) {
         index = resize_register(*index, 32U, true);
     }
-    const auto offset = lower_hir_vhdl_string_position(*base, *index);
+    const auto offset
+        = VhdlStringBoundsCode { register_code() }.position(*base, *index);
     // The index must belong to the string's index range (IEEE 1076-2008
     // 8.4), as for an element read (audit r47 P2: a write outside it, a
     // null actual's included, was dropped and the run went on). Outside

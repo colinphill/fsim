@@ -5852,25 +5852,25 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
         // designated STRING, a formal's, KF-1217-54): positions from its
         // run-time left bound and direction. The slice's direction against
         // its prefix's is checked where the slice is read.
-        std::optional<HirVhdlStringIndexBase> base;
+        std::optional<VhdlStringBounds> base;
         if (hir_vhdl_runtime_string_prefix(slice.operands.front())) {
             base = lower_hir_vhdl_string_index_base(
-                hir_vhdl_runtime_string_bounds(slice.operands.front()));
+                hir_vhdl_runtime_string_bounds(slice.operands.front()), false);
         } else if (hir_vhdl_slice_form(slice.operands.front())) {
             // A slice of a slice whose range only run time gives
             // (`v(k to 5)(3 to 4)`): the inner slice's own index range
             // (8.5), as its value is read (audit r35 O1).
             const auto inner = lower_hir_vhdl_string_slice(slice.operands.front());
             if (inner) {
-                base = HirVhdlStringIndexBase {
-                    inner->left, inner->descending_register, inner->descending };
+                base = inner->range.start();
             }
         }
         if (!base) {
             return std::nullopt;
         }
-        const auto first_position = lower_hir_vhdl_string_position(*base, bounds->left);
-        const auto last_position = lower_hir_vhdl_string_position(*base, bounds->right);
+        const VhdlStringBoundsCode code { register_code() };
+        const auto first_position = code.position(*base, bounds->left);
+        const auto last_position = code.position(*base, bounds->right);
         const auto compare = [&](const BinaryOperator operation,
                                  const RegisterId lhs, const RegisterId rhs) {
             const auto result = allocate_register(1U, frontend::ValueDomain::Boolean);
