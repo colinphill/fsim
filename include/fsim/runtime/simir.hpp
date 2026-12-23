@@ -1880,8 +1880,8 @@ enum class ForkJoinKind : std::uint8_t { all,
     any,
     none };
 /// Spawn child PCs at one fork site; each ends at ForkEnd. Ordinary forks
-/// share the lexical frame. Concurrent assertion attempts request a private
-/// register-frame snapshot for each child.
+/// share the lexical frame. A deferred assertion's action (IEEE 1800-2023
+/// 16.4) requests a private register-frame snapshot for its child.
 struct Fork {
     std::vector<InstructionIndex> branches;
     ForkJoinKind join { ForkJoinKind::all };

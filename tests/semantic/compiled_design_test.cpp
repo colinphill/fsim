@@ -6414,6 +6414,8 @@ void test_specialized_hir_parameter_bit_selection()
               parameter.origin = builder.origin;
               parameter.type.emplace();
               parameter.type->target.spelling = "logic";
+              parameter.type->value_form = sv::TypeForm::packed_integral;
+            parameter.type->builtin = fsim::support::SystemVerilogBuiltinType::logic;
               parameter.type->target.source = builder.source;
               parameter.type->packed_range.emplace();
               parameter.type->packed_range->left = left;
@@ -6480,7 +6482,7 @@ void test_specialized_hir_parameter_bit_selection()
         std::nullopt, true);
     const auto canonical_signed_all_ones = add_expression(
         sv::ExpressionKind::logic_literal,
-        "svconst-v3:b=0:w=32:s=1:u=0:d=0:v=" + std::string(32U, '1'));
+        "svconst-v3:b=0:w=32:s=1:u=0:d=0:n=0::v=" + std::string(32U, '1'));
     const auto unsized_unsigned_all_ones = add_expression(
         sv::ExpressionKind::logic_literal, "'hFFFFFFFF");
     const auto sized_based_x = add_expression(
@@ -6592,6 +6594,8 @@ void test_specialized_hir_parameter_bit_selection()
         if (width) {
             record.type.emplace();
             record.type->target.spelling = "logic";
+            record.type->value_form = sv::TypeForm::packed_integral;
+            record.type->builtin = fsim::support::SystemVerilogBuiltinType::logic;
             record.type->target.source = builder.source;
             record.type->packed_range.emplace();
             record.type->packed_range->left
@@ -6607,17 +6611,17 @@ void test_specialized_hir_parameter_bit_selection()
         return declaration;
     };
     const auto lhs = add_variable(DeclarationKind::constant,
-        sv::DeclarationForm::variable, "lhs");
+        sv::DeclarationForm::variable, "lhs", 32U);
     const auto rhs = add_variable(DeclarationKind::constant,
-        sv::DeclarationForm::variable, "rhs");
+        sv::DeclarationForm::variable, "rhs", 32U);
     const auto a = add_variable(DeclarationKind::variable,
-        sv::DeclarationForm::variable, "a");
+        sv::DeclarationForm::variable, "a", 32U);
     const auto b = add_variable(DeclarationKind::variable,
-        sv::DeclarationForm::variable, "b");
+        sv::DeclarationForm::variable, "b", 32U);
     const auto remainder = add_variable(DeclarationKind::variable,
-        sv::DeclarationForm::variable, "remainder");
+        sv::DeclarationForm::variable, "remainder", 32U);
     const auto gcd = add_variable(DeclarationKind::function,
-        sv::DeclarationForm::function, "rs_gcd");
+        sv::DeclarationForm::function, "rs_gcd", 32U);
     const auto name = [&](const std::string& spelling,
                           const DeclarationId declaration) {
         return add_expression(sv::ExpressionKind::name,
@@ -6676,6 +6680,7 @@ void test_specialized_hir_parameter_bit_selection()
     assert(gcd_record != builder.systemverilog.declarations().end());
     gcd_record->callable.emplace();
     gcd_record->callable->function = true;
+    gcd_record->callable->return_type = *gcd_record->type;
     gcd_record->callable->formals = { lhs, rhs };
     gcd_record->children = { lhs, rhs, a, b, remainder };
     gcd_record->statements = {
@@ -6701,6 +6706,7 @@ void test_specialized_hir_parameter_bit_selection()
     assert(narrow_record != builder.systemverilog.declarations().end());
     narrow_record->callable.emplace();
     narrow_record->callable->function = true;
+    narrow_record->callable->return_type = *narrow_record->type;
     narrow_record->children = { working };
     narrow_record->statements = { initialize_working, shift_working,
         reduce_working, assign_narrow };
@@ -6819,7 +6825,9 @@ void test_specialized_hir_parameter_bit_selection()
     assert_selected(converted_signed_bit, "1", 1, true);
     assert_selected(decimal_bit, "1", 1, true);
     assert_selected(negative_left, "1", 1, true);
-    assert_selected(extreme_left, "x", std::nullopt, false);
+    // The range has more elements than a type may have: no value.
+    assert(!specialized->evaluate_systemverilog_bits_expression(
+        extreme_left));
     assert_selected(descending_slice, "1000", 8, true);
     assert_selected(ascending_slice, "1000", 8, true);
     assert_selected(

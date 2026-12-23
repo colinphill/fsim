@@ -1524,7 +1524,8 @@ endmodule
             SourceText {
                 "cover-sequence-profile.sv",
                 R"(module cover_sequence_profile;
-  cover sequence (1'b1);
+  logic clock;
+  cover sequence (@(posedge clock) 1'b1);
 endmodule
 )" },
             revision);
@@ -1548,7 +1549,7 @@ endmodule
         "supported-executable-property-formals.sv",
         R"(module unsupported_formals(input logic request);
   property requested(logic value); value; endproperty
-  assert property (requested(request));
+  assert property (@(posedge request) requested(request));
 endmodule
 )",
         Language::SystemVerilog2017);
@@ -1756,10 +1757,10 @@ endmodule
         std::ranges::count_if(
             unsupported_type.diagnostics,
             [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-SEM-200";
+                return diagnostic.code == "FSIM-SV-SEM-472";
             })
             == 1,
-        "unsupported executable property type rejects exactly");
+        "a property without a clocking event rejects exactly (16.16)");
 
     const auto unsupported_clock = parse_text(
         "unsupported-executable-property-clock.sv",
@@ -1992,7 +1993,7 @@ endmodule
         "module assertion_resource(input logic request);\n"
     };
     for (std::size_t index = 0; index < 257U; ++index) {
-        resource_source += "assert property (request);\n";
+        resource_source += "assert property (@(posedge request) request);\n";
     }
     resource_source += "endmodule\n";
     const auto unbounded_assertions = parse_text(

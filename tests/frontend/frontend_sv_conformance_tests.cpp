@@ -636,7 +636,7 @@ module structural_top;
     rand int count;
     constraint positive { count > 0; }
   endclass
-  property active; active_signal; endproperty
+  property active; @(posedge active_signal) active_signal; endproperty
   assert property (active);
   initial assert (active_signal);
   covergroup samples; coverpoint active_signal; endgroup

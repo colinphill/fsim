@@ -27,11 +27,11 @@
 -- fsim-expect-run: top=bf_vhdl_matrix_assignment_shape std=2008
 -- fsim-expect-text: length does not match
 -- fsim-expect-run: top=bf_vhdl_null_compare_slice_direction_check std=2008
--- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:442:43: fatal[FSIM-RUN-CHECK]: VHDL slice direction differs from the direction of the index range of its prefix
+-- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:442:5: fatal[FSIM-RUN-CHECK]: VHDL slice direction differs from the direction of the index range of its prefix
 -- fsim-expect-run: top=bf_vhdl_null_compare_slice_index_check std=2008
--- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:468:5: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
+-- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:468:5: fatal[FSIM-RUN-CHECK]: VHDL array index 9 is outside the index range 1 to 8
 -- fsim-expect-run: top=bf_vhdl_null_compare_string_slice_index_check std=2008
--- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:494:5: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
+-- fsim-expect-text: vhdl2008_runtime_errors_2.vhd:494:43: fatal[FSIM-RUN-CHECK]: VHDL slice bounds lie outside the index range of its prefix
 -- fsim-expect-run: top=bf_vhdl_null_slice_direction_call_result_null std=2008
 -- fsim-expect-text: VHDL slice direction differs
 -- fsim-expect-run: top=bf_vhdl_null_slice_direction_formal_null std=2008

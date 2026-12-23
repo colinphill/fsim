@@ -1151,8 +1151,6 @@ struct Statement {
     bool loop_runtime { };
     bool loop_post_test { };
     ForkJoinKind fork_join { ForkJoinKind::all };
-    // Concurrent assertion attempts own independent local register frames.
-    bool fork_isolate_register_frame { };
     // A pending clocking drive, not a subprocess (9.6.1, 9.6.3, 14.16).
     bool fork_detached { };
     AssignmentControl assignment_control { AssignmentControl::none };

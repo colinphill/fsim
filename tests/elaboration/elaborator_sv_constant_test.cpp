@@ -373,7 +373,6 @@ module typed_constant_top import wide_constant_values::*; #(
   parameter logic [63:0] WIDE_INDEXED_MINUS = WIDE_VALUE[127 -: 64],
   parameter logic [63:0] WIDE_LOW_SELECT = WIDE_VALUE[63:0],
   parameter logic [3:0] WIDE_OUT_OF_RANGE = WIDE_VALUE[129:126],
-  parameter logic [3:0] WIDE_ASCENDING_SELECT = WIDE_VALUE[0:3],
   parameter logic [127:0] WIDE_UNKNOWN_CONDITIONAL =
       1'bx
           ? 128'h80000000000000000000000000000001
@@ -395,6 +394,7 @@ module typed_constant_top import wide_constant_values::*; #(
   parameter int WIDE_UNPACKED_DIMENSIONS =
       $unpacked_dimensions(WIDE_VALUE),
   parameter logic [0:127] WIDE_ASCENDING_VALUE = WIDE_VALUE,
+  parameter logic [3:0] WIDE_ASCENDING_SELECT = WIDE_ASCENDING_VALUE[0:3],
   parameter int WIDE_ASCENDING_LEFT = $left(WIDE_ASCENDING_VALUE),
   parameter int WIDE_ASCENDING_RIGHT = $right(WIDE_ASCENDING_VALUE),
   parameter int WIDE_ASCENDING_LOW = $low(WIDE_ASCENDING_VALUE),

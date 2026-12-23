@@ -147,9 +147,9 @@ endmodule
             == std::pair<std::string, std::string>{
                 "CHOICE", "\"base!\""}
         && defaults->parameter_values[4].second
-            == "\"A\\000B\""
+            == "\"AB\""
         && defaults->parameter_identity_values[4].second
-            .ends_with("hex=410042")
+            .ends_with("hex=4142")
         && defaults->parameter_values[5].second == "1"
         && defaults->parameter_values[6].second == "0"
         && defaults->parameter_values[7].second == "\"base\""

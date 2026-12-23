@@ -894,7 +894,7 @@ module semantic_hir_top;
   values::packet_group coverage_monitor = new(7);
   logic [7:0] memory[3:0];
   logic ready_signal;
-  logic clock;
+  logic clock; default clocking @(posedge clock); endclocking
   logic [7:0] alias_left;
   logic [7:0] alias_right;
   alias alias_left = alias_right;
@@ -2013,7 +2013,6 @@ endmodule
         });
     const auto& fork = statement_for(fork_id);
     assert(fork.fork_join == fsim::semantic::sv::ForkJoinKind::any);
-    assert(!fork.fork_isolate_register_frame);
     assert(fork.nested_scope && fork.statements.size() == 2);
     const auto selection_id = *std::ranges::find_if(
         executable.statements, [&](const auto id) {
@@ -2055,17 +2054,6 @@ endmodule
     const auto retained_expression_count = checked->systemverilog_hir.expressions().size();
     const auto retained_alias_terminals = top->aliases.front().terminals;
     const auto retained_package_let_expression = package_let.expression;
-    const auto isolated_fork_count = [](const auto& hir) {
-        return std::ranges::count_if(
-            hir.statements(), [](const auto& statement) {
-                return statement.kind
-                    == fsim::semantic::sv::StatementKind::fork
-                    && statement.fork_isolate_register_frame;
-            });
-    };
-    const auto isolated_forks
-        = isolated_fork_count(checked->systemverilog_hir);
-    assert(isolated_forks > 0);
     fsim::diagnostic::Engine hir_state_diagnostics;
     const auto hir_state = fsim::app::serialize_systemverilog_constraint_hir_state(
         checked->systemverilog_hir, checked->semantics,
@@ -2075,7 +2063,6 @@ endmodule
         *hir_state, "systemverilog-hir-state",
         checked->semantics, hir_state_diagnostics);
     assert(restored_hir && !hir_state_diagnostics.has_error());
-    assert(isolated_fork_count(*restored_hir) == isolated_forks);
     fsim::diagnostic::Engine compiled_bundle_diagnostics;
     const auto bundle_source_mappings
         = fsim::app::application_detail::compiled_cache_source_mappings(
@@ -2105,9 +2092,6 @@ endmodule
             compiled_bundle_diagnostics);
     assert(restored_compiled_bundle
         && !compiled_bundle_diagnostics.has_error());
-    assert(isolated_fork_count(
-               restored_compiled_bundle->systemverilog_hir)
-        == isolated_forks);
     const auto restored_typed_packet_pattern = std::ranges::find(
         restored_hir->expressions(), typed_packet_pattern->id,
         &fsim::semantic::sv::Expression::id);

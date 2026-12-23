@@ -25605,7 +25605,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             break;
         }
         process_.operations[fork_site] = Fork {
-            std::move(branches), join, input.fork_isolate_register_frame,
+            std::move(branches), join, false,
             input.fork_detached
         };
         if (fork_frame) {

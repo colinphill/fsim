@@ -2397,8 +2397,6 @@ struct Statement {
     // A parallel procedural block stores one child statement per branch.
     // Declarations and label belong to the lexical fork scope.
     ForkJoinKind fork_join_kind { ForkJoinKind::All };
-    // Concurrent assertion attempts own independent local register frames.
-    bool fork_isolate_register_frame { };
     // A fork that schedules a pending update (`cb.v <= ##n e`) rather than
     // creating subprocesses; disable fork and wait fork ignore its children
     // (IEEE 1800-2017 9.6.1, 9.6.3, 14.16).
