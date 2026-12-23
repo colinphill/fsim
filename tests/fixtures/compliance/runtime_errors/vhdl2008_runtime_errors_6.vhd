@@ -1,5 +1,7 @@
 -- fsim-expect-run: top=vhdl_conversion_index_range_runtime_slice std=2008
 -- fsim-expect-text: VHDL array index range is outside its index subtype
+-- fsim-expect-run: top=vhdl_conversion_element_subtype_runtime std=2008
+-- fsim-expect-text: VHDL value outside of the INTEGER subtype range 0 to 2147483647 (value -2)
 -- fsim-expect-run: top=vhdl_access_qualified_allocator_dynamic_bounds_20261126 std=2008
 -- fsim-expect-text: does not satisfy its access subtype
 -- fsim-expect-run: top=vhdl_access_subtype_allocator_assignment std=2008
@@ -600,6 +602,29 @@ begin
     if leftmost(naturals(v(z to 2))) = 0 and leftmost(naturals(v(z - 1 to z - 2))) = -1 then
       report integer'image(leftmost(naturals(v(z - 1 to 2))));
     end if;
+    wait;
+  end process;
+end architecture;
+
+-- ==== vhdl_conversion_element_subtype_runtime ====
+-- IEEE 1076-2008 9.3.6: each element of a converted array belongs to the
+-- element subtype of the target type.
+entity vhdl_conversion_element_subtype_runtime is
+end entity;
+
+architecture test of vhdl_conversion_element_subtype_runtime is
+  type integers is array (natural range <>) of integer;
+  type naturals is array (natural range <>) of natural;
+begin
+  process
+    variable v : integers(0 to 2) := (1, -2, 3);
+    procedure show(x : naturals) is
+    begin
+      report integer'image(x(1));
+    end procedure;
+  begin
+    wait for 1 ns;
+    show(naturals(v));
     wait;
   end process;
 end architecture;

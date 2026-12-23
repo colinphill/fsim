@@ -229,6 +229,7 @@ semantic::sv::TypeReference hir_systemverilog_constant_type(
         return declared;
     }
     auto type = declared;
+    type.implicit = false;
     type.builtin = support::SystemVerilogBuiltinType::logic;
     type.value_form = semantic::sv::TypeForm::packed_integral;
     type.executable_width = value->width;

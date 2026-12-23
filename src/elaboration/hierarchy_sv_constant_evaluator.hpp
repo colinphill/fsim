@@ -268,6 +268,10 @@ evaluate_hir_systemverilog_statement_effects(
     const semantic::SpecializedHirUnit& specialization,
     std::span<const semantic::StatementId> statements);
 
+/// How deep class specializations that select each other (`F#(N - 1)::X` in
+/// F) are evaluated.
+inline constexpr std::ptrdiff_t maximum_class_specialization_nesting { 512 };
+
 /// The type of a constant declared with `declared`: that type, or the type of
 /// the constant's value for one declared without a type (IEEE 1800-2023
 /// 6.20.2).

@@ -82,6 +82,36 @@ class constant_factorial #(int N = 5);
   localparam int X = N < 2 ? 1 : N * constant_factorial#(N - 1)::X;
   localparam UNTYPED = N < 2 ? 1 : N * constant_factorial#(N - 1)::UNTYPED;
 endclass
+class constant_sum #(int N = 1);
+  localparam int X = N + (N > 1 ? constant_sum#(N - 1)::X : 0);
+endclass
+// A static function computes a constant with the parameters of its own
+// specialization; its arguments are read where the call is written (8.25,
+// 13.4.3).
+class constant_methods #(int N = 2);
+  static function int bits_for(int x);
+    return $clog2(x);
+  endfunction
+  static function int own();
+    return N;
+  endfunction
+  static function int add(input int a, input int b);
+    return a * 1000 + b + N;
+  endfunction
+  localparam int WIDTH = bits_for(N);
+  localparam int OWN = own();
+  localparam int OTHER = constant_methods#(3)::add(N, N);
+endclass
+// A constant read in another specialization is not the reader's own (8.25).
+class constant_twice #(int N = 4);
+  localparam int X = N * 2;
+  localparam int BOTH = X + (N > 1 ? constant_twice#(N - 1)::X : 0) + X;
+endclass
+// A constant without a type has the sign of its value (6.20.2).
+class constant_valued #(bit [7:0] MASK = 8'hff);
+  localparam PLAIN = 8'hf0;
+  localparam GIVEN = MASK;
+endclass
 // An inherited constant belongs to the specialization of the base that the
 // extends clause selects (8.13, 8.25).
 class constant_base #(int N = 2);
@@ -201,6 +231,33 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
   localparam logic [5:0] READ_LOCAL = read_local();
   localparam logic [7:0] TWO_STATE = two_state(8'b1x0z111x);
   logic [constant_middle#(2)::G - 1:0] inherited;
+  localparam int STATIC_WIDTH = constant_methods#(32)::WIDTH;
+  localparam int STATIC_OWN = constant_methods#(32)::OWN;
+  localparam int STATIC_OTHER = constant_methods#(5)::OTHER;
+  localparam int READER = constant_twice#(4)::BOTH;
+  localparam UNTYPED_GIVEN = constant_valued#(8'hf0)::GIVEN;
+  // A formal argument or variable hides a constant of its name (23.9).
+  localparam int hiding = 1;
+  localparam byte covered = 2;
+  function automatic int hides(input bit [2:0] hiding);
+    return hiding;
+  endfunction
+  function automatic int hides_in_variable(input int n);
+    bit [2:0] covered;
+    covered = n;
+    return covered + 0;
+  endfunction
+  logic [7:-2] negative_bound;
+  longint array_bound;
+  // A name hides a constant only from its own declaration on (6.21, 23.9).
+  localparam int later_name = 8;
+  function [later_name-1:0] hidden_later;
+    input [later_name-1:0] later_name;
+    hidden_later = later_name;
+  endfunction
+  localparam int HIDDEN_LATER = $bits(hidden_later(21)) + hidden_later(21);
+  localparam int HIDDEN_FORMAL = hides(5);
+  localparam int HIDDEN_VARIABLE = hides_in_variable(5);
   localparam int INHERITED = constant_outermost#(3)::H;
   localparam int THROUGH_TYPEDEF = constant_of_typedef::E;
   initial begin
@@ -257,6 +314,20 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     `CK("class chain in static method", constant_chain#(9, '{3, 4})::sum_width(), 24)
     `CK("recursive class constant", constant_factorial#(4)::X, 24)
     `CK("recursive untyped class constant", constant_factorial#(6)::UNTYPED, 720)
+    `CK("deep recursive class constant", constant_sum#(500)::X, 125250)
+    `CK("class constant of a static function", STATIC_WIDTH, 5)
+    `CK("class constant of a function without arguments", STATIC_OWN, 32)
+    `CK("arguments of another specialization's function", STATIC_OTHER, 5008)
+    `CK("class constant of two specializations", READER, 22)
+    `CK("sign of an untyped class constant", constant_valued#()::PLAIN < 8'sd1, 0)
+    `CK("shift of an untyped class constant", constant_valued#()::PLAIN >>> 1, 120)
+    `CK("sign of an untyped parameter's copy", UNTYPED_GIVEN >>> 1, 120)
+    array_bound = $right(negative_bound);
+    `CK("negative array bound in a wider variable", array_bound, -2)
+    `CK("negative array bound in a cast", longint'($low(negative_bound)), -2)
+    `CK("formal declared after the range that names a constant", HIDDEN_LATER, 29)
+    `CK("formal hiding a constant", HIDDEN_FORMAL, 5)
+    `CK("variable hiding a constant", HIDDEN_VARIABLE, 5)
     `CK("inherited class constant", constant_middle#(2)::G, 11)
     `CK("inherited class constant as a range", $bits(inherited), 11)
     `CK("constants inherited through two classes", INHERITED, 51)

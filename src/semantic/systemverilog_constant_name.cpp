@@ -67,6 +67,26 @@ namespace {
     return false;
 }
 
+/// Whether `expression` is written before the end of `declaration`, a formal
+/// argument or variable: the name is not declared there yet and hides nothing
+/// (IEEE 1800-2023 6.21, 23.9). `function [w-1:0] f; input [w-1:0] w;` reads
+/// the constant w twice.
+[[nodiscard]] bool follows_reference(const CompiledDesign& design,
+    const sv::Declaration& declaration, const sv::Expression& expression)
+{
+    if (declaration.form == sv::DeclarationForm::function) {
+        return false;
+    }
+    const auto* const declared
+        = find_source_span(design.semantics, declaration.source);
+    const auto* const written
+        = find_source_span(design.semantics, expression.source);
+    return declared != nullptr && written != nullptr
+        && declared->file == written->file
+        && declared->expansion == written->expansion
+        && written->begin < declared->end;
+}
+
 } // namespace
 
 std::optional<DeclarationId> resolve_systemverilog_constant_name(
@@ -99,10 +119,21 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
     // A bind actual is parsed in the directive's lexical scope before its
     // target occurrence is known. A target parameter name can consequently
     // carry an implicit-net placeholder in the immutable HIR. Re-resolve only
-    // non-constant selections in the effective target specialization; real
-    // lexical and package constants retain their linked declaration. A class
+    // such a net, or a name declared only later, in the effective target
+    // specialization: a formal argument or variable hides a constant of the
+    // same name (23.9), and real lexical and package constants retain their
+    // linked declaration. A class
     // or package body resolves from its own scope first, then (for names a
     // compilation-unit import provides) from the specialization's.
+    if (selected) {
+        const auto declaration = specialization.find_declaration(*selected);
+        if (declaration && declaration->systemverilog != nullptr
+            && declaration->systemverilog->form != sv::DeclarationForm::net
+            && !follows_reference(specialization.design(),
+                *declaration->systemverilog, expression)) {
+            return selected;
+        }
+    }
     const auto source_order = sv::reference_order(expression);
     std::vector<ScopeId> lookup_scopes;
     if (class_or_package_body(specialization, expression.scope)) {
@@ -133,6 +164,51 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
         }
     }
     return selected;
+}
+
+namespace {
+
+    template <typename Wanted>
+    [[nodiscard]] std::vector<const sv::ClassDeclaration*> base_class_path(
+        const CompiledDesign& design, const sv::ClassDeclaration& derived,
+        const Wanted& wanted)
+    {
+        std::vector<const sv::ClassDeclaration*> path { &derived };
+        while (!wanted(*path.back())) {
+            const auto& base = path.back()->base;
+            const auto* const next = base
+                ? design.systemverilog_class_with_declaration_identity(
+                      base->declaration_identity)
+                : nullptr;
+            if (next == nullptr
+                || std::ranges::find(path, next) != path.end()) {
+                return { };
+            }
+            path.push_back(next);
+        }
+        return path;
+    }
+
+} // namespace
+
+std::vector<const sv::ClassDeclaration*> systemverilog_base_class_path(
+    const CompiledDesign& design, const sv::ClassDeclaration& derived,
+    const sv::ClassDeclaration& owner)
+{
+    return base_class_path(design, derived,
+        [&](const sv::ClassDeclaration& base) { return &base == &owner; });
+}
+
+std::vector<const sv::ClassDeclaration*> systemverilog_base_class_path(
+    const CompiledDesign& design, const sv::ClassDeclaration& derived,
+    const DeclarationId declaration)
+{
+    return base_class_path(design, derived, [&](const sv::ClassDeclaration& base) {
+        return std::ranges::find(base.parameters, declaration,
+                   &sv::ClassParameter::declaration) != base.parameters.end()
+            || std::ranges::find(base.properties, declaration,
+                   &sv::ClassProperty::declaration) != base.properties.end();
+    });
 }
 
 } // namespace fsim::semantic

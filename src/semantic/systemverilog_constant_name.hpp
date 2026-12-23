@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace fsim::semantic {
 
@@ -17,5 +18,15 @@ namespace fsim::semantic {
 [[nodiscard]] std::optional<DeclarationId> resolve_systemverilog_constant_name(
     const SpecializedHirUnit& specialization, const sv::Expression& expression,
     std::string_view dotted_root);
+
+/// The classes from `derived` through its bases (IEEE 1800-2023 8.13) to
+/// `owner`, or to the first that declares the parameter or property
+/// `declaration`; empty when there is none.
+[[nodiscard]] std::vector<const sv::ClassDeclaration*>
+systemverilog_base_class_path(const CompiledDesign& design,
+    const sv::ClassDeclaration& derived, const sv::ClassDeclaration& owner);
+[[nodiscard]] std::vector<const sv::ClassDeclaration*>
+systemverilog_base_class_path(const CompiledDesign& design,
+    const sv::ClassDeclaration& derived, DeclarationId declaration);
 
 } // namespace fsim::semantic

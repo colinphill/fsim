@@ -5296,9 +5296,9 @@ void Lowerer::emit_hir_vhdl_shaped_conversion_check(
     if (!declared || profile.element_width == 0U || profile.element_width > 64U) {
         return;
     }
-    const auto given = element_of(profile.subtype).value_or(profile.element_subtype);
-    const auto bounds
-        = hir_vhdl_element_bounds(*declared, &given, profile.element_width);
+    const auto given = from ? element_of(*from) : std::nullopt;
+    const auto bounds = hir_vhdl_element_bounds(
+        *declared, given ? &*given : nullptr, profile.element_width);
     if (!bounds) {
         return;
     }

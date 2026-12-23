@@ -7711,6 +7711,18 @@ bool Lowerer::hir_expression_signed(
             = hir_systemverilog_packed_element_signed(candidate)) {
             return *element;
         }
+        // A class property has its type's signedness in the accessed
+        // specialization (IEEE 1800-2017 8.25), a range sized by class
+        // parameters included.
+        if (expression->systemverilog != nullptr
+            && (expression->systemverilog->kind
+                    == semantic::sv::ExpressionKind::class_property
+                || expression->systemverilog->kind
+                    == semantic::sv::ExpressionKind::class_static_property)) {
+            if (const auto profile = hir_class_property_profile(candidate)) {
+                return profile->signed_value;
+            }
+        }
         if (expression->systemverilog != nullptr
             && expression->systemverilog->signed_value) {
             return true;
@@ -7938,18 +7950,6 @@ bool Lowerer::hir_expression_signed(
                 && port->systemverilog->type) {
                 return semantic::systemverilog_type_signed(*specialized_hir_unit_,
                     *port->systemverilog->type, port->systemverilog->scope);
-            }
-        }
-        // A class property has its type's signedness in the accessed
-        // specialization (IEEE 1800-2017 8.25), a range sized by class
-        // parameters included.
-        if (expression->systemverilog != nullptr
-            && (expression->systemverilog->kind
-                    == semantic::sv::ExpressionKind::class_property
-                || expression->systemverilog->kind
-                    == semantic::sv::ExpressionKind::class_static_property)) {
-            if (const auto profile = hir_class_property_profile(candidate)) {
-                return profile->signed_value;
             }
         }
         if (const auto declaration_id = hir_referenced_declaration(candidate)) {

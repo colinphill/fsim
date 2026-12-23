@@ -32,8 +32,10 @@
 // fsim-expect-text: unsupported static class property expression
 // fsim-expect: FSIM-ELAB-HIR-001 top=top_c17
 // fsim-expect-text: unsupported static class property expression
+// fsim-expect: FSIM-ELAB-HIR-001 top=top_c18
+// fsim-expect-text: unsupported static class property expression
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 17 elaboration error designs, each its own case (run_elaboration_error.cmake).
+// Topic file: 18 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
 // ==== be1_sv_real_array_reduction ====
 // IEEE 1800-2023 7.12.3: the array reduction methods apply to unpacked
@@ -258,4 +260,10 @@ class endless_b_c17 #(int N = 1);
 endclass
 module top_c17;
   initial $display("%0d", endless_a_c17#(1)::X);
+endmodule
+class endless_c18 #(int N = 1);
+  localparam int X = endless_c18#(N + 1)::X + endless_c18#(N + 2)::X;
+endclass
+module top_c18;
+  initial $display("%0d", endless_c18#(1)::X);
 endmodule

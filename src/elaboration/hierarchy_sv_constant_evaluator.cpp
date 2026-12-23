@@ -1524,18 +1524,37 @@ private:
     [[nodiscard]] std::optional<Value> value_for_declaration(
         const semantic::DeclarationId declaration)
     {
-        for (auto frame = frames_.rbegin(); frame != frames_.rend(); ++frame) {
-            if (const auto found = frame->values.find(declaration);
-                found != frame->values.end()) {
-                note_frame_read(frame);
-                return found->second;
+        const auto class_frame = active_class_frame();
+        const auto held = [&](const auto first, const auto last)
+            -> std::optional<Value> {
+            for (auto frame = first; frame != last; ++frame) {
+                if (const auto found = frame->values.find(declaration);
+                    found != frame->values.end()) {
+                    note_frame_read(frame);
+                    return found->second;
+                }
             }
-        }
+            return std::nullopt;
+        };
+        // A frame outside the innermost class frame can hold the same
+        // constant of another specialization, so it is asked last.
+        const auto outside = class_frame == frames_.rend()
+            ? class_frame : std::next(class_frame);
+        if (auto value = held(frames_.rbegin(), outside)) return value;
         // A class local parameter is evaluated in the innermost class
         // frame and kept there, never in the specialization caches; a
         // static method's body reads its class's frame.
-        const auto class_frame = active_class_frame();
         if (class_frame != frames_.rend()) {
+            const auto depth = frames_.size();
+            const auto owner_index = static_cast<std::size_t>(
+                std::distance(class_frame, frames_.rend()) - 1);
+            const auto keep_in_class = [&](std::optional<Value> value) {
+                if (value && frames_.size() == depth) {
+                    frames_[owner_index].values.insert_or_assign(
+                        declaration, *value);
+                }
+                return value;
+            };
             const auto& properties = class_frame->class_owner->properties;
             const auto property = std::ranges::find(properties, declaration,
                 &semantic::sv::ClassProperty::declaration);
@@ -1546,38 +1565,26 @@ private:
                         + "' is not a constant";
                     return std::nullopt;
                 }
-                const auto depth = frames_.size();
-                const auto owner_index = static_cast<std::size_t>(
-                    std::distance(class_frame, frames_.rend()) - 1);
                 const auto property_view
                     = specialization_.find_declaration(declaration);
-                auto value = evaluate_for_parameter(*property->initializer,
-                    &property->type, specialization_,
+                return keep_in_class(evaluate_for_parameter(
+                    *property->initializer, &property->type, specialization_,
                     property_view && property_view->systemverilog != nullptr
                         ? property_view->systemverilog->scope
-                        : semantic::ScopeId { });
-                if (value && frames_.size() == depth) {
-                    frames_[owner_index].values.insert_or_assign(
-                        declaration, *value);
-                }
-                return value;
+                        : semantic::ScopeId { }));
             }
             // An inherited parameter or local parameter belongs to the
             // specialization the extends clause selects (8.13, 8.25).
-            const auto path = base_class_path(*class_frame->class_owner,
-                [&](const semantic::sv::ClassDeclaration& base) {
-                    return std::ranges::find(base.parameters, declaration,
-                               &semantic::sv::ClassParameter::declaration)
-                            != base.parameters.end()
-                        || std::ranges::find(base.properties, declaration,
-                               &semantic::sv::ClassProperty::declaration)
-                            != base.properties.end();
-                });
+            const auto path = semantic::systemverilog_base_class_path(
+                specialization_.design(), *class_frame->class_owner, declaration);
             if (path.size() > 1U) {
-                if (!push_base_class_frame(path)) return std::nullopt;
-                const FramePop pop { frames_ };
-                return value_for_declaration(declaration);
+                return keep_in_class([&]() -> std::optional<Value> {
+                    if (!push_base_class_frame(path)) return std::nullopt;
+                    const FramePop pop { frames_ };
+                    return value_for_declaration(declaration);
+                }());
             }
+            if (auto value = held(outside, frames_.rend())) return value;
         }
         // Outside every frame, a declaration's value depends only on the
         // specialization, and a unit-scope declaration whose evaluation reads
@@ -4135,11 +4142,16 @@ private:
                     && declaration->systemverilog != nullptr
                     && declaration->systemverilog->form
                         == semantic::sv::DeclarationForm::function) {
+                    if (names_own_class(candidate, record)) {
+                        return evaluate_callable(
+                            *declaration->systemverilog, record);
+                    }
                     if (!push_selected_class_frame(candidate, record)) {
                         return std::nullopt;
                     }
                     const FramePop pop { frames_ };
-                    return evaluate_callable(*declaration->systemverilog, record);
+                    return evaluate_callable(*declaration->systemverilog,
+                        record, nullptr, true);
                 }
             }
             error_ = "unsupported SystemVerilog static method constant call '"
@@ -4161,7 +4173,7 @@ private:
         // 13.4.1), so a recursive call resolves to the function.
         // The function a call names is the one analysis selected (above;
         // gate BE H6); a call analysis found no declaration for is
-        // unresolved. The name lookup only verifies that.
+        // unresolved.
         if (record.call_kind != semantic::sv::CallKind::system
             && record.marker == support::ExpressionMarker::none) {
             const bool class_member_call
@@ -4169,38 +4181,6 @@ private:
                 || !record.class_member_identity.empty();
             const bool unselected = !record.referenced_name
                 || !record.referenced_name->selected;
-            if (semantic::lookup_verify_enabled()) {
-                const semantic::CompiledDeclarationPredicate function
-                    = [](const semantic::CompiledDeclarationView& candidate) {
-                          return candidate.systemverilog != nullptr
-                              && candidate.systemverilog->form
-                                  == semantic::sv::DeclarationForm::function
-                              && candidate.systemverilog->callable
-                              && candidate.systemverilog->callable->function;
-                      };
-                const semantic::CompiledDesignResolver resolver {
-                    specialization_ };
-                const auto written = semantic::sv::expression_path(record);
-                const auto resolved = resolver.resolve_systemverilog(
-                    written, record.scope, function);
-                const auto visible_name = resolver.resolve_systemverilog(
-                    written, record.scope, { });
-                const bool old_function = resolved.unique().has_value();
-                const bool old_unresolved = !old_function
-                    && !class_member_call
-                    && resolved.status
-                        == semantic::CompiledResolutionStatus::not_found
-                    && visible_name.status
-                        == semantic::CompiledResolutionStatus::not_found;
-                if (old_function
-                    || old_unresolved != (unselected && !class_member_call)) {
-                    std::fprintf(stderr,
-                        "constant evaluate_call: '%s' text %s\n",
-                        record.text.c_str(),
-                        old_function ? "function" : "unresolved");
-                    semantic::lookup_mismatch("sv constant evaluate_call");
-                }
-            }
             if (unselected && !class_member_call) {
                 error_ = "unresolved SystemVerilog function call '"
                     + record.text + "'";
@@ -4384,17 +4364,20 @@ private:
     [[nodiscard]] std::optional<Value> evaluate_callable(
         const semantic::sv::Declaration& callable,
         const semantic::sv::Expression& call,
-        LocalUnpackedArray* const array_result = nullptr)
+        LocalUnpackedArray* const array_result = nullptr,
+        const bool class_frame_pushed = false)
     {
         return support::with_stack([&] {
-            return evaluate_callable_body(callable, call, array_result);
+            return evaluate_callable_body(
+                callable, call, array_result, class_frame_pushed);
         });
     }
 
     [[nodiscard]] std::optional<Value> evaluate_callable_body(
         const semantic::sv::Declaration& callable,
         const semantic::sv::Expression& call,
-        LocalUnpackedArray* const array_result)
+        LocalUnpackedArray* const array_result,
+        const bool class_frame_pushed)
     {
         if (!callable.callable) {
             return std::nullopt;
@@ -4404,6 +4387,16 @@ private:
         if (!consume_work(1U)) {
             return std::nullopt;
         }
+        // An actual is read where the call is written, outside the frame
+        // pushed for the class whose method is called (13.5, 8.25).
+        const auto in_caller = [&](const auto& read) {
+            if (!class_frame_pushed) return read();
+            auto class_frame = std::move(frames_.back());
+            frames_.pop_back();
+            auto result = read();
+            frames_.push_back(std::move(class_frame));
+            return result;
+        };
         Frame frame;
         frame.callable = callable.id;
         frame.return_type = &callable.callable->return_type;
@@ -4461,7 +4454,8 @@ private:
                     || formal->systemverilog->type->container_form
                         == semantic::sv::TypeForm::queue);
             if (array_type || dynamic_formal) {
-                auto actual = evaluate_array(*actuals[index]);
+                auto actual = in_caller(
+                    [&] { return evaluate_array(*actuals[index]); });
                 if (actual && dynamic_formal) {
                     auto fixed = *formal->systemverilog->type;
                     fixed.container_form = semantic::sv::TypeForm::static_array;
@@ -4490,11 +4484,15 @@ private:
             const auto argument = actuals[index] ? actuals[index]
                 : formal && formal->systemverilog != nullptr
                 ? formal->systemverilog->initializer : std::nullopt;
-            auto value = !argument ? std::nullopt
-                : formal && formal->systemverilog != nullptr
+            const auto* const type = formal && formal->systemverilog != nullptr
                     && formal->systemverilog->type
-                ? evaluate_typed(*argument, *formal->systemverilog->type)
-                : evaluate(*argument);
+                ? &*formal->systemverilog->type : nullptr;
+            const auto read = [&]() -> std::optional<Value> {
+                return type != nullptr ? evaluate_typed(*argument, *type)
+                            : evaluate(*argument);
+            };
+            auto value = !argument ? std::nullopt
+                : actuals[index] ? in_caller(read) : read();
             if (!value) {
                 error_ = "cannot evaluate constant function argument";
                 return std::nullopt;
@@ -9353,7 +9351,8 @@ private:
         }
         // Each class frame is charged as a call is, and their nesting is
         // bounded: `F#(N+1)::X` in F has no value.
-        if (std::ranges::count_if(frames_, &Frame::class_owner) >= 256) {
+        if (std::ranges::count_if(frames_, &Frame::class_owner)
+            >= maximum_class_specialization_nesting) {
             // Nothing evaluated around this selection can have a value, so
             // the remaining work is given up with it.
             work_units_used_ = maximum_constant_work_units;
@@ -9504,13 +9503,15 @@ private:
         return true;
     }
 
-    // True where the class's own parameters already have their values: in
-    // the frame of the class being evaluated, or in the unit of one of its
-    // specializations. A member named there without a class or handle
-    // belongs to that specialization (IEEE 1800-2023 8.25).
-    [[nodiscard]] bool evaluates_specialization_of(
-        const semantic::sv::ClassDeclaration& owner)
+    // True where `record` names a member of `owner` without a class or handle
+    // and the parameters of `owner` already have their values: in the frame
+    // of the class being evaluated, or in the unit of one of its
+    // specializations. The member belongs to that specialization (IEEE
+    // 1800-2023 8.25).
+    [[nodiscard]] bool names_own_class(const semantic::sv::ClassDeclaration& owner,
+        const semantic::sv::Expression& record)
     {
+        if (record.class_receiver || !record.class_owner.empty()) return false;
         if (const auto frame = active_class_frame(); frame != frames_.rend()) {
             return frame->class_owner == &owner;
         }
@@ -9524,31 +9525,7 @@ private:
             });
     }
 
-    /// The classes from `derived` through its bases to the first that
-    /// `wanted` accepts; empty when there is none.
-    template <typename Wanted>
-    [[nodiscard]] std::vector<const semantic::sv::ClassDeclaration*>
-    base_class_path(const semantic::sv::ClassDeclaration& derived,
-        const Wanted& wanted) const
-    {
-        std::vector<const semantic::sv::ClassDeclaration*> path { &derived };
-        while (!wanted(*path.back())) {
-            const auto& base = path.back()->base;
-            const auto* const next = base
-                ? specialization_.design()
-                      .systemverilog_class_with_declaration_identity(
-                          base->declaration_identity)
-                : nullptr;
-            if (next == nullptr
-                || std::ranges::find(path, next) != path.end()) {
-                return { };
-            }
-            path.push_back(next);
-        }
-        return path;
-    }
-
-    // The frame of the last class of `path`, a base_class_path whose first
+    // The frame of the last class of `path`, a base class path whose first
     // class has the active frame: each extends clause's actuals are read in
     // the class that writes it (8.13, 8.25).
     [[nodiscard]] bool push_base_class_frame(
@@ -9564,6 +9541,25 @@ private:
             if (!pushed) return false;
         }
         return true;
+    }
+
+    // The classes from the one being evaluated to its base `owner`.
+    [[nodiscard]] std::vector<const semantic::sv::ClassDeclaration*>
+    active_base_path(const semantic::sv::ClassDeclaration& owner)
+    {
+        const auto active = active_class_frame();
+        if (active == frames_.rend()) return { };
+        return semantic::systemverilog_base_class_path(
+            specialization_.design(), *active->class_owner, owner);
+    }
+
+    // True where `record` names a member of a base of the class being
+    // evaluated without selecting a specialization.
+    [[nodiscard]] bool inherited_here(const semantic::sv::ClassDeclaration& owner,
+        const semantic::sv::Expression& record)
+    {
+        return !record.class_receiver && record.class_owner.empty()
+            && active_base_path(owner).size() > 1U;
     }
 
     // The frame of the class whose static member `record` selects, by the
@@ -9582,10 +9578,8 @@ private:
                   "here";
             return false;
         }
-        if (const auto active = active_class_frame();
-            !selection && active != frames_.rend()) {
-            const auto path = base_class_path(*active->class_owner,
-                [&](const auto& base) { return &base == &owner; });
+        if (!selection) {
+            const auto path = active_base_path(owner);
             if (path.size() > 1U) return push_base_class_frame(path);
         }
         return push_class_frame(owner, selection ? &*selection : nullptr);
@@ -9623,8 +9617,7 @@ private:
     {
         // (A class without parameters can have a base with some.)
         if ((owner.parameters.empty() && !owner.base)
-            || (!record.class_receiver && record.class_owner.empty()
-                && evaluates_specialization_of(owner))) {
+            || names_own_class(owner, record)) {
             return read();
         }
         if (!push_selected_class_frame(owner, record)) {
@@ -9692,10 +9685,13 @@ private:
         // A value parameter retained as a constant property takes the
         // specialization's actual, not its default (IEEE 1800-2017 8.25):
         // the lookup gives its formal with the property.
-        auto value = in_selected_class(*owner, record, [&] {
+        const auto read = [&] {
             return value_for_declaration(formal != nullptr
                     ? formal->declaration : property->declaration);
-        });
+        };
+        // An inherited one is kept with the class that reads it.
+        auto value = inherited_here(*owner, record)
+            ? support::with_stack(read) : in_selected_class(*owner, record, read);
         if (sv_const_trace()) {
             sv_const_printf(
                 "class constant '%s' = %s (%s)",

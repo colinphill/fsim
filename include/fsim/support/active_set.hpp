@@ -40,25 +40,36 @@ private:
     std::vector<Value> values_;
 };
 
-/// One level of a walk whose nesting `depth` counts; false when the walk is
-/// already `limit` levels deep.
+/// One level of a walk that may be `limit` levels deep. Once it was deeper,
+/// it is false until the walk's outermost level ends: a walk that branches at
+/// every level would otherwise try each way to the limit.
 class BoundedNesting {
 public:
-    BoundedNesting(std::size_t& depth, const std::size_t limit) noexcept
-        : depth_ { depth }
-        , within_ { depth < limit }
+    struct Walk {
+        std::size_t depth { };
+        bool exceeded { };
+    };
+
+    BoundedNesting(Walk& walk, const std::size_t limit) noexcept
+        : walk_ { walk }
     {
-        ++depth_;
+        walk_.exceeded = walk_.exceeded || walk_.depth >= limit;
+        ++walk_.depth;
     }
     BoundedNesting(const BoundedNesting&) = delete;
     BoundedNesting& operator=(const BoundedNesting&) = delete;
-    ~BoundedNesting() { --depth_; }
+    ~BoundedNesting()
+    {
+        if (--walk_.depth == 0U) walk_.exceeded = false;
+    }
 
-    [[nodiscard]] explicit operator bool() const noexcept { return within_; }
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return !walk_.exceeded;
+    }
 
 private:
-    std::size_t& depth_;
-    bool within_;
+    Walk& walk_;
 };
 
 } // namespace fsim::support
