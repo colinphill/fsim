@@ -689,8 +689,7 @@ Expression VerilogParser::parse_expression(int minimum_precedence)
     // Logical implication `a -> b` (IEEE 1800-2017 11.4.7) is !a || b; it
     // binds loosest and associates to the right.
     if (minimum_precedence == 0 && language_ == Language::SystemVerilog2017
-        && constraint_parse_depth_ == 0 && at(TokenKind::ThinArrow)
-        && !at(TokenKind::LeftBrace, 1)) {
+        && constraint_parse_depth_ == 0 && at(TokenKind::ThinArrow)) {
         advance();
         Expression right = parse_expression();
         const auto combined = cover(left.span, right.span);

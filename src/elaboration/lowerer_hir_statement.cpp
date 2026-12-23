@@ -8933,11 +8933,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
         if (statement->systemverilog != nullptr
             && statement->systemverilog->update_kind
                 != semantic::sv::UpdateKind::none
-            && update_target_kind != frontend::SystemVerilogScalarKind::Real
-            && update_target_kind
-                != frontend::SystemVerilogScalarKind::Realtime
-            && update_target_kind
-                != frontend::SystemVerilogScalarKind::ShortReal
+            && !frontend::is_real_scalar_kind(update_target_kind)
             && !hir_class_property_profile(*target)) {
             const auto& input = *statement->systemverilog;
             const auto normalized
@@ -17620,25 +17616,19 @@ bool Lowerer::lower_hir_statement_unsuspended(
         const auto source_scalar_kind = statement->systemverilog != nullptr
             ? hir_systemverilog_scalar_kind(*value)
             : frontend::SystemVerilogScalarKind::None;
-        const auto real_scalar = [](const auto kind) {
-            using ScalarKind = frontend::SystemVerilogScalarKind;
-            return kind == ScalarKind::ShortReal
-                || kind == ScalarKind::Real
-                || kind == ScalarKind::Realtime;
-        };
-        const auto scalar_conversion = real_scalar(source_scalar_kind)
-            && (real_scalar(scalar_context)
+        const auto scalar_conversion = frontend::is_real_scalar_kind(source_scalar_kind)
+            && (frontend::is_real_scalar_kind(scalar_context)
                 || scalar_context
                     == frontend::SystemVerilogScalarKind::Time);
         // An integral value assigned to a real converts its value
         // (IEEE 1800-2017 6.12.2) rather than its bit pattern.
         const auto integral_to_real = statement->systemverilog != nullptr
-            && real_scalar(scalar_context)
+            && frontend::is_real_scalar_kind(scalar_context)
             && source_scalar_kind == frontend::SystemVerilogScalarKind::None;
         // A real value assigned to an integral target rounds (6.12.2).
         const auto real_to_integral = statement->systemverilog != nullptr
             && scalar_context == frontend::SystemVerilogScalarKind::None
-            && real_scalar(source_scalar_kind) && !vhdl_aggregate;
+            && frontend::is_real_scalar_kind(source_scalar_kind) && !vhdl_aggregate;
         const auto source_width = integral_to_real
             ? hir_expression_width(*value, hir_process_scope_).value_or(32U)
             : real_to_integral
@@ -22889,15 +22879,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // A real case expression or item compares as real (IEEE
             // 1800-2017 12.5, 11.3.1).
             using ScalarKind = frontend::SystemVerilogScalarKind;
-            const auto real_kind = [](const ScalarKind kind) {
-                return kind == ScalarKind::Real
-                    || kind == ScalarKind::Realtime
-                    || kind == ScalarKind::ShortReal;
-            };
             const auto as_real = [&](const RegisterId value,
                                      const ScalarKind kind,
                                      const bool signed_value) {
-                if (!real_kind(kind)) {
+                if (!frontend::is_real_scalar_kind(kind)) {
                     return convert_hir_integral_to_real(
                         value, signed_value, ScalarKind::Real);
                 }
@@ -22914,19 +22899,19 @@ bool Lowerer::lower_hir_statement_unsuspended(
             if (systemverilog && !inside_matching && !pattern_matching) {
                 const auto selector_kind
                     = hir_systemverilog_scalar_kind(*condition);
-                const bool case_real = real_kind(selector_kind)
+                const bool case_real = frontend::is_real_scalar_kind(selector_kind)
                     || std::ranges::any_of(alternatives,
                         [&](const auto& alternative) {
                             return std::ranges::any_of(alternative.choices,
                                 [&](const auto item) {
-                                    return real_kind(
+                                    return frontend::is_real_scalar_kind(
                                         hir_systemverilog_scalar_kind(item));
                                 });
                         });
                 if (case_real) {
                     const auto choice_kind
                         = hir_systemverilog_scalar_kind(choice);
-                    const auto choice_value = real_kind(choice_kind)
+                    const auto choice_value = frontend::is_real_scalar_kind(choice_kind)
                         ? lower_hir_expression(choice,
                               choice_kind == ScalarKind::ShortReal ? 32U
                                                                    : 64U,
@@ -22985,6 +22970,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     });
                 comparison_selector = operands.lhs;
                 lowered = operands.rhs;
+            }
+            // An x or z of an item is compared literally (IEEE 1800-2023
+            // 12.5), so a two-state selector takes the item's states.
+            if (systemverilog
+                && is_two_state_domain(register_domain(comparison_selector))
+                && !is_two_state_domain(register_domain(*lowered))
+                && !hir_constant_integer(choice)) {
+                comparison_selector = convert_register_domain(
+                    comparison_selector, register_domain(*lowered));
             }
             lowered = convert_register_domain(*lowered, register_domain(comparison_selector));
             const auto matched = allocate_register(

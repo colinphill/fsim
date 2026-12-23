@@ -1148,15 +1148,6 @@ first_class_with_declaration_identity(
         return static_cast<std::size_t>(*width);
     }
 
-    bool systemverilog_reduction_operator(
-        const std::string_view operation) noexcept
-    {
-        return operation == "&" || operation == "|"
-            || operation == "^" || operation == "~&"
-            || operation == "~|" || operation == "~^"
-            || operation == "^~";
-    }
-
     // A VHDL unary operator the lowerer has an operation for, by the
     // operator symbol the parser stored (9.2.6, 9.2.8, 9.2.9).
     bool supported_vhdl_unary_operator(
@@ -1196,7 +1187,7 @@ first_class_with_declaration_identity(
             || domain == frontend::ValueDomain::Logic9
             || domain == frontend::ValueDomain::Boolean;
         return operation == "!" || operation == "~"
-            || (systemverilog_reduction_operator(operation) && packed);
+            || (semantic::sv::is_reduction_operator(operation) && packed);
     }
 
     bool scalar_domain(frontend::ValueDomain domain);
@@ -7963,13 +7954,7 @@ bool Lowerer::hir_expression_signed(
             return true;
         }
         if (expression->systemverilog != nullptr
-            && expression->systemverilog->kind
-                == semantic::sv::ExpressionKind::unary
-            && (systemverilog_reduction_operator(
-                    expression->systemverilog->text)
-                // Logical negation has a 1-bit unsigned result (IEEE
-                // 1800-2017 11.4.7, 11.8.1).
-                || expression->systemverilog->text == "!")) {
+            && semantic::sv::gives_one_bit(*expression->systemverilog)) {
             return false;
         }
         if (expression->systemverilog != nullptr
@@ -8213,12 +8198,14 @@ bool Lowerer::hir_expression_signed(
             if (declaration->systemverilog != nullptr) {
                 const auto& source = *declaration->systemverilog;
                 // A parameter without a type or a range takes the
-                // signedness of its value (IEEE 1800-2017 6.20.2).
+                // signedness of its value (IEEE 1800-2017 6.20.2), unless
+                // one is written (`parameter signed P`).
                 if ((source.form == semantic::sv::DeclarationForm::parameter
                         || source.form
                             == semantic::sv::DeclarationForm::local_parameter)
                     && source.initializer && source.type
-                    && source.type->type_of_value()) {
+                    && source.type->type_of_value()
+                    && !source.type->signing_written) {
                     const auto& actuals
                         = specialized_hir_unit_->specialization()
                               .actual_identities;
@@ -8259,36 +8246,21 @@ bool Lowerer::hir_expression_signed(
                     || subtype->domain
                         == semantic::vhdl::ValueDomain::integer);
         }
-        // `operation` is a SystemVerilog token; a VHDL operator is the
-        // symbol the parser stored (`vhdl_operation`).
-        const auto binary_signed = [&](const std::string_view operation,
-                                       const VhdlOp vhdl_operation,
-                                       const auto& operands,
-                                       const bool vhdl) {
+        const auto vhdl_binary_signed = [&](const VhdlOp vhdl_operation,
+                                            const auto& operands) {
             if (operands.size() != 2U) {
                 return false;
             }
-            if (vhdl ? support::is_shift(vhdl_operation)
-                     : (operation == "<<" || operation == ">>"
-                           || operation == "<<<" || operation == ">>>")) {
-                return vhdl ? self(self, operands.front())
-                            : hir_expression_signed(operands.front());
+            if (support::is_shift(vhdl_operation)) {
+                return self(self, operands.front());
             }
-            if (vhdl ? (support::is_relation_operator(vhdl_operation)
-                           || vhdl_operation == VhdlOp::concat)
-                     : (operation == "==" || operation == "==="
-                           || operation == "!==" || operation == "!="
-                           || operation == "<" || operation == "<="
-                           || operation == ">" || operation == ">="
-                           || operation == "&&" || operation == "||")) {
+            if (support::is_relation_operator(vhdl_operation)
+                || vhdl_operation == VhdlOp::concat) {
                 return false;
             }
             // A VHDL concatenation operand (`(s & "0000") / d`) has the
             // signedness of its typed operands (IEEE 1076-2008 9.2.5).
             const auto operand_signed = [&](const semantic::ExpressionId id) {
-                if (!vhdl) {
-                    return hir_expression_signed(id);
-                }
                 const auto node = specialized_hir_unit_->find_expression(id);
                 if (node && node->vhdl != nullptr
                     && (node->vhdl->kind
@@ -8307,14 +8279,15 @@ bool Lowerer::hir_expression_signed(
         if (expression->systemverilog != nullptr) {
             const auto& source = *expression->systemverilog;
             using Kind = semantic::sv::ExpressionKind;
-            if ((source.kind == Kind::unary
-                    || source.kind == Kind::update)
-                && source.operands.size() == 1U) {
+            if (((source.kind == Kind::unary
+                     || source.kind == Kind::update)
+                    && source.operands.size() == 1U)
+                || semantic::sv::left_operand_decides(source)) {
                 return hir_expression_signed(source.operands.front());
             }
-            if (source.kind == Kind::binary) {
-                return binary_signed(
-                    source.text, VhdlOp::none, source.operands, false);
+            if (source.kind == Kind::binary && source.operands.size() == 2U) {
+                return hir_expression_signed(source.operands[0])
+                    && hir_expression_signed(source.operands[1]);
             }
             if (semantic::sv::is_conditional(source)) {
                 return hir_expression_signed(source.operands[1])
@@ -8339,8 +8312,7 @@ bool Lowerer::hir_expression_signed(
             }
         }
         if (source.kind == Kind::binary) {
-            return binary_signed(std::string_view { },
-                source.operator_symbol, source.operands, true);
+            return vhdl_binary_signed(source.operator_symbol, source.operands);
         }
         if (source.kind == Kind::conditional
             && source.operands.size() == 3U) {
@@ -24503,7 +24475,7 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
             && source.operands.size() == 1U) {
             const auto operand_domain = hir_expression_domain(
                 source.operands.front(), process_scope);
-            if (systemverilog_reduction_operator(source.text)) {
+            if (semantic::sv::is_reduction_operator(source.text)) {
                 if (!operand_domain) {
                     return std::nullopt;
                 }
@@ -24519,13 +24491,6 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
         }
         if (source.kind == semantic::sv::ExpressionKind::binary
             && source.operands.size() == 2U) {
-            if ((source.text == "==" || source.text == "!=")
-                && hir_expression_is_string(
-                    source.operands[0], process_scope)
-                && hir_expression_is_string(
-                    source.operands[1], process_scope)) {
-                return frontend::ValueDomain::Logic4;
-            }
             if (source.text == "===" || source.text == "!==") {
                 return frontend::ValueDomain::Bit2;
             }
@@ -24541,7 +24506,20 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
             if (!left || !right) {
                 return std::nullopt;
             }
-            return *left == frontend::ValueDomain::Logic4
+            // A zero divisor or a negative power of zero gives x whatever
+            // the operands (IEEE 1800-2023 11.4.3).
+            const bool divides = semantic::sv::is_division_operator(source.text);
+            const bool gives_x = (divides || (semantic::sv::is_power_operator(source.text)
+                                      && hir_expression_signed(source.operands[1])))
+                && !frontend::is_real_scalar_kind(
+                    hir_systemverilog_scalar_kind(expression_id))
+                && [&] {
+                       const auto constant
+                           = hir_constant_integer(source.operands[1]);
+                       return !constant
+                           || (divides ? *constant == 0 : *constant < 0);
+                   }();
+            return gives_x || *left == frontend::ValueDomain::Logic4
                     || *right == frontend::ValueDomain::Logic4
                 ? frontend::ValueDomain::Logic4
                 : frontend::ValueDomain::Bit2;
@@ -25231,8 +25209,7 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
         const auto cast_kind = cast_type
             ? hir_declared_type_scalar_kind(*cast_type, hir_process_scope_)
             : Kind::None;
-        if (cast_kind == Kind::ShortReal || cast_kind == Kind::Real
-            || cast_kind == Kind::Realtime) {
+        if (frontend::is_real_scalar_kind(cast_kind)) {
             return cast_kind;
         }
     }
@@ -25423,9 +25400,7 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
     if (source.kind == semantic::sv::ExpressionKind::integer_literal
         && (source.decimal_literal
             || systemverilog_real_literal(source.text))) {
-        return contextual_kind == Kind::ShortReal
-                || contextual_kind == Kind::Real
-                || contextual_kind == Kind::Realtime
+        return frontend::is_real_scalar_kind(contextual_kind)
             ? contextual_kind
             : Kind::Real;
     }
@@ -25438,9 +25413,7 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
             || source.kind == semantic::sv::ExpressionKind::update)
         && source.operands.size() == 1U) {
         // Reductions and logical negation are integral (11.4.7).
-        if (source.kind == semantic::sv::ExpressionKind::unary
-            && (systemverilog_reduction_operator(source.text)
-                || source.text == "!")) {
+        if (semantic::sv::gives_one_bit(source)) {
             return Kind::None;
         }
         return hir_systemverilog_scalar_kind(
@@ -25479,8 +25452,7 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
         && !source.operands.empty()) {
         if (const auto kind = hir_systemverilog_scalar_kind(
                 source.operands.front());
-            kind == Kind::Real || kind == Kind::ShortReal
-            || kind == Kind::Realtime) {
+            frontend::is_real_scalar_kind(kind)) {
             return kind;
         }
     }
@@ -29431,35 +29403,17 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         }
         if (source.kind == semantic::sv::ExpressionKind::unary
             && source.operands.size() == 1U) {
-            return source.text == "!"
-                    || systemverilog_reduction_operator(source.text)
+            return semantic::sv::gives_one_bit(source)
                 ? std::optional<std::size_t> { 1U }
                 : hir_expression_width(
                       source.operands.front(), process_scope);
         }
         if (source.kind == semantic::sv::ExpressionKind::binary
             && source.operands.size() == 2U) {
-            if ((source.text == "==" || source.text == "!=")
-                && hir_expression_is_string(
-                    source.operands[0], process_scope)
-                && hir_expression_is_string(
-                    source.operands[1], process_scope)) {
+            if (semantic::sv::gives_one_bit(source)) {
                 return 1U;
             }
-            if (source.text == "==" || source.text == "!="
-                || source.text == "===" || source.text == "!=="
-                || source.text == "==?" || source.text == "!=?"
-                || source.text == "&&" || source.text == "||"
-                || source.text == "<" || source.text == "<="
-                || source.text == ">" || source.text == ">="
-                || source.text == "->" || source.text == "<->") {
-                return 1U;
-            }
-            // A shift or power has the width of its left operand
-            // (IEEE 1800-2017 11.6.1, Table 11-21).
-            if (source.text == "<<" || source.text == ">>"
-                || source.text == "<<<" || source.text == ">>>"
-                || source.text == "**") {
+            if (semantic::sv::left_operand_decides(source)) {
                 return hir_expression_width(
                     source.operands.front(), process_scope);
             }
@@ -38231,12 +38185,7 @@ bool Lowerer::can_lower_hir_expression(
                                                    operand) {
                 const auto scalar_kind
                     = hir_systemverilog_scalar_kind(operand);
-                return scalar_kind
-                    != frontend::SystemVerilogScalarKind::ShortReal
-                    && scalar_kind
-                    != frontend::SystemVerilogScalarKind::Real
-                    && scalar_kind
-                    != frontend::SystemVerilogScalarKind::Realtime
+                return !frontend::is_real_scalar_kind(scalar_kind)
                     && scalar_kind
                     != frontend::SystemVerilogScalarKind::Chandle
                     && expression_supported(operand);

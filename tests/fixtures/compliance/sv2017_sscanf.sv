@@ -752,17 +752,26 @@ endmodule
 
 
 // ==== sv_two_state_results ====
+module sv_signed_parameter #(parameter signed OFFSET = 1);
+  int minus_one = -1;
+  wire [139:0] wide = minus_one + OFFSET;
+  wire below = minus_one + OFFSET < 0;
+endmodule
+
 // No two-state variable, function result or structure member ever holds x or z: an operation with a
 // four-state operand, a division by zero and a select outside a vector give x, which converts to 0
 // where the value is assigned or returned (IEEE 1800-2017 6.3.1, 11.4.3, 11.5.1, 13.4.1).
 module sv_two_state_results;
   logic [7:0] d = 8'b1x0z_0x11;  // reads 8'b1000_0011 = 131 where two-state
+  localparam int EIGHT = 8, MINUS_SIX = -6;
+  sv_signed_parameter #(65'd0) kept();
   int failures = 0;
 
   class holder;
     typedef struct packed { bit [7:0] a; logic [3:0] l; } pair_t;
     pair_t p;
     bit [7:0] v;
+    static logic [139:0] wide = 2;
     function bit [7:0] plain(logic [7:0] x);
       return x;
     endfunction
@@ -881,6 +890,57 @@ module sv_two_state_results;
     h.v = 5;
     h.v ^= d;
     check(h.v, 8'b1000_0010, "property xor");
+    // A property above 64 bits with a decimal initializer (8.9).
+    if (holder::wide !== 140'd2) begin
+      failures++;
+      $display("FAIL a wide property's initial value is %b", holder::wide);
+    end
+    // An operand that is x keeps it inside a larger expression (11.4.3).
+    if ((zero == 0 ? 5 / zero : 1) !== 'x || {5 % zero} !== 32'bx
+        || {8'h0, 24'(5 / zero)} !== {8'h0, 24'bx}) begin
+      failures++;
+      $display("FAIL a nested quotient by zero is not x");
+    end
+    // The exponent keeps its own sign and width (11.4.3, table 11-21).
+    if (8'd7 ** -1 !== 0 || 32'd2 ** 100'h1_0000_0000_0000_0000 !== 0) begin
+      failures++;
+      $display("FAIL the exponent took the sign or width of the base");
+    end
+    // A constant part of an unsigned expression is computed unsigned
+    // (11.8.2): 8 + 4294967290 at 64 bits, not 2.
+    b = 5;
+    if ({32'd0, 32'd5} / (int'(EIGHT) + MINUS_SIX) !== 0
+        || b * 64'd1 / (EIGHT + MINUS_SIX) !== 0) begin
+      failures++;
+      $display("FAIL a constant operand kept its sign in an unsigned expression");
+    end
+    // A parameter written signed keeps its sign for an unsigned override
+    // (6.20.2).
+    if (kept.wide !== '1 || kept.below !== 1) begin
+      failures++;
+      $display("FAIL an overridden signed parameter is unsigned: %b %b", kept.wide, kept.below);
+    end
+    // An x, z or ? of a case item is not a 0 for a two-state case
+    // expression (12.5, 12.5.1).
+    b = 8'b0000_1010;
+    whole = 0;
+    case (b)
+      8'b0000_101x: whole = 1;
+      8'b0000_1010: whole = 2;
+    endcase
+    check(whole, 2, "case item with an x");
+    whole = 0;
+    casez (b)
+      8'b0000_1??1: whole = 1;
+      8'b0000_1??0: whole = 2;
+    endcase
+    check(whole, 2, "casez item with a ?");
+    whole = 0;
+    casex (b)
+      8'b0000_1xx1: whole = 1;
+      8'b0000_1xx0: whole = 2;
+    endcase
+    check(whole, 2, "casex item with an x");
     if (failures == 0) $display("PASS");
     $finish;
   end

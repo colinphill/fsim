@@ -99,11 +99,13 @@ evaluate_hir_systemverilog_constant(
 
 /// The integral value of an expression assigned to `width` bits: its operands
 /// take that width where it is the wider one (IEEE 1800-2023 10.7, 11.6.1).
-/// The value keeps its own width where that is wider.
+/// The value keeps its own width where that is wider. In an unsigned context
+/// the operands are extended and computed as unsigned (11.8.2).
 [[nodiscard]] std::optional<HirSystemVerilogConstant>
 evaluate_hir_systemverilog_assigned_constant(
     const semantic::SpecializedHirUnit& specialization,
-    semantic::ExpressionId expression, std::size_t width, std::string& error);
+    semantic::ExpressionId expression, std::size_t width,
+    bool unsigned_context, std::string& error);
 
 /// Evaluate a constant expression of any value kind: packed, real-family
 /// or chandle (IEEE 1800-2017 11.2.1). evaluate_hir_systemverilog_constant

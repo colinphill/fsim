@@ -217,6 +217,30 @@ class Shift(Expression):
         return digits[count:] + [fill] * count
 
 
+class Power(Expression):
+    """The right operand is self-determined (11.4.3, Table 11-4)."""
+
+    def __init__(self, left, right):
+        super().__init__(f"({left.text} ** {right.text})",
+            left.width, left.signed)
+        self.left = left
+        self.right = right
+
+    def evaluate(self, width, signed):
+        digits = self.left.evaluate(width, signed)
+        power = self.right.digits()
+        if not known(digits) or not known(power):
+            return [X] * width
+        base = value_of(digits, signed)
+        exponent = value_of(power, self.right.signed)
+        if exponent < 0:
+            if base == 0:
+                return [X] * width
+            result = 0 if abs(base) > 1 else base if exponent % 2 else 1
+            return bits(result, width)
+        return bits(pow(base, exponent, 1 << width), width)
+
+
 class Comparison(Expression):
     """The operands are sized to each other, not to the context (11.6.1)."""
 
@@ -231,7 +255,17 @@ class Comparison(Expression):
         both_signed = self.left.signed and self.right.signed
         left = self.left.evaluate(common, both_signed)
         right = self.right.evaluate(common, both_signed)
-        if self.operator in ("===", "!=="):
+        if self.operator in ("==?", "!=?"):
+            # An x or z bit of the right operand matches any bit (11.4.6).
+            compared = [(a, b) for a, b in zip(left, right) if b < X]
+            differs = any(a < X and a != b for a, b in compared)
+            if any(a >= X for a, _ in compared):
+                if differs:
+                    raise Skip
+                result = X
+            else:
+                result = int(differs == (self.operator == "!=?"))
+        elif self.operator in ("===", "!=="):
             result = int((left == right) == (self.operator == "==="))
         elif not known(left) or not known(right):
             # Whether differing known bits decide == is left open (11.4.5).
@@ -248,7 +282,7 @@ class Comparison(Expression):
 
 
 class Logical(Expression):
-    """&& and || (11.4.7)."""
+    """&&, ||, -> and <-> (11.4.7)."""
 
     def __init__(self, operator, left, right):
         super().__init__(f"({left.text} {operator} {right.text})", 1, False)
@@ -258,6 +292,11 @@ class Logical(Expression):
 
     def evaluate(self, width, signed):
         operands = truth(self.left.digits()), truth(self.right.digits())
+        if self.operator == "<->":
+            result = X if X in operands else int(operands[0] == operands[1])
+            return extend([result], width, False)
+        if self.operator == "->":
+            operands = {0: 1, 1: 0, X: X}[operands[0]], operands[1]
         decisive = 0 if self.operator == "&&" else 1
         if decisive in operands:
             result = decisive
@@ -432,6 +471,8 @@ def random_expression(random, leaves, depth, four_state):
         return Unary(random.choice("~-"), operand())
     if kind < 8:
         return Binary(random.choice("+-*/%&|^+-"), operand(), operand())
+    if kind < 10 and random.random() < .2:
+        return Power(operand(), operand())
     if kind < 10:
         return Shift(random.choice(["<<", ">>", ">>>", "<<<"]), operand(),
             random.choice([decimal(1), decimal(3),
@@ -439,10 +480,11 @@ def random_expression(random, leaves, depth, four_state):
                 based_literal(bits(9, 4), False), decimal(-1)]))
     if kind < 12:
         return Comparison(random.choice(
-            ["<", "<=", ">", ">=", "==", "!=", "===", "!=="]),
+            ["<", "<=", ">", ">=", "==", "!=", "===", "!==", "==?", "!=?"]),
             operand(), operand())
     if kind < 13:
-        return Logical(random.choice(["&&", "||"]), operand(), operand())
+        return Logical(random.choice(["&&", "||", "->", "<->"]),
+            operand(), operand())
     if kind < 14:
         return Conditional(operand(), operand(), operand())
     if kind < 15:

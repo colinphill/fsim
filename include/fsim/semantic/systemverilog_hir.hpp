@@ -910,6 +910,72 @@ void verify_index_members(const Expression& expression, const char* site);
         && expression.text == "?:" && expression.operands.size() == 3U;
 }
 
+/// A unary reduction operator (IEEE 1800-2023 11.4.9).
+[[nodiscard]] inline bool is_reduction_operator(
+    const std::string_view operation) noexcept
+{
+    return operation == "&" || operation == "|" || operation == "^"
+        || operation == "~&" || operation == "~|" || operation == "~^"
+        || operation == "^~";
+}
+
+/// A relational or equality operator (IEEE 1800-2023 11.4.4 to 11.4.6).
+[[nodiscard]] inline bool is_comparison_operator(
+    const std::string_view operation) noexcept
+{
+    return operation == "==" || operation == "!=" || operation == "==="
+        || operation == "!==" || operation == "==?" || operation == "!=?"
+        || operation == "<" || operation == "<=" || operation == ">"
+        || operation == ">=";
+}
+
+/// A shift operator (IEEE 1800-2023 11.4.10).
+[[nodiscard]] inline bool is_shift_operator(
+    const std::string_view operation) noexcept
+{
+    return operation == "<<" || operation == ">>" || operation == "<<<"
+        || operation == ">>>";
+}
+
+/// The power operator (IEEE 1800-2023 11.4.3).
+[[nodiscard]] inline bool is_power_operator(
+    const std::string_view operation) noexcept
+{
+    return operation == "**";
+}
+
+/// Division or modulus, which a zero divisor makes x (IEEE 1800-2023
+/// 11.4.3).
+[[nodiscard]] inline bool is_division_operator(
+    const std::string_view operation) noexcept
+{
+    return operation == "/" || operation == "%";
+}
+
+/// Whether an operator's result is one unsigned bit whatever its operands
+/// are (IEEE 1800-2023 11.6.1 Table 11-21, 11.8.1): the reductions, the
+/// logical operators and the comparisons.
+[[nodiscard]] inline bool gives_one_bit(const Expression& expression) noexcept
+{
+    const std::string_view op { expression.text };
+    if (expression.kind == ExpressionKind::unary) {
+        return op == "!" || is_reduction_operator(op);
+    }
+    return expression.kind == ExpressionKind::binary
+        && (is_comparison_operator(op) || op == "&&" || op == "||"
+            || op == "->" || op == "<->");
+}
+
+/// A shift or power: its left operand alone decides the width and sign of
+/// the result, its right operand is self-determined (IEEE 1800-2023 11.6.1
+/// Table 11-21).
+[[nodiscard]] inline bool left_operand_decides(
+    const Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::binary
+        && (is_shift_operator(expression.text) || is_power_operator(expression.text));
+}
+
 [[nodiscard]] inline std::optional<ExpressionId>
 systemverilog_cast_value_operand(const Expression& expression) noexcept
 {

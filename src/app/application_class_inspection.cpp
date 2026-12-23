@@ -229,9 +229,12 @@ runtime::SystemVerilogClassPropertyDescriptor class_property_descriptor(
     const auto* end = begin + initializer->text.size();
     const auto converted = std::from_chars(begin, end, value, 10);
     if (converted.ec == std::errc { } && converted.ptr == end) {
-      result.initial_packed = runtime::PackedLogic4::from_aval_bval(
-          std::max<std::size_t>(result.width, 1U),
-          static_cast<std::uint64_t>(value), 0);
+      const auto width = std::max<std::size_t>(result.width, 1U);
+      std::vector<std::uint64_t> aval((width + 63U) / 64U);
+      const std::vector<std::uint64_t> bval(aval.size());
+      aval.front() = static_cast<std::uint64_t>(value);
+      result.initial_packed
+          = runtime::PackedLogic4::from_word_planes(width, aval, bval);
     }
   }
   return result;

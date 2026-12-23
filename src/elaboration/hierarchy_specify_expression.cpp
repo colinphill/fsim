@@ -279,10 +279,7 @@ HierarchyBuilder::compile_verilog_specify_expression(
         }
         if (source.kind == Kind::unary
             && source.operands.size() == 1U) {
-            if (source.text == "!" || source.text == "&"
-                || source.text == "|" || source.text == "^"
-                || source.text == "~&" || source.text == "~|"
-                || source.text == "~^" || source.text == "^~") {
+            if (semantic::sv::gives_one_bit(source)) {
                 return 1U;
             }
             return width(source.operands.front());
@@ -291,11 +288,7 @@ HierarchyBuilder::compile_verilog_specify_expression(
                 || (source.kind == Kind::invalid
                     && source.text == "?:"))
             && source.operands.size() >= 2U) {
-            if (source.text == "==" || source.text == "!="
-                || source.text == "===" || source.text == "!=="
-                || source.text == "<" || source.text == "<="
-                || source.text == ">" || source.text == ">="
-                || source.text == "&&" || source.text == "||") {
+            if (semantic::sv::gives_one_bit(source)) {
                 return 1U;
             }
             if (source.text == "?:" && source.operands.size() == 3U) {
@@ -348,8 +341,11 @@ HierarchyBuilder::compile_verilog_specify_expression(
             }
             return false;
         }
-        if (source.kind == Kind::unary
-            && source.operands.size() == 1U && source.text != "!") {
+        if (semantic::sv::gives_one_bit(source)) {
+            return false;
+        }
+        if ((source.kind == Kind::unary && source.operands.size() == 1U)
+            || semantic::sv::left_operand_decides(source)) {
             return is_signed(source.operands.front());
         }
         if (source.text == "?:" && source.operands.size() == 3U) {

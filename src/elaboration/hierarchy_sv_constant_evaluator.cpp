@@ -518,10 +518,7 @@ namespace {
         kind = hir_systemverilog_declared_scalar_kind(
             *specialization, type, specialization->scope());
     }
-    return kind == ScalarKind::Real || kind == ScalarKind::ShortReal
-            || kind == ScalarKind::Realtime
-        ? kind
-        : ScalarKind::None;
+    return frontend::is_real_scalar_kind(kind) ? kind : ScalarKind::None;
 }
 
 /// convert_hir_systemverilog_constant with the type's resolved width and
@@ -755,9 +752,14 @@ public:
     /// 1800-2023 10.7, 11.6.1, 11.8.1).
     [[nodiscard]] std::optional<Value> evaluate_assigned(
         const semantic::ExpressionId expression,
-        const std::optional<std::uint64_t> width)
+        const std::optional<std::uint64_t> width,
+        const bool unsigned_context = false)
     {
-        return evaluate(expression, assignment_context(expression, width));
+        auto context = assignment_context(expression, width);
+        if (context && unsigned_context) {
+            context->signed_value = false;
+        }
+        return evaluate(expression, context);
     }
 
     /// evaluate_for_type with the type of the innermost elements of an
@@ -2178,10 +2180,7 @@ private:
             }
             return operand;
         }
-        if (record.text == "&" || record.text == "|"
-            || record.text == "^" || record.text == "~&"
-            || record.text == "~|" || record.text == "~^"
-            || record.text == "^~") {
+        if (semantic::sv::is_reduction_operator(record.text)) {
             auto reduced = Truth::false_value;
             if (record.text == "&" || record.text == "~&") {
                 reduced = Truth::true_value;
@@ -2393,12 +2392,9 @@ private:
         plan.arithmetic_context = op == "+" || op == "-" || op == "*"
             || op == "/" || op == "%" || op == "&" || op == "|" || op == "^"
             || op == "~^" || op == "^~";
-        plan.relational_context = op == "==" || op == "!=" || op == "==="
-            || op == "!==" || op == "==?" || op == "!=?" || op == "<"
-            || op == "<=" || op == ">" || op == ">=";
+        plan.relational_context = semantic::sv::is_comparison_operator(op);
         plan.string_operand = string_operation(specialization_, record);
-        plan.left_context = op == "**" || op == "<<" || op == ">>"
-            || op == "<<<" || op == ">>>";
+        plan.left_context = semantic::sv::left_operand_decides(record);
         // A plan once recorded never changes, so callers may keep it.
         SharedCacheLock lock { constants.mutex };
         return constants.binary_plans
@@ -2554,8 +2550,7 @@ private:
             return logical_result(
                 result ? Truth::true_value : Truth::false_value);
         }
-        if (record.text == "<<" || record.text == "<<<"
-            || record.text == ">>" || record.text == ">>>") {
+        if (semantic::sv::is_shift_operator(record.text)) {
             if (!right->known()) {
                 return make_unknown(left->width, left->signed_value);
             }
@@ -10053,15 +10048,15 @@ std::optional<HirSystemVerilogConstant>
 evaluate_hir_systemverilog_assigned_constant(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression, const std::size_t width,
-    std::string& error)
+    const bool unsigned_context, std::string& error)
 {
     auto value = evaluate_hir_systemverilog_constant(
         specialization, expression, error);
     if (value && !value->unbounded
-        && (value->width < width || value->unsized)) {
+        && (value->width < width || value->unsized || unsigned_context)) {
         // The operands take the wider width before they are evaluated.
         value = HirConstantEvaluator { specialization, error }
-                    .evaluate_assigned(expression, width);
+                    .evaluate_assigned(expression, width, unsigned_context);
     }
     return value;
 }

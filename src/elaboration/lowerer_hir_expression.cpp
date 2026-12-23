@@ -958,11 +958,7 @@ PackedLogic4 character_string_value(const std::string_view text)
         if (leaf.vhdl_operator != VhdlOperator::none) {
             return support::is_logical(leaf.vhdl_operator);
         }
-        const auto operation = leaf.sv_text;
-        return operation == "&" || operation == "|"
-            || operation == "^" || operation == "~&"
-            || operation == "~|" || operation == "~^"
-            || operation == "^~";
+        return semantic::sv::is_reduction_operator(leaf.sv_text);
     }
 
     HirExpressionLeaf expression_leaf(
@@ -1398,12 +1394,7 @@ PackedLogic4 character_string_value(const std::string_view text)
         if (leaf.vhdl_operator != VhdlOperator::none) {
             return support::is_relation_operator(leaf.vhdl_operator);
         }
-        const auto operation = leaf.sv_text;
-        return operation == "==" || operation == "!="
-            || operation == "===" || operation == "!=="
-            || operation == "==?" || operation == "!=?"
-            || operation == "<" || operation == "<="
-            || operation == ">" || operation == ">=";
+        return semantic::sv::is_comparison_operator(leaf.sv_text);
     }
 
     // A shift operator (IEEE 1800-2017 11.4.10; IEEE 1076-2008 9.2.4).
@@ -1412,9 +1403,7 @@ PackedLogic4 character_string_value(const std::string_view text)
         if (leaf.vhdl_operator != VhdlOperator::none) {
             return support::is_shift(leaf.vhdl_operator);
         }
-        const auto operation = leaf.sv_text;
-        return operation == "<<" || operation == ">>"
-            || operation == "<<<" || operation == ">>>";
+        return semantic::sv::is_shift_operator(leaf.sv_text);
     }
 
     // The shift a VHDL shift operator applies (9.2.4).
@@ -15537,11 +15526,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
             concatenation && concatenation->systemverilog != nullptr
             && concatenation->systemverilog->kind
                 == semantic::sv::ExpressionKind::concatenation) {
-            using ScalarKind = frontend::SystemVerilogScalarKind;
             for (const auto operand : concatenation->systemverilog->operands) {
-                const auto kind = hir_systemverilog_scalar_kind(operand);
-                if (kind == ScalarKind::Real || kind == ScalarKind::ShortReal
-                    || kind == ScalarKind::Realtime) {
+                if (frontend::is_real_scalar_kind(
+                        hir_systemverilog_scalar_kind(operand))) {
                     report("FSIM-ELAB-SVCONCAT-002",
                         "a real value cannot be an operand of a SystemVerilog "
                         "concatenation",
@@ -20804,7 +20791,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             && *width != 0U) {
             std::string error;
             const auto value = evaluate_hir_systemverilog_assigned_constant(
-                *specialized_hir_unit_, expression_id, *width, error);
+                *specialized_hir_unit_, expression_id, *width,
+                unsigned_operation, error);
             if (value && !value->unbounded) {
                 const auto domain = hir_expression_domain(
                     expression_id, hir_process_scope_)
@@ -21967,8 +21955,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
     } else if (source.binary && source.operands.size() == 2U
         && expression->systemverilog != nullptr) {
         const bool supported_container_equality
-            = source.text == "==" || source.text == "!="
-            || source.text == "===" || source.text == "!==";
+            = compares_for_equality(*expression->systemverilog);
+        // Only == and != can give x (IEEE 1800-2023 11.4.5).
+        const bool case_equal = source.text == "===" || source.text == "!==";
+        const auto equality_domain = case_equal
+            ? frontend::ValueDomain::Bit2
+            : frontend::ValueDomain::Logic4;
         const auto type_call = [&](const semantic::ExpressionId id) {
             const auto operand = specialized_hir_unit_->find_expression(id);
             return operand && operand->systemverilog != nullptr
@@ -22209,21 +22201,13 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 || !runtime::simir::container_equality_compatible(lhs->type, rhs->type)) {
                 return std::nullopt;
             }
-            const bool case_equal = source.text == "==="
-                || source.text == "!==";
-            const auto compared = allocate_register(
-                1U,
-                case_equal ? frontend::ValueDomain::Bit2
-                           : frontend::ValueDomain::Logic4);
+            const auto compared = allocate_register(1U, equality_domain);
             process_.operations.emplace_back(CompareContainers {
                 compared, lhs->value, rhs->value, case_equal });
             if (source.text == "==" || source.text == "===") {
                 return compared;
             }
-            const auto inverted = allocate_register(
-                1U,
-                case_equal ? frontend::ValueDomain::Bit2
-                           : frontend::ValueDomain::Logic4);
+            const auto inverted = allocate_register(1U, equality_domain);
             process_.operations.emplace_back(UnaryNot {
                 inverted, compared });
             return inverted;
@@ -22257,11 +22241,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 if (!other || !pattern) {
                     return std::nullopt;
                 }
-                const bool case_equal = source.text == "==="
-                    || source.text == "!==";
-                const auto compared = allocate_register(1U,
-                    case_equal ? frontend::ValueDomain::Bit2
-                               : frontend::ValueDomain::Logic4);
+                const auto compared = allocate_register(1U, equality_domain);
                 process_.operations.emplace_back(Binary {
                     case_equal ? BinaryOperator::case_equal
                     : source.text == "=="
@@ -25969,14 +25949,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         result = destination;
     } else if (const auto cast_type = hir_systemverilog_cast_type(expression_id);
         cast_type
-        && [&] {
-               // A cast to a typedef of a real type is a real cast (6.18).
-               const auto kind = hir_declared_type_scalar_kind(
-                   *cast_type, hir_process_scope_);
-               return kind == frontend::SystemVerilogScalarKind::Real
-                   || kind == frontend::SystemVerilogScalarKind::Realtime
-                   || kind == frontend::SystemVerilogScalarKind::ShortReal;
-           }()) {
+        // A cast to a typedef of a real type is a real cast (6.18).
+        && frontend::is_real_scalar_kind(hir_declared_type_scalar_kind(
+            *cast_type, hir_process_scope_))) {
         // A real cast converts an integral operand's value and changes the
         // precision of a real operand (IEEE 1800-2017 6.24.1).
         using ScalarKind = frontend::SystemVerilogScalarKind;
@@ -29352,9 +29327,7 @@ report(
     } else if (real_literal) {
         using ScalarKind = frontend::SystemVerilogScalarKind;
         const auto literal_kind
-            = scalar_context == ScalarKind::ShortReal
-                || scalar_context == ScalarKind::Real
-                || scalar_context == ScalarKind::Realtime
+            = frontend::is_real_scalar_kind(scalar_context)
             ? scalar_context
             : expected_width == 32U
             ? ScalarKind::ShortReal
@@ -30913,9 +30886,7 @@ report(
             } else if (source.is(VhdlOperator::plus, "+")) {
                 result = *operand;
             } else if (source.vhdl(VhdlOperator::abs)
-                && (scalar_kind == ScalarKind::ShortReal
-                    || scalar_kind == ScalarKind::Real
-                    || scalar_kind == ScalarKind::Realtime)) {
+                && frontend::is_real_scalar_kind(scalar_kind)) {
                 // ABS of an IEEE value clears its sign bit.
                 const auto magnitude_mask = allocate_register(
                     scalar_width, frontend::ValueDomain::Bit2);
@@ -30940,11 +30911,7 @@ report(
                 });
                 result = destination;
             } else if (source.is(VhdlOperator::minus, "-")) {
-                const auto real_scalar
-                    = scalar_kind == ScalarKind::ShortReal
-                    || scalar_kind == ScalarKind::Real
-                    || scalar_kind == ScalarKind::Realtime;
-                if (real_scalar) {
+                if (frontend::is_real_scalar_kind(scalar_kind)) {
                     const auto sign_mask = allocate_register(
                         scalar_width,
                         frontend::ValueDomain::Bit2);
@@ -32322,21 +32289,17 @@ report(
             && lhs_scalar != ScalarKind::None) {
             rhs_scalar = lhs_scalar;
         }
-        const auto real_scalar = [](const ScalarKind kind) {
-            return kind == ScalarKind::ShortReal || kind == ScalarKind::Real
-                || kind == ScalarKind::Realtime;
-        };
         // IEEE 1800-2017 11.4.3: a power with a real operand is real; so is
         // a VHDL floating-point power (IEEE 1076-2008 9.2.8).
         if (source.is(VhdlOperator::power, "**")
             && (expression->systemverilog != nullptr
                 || expression->vhdl != nullptr)
-            && (real_scalar(lhs_scalar) || real_scalar(rhs_scalar))) {
+            && (frontend::is_real_scalar_kind(lhs_scalar) || frontend::is_real_scalar_kind(rhs_scalar))) {
             const auto lower_power_operand
                 = [&](const semantic::ExpressionId operand)
                 -> std::optional<std::pair<RegisterId, ScalarKind>> {
                 const auto kind = hir_systemverilog_scalar_kind(operand);
-                const auto width = real_scalar(kind)
+                const auto width = frontend::is_real_scalar_kind(kind)
                     ? std::optional<std::size_t> {
                           kind == ScalarKind::ShortReal ? 32U : 64U }
                     : hir_expression_width(operand, hir_process_scope_);
@@ -32344,12 +32307,12 @@ report(
                     return std::nullopt;
                 }
                 const auto lowered = lower_hir_expression(operand, *width,
-                    real_scalar(kind) ? kind : ScalarKind::None);
+                    frontend::is_real_scalar_kind(kind) ? kind : ScalarKind::None);
                 if (!lowered) {
                     return std::nullopt;
                 }
                 return std::pair { *lowered,
-                    real_scalar(kind) ? kind : ScalarKind::None };
+                    frontend::is_real_scalar_kind(kind) ? kind : ScalarKind::None };
             };
             const auto base = lower_power_operand(source.operands[0]);
             const auto exponent = lower_power_operand(source.operands[1]);
@@ -32388,7 +32351,7 @@ report(
         // IEEE.MATH_REAL "mod"(REAL, REAL) is X - Y * FLOOR(X / Y), with
         // the sign of Y (IEEE 1076.2).
         if (source.vhdl(VhdlOperator::mod)
-            && real_scalar(lhs_scalar) && real_scalar(rhs_scalar)) {
+            && frontend::is_real_scalar_kind(lhs_scalar) && frontend::is_real_scalar_kind(rhs_scalar)) {
             const auto left = lower_hir_expression(
                 source.operands[0], 64U, ScalarKind::Real);
             const auto right = lower_hir_expression(
@@ -32420,8 +32383,8 @@ report(
         // A time operand is a 64-bit unsigned integral (6.11), so only a
         // real operand restricts the operator.
         if (!scalar_operation
-            && (real_scalar(lhs_scalar) || real_scalar(rhs_scalar)
-                || real_scalar(scalar_context))) {
+            && (frontend::is_real_scalar_kind(lhs_scalar) || frontend::is_real_scalar_kind(rhs_scalar)
+                || frontend::is_real_scalar_kind(scalar_context))) {
             report(
                 "FSIM-ELAB-SVSCALAR-002",
                 "runtime scalar operator '" + std::string { source.text }
@@ -32439,8 +32402,7 @@ report(
                                               const semantic::ExpressionId operand,
                                               const ScalarKind kind)
             -> std::optional<RegisterId> {
-            const bool real_kind = kind == ScalarKind::ShortReal
-                || kind == ScalarKind::Real || kind == ScalarKind::Realtime;
+            const bool real_kind = frontend::is_real_scalar_kind(kind);
             // A VHDL universal_integer operand of a universal_real product
             // or quotient converts the same way (IEEE 1076-2008 9.2.7).
             const auto vhdl_operand = expression->vhdl != nullptr
@@ -33229,7 +33191,31 @@ report(
                     lhs = convert_register_domain(*lhs, common_domain);
                     rhs = convert_register_domain(*rhs, common_domain);
                 }
-                if (source.text == "&&" || source.text == "||") {
+                if (systemverilog_power) {
+                    // The exponent is self-determined: it keeps its own
+                    // width and sign (IEEE 1800-2023 11.4.3, 11.6.1), and
+                    // the operation's sign is the exponent's. An unsigned
+                    // base of a signed exponent gets a zero sign bit.
+                    const bool base_signed = lhs_signed && !unsigned_operation;
+                    const auto power_width = std::max(rhs_width,
+                        operand_width + (rhs_signed && !base_signed ? 1U : 0U));
+                    lhs = resize_register(*lhs, power_width, base_signed);
+                    rhs = resize_register(*rhs, power_width, rhs_signed);
+                    const bool two_state
+                        = is_two_state_domain(register_domain(*lhs))
+                        && is_two_state_domain(register_domain(*rhs))
+                        && hir_expression_domain(expression_id,
+                               hir_process_scope_)
+                            != frontend::ValueDomain::Logic4;
+                    const auto destination = allocate_register(power_width,
+                        two_state ? register_domain(*lhs)
+                                  : frontend::ValueDomain::Logic4);
+                    process_.operations.emplace_back(Binary {
+                        rhs_signed ? BinaryOperator::power_signed
+                                   : BinaryOperator::power_unsigned,
+                        destination, *lhs, *rhs });
+                    result = resize_register(destination, operand_width, false);
+                } else if (source.text == "&&" || source.text == "||") {
                     const auto destination = allocate_register(
                         1U, frontend::ValueDomain::Logic4);
                     process_.operations.emplace_back(LogicalBinary {
@@ -33457,11 +33443,7 @@ report(
                             operation = signed_operands
                                 ? BinaryOperator::divide_signed
                                 : BinaryOperator::divide_unsigned;
-                        } else if (source.sv("%")) {
-                            operation = signed_operands
-                                ? BinaryOperator::remainder_signed
-                                : BinaryOperator::modulo_unsigned;
-                        } else if (source.vhdl(VhdlOperator::rem)) {
+                        } else if (source.is(VhdlOperator::rem, "%")) {
                             operation = signed_operands
                                 ? BinaryOperator::remainder_signed
                                 : BinaryOperator::modulo_unsigned;
@@ -33469,7 +33451,7 @@ report(
                             operation = signed_operands
                                 ? BinaryOperator::modulo_signed
                                 : BinaryOperator::modulo_unsigned;
-                        } else if (source.is(VhdlOperator::power, "**")) {
+                        } else if (source.vhdl(VhdlOperator::power)) {
                             operation = signed_operands
                                 ? BinaryOperator::power_signed
                                 : BinaryOperator::power_unsigned;
@@ -33489,19 +33471,16 @@ report(
                             operation = signed_operands
                                 ? BinaryOperator::greater_equal_signed
                                 : BinaryOperator::greater_equal_unsigned;
-                        } else if (source.is(VhdlOperator::and_, "&")) {
+                        } else if (source.is(VhdlOperator::and_, "&")
+                            || source.vhdl(VhdlOperator::nand)) {
                             operation = BinaryOperator::bit_and;
-                        } else if (source.is(VhdlOperator::or_, "|")) {
+                        } else if (source.is(VhdlOperator::or_, "|")
+                            || source.vhdl(VhdlOperator::nor)) {
                             operation = BinaryOperator::bit_or;
                         } else if (source.is(VhdlOperator::xor_, "^")
-                            || source.sv("~^") || source.sv("^~")) {
+                            || source.sv("~^") || source.sv("^~")
+                            || source.vhdl(VhdlOperator::xnor)) {
                             operation = BinaryOperator::bit_xor;
-                        } else if (source.vhdl(VhdlOperator::xnor)) {
-                            operation = BinaryOperator::bit_xor;
-                        } else if (source.vhdl(VhdlOperator::nand)) {
-                            operation = BinaryOperator::bit_and;
-                        } else if (source.vhdl(VhdlOperator::nor)) {
-                            operation = BinaryOperator::bit_or;
                         } else if (language_
                                 == frontend::Language::Vhdl2008
                             && (source.vhdl(VhdlOperator::eq)
@@ -33542,29 +33521,20 @@ report(
                                 && (source.vhdl(VhdlOperator::eq)
                                     || source.vhdl(VhdlOperator::ne)));
                         // A SystemVerilog result is four-state when an
-                        // operand is (IEEE 1800-2023 11.3.3, 11.4), and a
-                        // zero divisor or a negative power of zero gives x
-                        // whatever the operands (11.4.3).
+                        // operand is (IEEE 1800-2023 11.3.3, 11.4), or when
+                        // the operation itself can give x.
                         const auto systemverilog_result_domain = [&] {
-                            const auto left = register_domain(*lhs);
-                            const auto right = register_domain(*rhs);
-                            if (!is_two_state_domain(left)) {
-                                return left;
+                            for (const auto operand : { *lhs, *rhs }) {
+                                if (!is_two_state_domain(
+                                        register_domain(operand))) {
+                                    return register_domain(operand);
+                                }
                             }
-                            if (!is_two_state_domain(right)) {
-                                return right;
-                            }
-                            const bool divides = *operation == BinaryOperator::divide_signed
-                                || *operation == BinaryOperator::divide_unsigned
-                                || *operation == BinaryOperator::remainder_signed
-                                || *operation == BinaryOperator::modulo_signed
-                                || *operation == BinaryOperator::modulo_unsigned;
-                            if (!divides && *operation != BinaryOperator::power_signed) {
-                                return left;
-                            }
-                            const auto constant = hir_constant_integer(source.operands[1]);
-                            return constant && (divides ? *constant != 0 : *constant >= 0)
-                                ? left : frontend::ValueDomain::Logic4;
+                            return hir_expression_domain(expression_id,
+                                       hir_process_scope_)
+                                    == frontend::ValueDomain::Logic4
+                                ? frontend::ValueDomain::Logic4
+                                : register_domain(*lhs);
                         };
                         const auto matching_logic9 = *operation
                                 == BinaryOperator::vhdl_match_equal

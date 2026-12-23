@@ -617,11 +617,7 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
         if (!value) {
             return std::nullopt;
         }
-        // Reduction and logical operators give one bit (11.4.9, 11.4.7).
-        if (record.text == "!" || record.text == "&" || record.text == "|"
-            || record.text == "^" || record.text == "~&"
-            || record.text == "~|" || record.text == "~^"
-            || record.text == "^~") {
+        if (sv::gives_one_bit(record)) {
             return vector_type(1U, false, value->four_state);
         }
         return value;
@@ -632,11 +628,7 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
         if (!left || !right) {
             return std::nullopt;
         }
-        const auto& op = record.text;
-        if (op == "==" || op == "!=" || op == "===" || op == "!=="
-            || op == "<" || op == "<=" || op == ">" || op == ">="
-            || op == "&&" || op == "||" || op == "->" || op == "<->"
-            || op == "==?" || op == "!=?") {
+        if (sv::gives_one_bit(record)) {
             return vector_type(1U, false,
                 left->four_state || right->four_state);
         }
@@ -653,10 +645,7 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
             || !left->bits || !right->bits) {
             return std::nullopt;
         }
-        // A shift or power takes the width and sign of its left operand
-        // (11.6.1).
-        if (op == "<<" || op == ">>" || op == "<<<" || op == ">>>"
-            || op == "**") {
+        if (sv::left_operand_decides(record)) {
             return vector_type(*left->bits, left->is_signed,
                 left->four_state || right->four_state);
         }
