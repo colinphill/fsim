@@ -22,6 +22,7 @@
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "resolution_memo.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
+#include "vhdl_index_subtype.hpp"
 #include "vhdl_range_rules.hpp"
 #include "vhdl_generate_selection.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
@@ -4066,129 +4067,14 @@ private:
         };
     }
 
+    /// The index subtype of a one-dimensional array subtype.
     [[nodiscard]] std::optional<VhdlIndexSubtypeRange>
-    vhdl_array_index_subtype_range(const TypeId array_type)
+    vhdl_index_subtype(const vhdl::SubtypeIndication& array)
     {
-        const auto array = unit_.find_type(array_type);
-        if (!array || array->vhdl == nullptr
-            || array->vhdl->form != vhdl::TypeForm::array
-            || array->vhdl->array_dimensions.size() != 1U) {
-            return std::nullopt;
-        }
-        const auto& index = array->vhdl->array_dimensions.front()
-                                .index_subtype;
-        // STD.STANDARD's NATURAL and POSITIVE (16.3), compiler-served with
-        // no declaration, by the STANDARD declaration analysis stored for
-        // the index subtype name (IEEE.STD_LOGIC_1164's vectors are
-        // indexed by NATURAL, 16.7): ascending from 0 or 1.
-        if (!index.selected && index.analyzed) {
-            using Standard = support::StandardDeclaration;
-            if (index.standard == Standard::natural
-                || index.standard == Standard::positive) {
-                const std::int64_t low
-                    = index.standard == Standard::natural ? 0 : 1;
-                constexpr auto high = std::numeric_limits<std::int64_t>::max();
-                return VhdlIndexSubtypeRange { low, high, low, high, false };
-            }
-        }
-        if (!index.selected) {
-            return std::nullopt;
-        }
-        const auto declaration = unit_.find_declaration(*index.selected);
-        if (!declaration || declaration->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        if (declaration->vhdl->subtype) {
-            const auto& constraints
-                = declaration->vhdl->subtype->constraints;
-            const auto scalar = std::ranges::find_if(
-                constraints, [](const vhdl::RangeConstraint& range) {
-                    return range.kind != vhdl::RangeKind::array_index;
-                });
-            if (scalar != constraints.end()) {
-                const auto range = vhdl_evaluated_array_range(*scalar);
-                if (!range || range->null) {
-                    return std::nullopt;
-                }
-                return VhdlIndexSubtypeRange {
-                    range->left,
-                    range->right,
-                    std::min(range->left, range->right),
-                    std::max(range->left, range->right),
-                    range->descending,
-                };
-            }
-        }
-        auto type_id = declaration->vhdl->subtype
-                && declaration->vhdl->subtype->type_mark.target.valid()
-            ? std::optional {
-                  declaration->vhdl->subtype->type_mark.target
-              }
-            : declaration->vhdl->declared_type;
-        if (!type_id) {
-            return std::nullopt;
-        }
-        std::set<TypeId> visited;
-        while (type_id->valid() && visited.insert(*type_id).second) {
-            const auto type = unit_.find_type(*type_id);
-            if (!type || type->vhdl == nullptr) {
-                return std::nullopt;
-            }
-            const auto& definition = *type->vhdl;
-            if (definition.form == vhdl::TypeForm::enumeration) {
-                if (definition.enumeration_literals.empty()) {
-                    return std::nullopt;
-                }
-                const auto left = static_cast<std::int64_t>(
-                    definition.enumeration_literals.front().ordinal);
-                const auto right = static_cast<std::int64_t>(
-                    definition.enumeration_literals.back().ordinal);
-                return VhdlIndexSubtypeRange {
-                    left, right, std::min(left, right),
-                    std::max(left, right), false
-                };
-            }
-            if (definition.scalar_range) {
-                const auto range
-                    = vhdl_evaluated_array_range(*definition.scalar_range);
-                if (!range || range->null) {
-                    return std::nullopt;
-                }
-                return VhdlIndexSubtypeRange {
-                    range->left,
-                    range->right,
-                    std::min(range->left, range->right),
-                    std::max(range->left, range->right),
-                    range->descending,
-                };
-            }
-            const auto base_range = std::ranges::find_if(
-                definition.base.constraints,
-                [](const vhdl::RangeConstraint& range) {
-                    return range.kind != vhdl::RangeKind::array_index;
-                });
-            if (base_range != definition.base.constraints.end()) {
-                const auto range
-                    = vhdl_evaluated_array_range(*base_range);
-                if (!range || range->null) {
-                    return std::nullopt;
-                }
-                return VhdlIndexSubtypeRange {
-                    range->left,
-                    range->right,
-                    std::min(range->left, range->right),
-                    std::max(range->left, range->right),
-                    range->descending,
-                };
-            }
-            if ((definition.form != vhdl::TypeForm::subtype
-                    && definition.form != vhdl::TypeForm::alias)
-                || !definition.base.type_mark.target.valid()) {
-                return std::nullopt;
-            }
-            type_id = definition.base.type_mark.target;
-        }
-        return std::nullopt;
+        return vhdl_array_index_subtype(unit_, array,
+            [this](const vhdl::RangeConstraint& range) {
+                return vhdl_evaluated_array_range(range);
+            });
     }
 
     [[nodiscard]] static std::optional<std::size_t>
@@ -4625,10 +4511,12 @@ private:
     [[nodiscard]] std::optional<VhdlIndexSubtypeRange>
     vhdl_result_index_subtype(const TypeId array_type)
     {
-        constexpr auto high = std::numeric_limits<std::int64_t>::max();
-        return array_type.valid()
-            ? vhdl_array_index_subtype_range(array_type)
-            : std::optional { VhdlIndexSubtypeRange { 0, high, 0, high, false } };
+        vhdl::SubtypeIndication array;
+        array.type_mark.target = array_type;
+        if (!array_type.valid()) {
+            array.builtin_type = vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
+        }
+        return vhdl_index_subtype(array);
     }
 
     [[nodiscard]] bool vhdl_boolean_array_is_unconstrained(
@@ -5239,10 +5127,7 @@ private:
             // NATURAL, the index subtype of the compiler-served vectors
             // (16.3), ascends; a declared array type's index subtype gives
             // its own direction.
-            const auto array_type = vhdl_array_base_type(subtype);
-            const auto index_range = array_type
-                ? vhdl_array_index_subtype_range(*array_type)
-                : std::nullopt;
+            const auto index_range = vhdl_index_subtype(subtype);
             result_descending = index_range && index_range->descending;
         }
         const auto low = std::min(left, right);
@@ -11273,75 +11158,9 @@ private:
         if (!left || !right || vhdl_range::is_null(*left, *right, range.descending)) {
             return false;
         }
-        const auto* const definition = written.type_mark.target.valid()
-            ? vhdl_base_type_definition(unit_, written.type_mark.target)
-            : nullptr;
-        const auto start = index_subtype_start(&written, definition);
-        if (!start) {
-            return false;
-        }
+        const auto index = vhdl_index_subtype(written);
         const auto [low, high] = std::minmax(*left, *right);
-        if (start->second ? high > start->first : low < start->first) {
-            return true;
-        }
-        // The other bound of an index subtype declared with a range
-        // (POSITIVE and NATURAL are bounded below only).
-        const auto mark = definition != nullptr && definition->array_dimensions.size() == 1U
-            ? definition->array_dimensions.front().index_subtype.selected
-            : std::nullopt;
-        const auto declared = mark ? unit_.find_declaration(*mark) : std::nullopt;
-        if (!declared || declared->vhdl == nullptr || !declared->vhdl->subtype
-            || declared->vhdl->subtype->constraints.size() != 1U) {
-            return false;
-        }
-        const auto& limits = declared->vhdl->subtype->constraints.front();
-        const auto end = value(limits.right, limits.right_expression);
-        return end && (start->second ? low < *end : high > *end);
-    }
-
-    /// The left bound and direction (true: descending) of the index subtype
-    /// of the one-dimensional array type `subtype` names (5.3.2.2): a
-    /// STD.STANDARD array type's POSITIVE or NATURAL (16.3) by its stored
-    /// row, else the index subtype of `definition` when it is POSITIVE or
-    /// NATURAL or a subtype declared with a range known here.
-    [[nodiscard]] std::optional<std::pair<std::int64_t, bool>> index_subtype_start(
-        const vhdl::SubtypeIndication* const subtype, const vhdl::TypeDefinition* const definition)
-    {
-        using SD = support::StandardDeclaration;
-        const auto from_row = [](const SD row) -> std::optional<std::pair<std::int64_t, bool>> {
-            if (row == SD::positive) {
-                return std::pair { std::int64_t { 1 }, false };
-            }
-            if (row == SD::natural) {
-                return std::pair { std::int64_t { 0 }, false };
-            }
-            return std::nullopt;
-        };
-        if (subtype != nullptr && subtype->written_type_mark) {
-            const auto index = vhdl::standard_array_index(subtype->written_type_mark->standard);
-            if (index != SD::none) {
-                return from_row(index);
-            }
-        }
-        if (definition == nullptr || definition->array_dimensions.size() != 1U) {
-            return std::nullopt;
-        }
-        const auto& mark = definition->array_dimensions.front().index_subtype;
-        if (mark.standard != SD::none) {
-            return from_row(mark.standard);
-        }
-        const auto declared = mark.selected ? unit_.find_declaration(*mark.selected) : std::nullopt;
-        if (!declared || declared->vhdl == nullptr
-            || declared->vhdl->form != vhdl::DeclarationForm::subtype
-            || !declared->vhdl->subtype || declared->vhdl->subtype->constraints.size() != 1U) {
-            return std::nullopt;
-        }
-        const auto& range = declared->vhdl->subtype->constraints.front();
-        auto left = range.left;
-        if (!left && range.left_expression) {
-            left = evaluate(*range.left_expression);
-        }
-        return left ? std::optional { std::pair { *left, range.descending } } : std::nullopt;
+        return index && (low < index->minimum || high > index->maximum);
     }
 
     [[nodiscard]] std::optional<std::int64_t> vhdl_value_shape_length(
@@ -11984,14 +11803,13 @@ private:
                                 }
                             }
                         }
-                        const auto start = index_subtype_start(subtype, definition);
-                        if (!length || *length <= 0 || !start) {
+                        const auto index = subtype != nullptr ? vhdl_index_subtype(*subtype)
+                                                              : std::nullopt;
+                        if (!length || *length <= 0 || !index) {
                             return std::nullopt;
                         }
-                        constexpr auto limit = std::numeric_limits<std::int64_t>::max();
                         const auto leading = vhdl_range::leading(
-                            { start->first, start->first, -limit - 1, limit, start->second },
-                            static_cast<std::uint64_t>(*length));
+                            *index, static_cast<std::uint64_t>(*length));
                         if (!leading) {
                             return std::nullopt;
                         }

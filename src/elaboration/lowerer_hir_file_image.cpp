@@ -450,32 +450,16 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
                 context.executable_width = *value_width;
                 semantic::vhdl::RangeConstraint range;
                 range.kind = semantic::vhdl::RangeKind::array_index;
-                std::int64_t left { };
-                if (const auto* array = [&]() -> const semantic::vhdl::TypeDefinition* {
-                        auto type_id = context.type_mark.target;
-                        std::unordered_set<std::uint32_t> visited;
-                        while (type_id.valid() && visited.insert(type_id.value()).second) {
-                            const auto type = specialized_hir_unit_->find_type(type_id);
-                            if (!type || type->vhdl == nullptr) {
-                                return nullptr;
-                            }
-                            if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
-                                return type->vhdl;
-                            }
-                            type_id = type->vhdl->base.type_mark.target;
-                        }
-                        return nullptr;
-                    }();
-                    array != nullptr && !array->array_dimensions.empty()) {
-                    // The index subtype's left bound, by its stored
-                    // declaration or STANDARD row (POSITIVE: 1).
-                    if (const auto index = hir_vhdl_index_subtype_range(
-                            array->array_dimensions.front().index_subtype)) {
-                        left = index->left;
-                    }
+                const auto index = hir_vhdl_array_index_subtype(context, 0U);
+                const auto bounds = index
+                    ? semantic::vhdl_range::leading(*index, *value_width / part_width)
+                    : std::nullopt;
+                if (!bounds) {
+                    return HirVhdlFileImageResult::unsupported;
                 }
-                range.left = left;
-                range.right = left + static_cast<std::int64_t>(*value_width / part_width) - 1;
+                range.left = bounds->left;
+                range.right = bounds->right;
+                range.descending = bounds->descending;
                 context.constraints = { range };
                 lowered = lower_hir_vhdl_aggregate(value, *value_width, &context);
             } else {

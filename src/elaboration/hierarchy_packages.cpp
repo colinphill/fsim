@@ -46,6 +46,7 @@
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "../semantic/vhdl_component_binding.hpp"
+#include "../semantic/vhdl_index_subtype.hpp"
 #include "../semantic/vhdl_range_rules.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/trace.hpp"
@@ -9448,42 +9449,20 @@ provided_type_of_stored_identity(
                 }
             } else {
                 // An unconstrained formal takes the index range of a string
-                // literal: its index subtype's left bound, ascending for
-                // these index subtypes (9.3.2, 5.3.2.2). The index subtype
-                // is the STANDARD declaration its mark denotes as analysis
-                // stored it (12.3); the predefined vectors are indexed by
-                // NATURAL (16.3, 16.7).
-                using SD = support::StandardDeclaration;
-                const auto index_row = [&] {
-                    if (definition == nullptr
-                        || definition->form != semantic::vhdl::TypeForm::array
-                        || definition->array_dimensions.empty()) {
-                        return SD::natural;
-                    }
-                    const auto& mark
-                        = definition->array_dimensions.front().index_subtype;
-                    return mark.analyzed ? mark.standard : SD::none;
-                }();
-                std::optional<std::int64_t> left;
-                if (index_row == SD::natural) {
-                    left = 0;
-                } else if (index_row == SD::positive) {
-                    left = 1;
-                } else if (index_row == SD::integer) {
-                    left = specialization.design().vhdl_wide_integer()
-                        ? std::numeric_limits<std::int64_t>::min()
-                        : static_cast<std::int64_t>(
-                              std::numeric_limits<std::int32_t>::min());
-                }
-                if (!left) {
+                // literal (9.3.2, 5.3.2.2).
+                const auto index_subtype = semantic::vhdl_array_index_subtype(
+                    specialization, checked, semantic::vhdl_stored_range);
+                const auto bounds = index_subtype
+                    ? semantic::vhdl_range::leading(*index_subtype, elements->size())
+                    : std::nullopt;
+                if (!bounds) {
                     return std::nullopt;
                 }
                 semantic::vhdl::RangeConstraint range;
                 range.kind = semantic::vhdl::RangeKind::array_index;
-                range.left = *left;
-                range.right = *left
-                    + static_cast<std::int64_t>(elements->size()) - 1;
-                range.descending = false;
+                range.left = bounds->left;
+                range.right = bounds->right;
+                range.descending = bounds->descending;
                 shape.constraints.insert(shape.constraints.begin(), range);
                 shape.unconstrained = false;
                 shape.executable_width = elements->size();
@@ -42149,34 +42128,19 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
             && semantic::vhdl::positional_aggregate(*value->vhdl)) {
             count = value->vhdl->associations.size();
         }
-        // Predefined vectors are indexed by NATURAL, STRING by POSITIVE
-        // (16.3, 16.7); a declared array by the STANDARD declaration its
-        // index subtype mark denotes as analysis stored it (12.3).
-        using SD = support::StandardDeclaration;
-        const auto index_row = [&] {
-            if (builtin_array) {
-                return builtin == Builtin::std_standard_string
-                    ? SD::positive
-                    : SD::natural;
-            }
-            const auto& mark
-                = definition->array_dimensions.front().index_subtype;
-            return mark.analyzed ? mark.standard : SD::none;
-        }();
-        const std::optional<std::int64_t> left
-            = index_row == SD::positive
-            ? std::optional<std::int64_t> { 1 }
-            : index_row == SD::natural
-            ? std::optional<std::int64_t> { 0 }
+        const auto index_subtype = semantic::vhdl_array_index_subtype(
+            materialization.specialization, *effective, semantic::vhdl_stored_range);
+        const auto bounds = count && index_subtype
+            ? semantic::vhdl_range::leading(*index_subtype, *count)
             : std::nullopt;
-        if (!count || *count == 0U || !left) {
+        if (!bounds) {
             return;
         }
         semantic::vhdl::RangeConstraint range;
         range.kind = semantic::vhdl::RangeKind::array_index;
-        range.left = *left;
-        range.right = *left + static_cast<std::int64_t>(*count) - 1;
-        range.descending = false;
+        range.left = bounds->left;
+        range.right = bounds->right;
+        range.descending = bounds->descending;
         range.source = stored.source;
         auto replacement = stored;
         replacement.subtype->constraints.push_back(std::move(range));

@@ -4810,8 +4810,8 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
         const auto type_scope = declaration.scope.valid()
             ? declaration.scope : process_scope;
         const auto open = hir_vhdl_open_array_range(*declaration.subtype,
-            type_scope, process_scope, count, 0U);
-        if (!open
+            type_scope, count, 0U);
+        if (count == 0U || !open
             || (open->array != nullptr
                 && open->array->array_dimensions.size() != 1U)
             || count > std::numeric_limits<std::size_t>::max()
@@ -4882,7 +4882,7 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
     const auto type_scope = declaration.scope.valid()
         ? declaration.scope : process_scope;
     const auto open = hir_vhdl_open_array_range(*declaration.subtype,
-        type_scope, process_scope, literal_length, range_width);
+        type_scope, literal_length, range_width);
     if (!open) {
         return std::nullopt;
     }
@@ -4996,17 +4996,12 @@ std::optional<Lowerer::HirVhdlOpenArrayRange>
 Lowerer::hir_vhdl_open_array_range(
     const semantic::vhdl::SubtypeIndication& subtype,
     const semantic::ScopeId type_scope,
-    const semantic::ScopeId process_scope,
     const std::optional<std::size_t> literal_length,
     const std::size_t range_width) const
 {
     auto mark = std::string_view { subtype.type_mark.spelling };
     mark = simple_name_of(mark);
-    std::optional<std::int64_t> left;
-    std::optional<std::int64_t> index_subtype_low;
-    std::optional<std::int64_t> index_subtype_high;
     std::size_t element_width { 1U };
-    bool descending { };
     auto array_type_id = subtype.type_mark.target;
     if (!array_type_id.valid() && !subtype.type_mark.spelling.empty()
         && !subtype.type_mark.builtin_declaration) {
@@ -5022,130 +5017,6 @@ Lowerer::hir_vhdl_open_array_range(
             subtype, type_scope,
             hir_resolver());
     if (array != nullptr && array->array_dimensions.size() == 1U) {
-        const auto& dimension = array->array_dimensions.front();
-        const auto resolved_index_range = [&]()
-            -> std::optional<semantic::vhdl::RangeConstraint> {
-            if (!dimension.index_subtype.selected) {
-                return std::nullopt;
-            }
-            const auto index_declaration
-                = specialized_hir_unit_->find_declaration(
-                    *dimension.index_subtype.selected);
-            if (!index_declaration || index_declaration->vhdl == nullptr) {
-                return std::nullopt;
-            }
-            const auto concrete_range
-                = [&](const semantic::vhdl::RangeConstraint& source) {
-                      return hir_vhdl_concrete_range(source, process_scope);
-                  };
-            if (index_declaration->vhdl->subtype) {
-                const auto& constraints
-                    = index_declaration->vhdl->subtype->constraints;
-                const auto scalar_constraint = std::ranges::find_if(
-                    constraints, [](const auto& constraint) {
-                        return constraint.kind
-                            == semantic::vhdl::RangeKind::discrete;
-                    });
-                if (scalar_constraint != constraints.end()) {
-                    if (const auto result = concrete_range(*scalar_constraint)) {
-                        return result;
-                    }
-                }
-            }
-            if (!index_declaration->vhdl->declared_type) {
-                return std::nullopt;
-            }
-            auto index_type_id = *index_declaration->vhdl->declared_type;
-            std::unordered_set<std::uint32_t> visited;
-            while (index_type_id.valid()
-                && visited.insert(index_type_id.value()).second) {
-                const auto index_type
-                    = specialized_hir_unit_->find_type(index_type_id);
-                if (!index_type || index_type->vhdl == nullptr) {
-                    return std::nullopt;
-                }
-                const auto& definition = *index_type->vhdl;
-                if (definition.scalar_range) {
-                    return concrete_range(*definition.scalar_range);
-                }
-                // An enumeration index subtype ranges over its literals'
-                // positions (IEEE 1076-2008 5.2.2.1).
-                if (definition.form == semantic::vhdl::TypeForm::enumeration
-                    && !definition.enumeration_literals.empty()) {
-                    semantic::vhdl::RangeConstraint positions;
-                    positions.left = 0;
-                    positions.right = static_cast<std::int64_t>(
-                        definition.enumeration_literals.size() - 1U);
-                    return positions;
-                }
-                if ((definition.form
-                        != semantic::vhdl::TypeForm::subtype
-                    && definition.form
-                        != semantic::vhdl::TypeForm::alias)
-                    || !definition.base.type_mark.target.valid()) {
-                    return std::nullopt;
-                }
-                index_type_id = definition.base.type_mark.target;
-            }
-            return std::nullopt;
-        }();
-        if (resolved_index_range) {
-            if (resolved_index_range->null
-                || !resolved_index_range->left
-                || !resolved_index_range->right) {
-                return std::nullopt;
-            }
-            left = resolved_index_range->left;
-            index_subtype_low = std::min(
-                *resolved_index_range->left,
-                *resolved_index_range->right);
-            index_subtype_high = std::max(
-                *resolved_index_range->left,
-                *resolved_index_range->right);
-            descending = resolved_index_range->descending;
-        } else {
-            // A STD.STANDARD index subtype (16.3) has no declaration: the
-            // row name analysis stored for the index subtype name (12.3,
-            // 12.4; gate BD2 K3: never its spelling). Only the predefined
-            // cases whose nominal starting indices the language fixes.
-            using SD = support::StandardDeclaration;
-            switch (const auto standard = dimension.index_subtype.standard) {
-            case SD::natural:
-                left = 0;
-                break;
-            case SD::character:
-            case SD::boolean:
-            case SD::bit:
-                // Enumeration positions (5.2.2.1, 16.3).
-                left = 0;
-                index_subtype_low = 0;
-                index_subtype_high = standard == SD::character ? 255 : 1;
-                break;
-            case SD::positive:
-                left = 1;
-                break;
-            case SD::integer: {
-                const auto integer_width
-                    = frontend::vhdl_predefined_integer_storage_width(
-                        vhdl_integer_standard());
-                if (integer_width == 0U || integer_width > 64U) {
-                    return std::nullopt;
-                }
-                const auto minimum = integer_width == 64U
-                    ? std::numeric_limits<std::int64_t>::min()
-                    : -(std::int64_t { 1 } << (integer_width - 1U));
-                const auto maximum = integer_width == 64U
-                    ? std::numeric_limits<std::int64_t>::max()
-                    : (std::int64_t { 1 } << (integer_width - 1U)) - 1;
-                left = minimum;
-                index_subtype_low = minimum;
-                index_subtype_high = maximum;
-                break;
-            }
-            default:
-                break;
-            }
-        }
         // The element subtype takes the element constraints of the declared
         // subtype (`t_sulv_array(open)(7 downto 0)`, 5.3.2.2).
         const auto owner = hir_effective_vhdl_subtype(subtype)
@@ -5171,19 +5042,10 @@ Lowerer::hir_vhdl_open_array_range(
     } else if (array == nullptr) {
         if (standard_array_identity
             == semantic::vhdl::BuiltinTypeIdentity::std_standard_string) {
-            left = 1;
             element_width = 8U;
-        } else if (standard_array_identity
-                == semantic::vhdl::BuiltinTypeIdentity::
-                    std_standard_bit_vector
-            || standard_array_identity
-                == semantic::vhdl::BuiltinTypeIdentity::
-                    std_standard_boolean_vector) {
-            left = 0;
         } else if (standard_array_identity
             == semantic::vhdl::BuiltinTypeIdentity::
                 std_standard_integer_vector) {
-            left = 0;
             semantic::vhdl::SubtypeIndication scalar;
             scalar.type_mark.spelling = "integer";
             semantic::vhdl::set_standard_mark(scalar, support::StandardDeclaration::integer);
@@ -5196,37 +5058,30 @@ Lowerer::hir_vhdl_open_array_range(
             || standard_array_identity
                 == semantic::vhdl::BuiltinTypeIdentity::
                     std_standard_real_vector) {
-            left = 0;
             element_width = 64U;
         }
     }
-    if (!left || (!literal_length && range_width % element_width != 0U)) {
+    if (!literal_length && range_width % element_width != 0U) {
         return std::nullopt;
     }
     const auto count = literal_length ? *literal_length
                                       : range_width / element_width;
-    if (count == 0U
-        || count - 1U
-            > static_cast<std::size_t>(
-                std::numeric_limits<std::int64_t>::max())) {
-        return std::nullopt;
+    auto resolved = subtype;
+    resolved.type_mark.target = array_type_id;
+    if (array == nullptr) {
+        resolved.builtin_type = standard_array_identity;
     }
-    const auto offset = static_cast<std::int64_t>(count - 1U);
-    if ((descending
-            && *left
-                < std::numeric_limits<std::int64_t>::min() + offset)
-        || (!descending
-            && *left
-                > std::numeric_limits<std::int64_t>::max() - offset)) {
-        return std::nullopt;
-    }
-    const auto right = descending ? *left - offset : *left + offset;
-    if ((index_subtype_low && right < *index_subtype_low)
-        || (index_subtype_high && right > *index_subtype_high)) {
+    const auto index = hir_vhdl_array_index_subtype(resolved);
+    // (A string literal may have no element: 9.3.2.)
+    const auto range = !index  ? std::nullopt
+        : literal_length ? semantic::vhdl_range::literal(*index, count)
+                         : semantic::vhdl_range::leading(*index, count);
+    if (!range) {
         return std::nullopt;
     }
     return HirVhdlOpenArrayRange {
-        HirPackedRange { *left, right, descending }, array, element_width,
+        HirPackedRange { range->left, range->right, range->descending }, array,
+        element_width,
         count };
 }
 
@@ -34473,7 +34328,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 });
             if (const auto open = hir_vhdl_open_array_range(unconstrained,
                     source.scope.valid() ? source.scope : hir_process_scope_,
-                    hir_process_scope_, elements->size(), 0U)) {
+                    elements->size(), 0U);
+                open && !elements->empty()) {
                 semantic::vhdl::RangeConstraint index;
                 index.kind = semantic::vhdl::RangeKind::array_index;
                 index.left = open->range.left;

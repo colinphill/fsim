@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../semantic/vhdl_range_rules.hpp"
 #include "elaborator_internal.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "scoped_bindings.hpp"
@@ -1768,7 +1769,7 @@ private:
     };
     [[nodiscard]] std::optional<HirVhdlOpenArrayRange>
     hir_vhdl_open_array_range(const semantic::vhdl::SubtypeIndication& subtype,
-        semantic::ScopeId type_scope, semantic::ScopeId process_scope,
+        semantic::ScopeId type_scope,
         std::optional<std::size_t> literal_length,
         std::size_t range_width) const;
     [[nodiscard]] std::optional<HirPackedRange>
@@ -2684,11 +2685,7 @@ private:
     // (5.3.2.2): NATURAL for the STD.STANDARD vectors but STRING (16.3).
     void check_hir_vhdl_shaped_index_subtype(ContainerRegisterId value,
         const semantic::vhdl::SubtypeIndication& designated,
-        semantic::ScopeId scope, const frontend::SourceSpan& span);
-    // The range of the index subtype of a one-dimensional array type.
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_array_index_subtype_range(
-        const semantic::vhdl::SubtypeIndication& designated,
-        semantic::ScopeId scope) const;
+        const frontend::SourceSpan& span);
     // Emits a failing check when a known index range of a local object's
     // subtype, or of an element of it, is outside its index subtype
     // (5.3.2.2): a declaration elaborated with the bounds one call gives.
@@ -2697,11 +2694,10 @@ private:
     void check_hir_vhdl_conversion_index_range(
         const semantic::vhdl::SubtypeIndication& target,
         const semantic::vhdl::SubtypeIndication& operand_subtype,
-        semantic::ExpressionId operand, semantic::ScopeId scope,
-        const frontend::SourceSpan& span);
+        semantic::ExpressionId operand, const frontend::SourceSpan& span);
     void check_hir_vhdl_declared_index_range(
         const semantic::vhdl::SubtypeIndication& written,
-        semantic::ScopeId scope, const frontend::SourceSpan& span,
+        const frontend::SourceSpan& span,
         std::size_t depth = 0U);
     // A STRING value whose bounds no static subtype gives (a named
     // aggregate, a call, a value held as text), as a shaped value; nullopt
@@ -3925,15 +3921,11 @@ private:
     // The 1 to N range a predefined STRING gives a string literal.
     [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_string_literal_range(
         std::string_view value);
-    // The range of an array index subtype named by `name`: its declared
-    // constraint, its type's range, or a predefined INTEGER subtype.
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_index_subtype_range(
-        const semantic::vhdl::Name& name) const;
-    // The index subtype S of a one-dimensional array subtype's base type
-    // (IEEE 1076-2008 5.3.2.2): a declared array type's, or a STD.STANDARD
-    // vector's by its row (POSITIVE for STRING, NATURAL for the others).
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_array_index_subtype(
-        const semantic::vhdl::SubtypeIndication& subtype) const;
+    // The index subtype of an array subtype's base type (5.3.2.1), with the
+    // bounds this activation gives it: semantic::vhdl_array_index_subtype.
+    [[nodiscard]] std::optional<semantic::vhdl_range::IndexSubtype>
+    hir_vhdl_array_index_subtype(const semantic::vhdl::SubtypeIndication& subtype,
+        std::optional<std::size_t> dimension = std::nullopt) const;
     // The range a string literal actual gives an unconstrained one-dimensional
     // array formal: from the index subtype's left bound in its direction.
     [[nodiscard]] std::optional<HirPackedRange>

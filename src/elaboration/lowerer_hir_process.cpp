@@ -3456,7 +3456,7 @@ bool Lowerer::initialize_hir_declarations(
                 || declaration->vhdl->form == semantic::vhdl::DeclarationForm::constant)
             && hir_vhdl_parameter_root_unit() != specialized_hir_unit_) {
             check_hir_vhdl_declared_index_range(*declaration->vhdl->subtype,
-                declaration->vhdl->scope, hir_source_span(declaration->vhdl->source));
+                hir_source_span(declaration->vhdl->source));
         }
         const auto vhdl_loop_parameter = [&] {
             if (declaration->vhdl == nullptr

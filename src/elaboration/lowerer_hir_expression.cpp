@@ -28307,7 +28307,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             // (9.3.6); a null range is left alone, as everywhere else.
             if (conversion_compatible && numeric_target && operand_subtype) {
                 check_hir_vhdl_conversion_index_range(*numeric_target,
-                    *operand_subtype, operand, expression->vhdl->scope,
+                    *operand_subtype, operand,
                     hir_source_span(expression->vhdl->source));
             }
             if (conversion_compatible && numeric_element_conversion) {

@@ -1006,6 +1006,22 @@ architecture sim of bf_vhdl_null_slice_other_direction is
   begin
     return r;
   end function;
+  -- 9.3.2: a null literal ends left of its index subtype's left bound; with
+  -- no value there, it runs from the next value to that bound.
+  type color is (red, green, blue);
+  type by_color is array (color range <>) of bit;
+  subtype down is integer range 9 downto 0;
+  type by_down is array (down range <>) of bit;
+  procedure null_color(b : by_color) is
+  begin
+    assert b'length = 0 and b'left = green and b'right = red
+      report "null literal indexed by an enumeration" severity failure;
+  end procedure;
+  procedure null_down(b : by_down) is
+  begin
+    assert b'length = 0 and b'left = 9 and b'right = 10
+      report "null literal with a descending index" severity failure;
+  end procedure;
 begin
   process
     variable failures : natural := 0;
@@ -1031,6 +1047,8 @@ begin
     end procedure;
     variable vn : string(5 to 4);
   begin
+    null_color("");
+    null_down("");
     p("function result", mkn(5, 0));
     p("variable", vn);
     p("function result again", mkn(30, 0));

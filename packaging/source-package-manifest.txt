@@ -1521,6 +1521,8 @@ src/semantic/vhdl_component_binding.cpp
 src/semantic/vhdl_component_binding.hpp
 src/semantic/vhdl_generate_selection.hpp
 src/semantic/vhdl_hir.cpp
+src/semantic/vhdl_index_subtype.cpp
+src/semantic/vhdl_index_subtype.hpp
 src/semantic/vhdl_interface_package_map.cpp
 src/semantic/vhdl_native_identity.cpp
 src/semantic/vhdl_native_intrinsic_stamp.cpp

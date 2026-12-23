@@ -14,6 +14,7 @@
 #include "hierarchy_sv_parameters_internal.hpp"
 #include "hierarchy_sv_type_layout_internal.hpp"
 #include "lowerer_internal.hpp"
+#include "../semantic/vhdl_index_subtype.hpp"
 #include "vhdl_hir_type_validation.hpp"
 #include "fsim/support/uvm_api_methods.hpp"
 #include "elaborator_internal.hpp"
@@ -24729,121 +24730,23 @@ std::optional<RegisterId> Lowerer::lower_hir_callable_actual(
 // function call's actuals give its formals (IEEE 1076-2008 4.2.2.2, 5.3.2.2).
 // Each one keys its own frame, so attributes of an unconstrained formal read
 // the actual's bounds.
-std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_index_subtype_range(
-    const semantic::vhdl::Name& name) const
+std::optional<semantic::vhdl_range::IndexSubtype>
+Lowerer::hir_vhdl_array_index_subtype(
+    const semantic::vhdl::SubtypeIndication& subtype,
+    const std::optional<std::size_t> dimension) const
 {
-    if (name.selected) {
-        const auto declaration
-            = specialized_hir_unit_->find_declaration(*name.selected);
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->subtype) {
-            for (const auto& constraint
-                : declaration->vhdl->subtype->constraints) {
-                if (constraint.kind
-                        != semantic::vhdl::RangeKind::integer
-                    && constraint.kind
-                        != semantic::vhdl::RangeKind::enumeration
-                    && constraint.kind
-                        != semantic::vhdl::RangeKind::discrete) {
-                    continue;
-                }
-                const auto left = hir_range_left(constraint);
-                const auto right = hir_range_right(constraint);
-                const auto descending
-                    = hir_vhdl_constraint_descending(constraint);
-                if (left && right && descending) {
-                    return HirPackedRange {
-                        *left, *right, *descending
-                    };
-                }
-            }
-        }
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->declared_type) {
-            const auto type = specialized_hir_unit_->find_type(
-                *declaration->vhdl->declared_type);
-            if (type && type->vhdl != nullptr
-                && type->vhdl->scalar_range) {
-                const auto& range = *type->vhdl->scalar_range;
-                const auto left = hir_range_left(range);
-                const auto right = hir_range_right(range);
-                if (left && right) {
-                    return HirPackedRange {
-                        *left, *right, range.descending
-                    };
-                }
-            }
-            if (type && type->vhdl != nullptr
-                && !type->vhdl->enumeration_literals.empty()
-                && type->vhdl->enumeration_literals.size() - 1U
-                    <= static_cast<std::size_t>(
-                        std::numeric_limits<std::int64_t>::max())) {
-                return HirPackedRange { 0,
-                    static_cast<std::int64_t>(
-                        type->vhdl->enumeration_literals.size() - 1U),
-                    false };
-            }
-        }
-    }
-    // A STD.STANDARD subtype has no declaration here: the name's stored
-    // STANDARD row (analysis, 12.3) says which (16.3).
-    if (name.standard == support::StandardDeclaration::natural) {
-        return HirPackedRange { 0,
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::max()
-                : static_cast<std::int64_t>(
-                      std::numeric_limits<std::int32_t>::max()),
-            false };
-    }
-    if (name.standard == support::StandardDeclaration::positive) {
-        return HirPackedRange { 1,
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::max()
-                : static_cast<std::int64_t>(
-                      std::numeric_limits<std::int32_t>::max()),
-            false };
-    }
-    if (name.standard == support::StandardDeclaration::integer) {
-        return HirPackedRange {
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::min()
-                : static_cast<std::int64_t>(
-                      std::numeric_limits<std::int32_t>::min()),
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::max()
-                : static_cast<std::int64_t>(
-                      std::numeric_limits<std::int32_t>::max()),
-            false };
-    }
-    return std::nullopt;
-}
-
-std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_array_index_subtype(
-    const semantic::vhdl::SubtypeIndication& subtype) const
-{
-    if (subtype.type_mark.target.valid()) {
-        const auto* definition = semantic::vhdl_base_type_definition(
-            *specialized_hir_unit_, subtype.type_mark.target);
-        if (definition != nullptr) {
-            if (definition->form != semantic::vhdl::TypeForm::array
-                || definition->array_dimensions.size() != 1U) {
+    return semantic::vhdl_array_index_subtype(*specialized_hir_unit_, subtype,
+        [this](const semantic::vhdl::RangeConstraint& range)
+            -> std::optional<semantic::vhdl_range::ArrayRange> {
+            const auto left = hir_range_left(range);
+            const auto right = hir_range_right(range);
+            const auto descending = hir_vhdl_constraint_descending(range);
+            if (!left || !right || !descending) {
                 return std::nullopt;
             }
-            return hir_vhdl_index_subtype_range(
-                definition->array_dimensions.front().index_subtype);
-        }
-    }
-    // The STD.STANDARD vectors without a retained type payload (a subtype
-    // of one too), by the STANDARD row the mark denotes (12.3): STRING is
-    // indexed by POSITIVE, the others by NATURAL (IEEE 1076-2008 5.3.2.2,
-    // 16.3). The IEEE vectors always have a declaration.
-    semantic::vhdl::Name index_name;
-    index_name.standard = semantic::vhdl::standard_array_index(
-        hir_vhdl_standard_type(subtype));
-    if (index_name.standard == support::StandardDeclaration::none) {
-        return std::nullopt;
-    }
-    return hir_vhdl_index_subtype_range(index_name);
+            return semantic::vhdl_range::slice(*left, *right, *descending);
+        },
+        dimension);
 }
 
 std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_literal_actual_range(
@@ -24868,36 +24771,13 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_literal_actual_range(
         || !literal->vhdl->decoded_string || !formal.unconstrained) {
         return std::nullopt;
     }
-    // A string literal is a positional aggregate of its characters (IEEE
-    // 1076-2008 9.3.2, 9.3.3.3): it starts at the index subtype's left
-    // bound and runs in that subtype's direction.
     const auto index = hir_vhdl_array_index_subtype(formal);
-    const auto count = literal->vhdl->decoded_string->size();
-    if (!index || count > static_cast<std::size_t>(
-                              std::numeric_limits<std::int32_t>::max())) {
-        return std::nullopt;
-    }
-    // A null literal (`""`, delta -1) ends one step before its left bound.
-    const auto delta = static_cast<std::int64_t>(count) - 1;
-    if ((!index->descending
-            && (delta < 0
-                    ? index->left == std::numeric_limits<std::int64_t>::min()
-                    : index->left
-                        > std::numeric_limits<std::int64_t>::max() - delta))
-        || (index->descending
-            && (delta < 0
-                    ? index->left == std::numeric_limits<std::int64_t>::max()
-                    : index->left
-                        < std::numeric_limits<std::int64_t>::min() + delta))) {
-        return std::nullopt;
-    }
-    const auto right = index->descending ? index->left - delta
-                                         : index->left + delta;
-    if (count != 0U
-        && (index->descending ? right < index->right : right > index->right)) {
-        return std::nullopt;
-    }
-    return HirPackedRange { index->left, right, index->descending };
+    const auto range = index
+        ? semantic::vhdl_range::literal(*index, literal->vhdl->decoded_string->size())
+        : std::nullopt;
+    return range ? std::optional { HirPackedRange {
+                       range->left, range->right, range->descending } }
+                 : std::nullopt;
 }
 
 std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_string_actual_range(
@@ -25148,9 +25028,6 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
             };
         }
         return std::nullopt;
-    };
-    const auto index_origin = [&](const semantic::vhdl::Name& name) {
-        return hir_vhdl_index_subtype_range(name);
     };
     const auto positional_shape = [&](const semantic::ExpressionId id,
                                       const std::size_t dimensions)
@@ -25539,57 +25416,20 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
             if (shape && shape->size() == dimension_count) {
                 std::vector<std::optional<HirPackedRange>> sized_ranges(
                     dimension_count);
-                const auto formal_type = formal_array
-                    ? specialized_hir_unit_->find_type(formal_array->first)
-                    : std::nullopt;
                 for (std::size_t dimension { };
                      dimension < dimension_count; ++dimension) {
-                    std::optional<HirPackedRange> index_subtype;
-                    if (formal_predefined_vector) {
-                        index_subtype = HirPackedRange {
-                            0, std::numeric_limits<std::int64_t>::max(),
-                            false,
-                        };
-                    } else if (formal_type && formal_type->vhdl != nullptr
-                        && dimension
-                            < formal_type->vhdl->array_dimensions.size()) {
-                        const auto& declaration_index
-                            = formal_type->vhdl->array_dimensions[dimension]
-                                  .index_subtype;
-                        index_subtype = index_origin(declaration_index);
-                    }
-                    if (!index_subtype || (*shape)[dimension] == 0U
-                        || (*shape)[dimension]
-                            > static_cast<std::size_t>(
-                                std::numeric_limits<std::int64_t>::max())) {
-                        break;
-                    }
-                    const auto count = static_cast<std::int64_t>(
-                        (*shape)[dimension]);
-                    const auto delta = count - 1;
-                    if ((!index_subtype->descending
-                            && index_subtype->left
-                                > std::numeric_limits<std::int64_t>::max()
-                                    - delta)
-                        || (index_subtype->descending
-                            && index_subtype->left
-                                < std::numeric_limits<std::int64_t>::min()
-                                    + delta)) {
-                        break;
-                    }
-                    const auto right = index_subtype->descending
-                        ? index_subtype->left - delta
-                        : index_subtype->left + delta;
-                    if ((!index_subtype->descending
-                            && right > index_subtype->right)
-                        || (index_subtype->descending
-                            && right < index_subtype->right)) {
+                    // A positional value's range in each dimension (9.3.3.3).
+                    const auto index_subtype
+                        = hir_vhdl_array_index_subtype(*formal_subtype, dimension);
+                    const auto leading = index_subtype
+                        ? semantic::vhdl_range::leading(
+                              *index_subtype, (*shape)[dimension])
+                        : std::nullopt;
+                    if (!leading) {
                         break;
                     }
                     sized_ranges[dimension] = HirPackedRange {
-                        index_subtype->left, right,
-                        index_subtype->descending,
-                    };
+                        leading->left, leading->right, leading->descending };
                 }
                 if (std::ranges::all_of(sized_ranges,
                         [](const auto& range) { return range.has_value(); })

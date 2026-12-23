@@ -967,16 +967,16 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
             : range.descending                       ? hir_range_right(range)
                                                      : hir_range_left(range);
         const auto index = low
-            ? hir_vhdl_array_index_subtype_range(subtype, hir_process_scope_)
+            ? hir_vhdl_array_index_subtype(subtype)
             : std::nullopt;
         const bool within = index
-            && std::min(index->left, index->right) <= *low
-            && std::max(index->left, index->right)
+            && index->minimum <= *low
+            && index->maximum
                 >= std::int64_t { std::numeric_limits<std::int32_t>::max() }
             && !vhdl_wide_integer_;
         if (!within) {
             check_hir_vhdl_shaped_index_subtype(container, subtype,
-                hir_process_scope_, hir_source_span(declaration->vhdl->source));
+                hir_source_span(declaration->vhdl->source));
         }
     }
     hir_vhdl_shaped_locals_.insert_or_assign(
@@ -4466,55 +4466,10 @@ void Lowerer::check_hir_vhdl_shaped_string_bounds(
     });
 }
 
-std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_array_index_subtype_range(
-    const semantic::vhdl::SubtypeIndication& designated,
-    const semantic::ScopeId scope) const
-{
-    using Builtin = semantic::vhdl::BuiltinTypeIdentity;
-    if (hir_vhdl_predefined_string_type(designated)) {
-        return HirPackedRange { 1,
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::max()
-                : std::int64_t { std::numeric_limits<std::int32_t>::max() },
-            false };
-    }
-    std::optional<HirPackedRange> index;
-    switch (hir_vhdl_standard_array_builtin_type(
-        designated, scope, hir_resolver())) {
-    case Builtin::std_standard_bit_vector:
-    case Builtin::std_standard_boolean_vector:
-    case Builtin::std_standard_integer_vector:
-    case Builtin::std_standard_real_vector:
-    case Builtin::std_standard_time_vector:
-        index = HirPackedRange { 0,
-            vhdl_wide_integer_
-                ? std::numeric_limits<std::int64_t>::max()
-                : std::int64_t { std::numeric_limits<std::int32_t>::max() },
-            false };
-        break;
-    default: {
-        const auto* array = designated.type_mark.target.valid()
-            ? semantic::vhdl_base_type_definition(
-                  *specialized_hir_unit_, designated.type_mark.target)
-            : nullptr;
-        if (array != nullptr
-            && array->form == semantic::vhdl::TypeForm::array
-            && array->array_dimensions.size() == 1U
-            && !array->array_dimensions.front().implied_index_subtype) {
-            index = hir_vhdl_index_subtype_range(
-                array->array_dimensions.front().index_subtype);
-        }
-        break;
-    }
-    }
-    return index;
-}
-
 void Lowerer::check_hir_vhdl_conversion_index_range(
     const semantic::vhdl::SubtypeIndication& target,
     const semantic::vhdl::SubtypeIndication& operand_subtype,
-    const semantic::ExpressionId operand, const semantic::ScopeId scope,
-    const frontend::SourceSpan& span)
+    const semantic::ExpressionId operand, const frontend::SourceSpan& span)
 {
     const auto effective = hir_effective_vhdl_subtype(target);
     if (std::ranges::any_of((effective ? *effective : target).constraints,
@@ -4578,16 +4533,15 @@ void Lowerer::check_hir_vhdl_conversion_index_range(
         return;
     }
     const auto range = hir_expression_range(operand, hir_process_scope_);
-    const auto index = range ? hir_vhdl_array_index_subtype_range(target, scope)
+    const auto index = range ? hir_vhdl_array_index_subtype(target)
                              : std::nullopt;
     if (!index
         || (range->descending ? range->left < range->right
                               : range->left > range->right)) {
         return;
     }
-    if (std::min(range->left, range->right) >= std::min(index->left, index->right)
-        && std::max(range->left, range->right)
-            <= std::max(index->left, index->right)) {
+    if (std::min(range->left, range->right) >= index->minimum
+        && std::max(range->left, range->right) <= index->maximum) {
         return;
     }
     process_.operations.emplace_back(Assert {
@@ -4602,8 +4556,7 @@ void Lowerer::check_hir_vhdl_conversion_index_range(
 
 void Lowerer::check_hir_vhdl_declared_index_range(
     const semantic::vhdl::SubtypeIndication& written,
-    const semantic::ScopeId scope, const frontend::SourceSpan& span,
-    const std::size_t depth)
+    const frontend::SourceSpan& span, const std::size_t depth)
 {
     const auto effective = hir_effective_vhdl_subtype(written);
     const auto& subtype = effective ? *effective : written;
@@ -4625,11 +4578,11 @@ void Lowerer::check_hir_vhdl_declared_index_range(
         const auto right = hir_range_right(*constraint);
         const auto descending = hir_vhdl_constraint_descending(*constraint);
         const auto index = left && right && descending
-            ? hir_vhdl_array_index_subtype_range(subtype, scope)
+            ? hir_vhdl_array_index_subtype(subtype)
             : std::nullopt;
         if (index && !(*descending ? *left < *right : *left > *right)
-            && (std::min(*left, *right) < std::min(index->left, index->right)
-                || std::max(*left, *right) > std::max(index->left, index->right))) {
+            && (std::min(*left, *right) < index->minimum
+                || std::max(*left, *right) > index->maximum)) {
             process_.operations.emplace_back(Assert {
                 load_integer(0, 1U, frontend::ValueDomain::Boolean),
                 "VHDL array index range is outside its index subtype (IEEE "
@@ -4653,29 +4606,29 @@ void Lowerer::check_hir_vhdl_declared_index_range(
         for (const auto& element : definition->record_elements) {
             check_hir_vhdl_declared_index_range(
                 semantic::vhdl::constrained_element_subtype(subtype, element),
-                scope, span, depth + 1U);
+                span, depth + 1U);
         }
     } else if (definition->form == semantic::vhdl::TypeForm::array
         && definition->element_subtype) {
         check_hir_vhdl_declared_index_range(
             semantic::vhdl::constrained_element_subtype(
                 subtype, "", *definition->element_subtype),
-            scope, span, depth + 1U);
+            span, depth + 1U);
     }
 }
 
 void Lowerer::check_hir_vhdl_shaped_index_subtype(
     const ContainerRegisterId value,
     const semantic::vhdl::SubtypeIndication& designated,
-    const semantic::ScopeId scope, const frontend::SourceSpan& span)
+    const frontend::SourceSpan& span)
 {
     using frontend::ValueDomain;
-    const auto index = hir_vhdl_array_index_subtype_range(designated, scope);
+    const auto index = hir_vhdl_array_index_subtype(designated);
     if (!index) {
         return;
     }
-    const auto low = std::min(index->left, index->right);
-    const auto high = std::max(index->left, index->right);
+    const auto low = index->minimum;
+    const auto high = index->maximum;
     const auto query = [&](const VhdlShapedAttribute attribute) {
         const auto destination = allocate_register(64U, ValueDomain::Integer);
         process_.operations.emplace_back(VhdlShaped {
@@ -6712,7 +6665,7 @@ Lowerer::lower_hir_vhdl_shaped_container(
             right, left, steps });
         // Its right bound belongs to S (9.2.5).
         process_.operations.emplace_back(IntegerCheck { right,
-            std::min(index->left, index->right), std::max(index->left, index->right),
+            index->minimum, index->maximum,
             runtime::simir::RunTimeCheck::index_range });
         const auto rebased = allocate_container_register(profile->type);
         process_.operations.emplace_back(VhdlShaped {
@@ -8486,7 +8439,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
             check_hir_vhdl_shaped_string_bounds(container, span);
         } else if (constraints.size() == 1U) {
             check_hir_vhdl_shaped_index_subtype(container,
-                heap.designated_subtype, hir_process_scope_, span);
+                heap.designated_subtype, span);
         }
     } else if (const auto shaped_value = constraints.size() == 1U
                    && profile.constraints.size() == 1U
@@ -8779,22 +8732,14 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
         }();
         if (empty_literal && inner.empty()) {
             const auto open = hir_vhdl_open_array_range(
-                heap.designated_subtype, inferred_value.scope,
-                hir_process_scope_, 1U, 0U);
+                heap.designated_subtype, inferred_value.scope, 0U, 0U);
             if (!open) {
                 return (shaped_rejected("allocator null range"), std::nullopt);
             }
-            const auto left = open->range.left;
-            if (left == (open->range.descending
-                        ? std::numeric_limits<std::int64_t>::max()
-                        : std::numeric_limits<std::int64_t>::min())) {
-                return (shaped_rejected("allocator null range"), std::nullopt);
-            }
-            create({ load_integer(left, 64U, frontend::ValueDomain::Integer),
-                       load_integer(open->range.descending ? left + 1 : left - 1,
-                           64U, frontend::ValueDomain::Integer) },
-                { open->range.descending ? std::uint8_t { 1U }
-                                         : std::uint8_t { 0U } });
+            create({ load_integer(open->range.left, 64U, frontend::ValueDomain::Integer),
+                       load_integer(
+                           open->range.right, 64U, frontend::ValueDomain::Integer) },
+                { static_cast<std::uint8_t>(open->range.descending ? 1U : 0U) });
             return issue_hir_vhdl_access_handle(
                 heap, span, [&](const RegisterId handle) {
                     process_.operations.emplace_back(ContainerElementWrite {

@@ -19,13 +19,16 @@ struct ArrayRange {
     bool null { };
 };
 
-/// An index subtype: S'LEFT, S'RIGHT, S'LOW, S'HIGH and S's direction.
+/// An index subtype: S'LEFT, S'RIGHT, S'LOW, S'HIGH, S's direction and the
+/// lowest and highest value of its base type.
 struct IndexSubtype {
     std::int64_t left { };
     std::int64_t right { };
     std::int64_t minimum { };
     std::int64_t maximum { };
     bool descending { };
+    std::int64_t base_minimum { std::numeric_limits<std::int64_t>::min() };
+    std::int64_t base_maximum { std::numeric_limits<std::int64_t>::max() };
 };
 
 /// Whether `left to right` (or `left downto right`) is a null range (5.2.1).
@@ -66,6 +69,27 @@ struct IndexSubtype {
         return std::nullopt;
     }
     return ArrayRange { index.left, right, index.descending, false };
+}
+
+/// The range of a string or bit string literal of `length` elements (9.3.2):
+/// that of a positional aggregate; a null one ends at the value to the left
+/// of S'LEFT, or, when the base type has none, runs from the value to the
+/// right of S'LEFT to S'LEFT. None when the base type has a single value.
+[[nodiscard]] constexpr std::optional<ArrayRange> literal(
+    const IndexSubtype& index, const std::uint64_t length) noexcept
+{
+    if (length != 0U) {
+        return leading(index, length);
+    }
+    if (index.base_minimum == index.base_maximum) {
+        return std::nullopt;
+    }
+    const std::int64_t step = index.descending ? -1 : 1;
+    const bool first = index.left
+        == (index.descending ? index.base_maximum : index.base_minimum);
+    return first
+        ? ArrayRange { index.left + step, index.left, index.descending, true }
+        : ArrayRange { index.left, index.left - step, index.descending, true };
 }
 
 /// Whether `left` and `right` can be the bounds of the index range of a value

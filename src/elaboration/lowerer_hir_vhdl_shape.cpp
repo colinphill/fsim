@@ -1963,13 +1963,10 @@ Lowerer::hir_vhdl_initialized_object_subtype(
             && !open->ranges.front() && hir_vhdl_null_value(initializer)) {
             // A null literal starts at the index subtype's 'LEFT too, and
             // ends before it (9.3.2).
-            if (const auto one = hir_vhdl_open_array_range(
-                    declared, scope, hir_process_scope_, 1U, 1U)) {
-                const auto left = one->range.left;
+            if (const auto null
+                = hir_vhdl_open_array_range(declared, scope, 0U, 1U)) {
                 HirVhdlShape contextual;
-                contextual.ranges.push_back(HirPackedRange { left,
-                    one->range.descending ? left + 1 : left - 1,
-                    one->range.descending });
+                contextual.ranges.push_back(null->range);
                 shape = std::move(contextual);
             }
         } else if (open && open->ranges.size() == 1U && !open->ranges.front()
