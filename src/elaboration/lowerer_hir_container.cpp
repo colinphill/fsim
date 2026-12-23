@@ -3105,7 +3105,8 @@ Lowerer::hir_systemverilog_enumeration_type_profile(
     }
     result.width = *width;
     result.four_state = hir_systemverilog_type_four_state(type);
-    result.signed_value = type.signed_value;
+    result.signed_value = semantic::systemverilog_type_signed(
+        *specialized_hir_unit_, type);
     if (*width > 64U) {
         // A literal without a value is the previous literal's value plus
         // one (IEEE 1800-2023 6.19); values wider than 64 bits are kept

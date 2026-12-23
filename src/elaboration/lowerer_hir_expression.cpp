@@ -16759,7 +16759,9 @@ Lowerer::hir_generate_block_parameter(const std::string_view name) const
             return std::nullopt;
         }
         const bool signed_value = declaration->systemverilog->type
-            ? declaration->systemverilog->type->signed_value
+            ? semantic::systemverilog_type_signed(
+                *specialized_hir_unit_, *declaration->systemverilog->type,
+                declaration->systemverilog->scope)
             : true;
         return HirHierarchicalParameter {
             integer_value(*value, width), signed_value };
@@ -19094,9 +19096,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
     if (const auto parameter = hir_hierarchical_parameter(expression_id)) {
         const auto destination = allocate_register(
             parameter->value.width(),
-            parameter->scalar_kind == frontend::SystemVerilogScalarKind::None
-                ? frontend::ValueDomain::Logic4
-                : frontend::ValueDomain::Bit2);
+            hir_expression_domain(expression_id, hir_process_scope_)
+                .value_or(frontend::ValueDomain::Logic4));
         process_.operations.emplace_back(
             LoadConstant { destination, parameter->value });
         return destination;
@@ -24123,14 +24124,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 } else if (const auto member
                     = hir_hierarchical_signal_member(call.operands.front())) {
                     packed_bits = static_cast<std::size_t>(member->width);
-                } else if (const auto typedef_bits
-                    = hir_hierarchical_parameter(
-                        call.operands.front(), "$bits:")) {
-                    // A typedef of another instance (`ifc.type_t`).
-                    if (const auto bits
-                        = typedef_bits->value.known_unsigned_value()) {
-                        packed_bits = static_cast<std::size_t>(*bits);
-                    }
                 } else if (hierarchical_reference_missed_) {
                     // The referenced instance is elaborated later; the
                     // statement is lowered again then.
@@ -26058,12 +26051,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // An integral size or type cast assigns its operand to a value of
         // the cast's type, so the operand is evaluated in that context
         // width (IEEE 1800-2017 6.24.1).
-        if ((cast->domain == frontend::ValueDomain::Bit2
-                || cast->domain == frontend::ValueDomain::Logic4)
-            && hir_systemverilog_scalar_kind(expression_id)
-                == frontend::SystemVerilogScalarKind::None
-            && hir_systemverilog_scalar_kind(operand)
-                == frontend::SystemVerilogScalarKind::None) {
+        if (!frontend::is_real_scalar_kind(
+                hir_systemverilog_scalar_kind(expression_id))
+            && !frontend::is_real_scalar_kind(
+                hir_systemverilog_scalar_kind(operand))) {
             source_width = std::max(source_width, cast->width);
         }
         // A real operand rounds to an integer first (6.12.2).

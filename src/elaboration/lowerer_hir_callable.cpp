@@ -772,7 +772,8 @@ std::optional<ContainerType> Lowerer::hir_systemverilog_container_type(
             result.element_width = static_cast<std::uint32_t>(*width);
             result.two_state
                 = !hir_systemverilog_type_four_state(candidate);
-            result.signed_elements = candidate.signed_value;
+            result.signed_elements = semantic::systemverilog_type_signed(
+                *specialized_hir_unit_, candidate);
             result.scalar_kind = scalar_kind(candidate);
             if (result.scalar_kind
                 != frontend::SystemVerilogScalarKind::None) {
@@ -899,7 +900,8 @@ std::optional<ContainerType> Lowerer::hir_systemverilog_container_type(
                 : !support::systemverilog_four_state(index_builtin);
             result.signed_indices
                 = source.associative_index->target.valid()
-                ? index_reference.signed_value
+                ? semantic::systemverilog_type_signed(
+                  *specialized_hir_unit_, index_reference)
                 : index_reference.signed_value
                     || support::systemverilog_builtin_default_signed(
                         index_builtin);
@@ -2871,10 +2873,10 @@ Lowerer::hir_class_property_profile(
                     });
             });
     };
-    // `result` with the value type of a property found by name.
-    const auto typed_as = [&](HirClassPropertyProfile result,
-                              const semantic::sv::TypeReference& type)
+    // `result` with the width, states and sign of its type.
+    const auto typed_as = [&](HirClassPropertyProfile result)
         -> std::optional<HirClassPropertyProfile> {
+        const auto& type = result.type;
         if (string_property) {
             return result;
         }
@@ -2892,7 +2894,8 @@ Lowerer::hir_class_property_profile(
         result.domain = type.four_state && !handle
             ? frontend::ValueDomain::Logic4
             : frontend::ValueDomain::Bit2;
-        result.signed_value = !handle && type.signed_value;
+        result.signed_value = !handle && semantic::systemverilog_type_signed(
+            *specialized_hir_unit_, type);
         return result;
     };
     // `T::p`: a static property of the class a type parameter or typedef
@@ -2941,8 +2944,7 @@ Lowerer::hir_class_property_profile(
                 result.type = hir_systemverilog_constant_type(
                     *hir_class_specialization_unit(*owner), found->declaration, type);
             }
-            const auto value_type = result.type;
-            return typed_as(std::move(result), value_type);
+            return typed_as(std::move(result));
         }
         return std::nullopt;
     }
@@ -2980,7 +2982,7 @@ Lowerer::hir_class_property_profile(
             result.receiver = access.operands.front();
             result.writable = !found->constant && !found->parameter;
             result.type = type;
-            return typed_as(std::move(result), type);
+            return typed_as(std::move(result));
         }
         return std::nullopt;
     }
@@ -3013,19 +3015,15 @@ Lowerer::hir_class_property_profile(
         const auto constant = specialized_hir_unit_->design()
             .systemverilog_class_constant(member_identity, access.marker_member);
         if (constant.formal == nullptr || !constant.formal->type
-            || string_property) {
+            || string_property
+            || constant.formal->type->value_form
+                == semantic::sv::TypeForm::string
+            || constant.formal->type->container_form) {
             return std::nullopt;
         }
-        const auto& type = *constant.formal->type;
-        const auto width = type.value_form == semantic::sv::TypeForm::string
-                || type.container_form
-            ? std::nullopt
-            : hir_systemverilog_type_width(type);
         const auto specialization = hir_class_member_specialization(
             expression_id, constant.formal->declaration, access.class_receiver);
-        if (!width || *width == 0U
-            || *width > std::numeric_limits<std::uint32_t>::max()
-            || !specialization) {
+        if (!specialization) {
             return std::nullopt;
         }
         const auto& parameters
@@ -3039,14 +3037,10 @@ Lowerer::hir_class_property_profile(
         HirClassPropertyProfile result;
         result.identity = std::string { member_identity };
         result.declaration = constant.formal->declaration;
-        result.width = *width;
-        result.domain = type.four_state ? frontend::ValueDomain::Logic4
-                                        : frontend::ValueDomain::Bit2;
-        result.signed_value = type.signed_value;
-        result.type = type;
+        result.type = *constant.formal->type;
         result.constant = *bound->expression;
         result.constant_specialization = specialization;
-        return result;
+        return typed_as(std::move(result));
     }
     // An event property holds its event object's handle (IEEE 1800-2017
     // 15.5).
@@ -3197,7 +3191,7 @@ Lowerer::hir_class_property_profile(
                 result.constant = selected->initializer;
                 result.constant_specialization = constant_specialization;
             }
-            if (auto typed = typed_as(std::move(result), type)) {
+            if (auto typed = typed_as(std::move(result))) {
                 return typed;
             }
         }
@@ -3265,8 +3259,8 @@ Lowerer::hir_class_property_profile(
             && !event_property
         ? frontend::ValueDomain::Logic4
         : frontend::ValueDomain::Bit2;
-    result.signed_value = declared_type ? declared_type->is_signed
-                                        : selected->type.signed_value;
+    result.signed_value = semantic::systemverilog_type_signed(
+        *specialized_hir_unit_, selected->type);
     result.event = event_property;
     // A property typed by a type parameter whose actual is a class holds a
     // handle (IEEE 1800-2017 8.25); the access carries the actual class.
@@ -7760,7 +7754,8 @@ Lowerer::bind_hir_class_actuals(
         actual.domain = four_state
             ? frontend::ValueDomain::Logic4
             : frontend::ValueDomain::Bit2;
-        actual.signed_value = formal_record.type->signed_value;
+        actual.signed_value = semantic::systemverilog_type_signed(
+            *specialized_hir_unit_, *formal_record.type);
         return actual;
     };
     std::size_t positional { };
@@ -12237,7 +12232,8 @@ bool Lowerer::ensure_hir_class_static_local(
     info.source_domain = four_state ? frontend::ValueDomain::Logic4
                                     : frontend::ValueDomain::Bit2;
     info.systemverilog_scalar = scalar_kind;
-    info.is_signed = source.type->signed_value || declared.signed_value;
+    info.is_signed = semantic::systemverilog_type_signed(
+        *specialized_hir_unit_, *source.type);
     info.declaration_span = declaration_span;
     info.origin = support::GeneratedObjectOrigin::class_static_local;
     ElaboratedDesign::record_owner(design_.signal_owners_,
@@ -17746,7 +17742,8 @@ std::optional<Lowerer::HirCallableType> Lowerer::hir_callable_type(
         result.domain = hir_systemverilog_type_four_state(*source.type)
             ? frontend::ValueDomain::Logic4
             : frontend::ValueDomain::Bit2;
-        result.signed_value = source.type->signed_value;
+        result.signed_value = semantic::systemverilog_type_signed(
+            *specialized_hir_unit_, *source.type, source.scope);
     } else {
         const auto& source = *declaration->vhdl;
         if (source.form != semantic::vhdl::DeclarationForm::function
@@ -27238,10 +27235,12 @@ Lowerer::lower_hir_function_call_value(
                 : std::nullopt;
             const auto actual_width = hir_expression_width(
                 (*actuals)[index], hir_process_scope_);
-            if (formal && formal->systemverilog != nullptr
+            const bool formal_signed = formal
+                && formal->systemverilog != nullptr
                 && formal->systemverilog->type
-                && formal->systemverilog->type->signed_value
-                && actual_width
+                && semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *formal->systemverilog->type);
+            if (formal_signed && actual_width
                 && *actual_width > register_width(*packed_copy_outs[index])
                 && !frontend::is_real_scalar_kind(
                     hir_systemverilog_scalar_kind((*actuals)[index]))
@@ -32614,7 +32613,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             // two-state actual receives x and z bits as zero (6.11.2).
             const auto actual_width = hir_expression_width(
                 (*actuals)[index], hir_process_scope_);
-            if (formal_declaration->systemverilog->type->signed_value
+            if (semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *formal_declaration->systemverilog->type)
                 && actual_width
                 && *actual_width > register_width(copied_value)
                 && !frontend::is_real_scalar_kind(

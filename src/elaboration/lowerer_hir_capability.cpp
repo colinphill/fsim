@@ -581,7 +581,8 @@ first_class_with_declaration_identity(
             || routine == Routine::low || routine == Routine::high
             || routine == Routine::increment || routine == Routine::size
             || routine == Routine::bits || routine == Routine::dimensions
-            || routine == Routine::unpacked_dimensions;
+            || routine == Routine::unpacked_dimensions
+            || routine == Routine::clog2;
     }
 
     // The type a VHDL subtype chain denotes, through resolved subtypes and
@@ -7598,35 +7599,6 @@ bool Lowerer::hir_expression_signed(
     if (const auto pattern = hir_systemverilog_pattern_type(expression_id)) {
         return pattern->type.signed_value;
     }
-    if (support::trace_enabled(support::TraceChannel::hir_sv_signed)) {
-        if (const auto asked = specialized_hir_unit_->find_expression(
-                expression_id);
-            asked && asked->systemverilog != nullptr
-            && asked->systemverilog->kind
-                == semantic::sv::ExpressionKind::call
-            && ([](const support::BuiltinMethod method) {
-                   return method == support::BuiltinMethod::sum
-                       || method == support::BuiltinMethod::product
-                       || method == support::BuiltinMethod::reduce_and
-                       || method == support::BuiltinMethod::reduce_or
-                       || method == support::BuiltinMethod::reduce_xor;
-               }(semantic::sv::member_builtin_method(*asked->systemverilog))
-                || [&] {
-                       const auto method = sv_container_method_call(
-                           asked->systemverilog->marker,
-                           asked->systemverilog->marker_argument);
-                       return method && method->reduction.has_value();
-                   }())) {
-            support::trace(support::TraceChannel::hir_sv_signed,
-                "asked expression=" + std::to_string(expression_id.value())
-                    + " receiver="
-                    + (asked->systemverilog->operands.empty()
-                            ? std::string { "none" }
-                            : std::to_string(asked->systemverilog->operands
-                                      .front()
-                                      .value())));
-        }
-    }
     // A PSL built-in function call (IEEE 1850-2010 5.2.3).
     if (const auto psl = hir_vhdl_psl_builtin_signed(expression_id)) {
         return *psl;
@@ -7826,12 +7798,14 @@ bool Lowerer::hir_expression_signed(
         return element->packed_tail ? element->packed_tail->signed_value
                                     : element->type.signed_elements;
     }
-    // A packed member of a container element (`h.q[0].b`) is as signed as
-    // the member (7.2.1, 11.8.1).
+    // A packed member of a container element (`h.q[0].b`) or of a packed
+    // structure in an unpacked one (`u.n.b`) is as signed as the member
+    // (7.2.1, 11.8.1).
     if (const auto member = specialized_hir_unit_->find_expression(expression_id);
         member && member->systemverilog != nullptr
-        && member->systemverilog->kind == semantic::sv::ExpressionKind::index
-        && semantic::sv::index_selects_members(*member->systemverilog)) {
+        && (member->systemverilog->kind == semantic::sv::ExpressionKind::name
+            || (member->systemverilog->kind == semantic::sv::ExpressionKind::index
+                && semantic::sv::index_selects_members(*member->systemverilog)))) {
         if (const auto path = hir_sv_value_path(expression_id);
             path && path->leaf && !path->string_leaf && path->packed_tail) {
             return path->packed_tail->signed_value;
@@ -7896,7 +7870,8 @@ bool Lowerer::hir_expression_signed(
     if (const auto actual = hir_generic_actual(expression_id)) {
         if (const auto declared = hir_systemverilog_parameter_type(
                 expression_id)) {
-            return declared->signed_value;
+            return semantic::systemverilog_type_signed(
+                *specialized_hir_unit_, *declared);
         }
         return hir_expression_signed(*actual);
     }
@@ -7911,19 +7886,15 @@ bool Lowerer::hir_expression_signed(
         hir_let_frames_.pop_back();
         return result;
     }
+    // `self` recurses over VHDL operands. A SystemVerilog operand asks this
+    // function itself: it has the sign it would have alone (IEEE 1800-2023
+    // 11.8.1).
     std::unordered_set<std::uint32_t> visiting;
     const auto inspect = [&](const auto& self,
                              const semantic::ExpressionId candidate) -> bool {
         if (!candidate.valid()
             || !visiting.insert(candidate.value()).second) {
             return false;
-        }
-        // An operand that is a bound `with`-clause iterator over signed
-        // elements has its element's signedness (IEEE 1800-2023 7.12,
-        // 11.8.1).
-        if (hir_captured_signed_.contains(candidate.value())
-            || hir_probed_iterator_signed_.contains(candidate.value())) {
-            return true;
         }
         const auto expression = specialized_hir_unit_->find_expression(
             candidate);
@@ -7932,9 +7903,8 @@ bool Lowerer::hir_expression_signed(
         }
         // A built-in method's value of one keyword type has that type's
         // signedness (int, byte and integer are signed, IEEE 1800-2023
-        // 6.11); an enumeration's first, last, next and prev have the
-        // enumeration's, an associative array's traversal functions return
-        // int (7.9.4 to 7.9.7).
+        // 6.11); an associative array's traversal functions return int
+        // (7.9.4 to 7.9.7; an enumeration's are answered above).
         if (expression->systemverilog != nullptr) {
             const auto method
                 = semantic::sv::member_builtin_method(*expression->systemverilog);
@@ -7946,8 +7916,7 @@ bool Lowerer::hir_expression_signed(
                 || method == support::BuiltinMethod::last
                 || method == support::BuiltinMethod::next
                 || method == support::BuiltinMethod::prev) {
-                const auto enumeration = hir_systemverilog_enumeration_method(candidate);
-                return !enumeration || enumeration->signed_value;
+                return true;
             }
             // A string's element is a byte (6.16, Table 6-9).
             if (expression->systemverilog->kind == semantic::sv::ExpressionKind::index
@@ -8016,23 +7985,6 @@ bool Lowerer::hir_expression_signed(
                 || expression->systemverilog->system_tf == support::SystemTf::unsigned_conversion)) {
             return expression->systemverilog->system_tf == support::SystemTf::signed_conversion;
         }
-        // String compare and icompare return a signed int (6.16.8), atoi,
-        // atohex, atooct and atobin an integer (6.16.9).
-        if (const auto* const call = expression->systemverilog;
-            call != nullptr
-            && call->kind == semantic::sv::ExpressionKind::call
-            && (((semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::compare
-                     || semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::icompare)
-                    && call->operands.size() == 2U)
-                || ((semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::atoi
-                        || semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::atohex
-                        || semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::atooct
-                        || semantic::sv::member_builtin_method(*call) == support::BuiltinMethod::atobin)
-                    && call->operands.size() == 1U))
-            && hir_expression_is_string(
-                call->operands.front(), hir_process_scope_)) {
-            return true;
-        }
         if (expression->vhdl != nullptr
             && hir_vhdl_simulator_api(*expression->vhdl)
                 == frontend::VhdlSimulatorApi::file_line) {
@@ -8083,31 +8035,9 @@ bool Lowerer::hir_expression_signed(
         if (const auto element = hir_container_element_binding(candidate)) {
             return element->signed_value;
         }
+        // $clog2 returns an integer (IEEE 1800-2023 20.8.1).
         if (expression->systemverilog != nullptr
-            && expression->systemverilog->kind == semantic::sv::ExpressionKind::call
-            && (semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::size
-                || semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::num)
-            && expression->systemverilog->operands.size() == 1U
-            && (hir_container_object_binding(expression->systemverilog->operands.front())
-                || hir_static_container_expression_type(expression->systemverilog->operands.front()))) {
-            return true;
-        }
-        // exists(), first(), last(), next() and prev() return int (IEEE
-        // 1800-2023 7.9.3-7.9.7); $clog2 an integer (20.8.1).
-        if (expression->systemverilog != nullptr
-            && expression->systemverilog->kind == semantic::sv::ExpressionKind::call
-            && (((semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::exists
-                     || semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::first
-                     || semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::last
-                     || semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::next
-                     || semantic::sv::member_builtin_method(*expression->systemverilog) == support::BuiltinMethod::prev)
-                    && expression->systemverilog->operands.size() == 2U
-                    && (hir_container_object_binding(
-                            expression->systemverilog->operands.front())
-                        || hir_static_container_expression_type(
-                            expression->systemverilog->operands.front())))
-                || (expression->systemverilog->system_tf == support::SystemTf::clog2
-                    && expression->systemverilog->operands.size() == 1U))) {
+            && expression->systemverilog->system_tf == support::SystemTf::clog2) {
             return true;
         }
         // A reduction has the element type's signedness, or the with
@@ -8251,8 +8181,10 @@ bool Lowerer::hir_expression_signed(
         // specialization (IEEE 1800-2017 8.25), a range sized by class
         // parameters included.
         if (expression->systemverilog != nullptr
-            && expression->systemverilog->kind
-                == semantic::sv::ExpressionKind::class_property) {
+            && (expression->systemverilog->kind
+                    == semantic::sv::ExpressionKind::class_property
+                || expression->systemverilog->kind
+                    == semantic::sv::ExpressionKind::class_static_property)) {
             if (const auto profile = hir_class_property_profile(candidate)) {
                 return profile->signed_value;
             }
@@ -8307,9 +8239,9 @@ bool Lowerer::hir_expression_signed(
                             return value->signed_value;
                         }
                     }
-                    return self(self, hir_parameter_type_expression(
-                                          *declaration_id)
-                                          .value_or(*source.initializer));
+                    return hir_expression_signed(
+                        hir_parameter_type_expression(*declaration_id)
+                            .value_or(*source.initializer));
                 }
                 return source.type && semantic::systemverilog_type_signed(
                     *specialized_hir_unit_, *source.type, source.scope);
@@ -8339,7 +8271,8 @@ bool Lowerer::hir_expression_signed(
             if (vhdl ? support::is_shift(vhdl_operation)
                      : (operation == "<<" || operation == ">>"
                            || operation == "<<<" || operation == ">>>")) {
-                return self(self, operands.front());
+                return vhdl ? self(self, operands.front())
+                            : hir_expression_signed(operands.front());
             }
             if (vhdl ? (support::is_relation_operator(vhdl_operation)
                            || vhdl_operation == VhdlOp::concat)
@@ -8353,9 +8286,10 @@ bool Lowerer::hir_expression_signed(
             // A VHDL concatenation operand (`(s & "0000") / d`) has the
             // signedness of its typed operands (IEEE 1076-2008 9.2.5).
             const auto operand_signed = [&](const semantic::ExpressionId id) {
-                const auto node = vhdl
-                    ? specialized_hir_unit_->find_expression(id)
-                    : std::nullopt;
+                if (!vhdl) {
+                    return hir_expression_signed(id);
+                }
+                const auto node = specialized_hir_unit_->find_expression(id);
                 if (node && node->vhdl != nullptr
                     && (node->vhdl->kind
                             == semantic::vhdl::ExpressionKind::concatenation
@@ -8376,15 +8310,15 @@ bool Lowerer::hir_expression_signed(
             if ((source.kind == Kind::unary
                     || source.kind == Kind::update)
                 && source.operands.size() == 1U) {
-                return self(self, source.operands.front());
+                return hir_expression_signed(source.operands.front());
             }
             if (source.kind == Kind::binary) {
                 return binary_signed(
                     source.text, VhdlOp::none, source.operands, false);
             }
             if (semantic::sv::is_conditional(source)) {
-                return self(self, source.operands[1])
-                    && self(self, source.operands[2]);
+                return hir_expression_signed(source.operands[1])
+                    && hir_expression_signed(source.operands[2]);
             }
             return false;
         }
@@ -13636,7 +13570,8 @@ Lowerer::hir_direct_signal_binding(
         result.domain = hir_systemverilog_type_four_state(type)
             ? frontend::ValueDomain::Logic4
             : frontend::ValueDomain::Bit2;
-        result.signed_value = type.signed_value;
+        result.signed_value = semantic::systemverilog_type_signed(
+            *specialized_hir_unit_, type);
     }
     return result;
 }
@@ -14985,7 +14920,9 @@ Lowerer::hir_runtime_binding(
             result.domain = four_state
                 ? frontend::ValueDomain::Logic4
                 : frontend::ValueDomain::Bit2;
-            result.signed_value = !event_handle && source.type->signed_value;
+            result.signed_value = !event_handle
+                && semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *source.type, source.scope);
         }
     } else {
         const auto& source = *declaration->vhdl;
@@ -23918,6 +23855,11 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
         captured != hir_captured_update_indices_.end()) {
         return register_domain(captured->second);
     }
+    if (const auto parameter = hir_hierarchical_parameter(expression_id)) {
+        return parameter->scalar_kind == frontend::SystemVerilogScalarKind::None
+            ? frontend::ValueDomain::Logic4
+            : frontend::ValueDomain::Bit2;
+    }
     // A loop parameter of an enumeration type is a value of that type
     // (IEEE 1076-2019 10.10), not its integer loop counter.
     if (const auto loop = hir_vhdl_loop_parameter_subtype(expression_id)) {
@@ -24194,14 +24136,12 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
     }
     // A scalar attribute of an integer subtype whose range is not static
     // is an INTEGER (hir_vhdl_dynamic_integer_attribute_prefix).
-    if (const auto node = specialized_hir_unit_->find_expression(
-            expression_id);
-        node && node->vhdl != nullptr
+    if (expression->vhdl != nullptr
         && hir_vhdl_dynamic_integer_attribute_prefix(*specialized_hir_unit_,
-            *node->vhdl,
-            node->vhdl->operands.empty()
+            *expression->vhdl,
+            expression->vhdl->operands.empty()
                 ? std::nullopt
-                : hir_referenced_declaration(node->vhdl->operands.front()))) {
+                : hir_referenced_declaration(expression->vhdl->operands.front()))) {
         return frontend::ValueDomain::Integer;
     }
     if (const auto member = hir_systemverilog_member_selection(
@@ -24213,6 +24153,15 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
         return member->leaf.two_state
             ? frontend::ValueDomain::Bit2
             : frontend::ValueDomain::Logic4;
+    }
+    if (expression->systemverilog != nullptr
+        && (expression->systemverilog->kind == semantic::sv::ExpressionKind::name
+            || semantic::sv::index_selects_members(*expression->systemverilog))) {
+        if (const auto path = hir_sv_value_path(expression_id);
+            path && path->leaf && !path->string_leaf && path->packed_tail) {
+            return path->type.two_state ? frontend::ValueDomain::Bit2
+                                        : frontend::ValueDomain::Logic4;
+        }
     }
     if (const auto aggregate = hir_packed_container_aggregate_profile(
             expression_id)) {
@@ -24395,8 +24344,8 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
                 || source.system_tf == support::SystemTf::countbits)) {
             return frontend::ValueDomain::Bit2;
         }
-        // The array query functions and $bits return integer (IEEE
-        // 1800-2017 20.6.2, 20.7).
+        // The array query functions, $bits and $clog2 return integer (IEEE
+        // 1800-2023 20.6.2, 20.7, 20.8.1).
         if (source.kind == semantic::sv::ExpressionKind::call
             && systemverilog_integer_query_call(source.system_tf)) {
             return frontend::ValueDomain::Logic4;
@@ -28926,12 +28875,11 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
     }
     // An element of S'LAST_VALUE, S'DRIVING_VALUE or S'DELAYED of a record
     // signal S (8.3, 16.2.4).
-    if (const auto selected = specialized_hir_unit_->find_expression(expression_id);
-        selected && selected->vhdl != nullptr
-        && selected->vhdl->marker == support::ExpressionMarker::vhdl_member
-        && selected->vhdl->operands.size() == 1U) {
+    if (expression->vhdl != nullptr
+        && expression->vhdl->marker == support::ExpressionMarker::vhdl_member
+        && expression->vhdl->operands.size() == 1U) {
         const auto prefix = specialized_hir_unit_->find_expression(
-            selected->vhdl->operands.front());
+            expression->vhdl->operands.front());
         if (prefix && prefix->vhdl != nullptr
             && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::call
             && hir_attribute_is(*prefix->vhdl, Attribute::last_value,
@@ -28941,6 +28889,19 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                     return width;
                 }
             }
+        }
+    }
+    // A packed member reached through unpacked structures (`u.i.a`, IEEE
+    // 1800-2023 7.2, 7.2.1) has the width of its packed leaf, the value
+    // lower_hir_expression reads through the same value path; the element
+    // rules below see only the element a member is selected from.
+    if (expression->systemverilog != nullptr) {
+        if (const auto path = hir_sv_value_path(expression_id);
+            path && path->leaf && !path->string_leaf
+            && std::ranges::any_of(path->steps,
+                [](const auto& step) { return step.member.has_value(); })) {
+            return path->packed_tail ? path->packed_tail->width
+                                     : path->type.element_width;
         }
     }
     if (const auto member = hir_container_element_member(expression_id)) {
@@ -29343,11 +29304,6 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             && (hir_container_object_binding(source.operands.front())
                 || hir_static_container_expression_type(
                     source.operands.front()))) {
-            return 32U;
-        }
-        // $clog2 returns an integer (IEEE 1800-2023 20.8.1).
-        if (source.kind == semantic::sv::ExpressionKind::call
-            && source.system_tf == support::SystemTf::clog2 && source.operands.size() == 1U) {
             return 32U;
         }
         if (const auto method = sv_container_method_call(
@@ -30285,18 +30241,6 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             }
         }
     }
-    // A packed member reached through unpacked structures (`u.i.a`, IEEE
-    // 1800-2023 7.2, 7.2.1) has the width of its packed leaf, the value
-    // lower_hir_expression reads through the same value path.
-    if (!selected && expression->systemverilog != nullptr) {
-        if (const auto path = hir_sv_value_path(expression_id);
-            path && path->leaf && !path->string_leaf
-            && std::ranges::any_of(path->steps,
-                [](const auto& step) { return step.member.has_value(); })) {
-            return path->packed_tail ? path->packed_tail->width
-                                     : path->type.element_width;
-        }
-    }
     if (!selected) {
         return std::nullopt;
     }
@@ -31125,7 +31069,8 @@ Lowerer::hir_systemverilog_cast_profile(
         hir_systemverilog_type_four_state(type)
             ? frontend::ValueDomain::Logic4
             : frontend::ValueDomain::Bit2,
-        type.signed_value,
+        semantic::systemverilog_type_signed(
+            *specialized_hir_unit_, type),
         nominal_type,
     };
 }
@@ -32835,7 +32780,8 @@ Lowerer::hir_systemverilog_type_member_walk(
                 hir_systemverilog_type_four_state(*member_type)
                     ? frontend::ValueDomain::Logic4
                     : frontend::ValueDomain::Bit2,
-                member_type->signed_value,
+                semantic::systemverilog_type_signed(
+                    *specialized_hir_unit_, *member_type),
                 std::move(tagged),
                 std::move(shape),
                 *member_type,

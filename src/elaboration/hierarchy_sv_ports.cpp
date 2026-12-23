@@ -2745,9 +2745,9 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 const auto adapter_scalar
                     = info.systemverilog_scalar;
-                info.is_signed
-                    = formal_declaration.type->signed_value
-                    || effective_type.signed_value;
+                info.is_signed = semantic::systemverilog_type_signed(
+                    *child_interface_specialization, *formal_declaration.type,
+                    formal_declaration.scope);
                 if (effective_type.packed_range) {
                     const auto& range
                         = *effective_type.packed_range;

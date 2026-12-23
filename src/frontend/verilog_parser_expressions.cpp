@@ -1496,6 +1496,8 @@ Expression VerilogParser::parse_primary_impl()
                         type_operand = std::make_shared<const Type>(
                             parse_parameter_type());
                     } else if (canonical == "$bits" && arguments.empty()
+                        // (`$bits(int'(x))` asks for a cast's width.)
+                        && !at(TokenKind::Apostrophe, 1)
                         && (keyword("logic") || keyword("reg")
                             || keyword("bit") || keyword("byte")
                             || keyword("shortint") || keyword("int")

@@ -341,7 +341,9 @@ HierarchyBuilder::compile_verilog_specify_expression(
                     *source.referenced_name->selected);
                 if (declaration && declaration->systemverilog != nullptr
                     && declaration->systemverilog->type) {
-                    return declaration->systemverilog->type->signed_value;
+                    return semantic::systemverilog_type_signed(specialization,
+                        *declaration->systemverilog->type,
+                        declaration->systemverilog->scope);
                 }
             }
             return false;

@@ -2981,8 +2981,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         declaration, effective_type);
     info.systemverilog_net_type = std::string { net_type.text };
     info.systemverilog_net_kind = net_type.kind;
-    info.is_signed = declaration.type->signed_value
-        || effective_type.signed_value;
+    info.is_signed = semantic::systemverilog_type_signed(
+        working_specialization, *declaration.type, declaration.scope);
     if (declaration.type->container_form
             != semantic::sv::TypeForm::static_array
         && effective_type.packed_range) {

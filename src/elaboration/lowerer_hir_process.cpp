@@ -4249,6 +4249,19 @@ bool Lowerer::initialize_hir_declarations(
         }
         auto binding = hir_runtime_binding(
             declaration_id, hir_process_scope_, false);
+        // Binds the VHDL object to a local of this process.
+        const auto bind_local = [&](const std::size_t width,
+                                    const frontend::ValueDomain domain,
+                                    const bool signed_value) {
+            HirRuntimeBinding local;
+            local.declaration = declaration_id;
+            local.kind = HirRuntimeBindingKind::local;
+            local.name = declaration->vhdl->name;
+            local.width = width;
+            local.domain = domain;
+            local.signed_value = signed_value;
+            binding = std::move(local);
+        };
         if (active_hir_callable_
             && declaration->vhdl != nullptr
             && declaration->vhdl->subtype) {
@@ -4335,15 +4348,9 @@ bool Lowerer::initialize_hir_declarations(
                 && contextual_domain
                 && *contextual_domain
                     != frontend::ValueDomain::Unknown) {
-                HirRuntimeBinding contextual;
-                contextual.declaration = declaration_id;
-                contextual.kind = HirRuntimeBindingKind::local;
-                contextual.name = declaration->vhdl->name;
-                contextual.width = *contextual_width;
-                contextual.domain = *contextual_domain;
-                contextual.signed_value = hir_expression_signed(
-                    *declaration->vhdl->initializer);
-                binding = std::move(contextual);
+                bind_local(*contextual_width, *contextual_domain,
+                    hir_expression_signed(
+                    *declaration->vhdl->initializer));
             }
         }
         // A constant whose subtype leaves index ranges open has the shape
@@ -4403,16 +4410,10 @@ bool Lowerer::initialize_hir_declarations(
                     : std::optional { vhdl_value_domain(completed->domain) };
                 if (width && *width != 0U && domain
                     && *domain != frontend::ValueDomain::Unknown) {
-                    HirRuntimeBinding local;
-                    local.declaration = declaration_id;
-                    local.kind = HirRuntimeBindingKind::local;
-                    local.name = declaration->vhdl->name;
-                    local.width = *width;
-                    local.domain = *domain;
-                    local.signed_value = initial_value
+                    bind_local(*width, *domain,
+                        initial_value
                         ? hir_expression_signed(*declaration->vhdl->initializer)
-                        : completed->signed_value;
-                    binding = std::move(local);
+                        : completed->signed_value);
                 }
             }
         }
@@ -4445,14 +4446,8 @@ bool Lowerer::initialize_hir_declarations(
                 : frontend::ValueDomain::Unknown;
             if (width && *width != 0U && *width <= 64U
                 && domain != frontend::ValueDomain::Unknown) {
-                HirRuntimeBinding local;
-                local.declaration = declaration_id;
-                local.kind = HirRuntimeBindingKind::local;
-                local.name = declaration->vhdl->name;
-                local.width = *width;
-                local.domain = domain;
-                local.signed_value = declared->signed_value;
-                binding = std::move(local);
+                bind_local(*width, domain,
+                    declared->signed_value);
             }
         }
         // A global constant computed at run time is elaborated as a local
@@ -4462,13 +4457,8 @@ bool Lowerer::initialize_hir_declarations(
             && declaration->vhdl != nullptr
             && declaration->vhdl->form
                 == semantic::vhdl::DeclarationForm::file) {
-            HirRuntimeBinding local;
-            local.declaration = declaration_id;
-            local.kind = HirRuntimeBindingKind::local;
-            local.name = declaration->vhdl->name;
-            local.width = 32U;
-            local.domain = frontend::ValueDomain::Bit2;
-            binding = std::move(local);
+            bind_local(32U, frontend::ValueDomain::Bit2,
+                false);
         }
         if (materializing_hir_vhdl_global_constant_
             && (!binding || binding->kind != HirRuntimeBindingKind::local)
@@ -4477,14 +4467,8 @@ bool Lowerer::initialize_hir_declarations(
                 *declaration->vhdl->subtype);
             if (declared && declared->executable_width
                 && *declared->executable_width != 0U) {
-                HirRuntimeBinding local;
-                local.declaration = declaration_id;
-                local.kind = HirRuntimeBindingKind::local;
-                local.name = declaration->vhdl->name;
-                local.width = *declared->executable_width;
-                local.domain = vhdl_value_domain(declared->domain);
-                local.signed_value = declared->signed_value;
-                binding = std::move(local);
+                bind_local(*declared->executable_width, vhdl_value_domain(declared->domain),
+                    declared->signed_value);
             }
         }
         if ((!binding || binding->kind != HirRuntimeBindingKind::local)
@@ -4888,8 +4872,15 @@ bool Lowerer::initialize_hir_declarations(
                     binding->domain);
             }
             if (register_width(*initial) != binding->width) {
-                initial = resize_register(
-                    *initial, binding->width, binding->signed_value);
+                // The value extends by its own sign (IEEE 1800-2023 10.7).
+                initial = resize_register(*initial, binding->width,
+                    declaration->systemverilog != nullptr
+                        ? hir_expression_signed(*initializer)
+                        : binding->signed_value);
+            }
+            if (declaration->systemverilog != nullptr
+                && is_two_state_domain(binding->domain)) {
+                initial = convert_register_domain(*initial, binding->domain);
             }
             // An integer or two-state enumeration (positions) subtype.
             if ((binding->domain == frontend::ValueDomain::Integer
