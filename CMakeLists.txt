@@ -875,7 +875,6 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_assertion_locals.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_assertion_resolution.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_assertion_resolution_support.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_assertion_engine.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_sva.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_randsequence.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_interface_types.cpp"

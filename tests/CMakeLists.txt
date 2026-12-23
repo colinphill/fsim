@@ -8927,7 +8927,7 @@ add_test(
 )
 # The assertion control tasks select by assertion type, directive type,
 # levels and a list of scopes or assertions, with Lock and Unlock (20.11):
-# concurrent assertions on the monitor and the earlier evaluator, immediate,
+# concurrent assertions, immediate,
 # observed and final deferred assertions and covers (a Kill flushes a queued
 # deferred report, an Off does not), and expect statements, which On, Off
 # and Kill leave alone. Generated code reads each assertion's control word.

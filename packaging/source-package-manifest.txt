@@ -1152,7 +1152,6 @@ src/frontend/uvm_roles.cpp
 src/frontend/verilog_coverage_points.cpp
 src/frontend/verilog_parser.cpp
 src/frontend/verilog_parser_annex.cpp
-src/frontend/verilog_parser_assertion_engine.cpp
 src/frontend/verilog_parser_assertion_formals.cpp
 src/frontend/verilog_parser_assertion_locals.cpp
 src/frontend/verilog_parser_assertion_resolution.cpp

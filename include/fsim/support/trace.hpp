@@ -102,8 +102,8 @@ inline constexpr std::array trace_channels {
     TraceChannelInfo { TraceChannel::sv_coverage, "sv-coverage",
         "frontend: covergroup instance and variable resolution" },
     TraceChannelInfo { TraceChannel::sva, "sva",
-        "frontend: SVA directives rewritten to monitors (plan) or left to "
-        "the earlier evaluator (reason)" },
+        "frontend: SVA directives rewritten to monitors (plan) or refused "
+        "(reason)" },
     TraceChannelInfo { TraceChannel::kernel_plan, "kernel-plan",
         "kernel planning: collapse census, return-target pruning and member "
         "specialization results" },

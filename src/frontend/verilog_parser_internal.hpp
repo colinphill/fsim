@@ -147,26 +147,6 @@ void mark_type_keyword_token(Token& token, KeywordSet set);
 [[nodiscard]] std::optional<KeywordSet> parse_keyword_set(
     std::string_view spelling);
 
-struct GeneralPropertyActions {
-  std::vector<Statement> success;
-  std::vector<Statement> failure;
-  std::vector<Statement> vacuous;
-  // Distinguishes the evaluation's state variables from other directives'.
-  std::string name_prefix { "__fsim_a" };
-  // `disable iff` aborts every running attempt and runs `abort`.
-  std::optional<Expression> disable;
-  std::vector<Statement> abort;
-  struct LocalState {
-      std::string name;
-      std::string type_spelling;
-      std::optional<Expression> initializer;
-  };
-  // Local values are stored per live attempt slot by the general evaluator.
-  std::vector<LocalState> locals;
-  support::RareVector<Sensitivity> clock;
-  SourceSpan span;
-};
-
 // The names one scope of a concurrent assertion declares (its signals,
 // variables, parameters, instances and clocking blocks), and the end of its
 // sequence and property declarations among those the assertion sees. An
@@ -428,8 +408,8 @@ class VerilogParser final : private detail::ParserBase {
       std::vector<Token>& condition,
       const Token& start);
   // Builds the process of a concurrent assertion directive whose property
-  // the concurrent-property monitor evaluates; false leaves the directive
-  // to the earlier evaluators.
+  // the concurrent-property monitor evaluates; false when it refuses
+  // the directive (sva_reject_reason_).
   // A concurrent property compiled for the concurrent-property monitor:
   // its plan, the boolean guards and bound expressions the plan's tick
   // samples, its clocking event and its disable condition.
@@ -716,17 +696,6 @@ class VerilogParser final : private detail::ParserBase {
       const Token& start,
       SystemVerilogAssertionDeclarationKind kind);
 
-  // A concurrent property evaluated by a general sequence automaton: the
-  // returned statement runs one attempt from the current clock tick and
-  // executes the success, failure, or vacuous statements.
-  std::optional<Statement> general_property_evaluation(
-      std::span<const Token> tokens, const DesignUnit& unit,
-      const GeneralPropertyActions& actions);
-  // Validate attempt-local initialization and assigned-before-read flow
-  // without selecting the general automaton for a specialized property.
-  [[nodiscard]] bool general_property_local_flow_valid(
-      std::span<const Token> tokens, const DesignUnit& unit,
-      const GeneralPropertyActions& actions);
   // A boolean assertion operand parsed as an ordinary expression; empty
   // when the tokens use sequence or property operators.
   std::optional<Expression> assertion_expression(std::span<const Token> tokens);

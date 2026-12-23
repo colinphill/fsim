@@ -2405,7 +2405,6 @@ namespace {
                 if (declares_loop_variable && !foreach_statement) {
                     frontend::VariableDeclaration loop_variable;
                     loop_variable.name = input.loop_variable;
-                    loop_variable.synthesized = input.loop_variable_synthesized;
                     // A declaration in the for initializer has automatic
                     // lifetime even inside a static callable (12.7.1).
                     loop_variable.systemverilog_automatic = true;

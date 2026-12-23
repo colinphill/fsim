@@ -38,8 +38,6 @@ namespace assertion_resolution_detail {
 
 [[nodiscard]] std::optional<Expression> scalar_expression(
     std::span<const Token> tokens);
-[[nodiscard]] std::optional<Type> assertion_local_type(
-    std::span<const Token> tokens);
 [[nodiscard]] std::vector<Statement> action_statements(
     std::span<const Token> tokens);
 

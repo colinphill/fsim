@@ -2358,8 +2358,6 @@ struct Statement {
     bool vhdl_loop_variable_extended { };
     // SystemVerilog procedural for-loop variable declared in its initializer.
     bool loop_variable_declared { };
-    // The declared loop variable is made by the compiler, not the user.
-    bool loop_variable_synthesized { };
     // The data type of a declared for-loop variable (IEEE 1800-2017 12.7.1).
     support::RareOptional<Type> loop_variable_type;
     // Canonical VHDL opening label for a loop, and the optional label selected

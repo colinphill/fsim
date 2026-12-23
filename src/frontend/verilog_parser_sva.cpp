@@ -5950,7 +5950,7 @@ bool VerilogParser::resolve_sva_monitor(DesignUnit& unit,
         if (trace_enabled()) {
             support::trace(support::TraceChannel::sva,
                 "directive " + std::to_string(index) + " in " + unit.name
-                    + " uses the earlier evaluator: " + reason);
+                    + " is refused: " + reason);
         }
         return false;
     };
@@ -5982,7 +5982,7 @@ bool VerilogParser::resolve_sva_monitor(DesignUnit& unit,
                 + " plan " + std::string(encoded));
     }
 
-    // The actions of each outcome, as the earlier evaluators ran them.
+    // The actions of each outcome.
     Process process;
     process.kind = ProcessKind::VerilogAlways;
     process.systemverilog_concurrent_assertion = true;
