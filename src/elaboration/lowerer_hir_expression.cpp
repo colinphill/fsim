@@ -20689,6 +20689,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                                                 selected_width),
                                             *left,
                                             *right,
+                                            source.range_direction
+                                                == semantic::vhdl::WrittenRangeDirection::downto,
                                         };
                                 }
                             }
@@ -20745,16 +20747,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     expression->vhdl->operands[1U]);
                 const auto right = hir_constant_integer(
                     expression->vhdl->operands[2U]);
-                if (!base || !hir_constant_initializer(*base)
-                    || !left || !right
-                    || packed->left_bound != *left
-                    || packed->right_bound != *right) {
-                    return false;
-                }
-                return *left == *right
-                    || (expression->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::downto
-                        ? *left > *right
-                        : *left < *right);
+                // (A slice against its written direction has no bits.)
+                return base && hir_constant_initializer(*base) && left && right
+                    && packed->left_bound == *left && packed->right_bound == *right;
             }();
             // An element of a constant vector of STD_ULOGIC folds to its one
             // character (IEEE 1076-2019 9.3.3, 16.7): a one-bit register has

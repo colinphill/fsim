@@ -9989,6 +9989,20 @@ provided_type_of_stored_identity(
         bool requires_static_value { };
         std::optional<semantic::SpecializedHirVhdlPackedValue>
             vhdl_packed_value;
+        // The actual's value in the index range of a constrained formal
+        // (6.5.6.2); none when its length is another.
+        const auto in_formal_range
+            = [&](semantic::SpecializedHirVhdlPackedValue value,
+                  const semantic::vhdl::SubtypeIndication& subtype)
+            -> std::optional<semantic::SpecializedHirVhdlPackedValue> {
+            const auto bounds = compiled_packed_range(subtype);
+            if (!bounds || !semantic::vhdl_range::holds(bounds->left, bounds->right,
+                    bounds->descending, value.bits.size())) {
+                return std::nullopt;
+            }
+            return semantic::SpecializedHirVhdlPackedValue { std::move(value.bits),
+                bounds->left, bounds->right, bounds->descending };
+        };
         std::optional<semantic::SpecializedHirVhdlBooleanArrayValue>
             vhdl_boolean_array_value;
         const auto formal = compiled.find_declaration(binding.formal);
@@ -10077,30 +10091,20 @@ provided_type_of_stored_identity(
                         || missing_unconstrained_layout)) {
                     const bool valid_actual_range = semantic::vhdl_range::bounds_hold(
                         packed->left_bound, packed->right_bound, packed->bits.size());
-                    auto bound_value = *packed;
                     if (valid_actual_range
                         && (unconstrained_formal
                             || (compatible_layout
                                 && packed->bits.size() == layout->width))) {
-                        bool valid_formal_range = true;
-                        if (!unconstrained_formal) {
-                            const auto bounds = compiled_packed_range(
-                                *effective_subtype);
-                            valid_formal_range = bounds
-                                && semantic::vhdl_range::holds(bounds->left, bounds->right,
-                                    bounds->descending, bound_value.bits.size());
-                            if (valid_formal_range) {
-                                bound_value.left_bound = bounds->left;
-                                bound_value.right_bound = bounds->right;
-                            }
-                        }
-                        if (valid_formal_range) {
+                        auto bound_value = unconstrained_formal
+                            ? std::optional { *packed }
+                            : in_formal_range(*packed, *effective_subtype);
+                        if (bound_value) {
                             try {
                                 composite = bit_vector_formal
                                     ? PackedLogic4::from_msb_string(
-                                          bound_value.bits)
+                                          bound_value->bits)
                                     : PackedLogic4::from_logic9_msb_string(
-                                          bound_value.bits);
+                                          bound_value->bits);
                                 vhdl_packed_value = std::move(bound_value);
                             } catch (const std::invalid_argument&) {
                                 composite.reset();
@@ -10203,23 +10207,9 @@ provided_type_of_stored_identity(
                     if (valid_range
                         && (unconstrained_formal
                             || packed->bits.size() == layout->width)) {
-                        auto bound_value = *packed;
-                        if (!unconstrained_formal) {
-                            const auto bounds
-                                = compiled_packed_range(
-                                    *typed_formal_subtype);
-                            if (!bounds
-                                || !semantic::vhdl_range::holds(bounds->left, bounds->right,
-                                    bounds->descending, bound_value.bits.size())) {
-                                bound_value.bits.clear();
-                            } else {
-                                bound_value.left_bound = bounds->left;
-                                bound_value.right_bound = bounds->right;
-                            }
-                        }
-                        if (!bound_value.bits.empty()) {
-                            vhdl_packed_value = std::move(bound_value);
-                        }
+                        vhdl_packed_value = unconstrained_formal
+                            ? std::optional { *packed }
+                            : in_formal_range(*packed, *typed_formal_subtype);
                     }
                 }
             } else if (!boolean_array_formal
@@ -33947,7 +33937,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 index.kind = semantic::vhdl::RangeKind::array_index;
                 index.left = packed.left_bound;
                 index.right = packed.right_bound;
-                index.descending = packed.left_bound > packed.right_bound;
+                index.descending = packed.descending;
                 std::erase_if(subtype->constraints,
                     [](const semantic::vhdl::RangeConstraint& range) {
                         return range.kind

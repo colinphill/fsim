@@ -1090,6 +1090,14 @@ architecture sim of bf_vhdl_operator_result_index_range is
   begin
     return ca(n + 2 downto n) xor id(ca(8 downto 6));
   end function;
+  -- An evaluated constant has its value's range with its direction: one
+  -- element, none, and the package functions' own result ranges.
+  constant one_down : bit_vector := ca(8 downto 8);
+  constant one_up   : bit_vector := cb(3 to 3);
+  constant null_down : bit_vector := ca(6 downto 9);
+  constant null_up   : bit_vector := cb(5 to 2);
+  constant cl : std_logic_vector(2 to 7) := "101100";
+  constant logic_shift : std_logic_vector := cl sll 1;
 begin
   u : entity work.operator_result_range_generic
     generic map ("generic xor", id(ca(8 downto 6)) xor cb(3 to 5), 8, 6, "010");
@@ -1137,6 +1145,14 @@ begin
     of_formals(ca, cb);
     shifted("one-element shift", one ror 1, 1);
     element_joined(std_logic_vector'(one(6 downto 9) & one(8)));
+    assert not one_down'ascending and one_up'ascending
+      report "FAIL: direction of a one-element constant" severity failure;
+    assert null_down'length = 0 and null_down'left = 6 and null_down'right = 9 and not null_down'ascending
+      report "FAIL: null descending constant" severity failure;
+    assert null_up'length = 0 and null_up'left = 5 and null_up'right = 2 and null_up'ascending
+      report "FAIL: null ascending constant" severity failure;
+    assert logic_shift'left = 1 and logic_shift'right = cl'length and logic_shift'ascending
+      report "FAIL: range of a STD_LOGIC_1164 shift constant" severity failure;
     held("null aggregate", bit_vector'(7 downto 9 => '1'), 9, 7, "", failures);
     assert failures = 0 report "FAIL" severity failure;
     report "PASS";

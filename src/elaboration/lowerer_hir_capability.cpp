@@ -4749,15 +4749,14 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
                 // The evaluated value's own shape is authoritative for an
                 // unconstrained constant; a reference-width hint can still be
                 // the declaration's unconstrained placeholder width.
-                if (packed->left_bound != packed->right_bound && !packed->bits.empty()
-                    && semantic::vhdl_range::bounds_hold(
+                if (!packed->bits.empty() && semantic::vhdl_range::bounds_hold(
                         packed->left_bound, packed->right_bound, packed->bits.size())) {
                     if (proven_width != nullptr) {
                         *proven_width = packed->bits.size();
                     }
                     return HirPackedRange {
                         packed->left_bound, packed->right_bound,
-                        packed->left_bound > packed->right_bound
+                        packed->descending
                     };
                 }
             }
@@ -21481,25 +21480,28 @@ Lowerer::hir_vhdl_attribute_profile(
                     || constant->vhdl->form
                         == semantic::vhdl::DeclarationForm::generic_constant)
                 && initializer) {
-                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
+                std::optional<semantic::vhdl_range::ArrayRange> bounds;
                 if (const auto packed = specialized_hir_unit_
                         ->evaluate_vhdl_packed_value_declaration(*prefix_profile->declaration)) {
-                    bounds.emplace(packed->left_bound, packed->right_bound);
+                    bounds = semantic::vhdl_range::slice(
+                        packed->left_bound, packed->right_bound, packed->descending);
                 } else if (const auto elements = specialized_hir_unit_
                                ->evaluate_vhdl_packed_array_declaration(
                                    *prefix_profile->declaration)) {
-                    bounds.emplace(elements->left_bound, elements->right_bound);
+                    bounds = semantic::vhdl_range::slice(
+                        elements->left_bound, elements->right_bound, elements->descending);
                 } else if (const auto value = specialized_hir_unit_
                                ->evaluate_vhdl_constant_expression(
                                    *initializer)) {
                     if (const auto* bits = std::get_if<
                             semantic::SpecializedHirVhdlPackedValue>(&*value)) {
-                        bounds.emplace(bits->left_bound, bits->right_bound);
+                        bounds = semantic::vhdl_range::slice(
+                            bits->left_bound, bits->right_bound, bits->descending);
                     }
                 }
                 // A positional aggregate of non-packed elements (an
                 // INTEGER_VECTOR value) has one element per association;
-                // its bounds follow from the index subtype below.
+                // from the index subtype's left bound (9.3.3.3).
                 if (!bounds) {
                     if (const auto aggregate
                         = specialized_hir_unit_->find_expression(*initializer);
@@ -21511,85 +21513,20 @@ Lowerer::hir_vhdl_attribute_profile(
                             [](const auto& association) {
                                 return association.positional();
                             })) {
-                        bounds.emplace(0, static_cast<std::int64_t>(
-                            aggregate->vhdl->associations.size()) - 1);
+                        if (const auto start
+                            = hir_vhdl_array_index_subtype(prefix_profile->subtype)) {
+                            bounds = semantic::vhdl_range::leading(
+                                *start, aggregate->vhdl->associations.size());
+                        }
                     }
                 }
                 if (bounds) {
                     semantic::vhdl::RangeConstraint value_range;
                     value_range.kind = semantic::vhdl::RangeKind::array_index;
-                    value_range.left = bounds->first;
-                    value_range.right = bounds->second;
-                    value_range.descending = bounds->first > bounds->second;
-                    // A string literal or positional aggregate starts at the
-                    // index subtype's left bound in its direction (IEEE
-                    // 1076-2008 9.3.2, 9.3.3.3).
-                    const auto initializer_expression
-                        = specialized_hir_unit_->find_expression(
-                        *initializer);
-                    const bool positional = initializer_expression
-                        && initializer_expression->vhdl != nullptr
-                        && (initializer_expression->vhdl->kind
-                                == semantic::vhdl::ExpressionKind::string_literal
-                            || (initializer_expression->vhdl->kind
-                                    == semantic::vhdl::ExpressionKind::aggregate
-                                && std::ranges::all_of(
-                                    initializer_expression->vhdl->associations,
-                                    [](const auto& association) {
-                                        return association.positional();
-                                    })));
-                    std::optional<std::pair<std::int64_t, bool>> index_start;
-                    if (positional && array != nullptr && !array->array_dimensions.empty()) {
-                        const auto& index_name = array->array_dimensions.front().index_subtype;
-                        const auto index_type = index_name.selected
-                            ? specialized_hir_unit_->find_declaration(*index_name.selected)
-                            : std::nullopt;
-                        const auto index_view = index_type && index_type->vhdl != nullptr
-                                && index_type->vhdl->declared_type
-                            ? specialized_hir_unit_->find_type(*index_type->vhdl->declared_type)
-                            : std::nullopt;
-                        const auto* definition = index_view ? index_view->vhdl : nullptr;
-                        if (definition != nullptr && definition->scalar_range
-                            && definition->scalar_range->left) {
-                            index_start.emplace(*definition->scalar_range->left,
-                                definition->scalar_range->descending);
-                        } else if (index_name.standard
-                                == support::StandardDeclaration::natural
-                            || index_name.standard
-                                == support::StandardDeclaration::integer) {
-                            // A STD.STANDARD index subtype (16.3) by the row
-                            // name analysis stored (gate BD2 K3).
-                            index_start.emplace(index_name.standard
-                                    == support::StandardDeclaration::natural
-                                ? std::int64_t { 0 }
-                                : vhdl_wide_integer_
-                                ? std::numeric_limits<std::int64_t>::min()
-                                : std::int64_t { -2147483647 - 1 }, false);
-                        } else if (index_name.standard
-                            == support::StandardDeclaration::positive) {
-                            index_start.emplace(1, false);
-                        }
-                    } else if (positional && array == nullptr
-                        && predefined_array) {
-                        // Predefined vectors are indexed by NATURAL; STRING
-                        // by POSITIVE.
-                        index_start.emplace(
-                            terminal_builtin
-                                    == semantic::vhdl::BuiltinTypeIdentity::
-                                        std_standard_string
-                                ? 1
-                                : 0,
-                            false);
-                    }
-                    if (index_start) {
-                        const auto count = static_cast<std::int64_t>(
-                            index_distance(bounds->first, bounds->second));
-                        value_range.left = index_start->first;
-                        value_range.right = index_start->second
-                            ? index_start->first - count
-                            : index_start->first + count;
-                        value_range.descending = index_start->second;
-                    }
+                    value_range.left = bounds->left;
+                    value_range.right = bounds->right;
+                    value_range.descending = bounds->descending;
+                    value_range.null = bounds->null;
                     range = std::move(value_range);
                 }
             }
@@ -35060,7 +34997,7 @@ Lowerer::hir_vhdl_constant_array_shape(
                 }
                 constant = semantic::SpecializedHirVhdlPackedValue {
                     std::move(bits), 1,
-                    static_cast<std::int64_t>(decoded.size()),
+                    static_cast<std::int64_t>(decoded.size()), false,
                 };
             }
         }

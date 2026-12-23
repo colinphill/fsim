@@ -17,6 +17,8 @@ struct ArrayRange {
     std::int64_t right { };
     bool descending { };
     bool null { };
+
+    friend constexpr bool operator==(const ArrayRange&, const ArrayRange&) = default;
 };
 
 /// An index subtype: S'LEFT, S'RIGHT, S'LOW, S'HIGH, S's direction and the

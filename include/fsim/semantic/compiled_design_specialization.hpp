@@ -42,10 +42,13 @@ struct ClassScopeUnits;
 
 /// A fully known VHDL packed vector produced by bounded constant evaluation.
 /// `bits` are ordered from the left bound through the right bound.
+/// An array value of BIT or STD_ULOGIC elements and its index range: the
+/// bounds alone tell no direction of a value of one element or none.
 struct SpecializedHirVhdlPackedValue {
     std::string bits;
     std::int64_t left_bound { };
     std::int64_t right_bound { };
+    bool descending { };
 
     friend bool operator==(const SpecializedHirVhdlPackedValue&,
         const SpecializedHirVhdlPackedValue&) = default;
@@ -501,6 +504,7 @@ using SpecializedHirIntegralBinding =
 struct SpecializedHirVhdlPackedArrayValue {
     std::int64_t left_bound { };
     std::int64_t right_bound { };
+    bool descending { };
     vhdl::ValueDomain element_domain { vhdl::ValueDomain::unknown };
     std::vector<SpecializedHirVhdlPackedValue> elements;
 

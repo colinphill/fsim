@@ -3601,13 +3601,51 @@ private:
     }
 
     [[nodiscard]] static VhdlConstantValue vhdl_packed_value(
-        std::string bits, const std::int64_t left,
-        const std::int64_t right)
+        std::string bits, const vhdl_range::ArrayRange& range)
     {
         VhdlConstantValue result;
         result.kind = VhdlConstantValue::Kind::packed;
-        result.packed = { std::move(bits), left, right };
+        result.packed = { std::move(bits), range.left, range.right, range.descending };
         return result;
+    }
+
+    [[nodiscard]] static vhdl_range::ArrayRange vhdl_packed_range(
+        const SpecializedHirVhdlPackedValue& value)
+    {
+        return vhdl_range::slice(
+            value.left_bound, value.right_bound, value.descending);
+    }
+
+    /// The index range of an evaluated array value; none of a value that is
+    /// no array or whose bounds count bits of wider elements.
+    [[nodiscard]] static std::optional<vhdl_range::ArrayRange> vhdl_value_range(
+        const std::optional<VhdlConstantValue>& value)
+    {
+        if (value && value->kind == VhdlConstantValue::Kind::array) {
+            return vhdl_range::ArrayRange { value->array_left, value->array_right,
+                value->array_descending, value->array_null };
+        }
+        if (value && value->kind == VhdlConstantValue::Kind::packed
+            && (value->packed.bits.empty()
+                || vhdl_range::bounds_hold(value->packed.left_bound,
+                    value->packed.right_bound, value->packed.bits.size()))) {
+            return vhdl_packed_range(value->packed);
+        }
+        return std::nullopt;
+    }
+
+    /// The upper (`high`) or lower bound of a range, null or not (16.2.3).
+    [[nodiscard]] static std::int64_t vhdl_range_bound(
+        const vhdl_range::ArrayRange& range, const bool high)
+    {
+        return high == range.descending ? range.left : range.right;
+    }
+
+    /// `length - 1 downto 0`, the range NUMERIC_STD's results have (16.8.5).
+    [[nodiscard]] static vhdl_range::ArrayRange vhdl_vector_range(
+        const std::int64_t length)
+    {
+        return vhdl_range::slice(length - 1, 0, true);
     }
 
     [[nodiscard]] static std::optional<std::size_t> vhdl_range_width(
@@ -3690,7 +3728,7 @@ private:
         return value ? vhdl_integer(*value) : folded;
     }
 
-    [[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>>
+    [[nodiscard]] std::optional<vhdl_range::ArrayRange>
     vhdl_packed_bounds(const vhdl::SubtypeIndication& subtype)
     {
         for (const auto& constraint : subtype.constraints) {
@@ -3707,7 +3745,11 @@ private:
                           *constraint.right_expression)
                     : std::nullopt;
             if (left && right) {
-                return std::pair { *left, *right };
+                auto range = vhdl_range::slice(*left, *right,
+                    constraint.direction_from_bounds ? *left > *right
+                                                     : constraint.descending);
+                range.null = range.null || constraint.null;
+                return range;
             }
         }
         if (subtype.unconstrained || !subtype.constraints.empty()) {
@@ -3719,7 +3761,7 @@ private:
                 <= maximum_systemverilog_constant_work_units) {
             const auto width = static_cast<std::int64_t>(
                 *subtype.executable_width);
-            return std::pair { width - 1, std::int64_t { 0 } };
+            return vhdl_vector_range(width);
         }
         return std::nullopt;
     }
@@ -3744,7 +3786,7 @@ private:
                     bits.push_back(
                         ((value.integer >> bit) & 1) != 0 ? '1' : '0');
                 }
-                return vhdl_packed_value(std::move(bits), 7, 0);
+                return vhdl_packed_value(std::move(bits), vhdl_vector_range(8));
             }
             return std::nullopt;
         }
@@ -3756,21 +3798,13 @@ private:
         }
         // A null value fits a null range only, which the direction decides.
         const bool fits = value.packed.bits.empty()
-            ? std::ranges::any_of(subtype.constraints,
-                  [&](const vhdl::RangeConstraint& constraint) {
-                      return constraint.null
-                          || (!constraint.direction_from_bounds
-                              && vhdl_range::is_null(
-                                  bounds->first, bounds->second, constraint.descending));
-                  })
-            : vhdl_range::bounds_hold(
-                  bounds->first, bounds->second, value.packed.bits.size());
+            ? bounds->null
+            : !bounds->null && vhdl_range::bounds_hold(
+                  bounds->left, bounds->right, value.packed.bits.size());
         if (!fits) {
             return std::nullopt;
         }
-        value.packed.left_bound = bounds->first;
-        value.packed.right_bound = bounds->second;
-        return value;
+        return vhdl_packed_value(std::move(value.packed.bits), *bounds);
     }
 
     [[nodiscard]] static bool vhdl_packed_domain(
@@ -3800,7 +3834,7 @@ private:
         return false;
     }
 
-    [[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>>
+    [[nodiscard]] std::optional<vhdl_range::ArrayRange>
     vhdl_callable_return_bounds(const vhdl::SubtypeIndication& subtype)
     {
         if (subtype.constraints.size() != 1U
@@ -3809,20 +3843,7 @@ private:
             || subtype.constraints.front().null) {
             return std::nullopt;
         }
-        const auto& constraint = subtype.constraints.front();
-        const auto left = constraint.left
-                ? constraint.left
-                : constraint.left_expression
-                ? vhdl_integer_expression(*constraint.left_expression)
-                : std::nullopt;
-        const auto right = constraint.right
-                ? constraint.right
-                : constraint.right_expression
-                ? vhdl_integer_expression(*constraint.right_expression)
-                : std::nullopt;
-        return left && right
-            ? std::optional { std::pair { *left, *right } }
-            : std::nullopt;
+        return vhdl_packed_bounds(subtype);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -3886,15 +3907,13 @@ private:
         if (!subtype.constraints.empty()) {
             const auto bounds = vhdl_callable_return_bounds(subtype);
             const auto expected_width = bounds
-                ? vhdl_range_width(bounds->first, bounds->second)
+                ? vhdl_range_width(bounds->left, bounds->right)
                 : std::nullopt;
             if (!bounds || !expected_width
                 || *expected_width != value.packed.bits.size()) {
                 return std::nullopt;
             }
-            value.packed.left_bound = bounds->first;
-            value.packed.right_bound = bounds->second;
-            return value;
+            return vhdl_packed_value(std::move(value.packed.bits), *bounds);
         }
 
         // Unconstrained packed arrays carry no declared aggregate width.
@@ -4426,7 +4445,7 @@ private:
             ? std::nullopt
             : vhdl_packed_bounds(*element_subtype);
         const auto element_width = element_bounds
-            ? vhdl_range_width(element_bounds->first, element_bounds->second)
+            ? vhdl_range_width(element_bounds->left, element_bounds->right)
             : std::nullopt;
         const auto element_work = integer_element
             ? std::optional<std::size_t> { sizeof(std::int64_t) }
@@ -4709,8 +4728,8 @@ private:
         const auto element_bounds = vhdl_packed_bounds(
             *value.array_element_subtype);
         const auto element_width = element_bounds
-            ? vhdl_range_width(element_bounds->first,
-                  element_bounds->second)
+            ? vhdl_range_width(element_bounds->left,
+                  element_bounds->right)
             : std::nullopt;
         if (!outer_width || *outer_width == 0U
             || *outer_width != value.elements.size()
@@ -4728,13 +4747,13 @@ private:
         SpecializedHirVhdlPackedArrayValue result;
         result.left_bound = value.array_left;
         result.right_bound = value.array_right;
+        result.descending = value.array_descending;
         result.element_domain = value.array_element_subtype->domain;
         result.elements.reserve(value.elements.size());
         for (const auto& element : value.elements) {
             if (element.kind != VhdlConstantValue::Kind::packed
                 || element.packed.bits.size() != *element_width
-                || std::pair { element.packed.left_bound,
-                       element.packed.right_bound } != *element_bounds
+                || vhdl_packed_range(element.packed) != *element_bounds
                 || !consume_constant_work_unit(
                     element.packed.bits.size())
                 || std::ranges::any_of(element.packed.bits,
@@ -5095,7 +5114,7 @@ private:
     /// type, otherwise in that of the index subtype of the base type. A
     /// context range of another length is left to the caller's length check
     /// (the choice's own bounds, as before).
-    [[nodiscard]] std::pair<std::int64_t, std::int64_t>
+    [[nodiscard]] vhdl_range::ArrayRange
     vhdl_single_range_aggregate_bounds(const vhdl::Expression& aggregate,
         const vhdl::AggregateAssociation& association,
         const vhdl::SubtypeIndication& subtype, const std::int64_t left,
@@ -5112,12 +5131,12 @@ private:
                 ? vhdl_range_width(range->left, range->right)
                 : std::nullopt;
             if (length && *length == width) {
-                return { range->left, range->right };
+                return *range;
             }
-            return { left, right };
+            return vhdl_range::slice(left, right, descending);
         }
         if (!subtype.unconstrained) {
-            return { left, right };
+            return vhdl_range::slice(left, right, descending);
         }
         const auto element = unit_.find_expression(association.value);
         const bool aggregate_typed = element && element->vhdl != nullptr
@@ -5130,10 +5149,8 @@ private:
             const auto index_range = vhdl_index_subtype(subtype);
             result_descending = index_range && index_range->descending;
         }
-        const auto low = std::min(left, right);
-        const auto high = std::max(left, right);
-        return result_descending ? std::pair { high, low }
-                                 : std::pair { low, high };
+        return vhdl_range::named_aggregate(
+            left, right, descending, result_descending);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -5178,13 +5195,12 @@ private:
                     && fill->packed.bits.size() == 1U
                     && vhdl_known_bits(fill->packed.bits)
                     && consume_constant_work_unit(*width)) {
-                    const auto [value_left, value_right]
+                    const auto range
                         = vhdl_single_range_aggregate_bounds(*expression->vhdl,
                             association, subtype, *left, *right, descending,
                             *width);
                     return vhdl_packed_value(
-                        std::string(*width, fill->packed.bits.front()),
-                        value_left, value_right);
+                        std::string(*width, fill->packed.bits.front()), range);
                 }
             }
         }
@@ -5323,7 +5339,7 @@ private:
                 = vhdl_packed_bounds(*effective_element_subtype);
             const auto element_width = element_bounds
                 ? vhdl_range_width(
-                      element_bounds->first, element_bounds->second)
+                      element_bounds->left, element_bounds->right)
                 : std::nullopt;
             if (!element_width || *element_width == 0U
                 || *element_width
@@ -5355,7 +5371,7 @@ private:
         }
         const auto bounds = vhdl_packed_bounds(subtype);
         const auto width = bounds
-            ? vhdl_range_width(bounds->first, bounds->second)
+            ? vhdl_array_range_width(*bounds)
             : std::nullopt;
         if (!bounds || !width
             || fill->kind != VhdlConstantValue::Kind::packed
@@ -5365,8 +5381,7 @@ private:
             return std::nullopt;
         }
         return vhdl_packed_value(
-            std::string(*width, fill->packed.bits.front()),
-            bounds->first, bounds->second);
+            std::string(*width, fill->packed.bits.front()), *bounds);
     }
 
     [[nodiscard]] static std::optional<vhdl::SubtypeIndication>
@@ -5411,9 +5426,7 @@ private:
         const SpecializedHirVhdlPackedValue& vector,
         const std::int64_t index)
     {
-        const auto descending
-            = vector.left_bound >= vector.right_bound;
-        const auto offset = descending
+        const auto offset = vector.descending
             ? checked_subtract(vector.left_bound, index)
             : checked_subtract(index, vector.left_bound);
         if (!offset || *offset < 0
@@ -5440,7 +5453,8 @@ private:
             const auto offset = vhdl_bit_offset(base.packed, index);
             return offset
                 ? std::optional { vhdl_packed_value(
-                      base.packed.bits.substr(*offset, 1U), index, index) }
+                      base.packed.bits.substr(*offset, 1U),
+                      vhdl_range::slice(index, index, base.packed.descending)) }
                 : std::nullopt;
         }
         if (base.kind != VhdlConstantValue::Kind::array) {
@@ -5524,11 +5538,10 @@ private:
             // then gives it its range.
             return folded ? std::nullopt
                           : std::optional { vhdl_packed_value(bits,
-                                static_cast<std::int64_t>(bits.size()) - 1,
-                                0) };
+                                vhdl_vector_range(static_cast<std::int64_t>(bits.size()))) };
         }
-        return vhdl_packed_value(
-            bits, 0, static_cast<std::int64_t>(bits.size()) - 1);
+        return vhdl_packed_value(bits, vhdl_range::slice(
+            0, static_cast<std::int64_t>(bits.size()) - 1, false));
     }
 
     /// The value of generic `declaration` whose composite actual the
@@ -5616,7 +5629,7 @@ private:
                })) {
             return std::nullopt;
         }
-        return vhdl_packed_value(std::string { bits }, bounds->left, bounds->right);
+        return vhdl_packed_value(std::string { bits }, *bounds);
     }
 
     /// An elaborated INTEGER array actual (vhdl_elaborated_composite).
@@ -5777,7 +5790,7 @@ private:
         }
         offset += *width;
         return vhdl_packed_value(
-            std::string { digits }, bounds->left, bounds->right);
+            std::string { digits }, *bounds);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -5903,9 +5916,7 @@ private:
                 return std::nullopt;
             }
             auto packed = vhdl_packed_value(
-                actual->second.bits,
-                actual->second.left_bound,
-                actual->second.right_bound);
+                actual->second.bits, vhdl_packed_range(actual->second));
             auto coerced = vhdl_coerce_callable_return(
                 std::move(packed), *effective_subtype);
             return coerced
@@ -6361,7 +6372,7 @@ private:
                     bits.begin() + static_cast<std::ptrdiff_t>(shift), '0');
             }
             return vhdl_packed_value(std::move(bits),
-                left->packed.left_bound, left->packed.right_bound);
+                vhdl_shift_range(expression, left->packed));
         }
         if (right->kind != VhdlConstantValue::Kind::packed) {
             return std::nullopt;
@@ -6454,8 +6465,8 @@ private:
                     left->packed.bits.size());
                 return target
                         == VhdlPackedBitwiseTarget::ieee_std_logic_1164
-                    ? vhdl_packed_value(std::move(bits), 1, width)
-                    : vhdl_packed_value(std::move(bits), width - 1, 0);
+                    ? vhdl_packed_value(std::move(bits), vhdl_range::slice(1, width, false))
+                    : vhdl_packed_value(std::move(bits), vhdl_vector_range(width));
             }
             // A declared operator typing chose (12.5) that the native fold
             // above did not take is no predefined operation: a user
@@ -6469,8 +6480,6 @@ private:
             return std::nullopt;
         }
         if (left->packed.bits.size() != right->packed.bits.size()
-            || left->packed.left_bound != right->packed.left_bound
-            || left->packed.right_bound != right->packed.right_bound
             || (operation != P::logical_xor && operation != P::logical_and
                 && operation != P::logical_or)) {
             return std::nullopt;
@@ -6488,8 +6497,27 @@ private:
                 ? (a && b ? '1' : '0')
                 : (a || b ? '1' : '0');
         }
-        return vhdl_packed_value(std::move(bits),
-            left->packed.left_bound, left->packed.right_bound);
+        // The left operand's index range (9.2.2).
+        return vhdl_packed_value(std::move(bits), vhdl_packed_range(left->packed));
+    }
+
+    /// The index range of a shift's result: that of the left operand of a
+    /// predefined one (9.2.4); STD_LOGIC_1164's functions return `result (1
+    /// to l'length)`, NUMERIC_STD's and NUMERIC_BIT's `length-1 downto 0`.
+    [[nodiscard]] vhdl_range::ArrayRange vhdl_shift_range(
+        const vhdl::Expression& expression,
+        const SpecializedHirVhdlPackedValue& operand) const
+    {
+        const auto callee = expression.resolved_declaration
+            ? unit_.find_declaration(*expression.resolved_declaration)
+            : std::nullopt;
+        const auto* native = callee && callee->vhdl != nullptr
+            ? vhdl_native_of(*callee->vhdl) : nullptr;
+        const auto length = static_cast<std::int64_t>(operand.bits.size());
+        return native == nullptr ? vhdl_packed_range(operand)
+            : native->package_id == VhdlNativePackage::ieee_std_logic_1164
+            ? vhdl_range::slice(1, length, false)
+            : vhdl_vector_range(length);
     }
 
     /// A positional aggregate of an array of BIT or STD_ULOGIC elements
@@ -6548,7 +6576,7 @@ private:
         if (!range) {
             return std::nullopt;
         }
-        return vhdl_packed_value(std::move(bits), range->left, range->right);
+        return vhdl_packed_value(std::move(bits), *range);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -6713,12 +6741,12 @@ private:
                 : std::nullopt) {
             const auto range = vhdl_range::concatenation(*index, bits.size(), { });
             return range ? std::optional { vhdl_packed_value(
-                               std::move(bits), range->left, range->right) }
+                               std::move(bits), *range) }
                          : std::nullopt;
         }
         // Else the bounds of the bit layout, the leftmost bit highest.
-        const auto left = static_cast<std::int64_t>(bits.size() - 1U);
-        return vhdl_packed_value(std::move(bits), left, 0);
+        const auto length = static_cast<std::int64_t>(bits.size());
+        return vhdl_packed_value(std::move(bits), vhdl_vector_range(length));
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue> evaluate_vhdl_slice(
@@ -6772,7 +6800,7 @@ private:
                 index = *next;
             }
         }
-        return vhdl_packed_value(std::move(bits), *left, *right);
+        return vhdl_packed_value(std::move(bits), range);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue> evaluate_vhdl_value(
@@ -6918,7 +6946,7 @@ private:
                 && token.back() == '\''
                 && (token[1U] == '0' || token[1U] == '1')) {
                 return vhdl_packed_value(
-                    std::string(1U, token[1U]), 0, 0);
+                    std::string(1U, token[1U]), vhdl_vector_range(1));
             }
             return std::nullopt;
         }
@@ -6948,8 +6976,16 @@ private:
                         : vhdl_known_bits(bits))) {
                 return std::nullopt;
             }
-            const auto left = static_cast<std::int64_t>(bits.size() - 1U);
-            return vhdl_packed_value(std::move(bits), left, 0);
+            // From the index subtype's left bound, in its direction (9.3.2).
+            const auto length = static_cast<std::int64_t>(bits.size());
+            const auto range = element
+                ? vhdl_index_subtype_leading_range(element->array_type, bits.size())
+                : std::optional { source.type.kind == vhdl::TypeIdentity::Kind::standard
+                          && source.type.standard == support::StandardDeclaration::string
+                      ? vhdl_range::slice(1, length, false)
+                      : vhdl_vector_range(length) };
+            return range ? std::optional { vhdl_packed_value(std::move(bits), *range) }
+                         : std::nullopt;
         }
         if (source.kind == Kind::aggregate) {
             return evaluate_vhdl_logic_aggregate(source);
@@ -7128,16 +7164,15 @@ private:
                                 && vhdl_folded_operation(*operand_node->vhdl).operation
                                     == vhdl::PredefinedOperation::concatenate));
                     if (numeric(operand_effective) || numeric(result_effective)) {
-                        return vhdl_packed_value(std::move(bits), width - 1, 0);
+                        return vhdl_packed_value(std::move(bits), vhdl_vector_range(width));
                     }
                     if (!logic(operand_effective) && !logic(result_effective) && !written_value) {
                         return std::nullopt;
                     }
-                    return vhdl_packed_value(std::move(bits), 1, width);
+                    return vhdl_packed_value(std::move(bits), vhdl_range::slice(1, width, false));
                 }
                 return vhdl_packed_value(std::move(bits),
-                    operand->packed.left_bound,
-                    operand->packed.right_bound);
+                    vhdl_packed_range(operand->packed));
             }
             return std::nullopt;
         }
@@ -8134,7 +8169,7 @@ private:
             if (magnitude != 0U) {
                 return std::nullopt;
             }
-            return vhdl_packed_value(std::move(bits), *width - 1, 0);
+            return vhdl_packed_value(std::move(bits), vhdl_vector_range(*width));
         }
         // NUMERIC_STD's TO_SIGNED(ARG: INTEGER; SIZE: NATURAL), a native
         // function, folds from its integer actuals: ARG in SIZE bits, two's
@@ -8168,7 +8203,7 @@ private:
                 bits[bits.size() - 1U - index]
                     = ((raw >> index) & 1U) != 0U ? '1' : '0';
             }
-            return vhdl_packed_value(std::move(bits), *width - 1, 0);
+            return vhdl_packed_value(std::move(bits), vhdl_vector_range(*width));
         }
         if (vhdl_logic_array_type_mark(expression)) {
             if (expression.operands.size() != 1U) {
@@ -8214,16 +8249,16 @@ private:
                     if (length != count) {
                         return std::nullopt;
                     }
-                    value->packed.left_bound = *index->left;
-                    value->packed.right_bound = *index->right;
+                    value = vhdl_packed_value(std::move(value->packed.bits),
+                        vhdl_range::slice(*index->left, *index->right, index->descending));
                 } else if (subtype != nullptr && count != 0) {
                     const auto operand = unit_.find_expression(expression.operands.front());
                     if (!operand || operand->vhdl == nullptr
                         || operand->vhdl->kind != vhdl::ExpressionKind::string_literal) {
                         return value;
                     }
-                    value->packed.left_bound = 0;
-                    value->packed.right_bound = count - 1;
+                    value = vhdl_packed_value(std::move(value->packed.bits),
+                        vhdl_range::slice(0, count - 1, false));
                 }
             }
             return value;
@@ -8418,7 +8453,8 @@ private:
             if (value.kind == VhdlConstantValue::Kind::integer) {
                 key += "|i" + std::to_string(value.integer);
             } else if (value.kind == VhdlConstantValue::Kind::packed) {
-                key += "|p" + std::to_string(value.packed.left_bound) + ":"
+                key += "|p" + std::to_string(value.packed.left_bound)
+                    + (value.packed.descending ? ">" : ":")
                     + std::to_string(value.packed.right_bound) + ":"
                     + value.packed.bits;
             } else {
@@ -8547,7 +8583,7 @@ private:
                 // 1076-2019 6.4.2.3, 5.3.2.2).
                 const auto bounds = vhdl_packed_bounds(*local_subtype);
                 const auto width = bounds
-                    ? vhdl_range_width(bounds->first, bounds->second)
+                    ? vhdl_range_width(bounds->left, bounds->right)
                     : std::nullopt;
                 if (!width || *width == 0U
                     || *width > maximum_systemverilog_constant_work_units
@@ -8561,7 +8597,7 @@ private:
                         vhdl_native_domain(*native) == VhdlNativeDomain::bit2
                             ? '0'
                             : 'U'),
-                    bounds->first, bounds->second);
+                    *bounds);
             } else if (local_subtype
                 && vhdl_array_element_subtype(*local_subtype)) {
                 const auto initialized = vhdl_array_value(*local_subtype);
@@ -11163,6 +11199,53 @@ private:
         return index && (low < index->minimum || high > index->maximum);
     }
 
+    /// The index range of a string literal or positional aggregate whose
+    /// value is not evaluated (characters, elements wider than a bit), in a
+    /// context of the unconstrained array subtype `subtype` (9.3.2,
+    /// 9.3.3.3), and of a constant of an unconstrained subtype that has
+    /// such a value (5.3.2.2).
+    [[nodiscard]] std::optional<vhdl_range::ArrayRange> vhdl_written_value_range(
+        const ExpressionId id, const vhdl::SubtypeIndication& subtype,
+        const std::size_t depth = 0U)
+    {
+        const auto view = unit_.find_expression(id);
+        if (!view || view->vhdl == nullptr || depth > 8U) {
+            return std::nullopt;
+        }
+        const auto& value = *view->vhdl;
+        if (value.kind == vhdl::ExpressionKind::string_literal
+            || (value.kind == vhdl::ExpressionKind::aggregate
+                && vhdl::positional_aggregate(value))) {
+            const auto length = vhdl_value_shape_length(id, 0U);
+            const auto index = vhdl_index_subtype(subtype);
+            return length && index
+                ? vhdl_range::leading(*index, static_cast<std::uint64_t>(*length))
+                : std::nullopt;
+        }
+        const auto declaration = value.kind == vhdl::ExpressionKind::name
+                && value.operands.empty() && value.referenced_name
+                && value.referenced_name->selected
+                && value.referenced_name->selected_parts == 0U
+            ? unit_.find_declaration(*value.referenced_name->selected)
+            : std::nullopt;
+        if (!declaration || declaration->vhdl == nullptr
+            || declaration->vhdl->form != vhdl::DeclarationForm::constant
+            || !declaration->vhdl->initializer || !declaration->vhdl->subtype) {
+            return std::nullopt;
+        }
+        const auto effective = CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+            *declaration->vhdl->subtype, declaration->vhdl->scope);
+        if (!effective
+            || std::ranges::any_of(effective->constraints, [](const vhdl::RangeConstraint& constraint) {
+                   return constraint.kind == vhdl::RangeKind::array_index;
+               })) {
+            return std::nullopt;
+        }
+        return support::with_stack([&] {
+            return vhdl_written_value_range(*declaration->vhdl->initializer, *effective, depth + 1U);
+        });
+    }
+
     [[nodiscard]] std::optional<std::int64_t> vhdl_value_shape_length(
         const ExpressionId id, const std::size_t depth)
     {
@@ -11734,10 +11817,7 @@ private:
                         return static_cast<std::int64_t>(value->elements.size());
                     }
                     if (value->kind == VhdlConstantValue::Kind::packed) {
-                        const auto distance = value->packed.left_bound > value->packed.right_bound
-                            ? value->packed.left_bound - value->packed.right_bound
-                            : value->packed.right_bound - value->packed.left_bound;
-                        return value->packed.bits.empty() ? 0 : distance + 1;
+                        return static_cast<std::int64_t>(value->packed.bits.size());
                     }
                 }
                 if (const auto length = vhdl_value_shape_length(
@@ -11758,145 +11838,19 @@ private:
                 && declaration && declaration->vhdl != nullptr
                 && declaration->vhdl->form == vhdl::DeclarationForm::constant
                 && declaration->vhdl->initializer) {
-                // A string literal or a positional aggregate whose context
-                // is the unconstrained array type (9.3.2, 9.3.3.3), or a
-                // predefined concatenation (9.2.5, as evaluate_vhdl_concatenation
-                // bounds an array value: audit r19 F3): the left bound and
-                // direction of the index subtype of the type, as many
-                // elements as the value has. (First: a packed value of such
-                // a value carries the bounds of its bit layout, the leftmost
-                // element highest, not the value's.)
-                // Also (audit r19 F3b): a name of another unconstrained
-                // constant has that constant's bounds: the rule applies
-                // through it, recursively.
-                // The direction the rule gives (the index subtype's).
-                std::optional<bool> context_descending;
-                const auto context_bounds = [&](const auto& self, const ExpressionId initializer,
-                                                const std::size_t depth)
-                    -> std::optional<std::pair<std::int64_t, std::int64_t>> {
-                    if (depth > 8U) {
-                        return std::nullopt;
-                    }
-                    const auto written = unit_.find_expression(initializer);
-                    if (!written || written->vhdl == nullptr) {
-                        return std::nullopt;
-                    }
-                    const auto& node = *written->vhdl;
-                    const auto folded = node.kind == vhdl::ExpressionKind::binary
-                            || node.kind == vhdl::ExpressionKind::unary
-                        ? std::optional { vhdl_folded_operation(node).operation }
-                        : std::nullopt;
-                    using Operation = vhdl::PredefinedOperation;
-                    if (node.kind == vhdl::ExpressionKind::string_literal
-                        || (node.kind == vhdl::ExpressionKind::aggregate
-                            && vhdl::positional_aggregate(node))
-                        || node.kind == vhdl::ExpressionKind::concatenation
-                        || folded == Operation::concatenate) {
-                        auto length = vhdl_value_shape_length(initializer, 0U);
-                        if (!length) {
-                            // (A concatenation's shape: its value's length.)
-                            if (const auto whole = evaluate_vhdl_value(initializer)) {
-                                if (whole->kind == VhdlConstantValue::Kind::packed) {
-                                    length = static_cast<std::int64_t>(whole->packed.bits.size());
-                                } else if (whole->kind == VhdlConstantValue::Kind::array) {
-                                    length = static_cast<std::int64_t>(whole->elements.size());
-                                }
-                            }
-                        }
-                        const auto index = subtype != nullptr ? vhdl_index_subtype(*subtype)
-                                                              : std::nullopt;
-                        if (!length || *length <= 0 || !index) {
-                            return std::nullopt;
-                        }
-                        const auto leading = vhdl_range::leading(
-                            *index, static_cast<std::uint64_t>(*length));
-                        if (!leading) {
-                            return std::nullopt;
-                        }
-                        context_descending = leading->descending;
-                        return std::pair { leading->left, leading->right };
-                    }
-                    // A predefined `not` has its operand's index range
-                    // (9.2.2): the rule applies to that operand (KF-1216-22;
-                    // binary logical operations and shifts: KF-1216-26).
-                    if (folded == Operation::logical_not
-                        && node.builtin_operator == vhdl::BuiltinOperatorIdentity::none
-                        && !node.resolved_declaration && !node.operands.empty()) {
-                        // Only into a literal, aggregate, concatenation or
-                        // another such `not` (audit r20d N2: a record
-                        // field's name took a wrong range).
-                        const auto not_operand = unit_.find_expression(node.operands.front());
-                        const bool not_walkable = not_operand && not_operand->vhdl != nullptr
-                            && (not_operand->vhdl->kind == vhdl::ExpressionKind::string_literal
-                                || not_operand->vhdl->kind == vhdl::ExpressionKind::aggregate
-                                || not_operand->vhdl->kind == vhdl::ExpressionKind::concatenation
-                                || not_operand->vhdl->kind == vhdl::ExpressionKind::binary
-                                || not_operand->vhdl->kind == vhdl::ExpressionKind::unary
-                                // (Another unconstrained constant's name: the
-                                // name rule below; never a field of one.)
-                                || (not_operand->vhdl->kind == vhdl::ExpressionKind::name
-                                    && !(not_operand->vhdl->referenced_name
-                                        && not_operand->vhdl->referenced_name->selected_parts
-                                            != 0U)));
-                        if (!not_walkable) {
-                            return std::nullopt;
-                        }
-                        return self(self, node.operands.front(), depth + 1U);
-                    }
-                    if (node.kind == vhdl::ExpressionKind::name) {
-                        const auto named = named_declaration(
-                            detail::ResolutionMemo::NamedDeclaration::attribute_prefix,
-                            initializer, attribute_prefix);
-                        const auto other = named ? unit_.find_declaration(*named) : std::nullopt;
-                        if (other && other->vhdl != nullptr
-                            && other->vhdl->form == vhdl::DeclarationForm::constant
-                            && other->vhdl->initializer && other->vhdl->subtype
-                            && std::ranges::none_of(other->vhdl->subtype->constraints,
-                                [](const vhdl::RangeConstraint& constraint) {
-                                    return constraint.kind == vhdl::RangeKind::array_index;
-                                })) {
-                            // A type mark that names a constrained subtype
-                            // gives the constant that subtype's range, not
-                            // its value's (5.3.2.2; audit r20e F1).
-                            const auto effective = CompiledDesignResolver { unit_ }
-                                .effective_vhdl_subtype(*other->vhdl->subtype, other->vhdl->scope);
-                            if (!effective
-                                || std::ranges::any_of(effective->constraints,
-                                    [](const vhdl::RangeConstraint& constraint) {
-                                        return constraint.kind == vhdl::RangeKind::array_index;
-                                    })) {
-                                return std::nullopt;
-                            }
-                            return self(self, *other->vhdl->initializer, depth + 1U);
-                        }
-                    }
-                    return std::nullopt;
-                };
-                std::optional<std::pair<std::int64_t, std::int64_t>> bounds
-                    = context_bounds(context_bounds, *declaration->vhdl->initializer, 0U);
-                if (attribute == Attribute::ascending) {
-                    if (bounds && context_descending) {
-                        return *context_descending ? 0 : 1;
-                    }
-                    bounds.reset();
-                }
-                const auto value = bounds || attribute == Attribute::ascending ? std::nullopt
-                                          : evaluate_vhdl_value(*declaration->vhdl->initializer);
-                if (value && value->kind == VhdlConstantValue::Kind::packed
-                    && (value->packed.bits.empty()
-                        || vhdl_range::bounds_hold(value->packed.left_bound,
-                            value->packed.right_bound, value->packed.bits.size()))) {
-                    bounds = std::pair { value->packed.left_bound, value->packed.right_bound };
-                } else if (value && value->kind == VhdlConstantValue::Kind::array
-                    && (!value->array_null || attribute == Attribute::left
-                        || attribute == Attribute::right)) {
-                    bounds = std::pair { value->array_left, value->array_right };
+                // (The value's own range: the rule of the operation or
+                // literal that gives it.)
+                const auto value = evaluate_vhdl_value(*declaration->vhdl->initializer);
+                auto bounds = vhdl_value_range(value);
+                if (!value && subtype != nullptr) {
+                    bounds = vhdl_written_value_range(
+                        *declaration->vhdl->initializer, *subtype);
                 }
                 if (bounds) {
-                    return attribute == Attribute::left ? bounds->first
-                        : attribute == Attribute::right ? bounds->second
-                        : attribute == Attribute::high  ? std::max(bounds->first, bounds->second)
-                                                        : std::min(bounds->first, bounds->second);
+                    return attribute == Attribute::ascending ? (bounds->descending ? 0 : 1)
+                        : attribute == Attribute::left       ? bounds->left
+                        : attribute == Attribute::right      ? bounds->right
+                        : vhdl_range_bound(*bounds, attribute == Attribute::high);
                 }
             }
             // An unconstrained generic constant has the bounds of the
@@ -11918,31 +11872,13 @@ private:
                 }
                 const auto value = actual ? evaluate_vhdl_value(*actual)
                                           : std::nullopt;
-                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
-                if (value && value->kind == VhdlConstantValue::Kind::array
-                    && !value->array_null) {
-                    bounds = std::pair { value->array_left, value->array_right };
-                } else if (value
-                    && value->kind == VhdlConstantValue::Kind::packed
-                    && !value->packed.bits.empty()) {
-                    // One-bit elements only: the packed bounds then count
-                    // elements.
-                    const auto span = value->packed.left_bound
-                            > value->packed.right_bound
-                        ? value->packed.left_bound - value->packed.right_bound
-                        : value->packed.right_bound - value->packed.left_bound;
-                    if (static_cast<std::uint64_t>(span) + 1U
-                        == value->packed.bits.size()) {
-                        bounds = std::pair { value->packed.left_bound,
-                            value->packed.right_bound };
-                    }
-                }
-                if (bounds) {
-                    const auto low = std::min(bounds->first, bounds->second);
-                    const auto high = std::max(bounds->first, bounds->second);
+                const auto bounds = vhdl_value_range(value);
+                if (bounds && !bounds->null) {
+                    const auto low = vhdl_range_bound(*bounds, false);
+                    const auto high = vhdl_range_bound(*bounds, true);
                     return attribute == Attribute::length ? high - low + 1
                         : attribute == Attribute::high    ? high
-                                                        : low;
+                                                          : low;
                 }
             }
             // A targetless implicit STD.STANDARD.BIT_VECTOR formal is the
@@ -13336,7 +13272,7 @@ private:
         return vhdl_packed_value(
             std::string(1U,
                 characters[static_cast<std::size_t>(position)]),
-            0, 0);
+            vhdl_vector_range(1));
     }
 
     // The position of a STD_ULOGIC value held as a value record's character.
@@ -13784,8 +13720,8 @@ private:
             if (!text) {
                 return std::nullopt;
             }
-            operand = vhdl_packed_value(*text, 0,
-                static_cast<std::int64_t>(text->size()) - 1);
+            operand = vhdl_packed_value(*text, vhdl_range::slice(
+                0, static_cast<std::int64_t>(text->size()) - 1, false));
         }
         if (!std::ranges::all_of(operand->packed.bits, [&](const char c) {
                 return states.find(c) != std::string_view::npos;
@@ -13823,7 +13759,7 @@ private:
             for (std::size_t index { }; index < bits.size(); ++index) {
                 result[index] = vhdl_logic_mapped(name, bits[index]);
             }
-            return vhdl_packed_value(std::move(result), 1, length);
+            return vhdl_packed_value(std::move(result), vhdl_range::slice(1, length, false));
         }
         // The remaining results are (s'length-1 downto 0).
         if (name == N::to_stdlogicvector || name == N::to_stdulogicvector) {
@@ -13857,7 +13793,7 @@ private:
                 }
             }
         }
-        return vhdl_packed_value(std::move(result), length - 1, 0);
+        return vhdl_packed_value(std::move(result), vhdl_vector_range(length));
     }
 
     // The character a scalar STD_ULOGIC or BIT operand holds: a packed
@@ -13928,7 +13864,7 @@ private:
         const bool low = state == '0' || state == 'L';
         const bool high = state == '1' || state == 'H';
         const auto packed = [](const char value) {
-            return vhdl_packed_value(std::string(1U, value), 0, 0);
+            return vhdl_packed_value(std::string(1U, value), vhdl_vector_range(1));
         };
         if (name == N::is_x) {
             return vhdl_integer_value(low || high ? 0 : 1);

@@ -172,7 +172,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/semantic/compiled_design_class_scope_ranges.cpp": {"def:constant-eval": 1},
     "src/semantic/compiled_design_normalization.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "def:constant-eval": 7},
     "src/semantic/compiled_design_resolver.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "raw:range-kind-read": 11},
-    "src/semantic/compiled_design_specialization.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 3, "raw:range-kind-read": 28},
+    "src/semantic/compiled_design_specialization.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 3, "raw:range-kind-read": 27},
     "src/semantic/compiled_design_vhdl_analysis.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 9},
     "src/semantic/compiled_design_vhdl_analysis_lookup.cpp": {"def:type-test": 1},
     "src/semantic/compiled_design_vhdl_analysis_walk.cpp": {"clause:9.3.3.3": 1},
