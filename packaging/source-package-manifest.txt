@@ -1103,6 +1103,8 @@ src/elaboration/vhdl_hir_type_validation.hpp
 src/elaboration/vhdl_lowering_index.hpp
 src/elaboration/vhdl_scalar_elements.cpp
 src/elaboration/vhdl_scalar_elements.hpp
+src/elaboration/vhdl_shaped_code.cpp
+src/elaboration/vhdl_shaped_code.hpp
 src/elaboration/vhdl_string_bounds.cpp
 src/elaboration/vhdl_string_bounds.hpp
 src/elaboration/virtual_interface_definition.cpp

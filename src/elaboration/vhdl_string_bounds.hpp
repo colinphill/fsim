@@ -187,6 +187,11 @@ public:
     [[nodiscard]] VhdlStringBoundsRegisters keep(
         const VhdlStringBoundsRegisters& bounds) const;
 
+    /// `null` where `text` has no characters, else `full`.
+    [[nodiscard]] VhdlStringBoundsRegisters by_length(
+        runtime::simir::StringRegisterId text, const VhdlStringBounds& null,
+        const VhdlStringBounds& full) const;
+
 private:
     [[nodiscard]] runtime::simir::RegisterId integer(std::int64_t value) const;
     [[nodiscard]] runtime::simir::RegisterId binary(

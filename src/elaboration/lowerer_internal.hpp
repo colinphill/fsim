@@ -5,6 +5,7 @@
 #include "elaborator_internal.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "scoped_bindings.hpp"
+#include "vhdl_shaped_code.hpp"
 #include "vhdl_string_bounds.hpp"
 #include "virtual_interface_definition.hpp"
 #include "systemverilog_template_bindings.hpp"
@@ -2005,16 +2006,19 @@ private:
     // a qualified one, or a concatenation with one (9.2.5).
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
-    // An operand of a predefined relation whose length only run time gives:
-    // hir_vhdl_shaped_value_profile, or the call of a function whose
-    // unconstrained one-dimensional result (not STRING, which compares as
-    // text) has the bounds of the value it returns (4.2.1;
-    // hir_vhdl_shaped_call_profile) and no static width (KF-1219-3: such a
-    // call took a guessed width, a false length error).
+    // The one decision whether only run time gives an array value's index
+    // range, and its profile then: hir_vhdl_shaped_value_profile, a slice
+    // with run-time bounds of an object of static length (8.5), or the call
+    // of a function whose unconstrained one-dimensional result (not STRING,
+    // which is text) has the bounds of the value it returns (4.2.1).
+    // lower_hir_vhdl_shaped_container evaluates every such value.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
-    hir_vhdl_shaped_relation_profile(semantic::ExpressionId expression) const;
+    hir_vhdl_runtime_range_profile(semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     compute_hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
+    // The profile of a predefined "&" whose range only run time gives.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_concatenation_profile(semantic::ExpressionId expression) const;
     // hir_vhdl_shaped_value_profile and hir_vhdl_shaped_runtime_value of the
     // expressions one outermost query asked about: those of a chain of
     // logical operators ask each other of every operand, twice per level
@@ -2205,9 +2209,6 @@ private:
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_materialize(const HirVhdlShapedProfile& profile,
         semantic::ExpressionId value, const frontend::SourceSpan& span);
-    // `<`, `<=`, `>` or `>=` of one-dimensional arrays one of which is a
-    // shaped value (IEEE 1076-2008 9.2.3): nullopt when this lowering does
-    // not apply, an empty register when it applies and failed.
     // `(l to r => e)` of an array of unconstrained arrays whose row e is a
     // value of run-time index range (9.3.3.3, 5.3.2.2): a value of the
     // nested `profile` (outer_rank 1) with the choice's range and the row's.
@@ -2215,8 +2216,11 @@ private:
     lower_hir_vhdl_shaped_open_rows(const HirVhdlShapedProfile& profile,
         const semantic::vhdl::Expression& aggregate,
         const frontend::SourceSpan& span);
+    // A predefined relation of two arrays, the index range of one of them
+    // known only at run time (IEEE 1076-2008 9.2.3): nullopt when this
+    // lowering does not apply, an empty register when it applies and failed.
     [[nodiscard]] std::optional<std::optional<RegisterId>>
-    lower_hir_vhdl_shaped_ordering(const semantic::vhdl::Expression& comparison,
+    lower_hir_vhdl_shaped_relation(const semantic::vhdl::Expression& comparison,
         const frontend::SourceSpan& span);
     // NUMERIC_STD / NUMERIC_BIT TO_INTEGER of an UNSIGNED or SIGNED value
     // whose length is known only when it is evaluated (a shaped value,
@@ -2237,6 +2241,11 @@ private:
     // 9.2.2): the result's profile, with the left operand's index range.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_logical_profile(semantic::ExpressionId expression) const;
+    // MINIMUM or MAXIMUM of two arrays (not STRING values, which are text)
+    // whose result's index range only run time gives: it is that of the
+    // operand returned (5.3.2.4), and the operands' differ or are not static.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_extremum_profile(semantic::ExpressionId expression) const;
     // Such an operation into a container of the left operand's shape, the
     // lengths checked when it is evaluated.
     [[nodiscard]] std::optional<ContainerRegisterId>
@@ -2366,13 +2375,7 @@ private:
         bool range_selectors = false) const;
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
-        const frontend::SourceSpan& span);
-    // `slice` a slice whose range only run time gives, compared with
-    // `other` of static, nonzero length and no shaped value (audit r37 O3):
-    // the slice's profile.
-    [[nodiscard]] std::optional<HirVhdlShapedProfile>
-    hir_vhdl_shaped_dynamic_slice_relation_operand(
-        semantic::ExpressionId slice, semantic::ExpressionId other) const;
+        const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span);
     // A predefined relation or logical operation (`not` included) that
     // hir_vhdl_shaped_runtime_value takes: shaped wherever it is evaluated.
     [[nodiscard]] bool hir_vhdl_shaped_runtime_operation(
@@ -2382,10 +2385,6 @@ private:
     // the static range queries do not give for the name (placeholders).
     [[nodiscard]] bool hir_vhdl_unconstrained_alias_name(
         semantic::ExpressionId expression) const;
-    // A STD_ULOGIC value's element positions (U X 0 1 Z W L H -) from the
-    // left, 4 bits each: an unsigned integer in the value's predefined
-    // order (IEEE 1076-2008 9.2.3). At most 16 elements.
-    [[nodiscard]] RegisterId lower_hir_vhdl_logic9_positions(RegisterId value);
     // Whether a logical operator's operand of static width is an array
     // (wider than one element, a string literal or aggregate, or of an
     // array subtype), not a scalar of the one-bit element type (9.2.2).
@@ -2508,7 +2507,7 @@ private:
     [[nodiscard]] bool hir_vhdl_static_slice_direction_mismatch(
         semantic::ExpressionId expression) const;
     void lower_hir_vhdl_slice_direction_failure(semantic::ExpressionId expression);
-    // A written slice of a function's result whose index range only its
+    // A slice of a function's result whose index range only its
     // value gives (4.2.1, 8.5): the result's profile.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_call_result_slice(semantic::ExpressionId expression) const;
@@ -3869,10 +3868,6 @@ private:
     // inferred through concatenations or function results.
     [[nodiscard]] std::optional<HirPackedRange>
     hir_vhdl_constant_string_literal_range(semantic::ExpressionId actual);
-    // A concatenation operand that is a call of a non-STRING result of
-    // run-time length: its result profile.
-    [[nodiscard]] std::optional<HirVhdlShapedProfile>
-    hir_vhdl_shaped_concatenation_call(semantic::ExpressionId operand) const;
     [[nodiscard]] bool hir_vhdl_predefined_string_type(
         const semantic::vhdl::SubtypeIndication& subtype) const;
     // Whether an expression is T'VALUE(X) of STD.STANDARD STRING or a
@@ -9262,6 +9257,7 @@ private:
         frontend::ValueDomain domain);
     /// The registers and operations of process_, for a component.
     [[nodiscard]] RegisterCode register_code();
+    [[nodiscard]] VhdlShapedCode shaped_code();
     // A format_packed string method appending `value`, `width` bits wide,
     // to `target` in `format`; the caller sets any other options.
     // A file name operand: a string, or an integral value holding its

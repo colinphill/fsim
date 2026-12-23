@@ -92,6 +92,20 @@ struct IndexSubtype {
         : ArrayRange { index.left, index.left - step, index.descending, true };
 }
 
+/// The index range of an aggregate of named associations (9.3.3.3): from the
+/// smallest to the largest of its choices, which span `choices`, in the
+/// direction of its index range. (A null choice's 'LOW is the greater, 16.2.2.)
+[[nodiscard]] constexpr ArrayRange named_aggregate(const std::int64_t left,
+    const std::int64_t right, const bool choices_descending,
+    const bool descending) noexcept
+{
+    const auto low = choices_descending ? right : left;
+    const auto high = choices_descending ? left : right;
+    const bool null = is_null(left, right, choices_descending);
+    return descending ? ArrayRange { high, low, true, null }
+                      : ArrayRange { low, high, false, null };
+}
+
 /// Whether `left` and `right` can be the bounds of the index range of a value
 /// of `count` elements, in either direction. The bounds of a null range are
 /// never equal (5.2.1).

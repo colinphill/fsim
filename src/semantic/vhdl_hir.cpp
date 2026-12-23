@@ -340,6 +340,16 @@ SubtypeIndication constrained_element_subtype(
     return constrained_element_subtype(owner, record_element_identifier(element), element.subtype);
 }
 
+SubtypeIndication without_index_range(SubtypeIndication array)
+{
+    std::erase_if(array.constraints, [](const RangeConstraint& range) {
+        return range.kind == RangeKind::array_index;
+    });
+    array.unconstrained = true;
+    array.executable_width.reset();
+    return array;
+}
+
 SubtypeIndication constrained_element_subtype(
     const SubtypeIndication& owner,
     const std::string_view step,
@@ -353,15 +363,11 @@ SubtypeIndication constrained_element_subtype(
             continue;
         }
         if (constraint.path.size() == 1U) {
-            std::erase_if(element.constraints,
-                [](const RangeConstraint& range) {
-                    return range.kind == RangeKind::array_index;
-                });
+            element = without_index_range(std::move(element));
             element.constraints.insert(element.constraints.begin(),
                 constraint.constraints.begin(),
                 constraint.constraints.end());
             element.unconstrained = false;
-            element.executable_width.reset();
             continue;
         }
         ElementConstraint nested;

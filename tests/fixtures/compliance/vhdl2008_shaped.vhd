@@ -1,4 +1,4 @@
--- fsim: top=s09b_map_formals(t) top=s09c_call_formals(t) top=bf_vhdl_scalar_array_logical_runtime_slice(sim) top=bf_vhdl_scalar_left_logical_operators top=vhdl_scalar_type_declarations(sim) top=vhdl_batch57_selected_type_scope_20261013(test) top=vhdl_shadowed_standard_scalar_types(test) top=be_vhdl_shape_bounds(a) top=bf_vhdl_shaped_alias_dynamic_slice_compare(a) top=bf_vhdl_shaped_enumeration_bound_dimension_two(sim) top=bf_vhdl_shaped_enumeration_bound_to_string(sim) top=bf_vhdl_shaped_formal_constant_bounds(sim) top=bf_vhdl_shaped_formal_range_slice_actuals(sim) top=bf_vhdl_shaped_formal_slice_constant_bounds(sim) top=bf_vhdl_shaped_logic_array_equality(sim) top=bf_vhdl_shaped_slice_assign(sim) top=bf_vhdl_shaped_slice_constant_bounds_once(sim) top=bf_vhdl_shaped_unconstrained_element_array_equality(sim) top=bf_vhdl_signal_alias_attribute_range_runtime_slice(sim) top=bf_vhdl_signal_alias_other_direction_runtime_slice(sim) std=2008
+-- fsim: top=s09b_map_formals(t) top=s09c_call_formals(t) top=bf_vhdl_scalar_array_logical_runtime_slice(sim) top=bf_vhdl_scalar_left_logical_operators top=vhdl_scalar_type_declarations(sim) top=vhdl_batch57_selected_type_scope_20261013(test) top=vhdl_shadowed_standard_scalar_types(test) top=be_vhdl_shape_bounds(a) top=bf_vhdl_shaped_alias_dynamic_slice_compare(a) top=bf_vhdl_shaped_enumeration_bound_dimension_two(sim) top=bf_vhdl_shaped_enumeration_bound_to_string(sim) top=bf_vhdl_shaped_formal_constant_bounds(sim) top=bf_vhdl_shaped_formal_range_slice_actuals(sim) top=bf_vhdl_shaped_formal_slice_constant_bounds(sim) top=bf_vhdl_shaped_logic_array_equality(sim) top=bf_vhdl_shaped_slice_assign(sim) top=bf_vhdl_shaped_slice_constant_bounds_once(sim) top=bf_vhdl_shaped_unconstrained_element_array_equality(sim) top=bf_vhdl_signal_alias_attribute_range_runtime_slice(sim) top=bf_vhdl_signal_alias_other_direction_runtime_slice(sim) top=bf_vhdl_operator_result_index_range(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
 -- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -1020,6 +1020,124 @@ begin
       report "signal parameter alias: " & integer'image(n) severity error;
       failures := failures + 1;
     end if;
+    assert failures = 0 report "FAIL" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+-- ==== bf_vhdl_operator_result_index_range ====
+-- The index range of an operation's result is known when it is evaluated:
+-- MINIMUM and MAXIMUM have the range of the operand they return (IEEE
+-- 1076-2008 5.3.2.4), a concatenation of null operands that of the right
+-- one, any other starts at the index subtype's 'LEFT (9.2.5), a logical
+-- operation that of its left operand (9.2.2), and a STD_LOGIC_1164 shift
+-- 1 to its length. A null named aggregate has the index subtype's direction
+-- (9.3.3.3). Also as a constant's or a generic's value (6.4.2.2,
+-- 6.5.6.2) and as a function's result (4.2.1).
+package operator_result_range_pkg is
+  procedure held(tag : string; x : bit_vector; left, right : integer;
+    value : bit_vector; failures : inout natural);
+  function id(x : bit_vector) return bit_vector;
+end package;
+package body operator_result_range_pkg is
+  procedure held(tag : string; x : bit_vector; left, right : integer;
+    value : bit_vector; failures : inout natural) is
+  begin
+    if x'left /= left or x'right /= right or x /= value then
+      report tag & ": got " & integer'image(x'left) & " and " & integer'image(x'right)
+        & " """ & to_string(x) & """, expected " & integer'image(left) & " and "
+        & integer'image(right) & " """ & to_string(value) & """" severity error;
+      failures := failures + 1;
+    end if;
+  end procedure;
+  function id(x : bit_vector) return bit_vector is
+  begin
+    return x;
+  end function;
+end package body;
+
+use work.operator_result_range_pkg.all;
+entity operator_result_range_generic is
+  generic (tag : string; g : bit_vector; left, right : integer; value : bit_vector);
+end entity;
+architecture sim of operator_result_range_generic is
+begin
+  process
+    variable failures : natural := 0;
+  begin
+    held(tag, g, left, right, value, failures);
+    assert failures = 0 report "FAIL" severity failure;
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.operator_result_range_pkg.all;
+entity bf_vhdl_operator_result_index_range is
+end entity;
+architecture sim of bf_vhdl_operator_result_index_range is
+  constant ca : bit_vector(9 downto 4) := "100110";
+  constant cb : bit_vector(2 to 7) := "101100";
+  constant least : bit_vector := minimum(cb(3 to 5), ca(8 downto 6));
+  constant masked : bit_vector := id(ca(8 downto 6)) xor cb(3 to 5);
+  function null_result return bit_vector is
+  begin
+    return ca(6 downto 9) & cb(5 to 2);
+  end function;
+  function logical_result(n : integer) return bit_vector is
+  begin
+    return ca(n + 2 downto n) xor id(ca(8 downto 6));
+  end function;
+begin
+  u : entity work.operator_result_range_generic
+    generic map ("generic xor", id(ca(8 downto 6)) xor cb(3 to 5), 8, 6, "010");
+  v : entity work.operator_result_range_generic
+    generic map ("generic &", ("" & cb(5 to 2)) & id(ca(8 downto 6)), 0, 2, "001");
+  w : entity work.operator_result_range_generic
+    generic map ("generic maximum", maximum(ca(8 downto 6), cb(3 to 5)), 3, 5, "011");
+  process
+    variable failures : natural := 0;
+    variable n : integer := 3;
+    procedure of_formals(fa, fb : bit_vector) is
+      constant joined : bit_vector := fa(9) & fa(6 downto 9);
+    begin
+      held("element & null slice", joined, 0, 0, "1", failures);
+      held("null slice & element", fb(5 to 2) & fa(9), 0, 0, "1", failures);
+    end procedure;
+    procedure shifted(tag : string; x : std_logic_vector; length : natural) is
+    begin
+      if x'left /= 1 or x'right /= length then
+        report tag & ": got " & integer'image(x'left) & " and "
+          & integer'image(x'right) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
+    procedure element_joined(x : std_logic_vector) is
+    begin
+      if x'left /= 0 or x'right /= 0 or x /= "1" then
+        report "qualified null slice & element: got " & integer'image(x'left) & " and "
+          & integer'image(x'right) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
+    variable one : std_logic_vector(8 downto 8) := "1";
+  begin
+    held("minimum", minimum(ca(8 downto 6), cb(3 to 5)), 8, 6, "001", failures);
+    held("maximum", maximum(ca(8 downto 6), cb(3 to 5)), 3, 5, "011", failures);
+    held("null minimum", minimum(ca(6 downto 7), cb), 6, 7, "", failures);
+    held("run-time maximum", maximum(cb(n - 1 to n), ca(6 downto 6)), 2, 3, "10", failures);
+    held("null & null", ca(6 downto 9) & cb(5 to 2), 5, 2, "", failures);
+    held("run-time and", cb(n to 5) and id(ca(8 downto 6)), 3, 5, "001", failures);
+    held("constant minimum", least, 8, 6, "001", failures);
+    held("constant xor", masked, 8, 6, "010", failures);
+    held("null result", null_result, 5, 2, "", failures);
+    held("logical result", logical_result(6), 8, 6, "000", failures);
+    of_formals(ca, cb);
+    shifted("one-element shift", one ror 1, 1);
+    element_joined(std_logic_vector'(one(6 downto 9) & one(8)));
+    held("null aggregate", bit_vector'(7 downto 9 => '1'), 9, 7, "", failures);
     assert failures = 0 report "FAIL" severity failure;
     report "PASS";
     wait;

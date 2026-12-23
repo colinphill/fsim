@@ -53,4 +53,11 @@ standard_declaration_of(vhdl::ProvidedType type) noexcept;
 [[nodiscard]] std::optional<vhdl::ProvidedType> provided_type_of(
     support::StandardDeclaration declaration) noexcept;
 
+/// Whether a call without a chosen declaration is one of the predefined
+/// MINIMUM (false) or MAXIMUM (true) operations (IEEE 1076-2008 5.3.2.4): the
+/// operation typing stored (12.5), or the STANDARD row of a STD.STANDARD
+/// type's (16.3).
+[[nodiscard]] std::optional<bool> vhdl_predefined_extremum(
+    const vhdl::Expression& expression);
+
 } // namespace fsim::semantic

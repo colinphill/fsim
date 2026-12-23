@@ -14771,7 +14771,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // of a function with an unconstrained result) is evaluated
                 // and its length checked then.
                 if (!null_value && !length_mismatch && !value_width
-                    && hir_vhdl_shaped_relation_profile(*value)) {
+                    && hir_vhdl_runtime_range_profile(*value)) {
                     const auto source = lower_hir_vhdl_shaped_container(*value, span);
                     if (!source) {
                         return assignment_rejected(__LINE__);
@@ -16009,7 +16009,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             const auto shaped_profile = shaped_value != nullptr
                 ? std::optional { shaped_value->profile }
                 : !others_only && !text_value
-                ? hir_vhdl_shaped_relation_profile(*value)
+                ? hir_vhdl_runtime_range_profile(*value)
                 : std::nullopt;
             const bool element_source = others_only || text_value
                 || (shaped_profile
@@ -19702,7 +19702,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             runtime_string_selector = !length && !vhdl_matching
                 && hir_expression_is_string(*condition, hir_process_scope_);
             const auto profile = !length && !runtime_string_selector
-                ? hir_vhdl_shaped_relation_profile(*condition)
+                ? hir_vhdl_runtime_range_profile(*condition)
                 : std::nullopt;
             if (profile && profile->constraints.size() == 1U
                 && profile->outer_rank == 0U && profile->members.empty()

@@ -21979,11 +21979,7 @@ Lowerer::compute_hir_vhdl_returned_result_shape(
         semantic::vhdl::Declaration inferred;
         inferred.scope = declaration->vhdl->scope;
         inferred.form = semantic::vhdl::DeclarationForm::constant;
-        inferred.subtype = *return_subtype;
-        std::erase_if(inferred.subtype->constraints,
-            [](const semantic::vhdl::RangeConstraint& range) {
-                return range.kind == semantic::vhdl::RangeKind::array_index;
-            });
+        inferred.subtype = semantic::vhdl::without_index_range(*return_subtype);
         inferred.initializer = value;
         const auto range = hir_vhdl_unconstrained_constant_range(
             inferred, 0U, process_scope);
@@ -21996,11 +21992,7 @@ Lowerer::compute_hir_vhdl_returned_result_shape(
     };
     // Any other returned value, an aggregate included, has the result type
     // with its index range open as its context (9.3.3.3).
-    auto open_return = *return_subtype;
-    std::erase_if(open_return.constraints,
-        [](const semantic::vhdl::RangeConstraint& range) {
-            return range.kind == semantic::vhdl::RangeKind::array_index;
-        });
+    const auto open_return = semantic::vhdl::without_index_range(*return_subtype);
     std::optional<HirVhdlShape> shape;
     for (const auto value : returned) {
         auto candidate = literal_shape(value);
@@ -28566,9 +28558,10 @@ bool Lowerer::lower_hir_vhdl_discarded_value(
         if (subtype && hir_vhdl_predefined_string_type(*subtype)) {
             return lower_hir_string_expression(expression_id).has_value();
         }
-        // A result whose length only its value gives, as a shaped value
-        // (KF-1217-80: `id(x)(cn'RANGE) = cn` lowered it at width 0).
-        if (!hir_expression_width(expression_id, hir_process_scope_)) {
+        // A result whose length only its value gives, or that has no
+        // elements, as a shaped value (KF-1217-80:
+        // `id(x)(cn'RANGE) = cn` lowered it at width 0).
+        if (hir_expression_width(expression_id, hir_process_scope_).value_or(0U) == 0U) {
             if (const auto profile = hir_vhdl_shaped_call_profile(expression_id)) {
                 return lower_hir_vhdl_shaped_call(expression_id, *profile).has_value();
             }
@@ -32386,14 +32379,18 @@ bool Lowerer::lower_hir_callable_return(
         return false;
     }
     const auto index = *active_hir_callable_;
-    if (!hir_callable_frames_[index].function) {
-        if (value) {
-            return false;
-        }
+    // The body ends here: its jumps are patched when the body is complete.
+    const auto leave = [&] {
         hir_callable_frames_[index].return_jumps.push_back(
             static_cast<InstructionIndex>(process_.operations.size()));
         process_.operations.emplace_back(Jump { });
         return true;
+    };
+    if (!hir_callable_frames_[index].function) {
+        if (value) {
+            return false;
+        }
+        return leave();
     }
     if (!value) {
         // `return;` ends a void function (IEEE 1800-2017 13.4.1).
@@ -32405,10 +32402,7 @@ bool Lowerer::lower_hir_callable_return(
             && declaration->systemverilog->callable
             && declaration->systemverilog->callable->return_type.builtin
                 == support::SystemVerilogBuiltinType::void_type) {
-            hir_callable_frames_[index].return_jumps.push_back(
-                static_cast<InstructionIndex>(process_.operations.size()));
-            process_.operations.emplace_back(Jump { });
-            return true;
+            return leave();
         }
         return false;
     }
@@ -32433,10 +32427,7 @@ bool Lowerer::lower_hir_callable_return(
             hir_source_span(
                 specialized_hir_unit_->find_expression(*value)->vhdl->source),
             runtime::simir::RunTimeCheck::length);
-        hir_callable_frames_[index].return_jumps.push_back(
-            static_cast<InstructionIndex>(process_.operations.size()));
-        process_.operations.emplace_back(Jump { });
-        return true;
+        return leave();
     }
     // The returned value's target is the function's result (13.4.1): an
     // untyped `new` returned constructs its return type's class (8.7), not
@@ -32480,11 +32471,7 @@ bool Lowerer::lower_hir_callable_return(
                 hir_source_span(
                     specialized_hir_unit_->find_expression(*value)
                         ->systemverilog->source));
-            hir_callable_frames_[index].return_jumps.push_back(
-                static_cast<InstructionIndex>(
-                    process_.operations.size()));
-            process_.operations.emplace_back(Jump { });
-            return true;
+            return leave();
         }
         if (!result || !lowered) {
             return false;
@@ -32498,10 +32485,7 @@ bool Lowerer::lower_hir_callable_return(
             process_.operations.emplace_back(CopyContainerRegister {
                 *result, *lowered });
         }
-        hir_callable_frames_[index].return_jumps.push_back(
-            static_cast<InstructionIndex>(process_.operations.size()));
-        process_.operations.emplace_back(Jump { });
-        return true;
+        return leave();
     }
     if (type.string) {
         // The result subtype is the context of a returned aggregate (IEEE
@@ -32552,10 +32536,14 @@ bool Lowerer::lower_hir_callable_return(
                     *result_bounds, *base);
             }
         }
-        hir_callable_frames_[index].return_jumps.push_back(
-            static_cast<InstructionIndex>(process_.operations.size()));
-        process_.operations.emplace_back(Jump { });
-        return true;
+        return leave();
+    }
+    // A null result has no bits: only the value's calls are left to run.
+    if (type.width == 0U && hir_vhdl_null_value(*value)) {
+        if (!lower_hir_vhdl_discarded_value(*value)) {
+            return false;
+        }
+        return leave();
     }
     // A qualified aggregate whose type mark is indefinite, such as an open
     // record, is its aggregate in the result's context: the type mark only
@@ -32831,10 +32819,7 @@ bool Lowerer::lower_hir_callable_return(
     } else {
         emit_register_conversion(frame.result, *lowered);
     }
-    hir_callable_frames_[index].return_jumps.push_back(
-        static_cast<InstructionIndex>(process_.operations.size()));
-    process_.operations.emplace_back(Jump { });
-    return true;
+    return leave();
 }
 
 std::vector<semantic::ExpressionId> Lowerer::hir_vhdl_result_expressions(

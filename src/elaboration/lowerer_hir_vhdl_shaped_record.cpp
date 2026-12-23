@@ -947,76 +947,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
             // A slice of a function's result whose range only its value
             // gives (audit r36 O3).
             || hir_vhdl_shaped_call_result_slice(value).has_value())) {
-        const auto prefix = lower_hir_vhdl_shaped_materialize(
-            profile, source->vhdl->operands[0], span);
-        if (!prefix) {
-            return std::nullopt;
-        }
-        const auto slice_operation = [&](const ContainerRegisterId sliced,
-                                         std::vector<RegisterId> bounds,
-                                         const bool descending) {
-            process_.operations.emplace_back(VhdlShaped {
-                VhdlShapedOperation::slice,
-                sliced,
-                *prefix,
-                { },
-                std::move(bounds),
-                { static_cast<std::uint8_t>(descending ? 1U : 0U) },
-                profile.type,
-                0U,
-                VhdlShapedAttribute::length,
-                0U,
-                { },
-            });
-        };
-        if (range_slice(*source->vhdl)) {
-            // The bounds and direction of the range the attribute's prefix
-            // has now; a direction only run time gives selects the slice
-            // then.
-            const auto range = lower_hir_vhdl_slice_bounds(value);
-            if (!range) {
-                return std::nullopt;
-            }
-            const auto container = allocate_container_register(profile.type);
-            if (!range->descending_register) {
-                slice_operation(container, { range->left, range->right },
-                    range->descending);
-                return container;
-            }
-            const auto branch
-                = static_cast<InstructionIndex>(process_.operations.size());
-            process_.operations.emplace_back(Branch { });
-            const auto downward
-                = static_cast<InstructionIndex>(process_.operations.size());
-            slice_operation(container, { range->left, range->right }, true);
-            const auto jump
-                = static_cast<InstructionIndex>(process_.operations.size());
-            process_.operations.emplace_back(Jump { });
-            const auto upward
-                = static_cast<InstructionIndex>(process_.operations.size());
-            slice_operation(container, { range->left, range->right }, false);
-            const auto done
-                = static_cast<InstructionIndex>(process_.operations.size());
-            process_.operations[branch] = Branch { *range->descending_register,
-                downward, upward, UnknownBranchPolicy::when_false };
-            process_.operations[jump] = Jump { done };
-            return container;
-        }
-        std::vector<RegisterId> bounds;
-        for (const auto bound :
-            { source->vhdl->operands[1], source->vhdl->operands[2] }) {
-            const auto lowered = lower_hir_expression(bound,
-                hir_expression_width(bound, hir_process_scope_).value_or(32U));
-            if (!lowered) {
-                return std::nullopt;
-            }
-            bounds.push_back(hir_vhdl_shaped_position(bound, *lowered));
-        }
-        const auto container = allocate_container_register(profile.type);
-        slice_operation(container, std::move(bounds),
-            source->vhdl->range_direction
-                == semantic::vhdl::WrittenRangeDirection::downto);
-        return container;
+        return lower_hir_vhdl_shaped_dynamic_slice(value, profile, span);
     }
     // A STRING value whose bounds no static subtype gives.
     if (const auto string_value = lower_hir_vhdl_shaped_string_value(
@@ -1106,6 +1037,17 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         from_packed(*container,
             conform_hir_vhdl_shaped_domain(*packed, profile.element_domain));
         return container;
+    }
+    // An operation whose length is static and whose range only run time gives
+    // (`v(n + 2 downto n) xor m`, 9.2.2).
+    if (const auto applied = semantic::vhdl::applied_operator(*source->vhdl);
+        applied.application == semantic::vhdl::OperatorApplication::predefined
+        && profile.constraints.size() == 1U && profile.outer_rank == 0U) {
+        const auto symbol = semantic::vhdl::operator_of_predefined(
+            applied.operation, source->vhdl->operands.size());
+        if (support::is_logical(symbol) || symbol == support::VhdlOperator::not_) {
+            return lower_hir_vhdl_shaped_logical(value, profile, span);
+        }
     }
     // A one-dimensional literal or aggregate: its own index range (9.3.2,
     // 9.3.3.3).

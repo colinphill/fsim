@@ -4776,12 +4776,11 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
                 return association.positional();
             })) {
         const auto bounds = hir_vhdl_named_aggregate_bounds(*value->vhdl);
-        if (!bounds || bounds->null_range()) {
+        if (!bounds) {
             return std::nullopt;
         }
-        const auto low = std::min(bounds->left, bounds->right);
-        const auto high = std::max(bounds->left, bounds->right);
-        const auto distance = index_distance(bounds->left, bounds->right);
+        const auto distance = bounds->null_range()
+            ? 0U : index_distance(bounds->left, bounds->right);
         if (distance >= static_cast<std::uint64_t>(
                 std::numeric_limits<std::int64_t>::max())) {
             return std::nullopt;
@@ -4811,20 +4810,25 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             ? declaration.scope : process_scope;
         const auto open = hir_vhdl_open_array_range(*declaration.subtype,
             type_scope, count, 0U);
-        if (count == 0U || !open
-            || (open->array != nullptr
+        // (Rows whose own bounds are open have no width here, and still the
+        // index range.)
+        const auto index = open || proven_width != nullptr
+            ? std::nullopt : hir_vhdl_array_index_subtype(*declaration.subtype);
+        if (count == 0U || (!open && !index)
+            || (open && open->array != nullptr
                 && open->array->array_dimensions.size() != 1U)
-            || count > std::numeric_limits<std::size_t>::max()
-                    / open->element_width) {
+            || (open && count > std::numeric_limits<std::size_t>::max()
+                    / open->element_width)) {
             return std::nullopt;
         }
-        const bool descending
-            = written_descending.value_or(open->range.descending);
+        const bool descending = written_descending.value_or(
+            open ? open->range.descending : index->descending);
         if (proven_width != nullptr) {
-            *proven_width = count * open->element_width;
+            *proven_width = bounds->null_range() ? 0U : count * open->element_width;
         }
-        return descending ? HirPackedRange { high, low, true }
-                          : HirPackedRange { low, high, false };
+        const auto range = semantic::vhdl_range::named_aggregate(
+            bounds->left, bounds->right, bounds->descending, descending);
+        return HirPackedRange { range.left, range.right, range.descending };
     }
     const auto positional_aggregate = value->vhdl->kind == Kind::aggregate
         && std::ranges::all_of(value->vhdl->associations,
@@ -5639,9 +5643,7 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
                     return shape->ranges.front();
                 }
             }
-            if (*width != 1U) {
-                return std::nullopt;
-            }
+            return std::nullopt;
         }
     } else if (expression->vhdl != nullptr) {
         return std::nullopt;
@@ -26654,8 +26656,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
     if (!signed_elements && !real_elements && left_count == right_count
         && (!logic9_elements || left_count <= 16U)) {
         if (logic9_elements) {
-            lhs = lower_hir_vhdl_logic9_positions(*lhs);
-            rhs = lower_hir_vhdl_logic9_positions(*rhs);
+            lhs = shaped_code().logic9_positions(*lhs);
+            rhs = shaped_code().logic9_positions(*rhs);
         }
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Bit2);
@@ -26677,7 +26679,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
             destination, value,
             static_cast<std::uint32_t>((total - 1U - index) * *element_width),
             static_cast<std::uint32_t>(*element_width) });
-        return logic9_elements ? lower_hir_vhdl_logic9_positions(destination)
+        return logic9_elements ? shaped_code().logic9_positions(destination)
                                : destination;
     };
     const auto compare = [&](const BinaryOperator operation, const RegisterId left,
@@ -33041,11 +33043,15 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             expression_id);
         const auto& operands = expression->vhdl->operands;
         if (!shape->array && operands.size() == 2U) {
-            const auto left = hir_vhdl_expression_subtype(operands[0]);
-            if (left) {
-                return left;
+            auto subtype = hir_vhdl_expression_subtype(operands[0]);
+            if (!subtype) {
+                subtype = hir_vhdl_expression_subtype(operands[1]);
             }
-            return hir_vhdl_expression_subtype(operands[1]);
+            // Of arrays, the operand that is less or greater gives the index
+            // range: known here only when both have the same.
+            return subtype && hir_vhdl_shaped_extremum_profile(expression_id)
+                ? semantic::vhdl::without_index_range(*subtype)
+                : subtype;
         }
         if (shape->array && operands.size() == 1U) {
             auto array_subtype = hir_vhdl_expression_subtype(operands[0]);
@@ -38836,27 +38842,9 @@ std::optional<bool> Lowerer::hir_vhdl_string_extremum(
         || expression->vhdl->resolved_declaration) {
         return std::nullopt;
     }
-    const auto operation = expression->vhdl->predefined_operation;
-    if (operation != semantic::vhdl::PredefinedOperation::minimum
-        && operation != semantic::vhdl::PredefinedOperation::maximum) {
-        static const auto minimum_symbol = support::vhdl_symbol("minimum");
-        static const auto maximum_symbol = support::vhdl_symbol("maximum");
-        const auto row = expression->vhdl->resolved_standard;
-        if (row == support::StandardDeclaration::none) {
-            return std::nullopt;
-        }
-        const auto designator = support::vhdl_symbol(
-            semantic::vhdl_standard_catalog()[support::catalog_row(row)].name);
-        if (designator != minimum_symbol && designator != maximum_symbol) {
-            return std::nullopt;
-        }
-        return hir_vhdl_string_operands(*expression->vhdl)
-            ? std::optional { designator == maximum_symbol }
-            : std::nullopt;
-    }
-    return hir_vhdl_string_operands(*expression->vhdl)
-        ? std::optional { operation == semantic::vhdl::PredefinedOperation::maximum }
-        : std::nullopt;
+    const auto maximum = semantic::vhdl_predefined_extremum(*expression->vhdl);
+    return maximum && hir_vhdl_string_operands(*expression->vhdl) ? maximum
+                                                                  : std::nullopt;
 }
 
 bool Lowerer::hir_vhdl_string_operands(
@@ -38928,36 +38916,7 @@ std::optional<Lowerer::HirVhdlMinMaxShape> Lowerer::hir_vhdl_min_max_shape(
     // The implicitly declared MINIMUM and MAXIMUM (5.3.2.4) are the call's
     // stored predefined operation; a call of a declared function chose a
     // declaration (12.5).
-    // MINIMUM/MAXIMUM of a STD.STANDARD scalar type is a function row of
-    // the STANDARD catalog (16.3), its designator interned once.
-    const auto standard_extremum = [&]() -> std::optional<bool> {
-        const auto row = expression->vhdl->resolved_standard;
-        if (row == support::StandardDeclaration::none) {
-            return std::nullopt;
-        }
-        static const auto minimum_symbol = support::vhdl_symbol("minimum");
-        static const auto maximum_symbol = support::vhdl_symbol("maximum");
-        const auto designator = support::vhdl_symbol(
-            semantic::vhdl_standard_catalog()[support::catalog_row(row)].name);
-        if (designator == maximum_symbol) {
-            return true;
-        }
-        if (designator == minimum_symbol) {
-            return false;
-        }
-        return std::nullopt;
-    };
-    std::optional<bool> stored_maximum;
-    if (!expression->vhdl->resolved_declaration) {
-        const auto operation = expression->vhdl->predefined_operation;
-        if (operation == semantic::vhdl::PredefinedOperation::minimum
-            || operation == semantic::vhdl::PredefinedOperation::maximum) {
-            stored_maximum
-                = operation == semantic::vhdl::PredefinedOperation::maximum;
-        } else {
-            stored_maximum = standard_extremum();
-        }
-    }
+    const auto stored_maximum = semantic::vhdl_predefined_extremum(*expression->vhdl);
     if (!stored_maximum || hir_vhdl_string_extremum(expression_id)) {
         return std::nullopt;
     }
@@ -39264,8 +39223,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_min_max(
                     : (signed_compare ? BinaryOperator::less_signed
                                       : BinaryOperator::less_unsigned),
                 condition,
-                logic9 ? lower_hir_vhdl_logic9_positions(left) : left,
-                logic9 ? lower_hir_vhdl_logic9_positions(right) : right });
+                logic9 ? shaped_code().logic9_positions(left) : left,
+                logic9 ? shaped_code().logic9_positions(right) : right });
         }
         const auto result = allocate_register(
             register_width(left), register_domain(left));

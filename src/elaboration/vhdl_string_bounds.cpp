@@ -187,6 +187,25 @@ VhdlStringBoundsRegisters VhdlStringBoundsCode::keep(
     return kept;
 }
 
+VhdlStringBoundsRegisters VhdlStringBoundsCode::by_length(
+    const StringRegisterId text, const VhdlStringBounds& null,
+    const VhdlStringBounds& full) const
+{
+    const auto kept = keep(full);
+    const auto length = code_.allocate(32U, ValueDomain::Integer);
+    code_.operations.emplace_back(StringLength { length, text });
+    const auto empty
+        = binary(BinaryOperator::equal, length, integer(0), true);
+    const auto branch = code_.operations.size();
+    code_.operations.emplace_back(Branch { });
+    store(kept, null);
+    code_.operations[branch] = Branch { empty,
+        static_cast<InstructionIndex>(branch + 1U),
+        static_cast<InstructionIndex>(code_.operations.size()),
+        UnknownBranchPolicy::when_false };
+    return kept;
+}
+
 void VhdlStringSliceRecords::record(const RegisterCode& code,
     const semantic::ExpressionId slice, const VhdlSliceBounds& range)
 {

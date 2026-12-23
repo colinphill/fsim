@@ -187,7 +187,8 @@ struct ShapedPlace {
     // The direction is checked for a null slice too (8.5; owner Q-R31-1).
     if (descending != range.descending) {
         check_error(process, instruction, RunTimeCheck::index_range,
-            "a VHDL slice direction differs from its prefix's index range");
+            "VHDL slice direction differs from the direction of the index "
+            "range of its prefix");
     }
     if (length == 0U) {
         return { 0U, 0U };

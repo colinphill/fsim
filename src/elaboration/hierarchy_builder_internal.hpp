@@ -1294,6 +1294,21 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects);
+    /// The subtype an object of `declared`, whose index range is open, takes
+    /// from its initial value (IEEE 1076-2008 5.3.2.2, 6.5.6.2): the static
+    /// range of that value, or else the range it has when it is evaluated,
+    /// with the value that run gave.
+    [[nodiscard]] std::optional<std::pair<semantic::vhdl::SubtypeIndication,
+        std::optional<PackedLogic4>>>
+    compiled_vhdl_open_object(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::ExpressionId initializer,
+        const semantic::vhdl::SubtypeIndication& declared,
+        semantic::ScopeId scope,
+        const std::string& path,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
     // The declared subtype of an object completed by the shape of its
     // initial value; nullopt when that shape is not known.
     std::optional<semantic::vhdl::SubtypeIndication>

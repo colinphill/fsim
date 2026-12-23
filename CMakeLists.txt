@@ -1199,6 +1199,7 @@ add_library(
     src/elaboration/hierarchy_vhdl_processes.cpp
     src/elaboration/hierarchy_vhdl_resolution.cpp
     src/elaboration/vhdl_scalar_elements.cpp
+    src/elaboration/vhdl_shaped_code.cpp
     src/elaboration/vhdl_string_bounds.cpp
     src/elaboration/hierarchy_vhdl_subprograms.cpp
     src/elaboration/hierarchy_builder.cpp

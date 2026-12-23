@@ -1212,6 +1212,9 @@ struct AliasSignature {
     std::optional<SubtypeIndication> result;
 };
 
+/// `array` with its index range left open.
+[[nodiscard]] SubtypeIndication without_index_range(SubtypeIndication array);
+
 // Applies `owner`'s element constraints addressed to `step` ("" for its
 // array element, a record element's identifier in its lexical form
 // otherwise: record_element_identifier, 15.4.3) to `element`, the element's

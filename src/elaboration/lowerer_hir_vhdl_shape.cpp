@@ -807,9 +807,6 @@ Lowerer::hir_vhdl_concatenation_subtype(
         semantic::TypeId element_root;
     };
     std::vector<ArrayOperand> operands;
-    // The types of record operands, elements of an array of records
-    // (`v & item'(3, '1')`).
-    std::vector<semantic::TypeId> record_elements;
     // A string literal or aggregate takes its type from this context
     // (IEEE 1076-2008 9.3.2, 9.3.3.1); only the other operands fix it.
     const auto context_typed = [&](const semantic::ExpressionId operand) {
@@ -837,11 +834,7 @@ Lowerer::hir_vhdl_concatenation_subtype(
         const auto definition = operand_root.valid()
             ? specialized_hir_unit_->find_type(operand_root)
             : std::nullopt;
-        if (definition && definition->vhdl != nullptr
-            && definition->vhdl->form == semantic::vhdl::TypeForm::record) {
-            record_elements.push_back(operand_root);
-            continue;
-        }
+        // (A scalar or record operand is an element.)
         if (!definition || definition->vhdl == nullptr
             || definition->vhdl->form != semantic::vhdl::TypeForm::array) {
             continue;
@@ -858,7 +851,6 @@ Lowerer::hir_vhdl_concatenation_subtype(
     // arrays themselves (`rows & x"00"`).
     std::optional<semantic::vhdl::SubtypeIndication> array;
     semantic::TypeId root;
-    std::size_t arrays { };
     for (const auto& candidate : operands) {
         const bool fits = std::ranges::all_of(operands,
             [&](const ArrayOperand& operand) {
@@ -906,23 +898,6 @@ Lowerer::hir_vhdl_concatenation_subtype(
         }
         array.emplace();
         root = own_root;
-    } else {
-        arrays = static_cast<std::size_t>(std::ranges::count_if(operands,
-            [&](const ArrayOperand& operand) {
-                return operand.root == root;
-            }));
-        const auto context_operands = typed_operand
-            ? std::ranges::count_if(source.operands, context_typed)
-            : 0;
-        const auto element_root = std::ranges::find(operands, root,
-            &ArrayOperand::root)->element_root;
-        const auto elements = element_root.valid()
-            ? std::ranges::count(record_elements, element_root) : 0;
-        if (arrays == 0U
-            || operands.size() + static_cast<std::size_t>(context_operands + elements)
-                < 2U) {
-            return std::nullopt;
-        }
     }
     array->type_mark.target = root;
     array->type_mark.spelling.clear();
@@ -1091,12 +1066,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 || !hir_vhdl_array_type_family(*array)) {
                 continue;
             }
-            std::erase_if(array->constraints, [](const RangeConstraint& range) {
-                return range.kind == RangeKind::array_index;
-            });
-            array->unconstrained = true;
-            array->executable_width.reset();
-            return array;
+            return semantic::vhdl::without_index_range(*array);
         }
         return std::nullopt;
     };
@@ -1567,9 +1537,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
         // 9.2.4); a binary logical operation the left one's, or the array
         // operand's when the left is a scalar (STD_LOGIC_1164's scalar-array
         // forms). Only `not` takes its operand's value range when its shape
-        // is unknown (KF-1216-22); a binary operation whose left operand's
-        // shape is unknown keeps the first known one's (audit r20b A1-A3:
-        // the left-only rule broke the scalar-left forms; KF-1216-26).
+        // is unknown (KF-1216-22).
         if (source.kind == Kind::unary) {
             if (auto operand = hir_vhdl_shape(source.operands.front());
                 operand && operand->complete() && operand->ranges.size() == 1U) {
@@ -1602,7 +1570,32 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                     facts = std::move(operand);
                     break;
                 }
+                // An array operand decides: a literal or aggregate has the
+                // range it has in a context of the other operand's type
+                // (9.3.2, 9.3.3.3), any other its own, known or not.
+                if (index == 0U && !shifting
+                    && hir_vhdl_static_array_operand(source.operands[0])) {
+                    const auto context = hir_vhdl_expression_subtype(source.operands[1]);
+                    if (const auto type = context ? hir_effective_vhdl_subtype(*context)
+                                                  : std::nullopt) {
+                        facts = hir_vhdl_contextual_shape(
+                            source.operands[0], semantic::vhdl::without_index_range(*type), scope);
+                    }
+                    break;
+                }
             }
+        }
+    } else if (const auto* native = source.kind == Kind::binary
+            ? hir_vhdl_native_callee(expression_id) : nullptr;
+        native != nullptr
+        && native->package_id == semantic::VhdlNativePackage::ieee_std_logic_1164
+        && support::is_shift(source.operator_symbol)) {
+        // STD_LOGIC_1164's shift operators return `result (1 to l'length)`
+        // (IEEE 1076-2008 package body).
+        if (const auto length = hir_expression_width(
+                source.operands.front(), hir_process_scope_)) {
+            facts.emplace().ranges.push_back(
+                HirPackedRange { 1, static_cast<std::int64_t>(*length), false });
         }
     } else if (concatenation && !result) {
         // The predefined "&" yields its array operands' type (9.2.5); the
@@ -1956,9 +1949,17 @@ Lowerer::hir_vhdl_initialized_object_subtype(
                         width ? static_cast<long long>(*width) : -1LL));
         }
         if (named) {
-            HirVhdlShape contextual;
-            contextual.ranges.push_back(*named);
-            shape = std::move(contextual);
+            semantic::vhdl::Declaration inferred;
+            inferred.scope = scope;
+            inferred.form = semantic::vhdl::DeclarationForm::constant;
+            inferred.subtype = semantic::vhdl::without_index_range(declared);
+            inferred.initializer = initializer;
+            if (const auto range = hir_vhdl_unconstrained_constant_range(
+                    inferred, 0U, hir_process_scope_)) {
+                HirVhdlShape contextual;
+                contextual.ranges.push_back(*range);
+                shape = std::move(contextual);
+            }
         } else if (!aggregate && open && open->ranges.size() == 1U
             && !open->ranges.front() && hir_vhdl_null_value(initializer)) {
             // A null literal starts at the index subtype's 'LEFT too, and

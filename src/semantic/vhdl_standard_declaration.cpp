@@ -129,4 +129,28 @@ std::optional<vhdl::ProvidedType> provided_type_of(
     }
 }
 
+std::optional<bool> vhdl_predefined_extremum(const vhdl::Expression& expression)
+{
+    if (expression.kind != vhdl::ExpressionKind::call || expression.resolved_declaration) {
+        return std::nullopt;
+    }
+    if (expression.predefined_operation == vhdl::PredefinedOperation::minimum) {
+        return false;
+    }
+    if (expression.predefined_operation == vhdl::PredefinedOperation::maximum) {
+        return true;
+    }
+    if (expression.resolved_standard == support::StandardDeclaration::none) {
+        return std::nullopt;
+    }
+    // The rows' designators, interned once.
+    static const auto minimum_symbol = support::vhdl_symbol("minimum");
+    static const auto maximum_symbol = support::vhdl_symbol("maximum");
+    const auto designator = support::vhdl_symbol(
+        vhdl_standard_catalog()[support::catalog_row(expression.resolved_standard)].name);
+    return designator == maximum_symbol ? std::optional { true }
+        : designator == minimum_symbol  ? std::optional { false }
+                                        : std::nullopt;
+}
+
 } // namespace fsim::semantic

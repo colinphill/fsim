@@ -74,7 +74,7 @@ RAW: dict[str, tuple[re.Pattern[str], tuple[str, ...], str | None]] = {
 # clause -> owner file or None; a file counts once per clause it cites.
 CLAUSES: dict[str, str | None] = {
     "9.2.5": "src/semantic/vhdl_range_rules.hpp",  # "&" result bounds
-    "9.3.3.3": None,    # VHDL array aggregates: bounds of the result
+    "9.3.3.3": "src/semantic/vhdl_range_rules.hpp",  # aggregate bounds
     "4.2.2.2": None,    # VHDL constant and variable class formals
 }
 _CLAUSE_CITE = r"(?<![\d.]){}(?![\d])"
@@ -111,7 +111,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_builder.cpp": {"raw:sv-resolver": 4, "raw:verify-branch": 3},
     "src/elaboration/hierarchy_builder_internal.hpp": {"raw:verify-branch": 2},
     "src/elaboration/hierarchy_coverage_monitors.cpp": {"raw:verify-branch": 2},
-    "src/elaboration/hierarchy_packages.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:type-test": 1, "raw:range-kind-read": 39, "raw:sv-resolver": 74, "raw:verify-branch": 21},
+    "src/elaboration/hierarchy_packages.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:type-test": 1, "raw:range-kind-read": 35, "raw:sv-resolver": 74, "raw:verify-branch": 21},
     "src/elaboration/hierarchy_resolution.cpp": {"raw:sv-resolver": 2, "raw:verify-branch": 1},
     "src/elaboration/hierarchy_specify.cpp": {"raw:sv-resolver": 3},
     "src/elaboration/hierarchy_sv_constant_evaluator.cpp": {"def:sv-layout": 3, "raw:sv-resolver": 32, "raw:verify-branch": 1},
@@ -124,10 +124,10 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_vhdl_elaboration_evaluation.cpp": {"raw:range-kind-read": 1},
     "src/elaboration/hierarchy_vhdl_resolution.cpp": {"raw:verify-branch": 1},
     "src/elaboration/lowerer_body_cache.cpp": {"raw:verify-branch": 1},
-    "src/elaboration/lowerer_hir_callable.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 16, "raw:range-kind-read": 24, "raw:sv-resolver": 41, "raw:verify-branch": 31},
+    "src/elaboration/lowerer_hir_callable.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 16, "raw:range-kind-read": 22, "raw:sv-resolver": 41, "raw:verify-branch": 31},
     "src/elaboration/lowerer_hir_capability.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 6, "def:sv-layout": 8, "def:type-test": 1, "def:vhdl-range": 25, "raw:range-kind-read": 93, "raw:sv-resolver": 24, "raw:verify-branch": 54},
     "src/elaboration/lowerer_hir_container.cpp": {"raw:sv-resolver": 3, "raw:verify-branch": 2},
-    "src/elaboration/lowerer_hir_expression.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 2, "def:sv-layout": 4, "def:vhdl-range": 14, "raw:range-kind-read": 39, "raw:sv-resolver": 3, "raw:verify-branch": 18},
+    "src/elaboration/lowerer_hir_expression.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 2, "def:sv-layout": 4, "def:vhdl-range": 14, "raw:range-kind-read": 38, "raw:sv-resolver": 3, "raw:verify-branch": 18},
     "src/elaboration/lowerer_hir_file.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 1, "raw:verify-branch": 2},
     "src/elaboration/lowerer_hir_file_image.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 1},
     "src/elaboration/lowerer_hir_let.cpp": {"raw:sv-resolver": 1},
@@ -139,8 +139,8 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/lowerer_hir_vhdl_access.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 9, "raw:range-kind-read": 23, "raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_vhdl_fixed.cpp": {"clause:4.2.2.2": 1, "def:vhdl-range": 6, "raw:range-kind-read": 3},
     "src/elaboration/lowerer_hir_vhdl_float.cpp": {"def:constant-eval": 2, "def:vhdl-range": 1, "raw:range-kind-read": 1},
-    "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 8, "raw:range-kind-read": 16, "raw:verify-branch": 3},
-    "src/elaboration/lowerer_hir_vhdl_shaped.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 63, "raw:range-kind-read": 16, "raw:verify-branch": 1},
+    "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 8, "raw:range-kind-read": 15, "raw:verify-branch": 3},
+    "src/elaboration/lowerer_hir_vhdl_shaped.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 62, "raw:range-kind-read": 16, "raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_vhdl_shaped_record.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 10, "raw:range-kind-read": 3, "raw:verify-branch": 2},
     "src/elaboration/lowerer_hir_vhdl_shaped_result.cpp": {"def:vhdl-range": 2},
     "src/elaboration/lowerer_hir_vhdl_special.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 1, "raw:sv-resolver": 1, "raw:verify-branch": 10},
