@@ -1072,6 +1072,143 @@ begin
   end process;
 end architecture;
 
+-- A generic without an actual has its default's range (6.5.6.2, 9.3.2).
+library ieee;
+use ieee.std_logic_1164.all;
+use work.operator_result_range_pkg.all;
+entity operator_result_range_default is
+  generic (g : bit_vector := "101"; one : std_logic_vector := "1");
+end entity;
+architecture sim of operator_result_range_default is
+  function ones(x : std_logic_vector) return natural is
+    variable n : natural := 0;
+  begin
+    for i in x'range loop
+      if x(i) = '1' then
+        n := n + 1;
+      end if;
+    end loop;
+    return n + 10 * x'left;
+  end function;
+begin
+  process
+    variable failures : natural := 0;
+  begin
+    held("default of a generic", g, 0, 2, "101", failures);
+    assert failures = 0 and ones(one) = 1
+      report "FAIL: one-element default of a generic" severity failure;
+    wait;
+  end process;
+end architecture;
+
+-- An open UNSIGNED port has its actual's index range (6.5.6.3), read by index.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity operator_result_range_port is
+  port (p : in unsigned; l, r : in integer);
+end entity;
+architecture sim of operator_result_range_port is
+  procedure bounds(x : unsigned; l, r : integer) is
+  begin
+    assert x'left = l and x'right = r and x(l) = '1' and x(r) = '1'
+      report "FAIL: open UNSIGNED port has " & integer'image(x'left) & ", "
+        & integer'image(x'right) severity failure;
+  end procedure;
+begin
+  process
+  begin
+    wait for 1 ns;
+    bounds(p, l, r);
+    wait;
+  end process;
+end architecture;
+
+-- A generic constant has the index range of the value a function returns.
+entity operator_result_range_returned is
+  generic (tag : string; g : bit_vector; l, r : integer);
+end entity;
+architecture sim of operator_result_range_returned is
+begin
+  assert g'left = l and g'right = r
+    report "FAIL: generic from " & tag & " has " & integer'image(g'left) & ", "
+      & integer'image(g'right) severity failure;
+end architecture;
+
+-- A numeric_std shift of a one-element UNSIGNED returns 0 downto 0, one of a
+-- null UNSIGNED NAU, 0 downto 1.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity operator_result_range_numeric is
+end entity;
+architecture sim of operator_result_range_numeric is
+  constant cu : unsigned(9 downto 4) := "100110";
+  constant turned : unsigned := cu(5 downto 5) ror 2;
+  function one_shifted(x : unsigned) return unsigned is
+  begin
+    return x(3 to 3) srl 0;
+  end function;
+  constant none : unsigned(3 downto 4) := "";
+  constant none_shifted : unsigned := none sll 1;
+  signal one : unsigned(3 downto 3) := "1";
+  signal three : unsigned(2 to 4) := "101";
+  type bits is array (natural range <>) of bit;
+  type reals is array (integer range <>) of real;
+  constant b : bit_vector(9 downto 2) := "10100101";
+  constant q : bit_vector(2 to 6) := "01000";
+  constant r : reals(3 downto 0) := (1.5, 2.5, 3.5, 4.5);
+  function converted(n : integer) return bit_vector is
+  begin
+    return bit_vector(bits(b(n + 2 downto n)));
+  end function;
+  function shifted(n : integer) return bit_vector is
+  begin
+    return b(n + 2 downto n) sll 0;
+  end function;
+  function lesser(n : integer) return bit_vector is
+  begin
+    return minimum(q(n + 1 to n + 3), q(4 to 6)) and "000";
+  end function;
+begin
+  a : entity work.operator_result_range_port port map (one, 3, 3);
+  c : entity work.operator_result_range_port port map (three, 2, 4);
+  d : entity work.operator_result_range_returned
+    generic map ("a conversion", converted(3), 5, 3);
+  e : entity work.operator_result_range_returned
+    generic map ("a shift", shifted(3), 5, 3);
+  f : entity work.operator_result_range_returned
+    generic map ("an AND of a MINIMUM", lesser(3), 4, 6);
+  process
+    procedure numbered(tag : string; x : unsigned) is
+    begin
+      assert x'left = 0 and x'right = 0 and not x'ascending and x = "1"
+        report "FAIL: " & tag & " has " & integer'image(x'left) severity failure;
+    end procedure;
+    variable wu : unsigned(1 to 4) := "1011";
+    variable z : integer := 3;
+    procedure ranged(tag : string; x : bit_vector; l, r : integer) is
+    begin
+      assert x'left = l and x'right = r
+        report "FAIL: actual " & tag & " has " & integer'image(x'left) & ", "
+          & integer'image(x'right) severity failure;
+    end procedure;
+  begin
+    ranged("conversion", bit_vector(bits(b(z + 2 downto z))), 5, 3);
+    ranged("one-element conversion", bit_vector(bits(b(z downto z))), 3, 3);
+    ranged("shift", b(z + 2 downto z) sll 1, 5, 3);
+    ranged("AND", b(z + 2 downto z) and "101", 5, 3);
+    ranged("AND of a MINIMUM", lesser(z), 4, 6);
+    assert none_shifted'left = 0 and none_shifted'right = 1
+      report "FAIL: shift of a null UNSIGNED" severity failure;
+    assert r(3 downto 2) /= (r(z downto 3) & (-0.25))
+      report "FAIL: negated REAL element of a concatenation" severity failure;
+    numbered("numeric shift constant", turned);
+    numbered("numeric shift result", one_shifted(wu));
+    wait;
+  end process;
+end architecture;
+
 library ieee;
 use ieee.std_logic_1164.all;
 use work.operator_result_range_pkg.all;
@@ -1090,6 +1227,19 @@ architecture sim of bf_vhdl_operator_result_index_range is
   begin
     return ca(n + 2 downto n) xor id(ca(8 downto 6));
   end function;
+  -- A function's result keeps the range of a package operator and of a
+  -- concatenation of a type with a descending index subtype.
+  function logic_result(x : std_logic_vector) return std_logic_vector is
+  begin
+    return "110" and x(3 to 5);
+  end function;
+  subtype down_index is integer range 31 downto 0;
+  type down_vector is array (down_index range <>) of bit;
+  constant cd : down_vector(9 downto 4) := "100110";
+  function joined_result return down_vector is
+  begin
+    return cd(8 downto 8) & (cd(8 downto 6) sll 1);
+  end function;
   -- An evaluated constant has its value's range with its direction: one
   -- element, none, and the package functions' own result ranges.
   constant one_down : bit_vector := ca(8 downto 8);
@@ -1097,6 +1247,8 @@ architecture sim of bf_vhdl_operator_result_index_range is
   constant null_down : bit_vector := ca(6 downto 9);
   constant null_up   : bit_vector := cb(5 to 2);
   constant cl : std_logic_vector(2 to 7) := "101100";
+  constant sliced : bit_vector := ca(7 downto 4);
+  alias renamed : bit_vector is sliced;
   constant logic_shift : std_logic_vector := cl sll 1;
   -- Only the evaluation of these initial values gives their ranges.
   function text_id(x : string) return string is
@@ -1118,6 +1270,8 @@ begin
     generic map ("generic maximum", maximum(ca(8 downto 6), cb(3 to 5)), 3, 5, "011");
   x : entity work.operator_result_range_generic
     generic map ("null generic", id(ca(6 downto 9)), 6, 9, "");
+  y : entity work.operator_result_range_default;
+  z : entity work.operator_result_range_numeric;
   process
     variable failures : natural := 0;
     variable n : integer := 3;
@@ -1135,6 +1289,13 @@ begin
         failures := failures + 1;
       end if;
     end procedure;
+    procedure nested(x : std_logic_vector) is
+    begin
+      if x'left /= 4 or x'right /= 4 or x /= "1" then
+        report "nested qualified slice: got " & integer'image(x'left) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
     procedure element_joined(x : std_logic_vector) is
     begin
       if x'left /= 0 or x'right /= 0 or x /= "1" then
@@ -1144,6 +1305,15 @@ begin
       end if;
     end procedure;
     variable one : std_logic_vector(8 downto 8) := "1";
+    variable cv : std_logic_vector(2 to 7) := "101100";
+    procedure joined(x : down_vector) is
+    begin
+      if x'left /= 31 or x'right /= 28 or x'ascending or x /= "0010" then
+        report "joined result: got " & integer'image(x'left) & " and "
+          & integer'image(x'right) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
   begin
     held("minimum", minimum(ca(8 downto 6), cb(3 to 5)), 8, 6, "001", failures);
     held("maximum", maximum(ca(8 downto 6), cb(3 to 5)), 3, 5, "011", failures);
@@ -1155,6 +1325,10 @@ begin
     held("constant xor", masked, 8, 6, "010", failures);
     held("null result", null_result, 5, 2, "", failures);
     held("logical result", logical_result(6), 8, 6, "000", failures);
+    shifted("logic result", logic_result(cv), 3);
+    held("alias of a constant", renamed, 7, 4, "0110", failures);
+    nested(std_logic_vector'(std_logic_vector'(cl(n + 1 to n + 1))));
+    joined(joined_result);
     of_formals(ca, cb);
     shifted("one-element shift", one ror 1, 1);
     element_joined(std_logic_vector'(one(6 downto 9) & one(8)));

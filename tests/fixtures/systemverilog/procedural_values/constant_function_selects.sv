@@ -67,8 +67,56 @@ endclass
 class constant_derived extends constant_outer #(5);
 endclass
 
+// A class constant has the type and width of its own declaration (6.20.2,
+// 8.25.1), whatever the expression that reads it.
+class constant_untyped #(int W = 8);
+  localparam SUM = 8'd250 + 8'd12;
+  localparam INVERTED = ~4'd3;
+  localparam byte NARROW = 9'd300 + W;
+endclass
+
 module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 5,
     parameter logic [3:0] X = 4'b0x0z);
+  localparam int KEYED[4] = '{1: 1, default: 0};
+  localparam bit [7:0] KEYED_DOWN[2:0] = '{2: 9, default: 5};
+  localparam int count = 5;
+  function automatic int hidden(input int n);
+    int count = 0;
+    while (n > 0) begin
+      count++;
+      n--;
+    end
+    return count;
+  endfunction
+  function automatic int first_value(input int n);
+    int kept = n;
+    int twice = kept * 2;
+    kept = 7;
+    n = 0;
+    return twice;
+  endfunction
+  function automatic int first_values(input int n);
+    int kept[2] = '{n, n + 1};
+    n = 9;
+    return kept[1];
+  endfunction
+  function automatic int keyed_local(input int n);
+    int kept[3] = '{1: n, default: 7};
+    return kept[0] * 10 + kept[1];
+  endfunction
+  localparam int HIDDEN = hidden(3);
+  localparam int FIRST_VALUE = first_value(3);
+  localparam int FIRST_VALUES = first_values(3);
+  localparam int UNTYPED = constant_untyped#(12)::SUM;
+  localparam int INVERTED = constant_untyped#(12)::INVERTED;
+  localparam int NARROW = constant_untyped#(4)::NARROW;
+  int g5 = 0, g6 = 0;
+  if (KEYED[1] == 1) begin : keyed_on
+    initial g5 = 1;
+  end
+  if (constant_untyped#(12)::SUM == 6) begin : untyped_on
+    initial g6 = 1;
+  end
   import constant_types::*;
   localparam int S1 = nibble_t'(4'hf);
   localparam int S2 = LOW;
@@ -163,6 +211,20 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     `CK("two-state member read", READ_B, 6'b000000)
     `CK("four-state member read", READ_A, 4'bxxxx)
     `CK("two-state member of a local", READ_LOCAL, 6'b000000)
+    `CK("array item by index", KEYED[1], 1)
+    `CK("array default item", KEYED[3], 0)
+    `CK("array item by index, descending", KEYED_DOWN[2] * 10 + KEYED_DOWN[1], 95)
+    `CK("generate if array item", g5, 1)
+    `CK("array item in a constant function", keyed_local(2), 72)
+    `CK("local hides a parameter", hidden(3), 3)
+    `CK("constant local hides a parameter", HIDDEN, 3)
+    `CK("local keeps its first value", FIRST_VALUE, 6)
+    `CK("local array keeps its first values", FIRST_VALUES, 4)
+    `CK("untyped class constant", UNTYPED, 6)
+    `CK("untyped class constant in an expression", constant_untyped#(12)::SUM + 0, 6)
+    `CK("untyped class constant complement", INVERTED, 12)
+    `CK("typed class constant", NARROW, 48)
+    `CK("generate if untyped class constant", g6, 1)
     chain = new;
     `CK("class chain in method", chain.width(), 20)
     `CK("class chain with array", constant_chain#(9, '{3, 4})::S, 24)

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/constraint_solver.hpp"
 
+#include "constraint_bounds_internal.hpp"
+
 #include <array>
 #include <algorithm>
 #include <numeric>
 #include <optional>
 #include <compare>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -729,11 +732,11 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
       return rejected;
     });
   }
-  // A variable left one value is assigned first; that changes no other
+  // A variable left one value, or none, is assigned first; that changes no other
   // variable's order, so the search finds the same assignment.
   auto variable_order = search_order();
   std::ranges::stable_partition(variable_order, [&](const auto variable) {
-    return candidates[variable].size() == 1U;
+    return candidates[variable].size() <= 1U;
   });
   // A variable with a guarded distribution follows the guard's variables,
   // so its weights are known when it is assigned.
@@ -908,12 +911,33 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
   // Values solved for a variable beyond its domain; candidate index
   // `domain.size() + k` names the k-th.
   std::vector<std::vector<PackedLogic4>> synthesized(variables_.size());
+  // The numbers its domain and those values hold, once one was solved.
+  std::vector<std::unordered_set<std::uint64_t>> known_words(variables_.size());
   const auto value_at = [&](const std::size_t variable,
                             const std::size_t index) -> const PackedLogic4& {
     const auto& domain = variables_[variable].domain;
     return index < domain.size()
         ? domain[index]
         : synthesized[variable][index - domain.size()];
+  };
+  // The antecedent and the consequent of the implication `node` is, if any.
+  // (An operand precedes its operation in the graph.)
+  using Graph = SystemVerilogConstraintExpression;
+  const auto implication = [](const Graph& graph, const std::size_t id)
+      -> std::optional<std::pair<std::size_t, std::size_t>> {
+    const auto& node = graph.nodes[id];
+    if (node.operation != SystemVerilogConstraintExpressionOperator::LogicalOr
+        || node.operands.size() != 2U || node.operands[0] >= id
+        || node.operands[1] >= id) {
+      return std::nullopt;
+    }
+    const auto& inverted = graph.nodes[node.operands[0]];
+    if (inverted.operation
+            != SystemVerilogConstraintExpressionOperator::LogicalNot
+        || inverted.operands.size() != 1U) {
+      return std::nullopt;
+    }
+    return std::pair{inverted.operands.front(), node.operands[1]};
   };
   // A hard `lhs == rhs` clause left with one open variable, affine in it
   // with slope +-1 (sums, differences), is solved for that variable: a
@@ -934,26 +958,9 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
     // An implication whose antecedent already holds constrains by its
     // consequent (`a -> x % 16 == 0`, IEEE 1800-2017 18.5.6).
     auto root_id = graph.root;
-    std::vector<decltype(root_id)> peeled;
-    for (;;) {
-      if (std::ranges::find(peeled, root_id) != peeled.end()) {
-        break;
-      }
-      peeled.push_back(root_id);
-      const auto& node = graph.nodes[root_id];
-      if (node.operation != SystemVerilogConstraintExpressionOperator::LogicalOr
-          || node.operands.size() != 2U
-          || node.operands[0] >= graph.nodes.size()) {
-        break;
-      }
-      const auto& inverted = graph.nodes[node.operands[0]];
-      if (inverted.operation
-              != SystemVerilogConstraintExpressionOperator::LogicalNot
-          || inverted.operands.size() != 1U) {
-        break;
-      }
+    while (const auto implied = implication(graph, root_id)) {
       auto antecedent = graph;
-      antecedent.root = inverted.operands.front();
+      antecedent.root = implied->first;
       // An antecedent reading an open variable is not yet decided.
       ++clause_evaluations;
       const auto holds = evaluate_systemverilog_constraint_expression_partially(
@@ -962,7 +969,7 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
           || holds.low_word().bval != 0U || holds.low_word().aval == 0U) {
         return false;
       }
-      root_id = node.operands[1];
+      root_id = implied->second;
     }
     const auto& root = graph.nodes[root_id];
     if (root.operation != SystemVerilogConstraintExpressionOperator::Equal
@@ -1015,12 +1022,15 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
     const bool satisfied = clause.evaluate(assignment) == State::Satisfied;
     assigned_values[unit].reset();
     if (!satisfied) return false;
-    if (std::ranges::find(variables_[unit].domain, value)
-            != variables_[unit].domain.end()
-        || std::ranges::find(synthesized[unit], value)
-            != synthesized[unit].end()) {
-      return true;
+    if (known_words[unit].empty()) {
+      for (const auto& known : variables_[unit].domain) {
+        if (!known.is_logic9() && known.width() <= 64U
+            && known.low_word().bval == 0U) {
+          known_words[unit].insert(known.low_word().aval);
+        }
+      }
     }
+    if (!known_words[unit].insert(solution).second) return true;
     synthesized[unit].push_back(std::move(value));
     candidates[unit].insert(candidates[unit].begin(),
         variables_[unit].domain.size() + synthesized[unit].size() - 1U);
@@ -1029,6 +1039,95 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
   // A clause left with one unassigned variable must allow one of its
   // values; otherwise no completion of the assignment satisfies it.
   constexpr std::size_t forward_check_values = 4096U;
+  // The candidates of a variable with many, by ascending number. (Those of
+  // a variable with a guarded distribution change during the search.)
+  struct Ascending {
+    std::vector<__int128> numbers;
+    std::vector<std::size_t> indices;
+  };
+  std::vector<std::optional<Ascending>> ascending(variables_.size());
+  const auto ascending_of = [&](const std::size_t variable)
+      -> const Ascending* {
+    if (guarded_variable[variable]) return nullptr;
+    if (!ascending[variable]) {
+      auto& result = ascending[variable].emplace();
+      const auto& profile = variables_[variable].profile;
+      std::vector<std::pair<__int128, std::size_t>> pairs;
+      for (const auto index : candidates[variable]) {
+        const std::array one{value_at(variable, index)};
+        const auto number
+            = systemverilog_constraint_value_interval(one, profile);
+        if (!number) {
+          pairs.clear();
+          break;
+        }
+        pairs.emplace_back(number->low, index);
+      }
+      std::ranges::sort(pairs);
+      for (const auto& [number, index] : pairs) {
+        result.numbers.push_back(number);
+        result.indices.push_back(index);
+      }
+    }
+    return ascending[variable]->numbers.empty() ? nullptr
+                                                : &*ascending[variable];
+  };
+  // Tells `accept` the candidates of the open variable `variable` that
+  // satisfy `clause`, until it returns false. Nothing when the clause's
+  // ranges leave more than `budget` steps to look at.
+  const auto satisfying = [&](const SystemVerilogConstraintClause& clause,
+                              const std::size_t variable,
+                              std::size_t budget, const auto& accept) -> bool {
+    const auto* const sorted
+        = clause.expression ? ascending_of(variable) : nullptr;
+    if (sorted == nullptr) return false;
+    visit_systemverilog_constraint_candidates(*clause.expression, assignment,
+        variable, sorted->numbers,
+        [&](const std::size_t first, const std::size_t last,
+            const bool holds) {
+          if (budget == 0U) return false;
+          --budget;
+          for (auto at = first; at < last; ++at) {
+            const auto index = sorted->indices[at];
+            if (!holds) {
+              assigned_values[variable] = value_at(variable, index);
+              ++clause_evaluations;
+              const bool violated
+                  = clause.evaluate(assignment) == State::Violated;
+              assigned_values[variable].reset();
+              if (violated) continue;
+            }
+            if (!accept(index)) return false;
+          }
+          return true;
+        });
+    return budget != 0U;
+  };
+  // A variable whose candidates the search itself adds to or reorders: a
+  // rejection that reads them follows from every value connected with it.
+  auto changing = guarded_variable;
+  for (const auto& clause : clauses_) {
+    if (clause.soft || !clause.expression
+        || clause.expression->root >= clause.expression->nodes.size()) {
+      continue;
+    }
+    // Only an equality is solved (`synthesize`).
+    std::size_t root = clause.expression->root;
+    while (const auto implied = implication(*clause.expression, root)) {
+      root = implied->second;
+    }
+    if (clause.expression->nodes[root].operation
+        != SystemVerilogConstraintExpressionOperator::Equal) {
+      continue;
+    }
+    for (const auto variable : clause.variables) {
+      if (variable < variables_.size()
+          && variables_[variable].extent
+              == SystemVerilogConstraintDomainExtent::Sampled) {
+        changing[variable] = true;
+      }
+    }
+  }
   const auto supported = [&](const SystemVerilogConstraintClause& clause) {
     std::optional<SystemVerilogConstraintVariableId> open;
     for (const auto variable : clause.variables) {
@@ -1039,12 +1138,31 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
       open = variable;
     }
     if (!open) return true;
+    bool allowed_value{};
+    // Whether the ranges of the clause tell if it allows a candidate.
+    const auto decided = [&](const std::size_t budget) {
+      assigned_values[*open].reset();
+      return satisfying(clause, *open, budget,
+                 [&](const std::size_t) {
+                   allowed_value = true;
+                   return false;
+                 })
+          || allowed_value;
+    };
     if (candidates[*open].size() > forward_check_values) {
-      (void)synthesize(clause, *open);
-      return true;
+      return synthesize(clause, *open) || !decided(forward_check_values)
+          || allowed_value;
     }
     bool found{};
+    std::size_t tried{};
     for (const auto index : candidates[*open]) {
+      // Usually one of the first is allowed, or the ranges soon tell that
+      // none is.
+      if (tried++ == 16U && !changing[*open]
+          && decided(candidates[*open].size() / 16U + 2U)) {
+        found = allowed_value;
+        break;
+      }
       assigned_values[*open] = value_at(*open, index);
       ++clause_evaluations;
       if (clause.evaluate(assignment) != State::Violated) {
@@ -1055,12 +1173,35 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
     assigned_values[*open].reset();
     return found || synthesize(clause, *open);
   };
+  // Why the values tried at one depth of the search were rejected: the
+  // clauses whose assigned variables decide it; or every variable connected
+  // with the depth's, or every one assigned.
+  struct Reason {
+    std::vector<std::size_t> clauses;
+    bool connected{};
+    bool all{};
+    void add(const std::size_t clause) {
+      const auto at = std::ranges::lower_bound(clauses, clause);
+      if (at == clauses.end() || *at != clause) clauses.insert(at, clause);
+    }
+  };
+  std::vector<Reason> reasons(variables_.size());
+  const auto blame = [&](Reason& reason, const std::size_t index) {
+    if (std::ranges::any_of(clauses_[index].variables, [&](const auto variable) {
+          return variable >= variables_.size() || changing[variable];
+        })) {
+      reason.connected = true;
+    } else {
+      reason.add(index);
+    }
+  };
   const auto violated_after = [&](const SystemVerilogConstraintVariableId
-                                      assigned) {
+                                      assigned, Reason& reason) {
     for (const auto index : unbound_clauses) {
       if (!enforced[index]) continue;
       ++clause_evaluations;
       if (clauses_[index].evaluate(assignment) == State::Violated) {
+        reason.all = true;
         return true;
       }
     }
@@ -1069,10 +1210,155 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
       const auto& clause = clauses_[index];
       ++clause_evaluations;
       const auto state = clause.evaluate(assignment);
-      if (state == State::Violated) return true;
-      if (state == State::Undetermined && !supported(clause)) return true;
+      if (state == State::Violated
+          || (state == State::Undetermined && !supported(clause))) {
+        blame(reason, index);
+        return true;
+      }
     }
     return false;
+  };
+  // The domain indices of `variable` that satisfy every enforced clause it
+  // alone leaves open, when it has many candidates; empty when no clause
+  // says. The search skips the others and visits the rest in order.
+  const auto permitted_by = [&](const std::size_t variable,
+                                Reason& reason) {
+    std::vector<bool> result;
+    if (candidates[variable].size() <= forward_check_values) return result;
+    for (const auto at : clauses_of[variable]) {
+      const auto& clause = clauses_[at];
+      if (!enforced[at]
+          || std::ranges::any_of(clause.variables, [&](const auto other) {
+               return other != variable && other < variables_.size()
+                   && !assigned_values[other];
+             })) {
+        continue;
+      }
+      std::vector<bool> allows(variables_[variable].domain.size());
+      if (!satisfying(clause, variable, forward_check_values,
+              [&](const std::size_t index) {
+                if (index < allows.size()) allows[index] = true;
+                return true;
+              })) {
+        continue;
+      }
+      blame(reason, at);
+      if (result.empty()) {
+        result = std::move(allows);
+      } else {
+        for (std::size_t index = 0; index < result.size(); ++index) {
+          result[index] = result[index] && allows[index];
+        }
+      }
+    }
+    return result;
+  };
+  // Drops the values of each completely listed variable that a hard clause
+  // rejects whatever the clause's open variables are; one left a single
+  // value is no longer open. The others keep their order, so the search
+  // finds the same assignment.
+  const auto narrow = [&] {
+    const auto settle = [&] {
+      bool settled{};
+      for (std::size_t variable = 0; variable < variables_.size(); ++variable) {
+        if (!assigned_values[variable] && candidates[variable].size() == 1U
+            && !changing[variable]) {
+          assigned_values[variable]
+              = value_at(variable, candidates[variable].front());
+          settled = true;
+        }
+      }
+      return settled;
+    };
+    for (auto& value : assigned_values) value.reset();
+    (void)settle();
+    do {
+      for (const auto& clause : clauses_) {
+        if (clause.soft) continue;
+        for (const auto variable : clause.variables) {
+          if (variable >= variables_.size() || assigned_values[variable]
+              || variables_[variable].extent
+                  != SystemVerilogConstraintDomainExtent::Complete) {
+            continue;
+          }
+          std::vector<bool> allows(variables_[variable].domain.size());
+          if (satisfying(clause, variable, forward_check_values,
+                  [&](const std::size_t index) {
+                    allows[index] = true;
+                    return true;
+                  })
+              && std::erase_if(candidates[variable],
+                     [&](const std::size_t index) { return !allows[index]; })
+                  != 0U) {
+            ascending[variable].reset();
+          }
+        }
+      }
+    } while (settle());
+    for (auto& value : assigned_values) value.reset();
+  };
+  bool narrowed{};
+  constexpr std::uint64_t long_search = 65536U;
+  const auto prepared = clause_evaluations;
+  std::vector<std::size_t> depth_of(variables_.size());
+  for (std::size_t depth = 0; depth < variable_order.size(); ++depth) {
+    depth_of[variable_order[depth]] = depth;
+  }
+  // The depth before each one whose variable is connected with its own by
+  // clauses and the guards of distributions, directly or through others: no
+  // other value bears on it. (A clause that names no variable may read any.)
+  std::vector<std::optional<std::size_t>> connected_before(variables_.size());
+  {
+    std::vector<std::size_t> root(variables_.size());
+    std::iota(root.begin(), root.end(), 0U);
+    const auto root_of = [&](std::size_t variable) {
+      while (root[variable] != variable) {
+        root[variable] = root[root[variable]];
+        variable = root[variable];
+      }
+      return variable;
+    };
+    const auto join = [&](const std::size_t left, const std::size_t right) {
+      if (left < root.size() && right < root.size()) {
+        root[root_of(left)] = root_of(right);
+      }
+    };
+    for (const auto& clause : clauses_) {
+      for (const auto variable : clause.variables) {
+        join(clause.variables.front(), variable);
+      }
+    }
+    for (const auto& distribution : distributions_) {
+      if (!distribution.guard) continue;
+      for (const auto& node : distribution.guard->nodes) {
+        if (node.operation
+            == SystemVerilogConstraintExpressionOperator::Variable) {
+          join(distribution.variable, node.variable);
+        }
+      }
+    }
+    std::vector<std::optional<std::size_t>> last(variables_.size());
+    for (std::size_t depth = 0; depth < variable_order.size(); ++depth) {
+      auto& before = last[unbound_clauses.empty()
+              ? root_of(variable_order[depth]) : 0U];
+      connected_before[depth] = before;
+      before = depth;
+    }
+  }
+  // The latest depth before `depth` whose value `reason` follows from.
+  const auto latest_of = [&](const Reason& reason, const std::size_t depth)
+      -> std::optional<std::size_t> {
+    if (depth == 0U) return std::nullopt;
+    if (reason.all) return depth - 1U;
+    auto latest = reason.connected ? connected_before[depth] : std::nullopt;
+    for (const auto index : reason.clauses) {
+      for (const auto variable : clauses_[index].variables) {
+        if (depth_of[variable] < depth) {
+          latest = std::max(latest.value_or(0U), depth_of[variable]);
+        }
+      }
+    }
+    return latest;
   };
   enum class Outcome : std::uint8_t { Found, Unsatisfiable, Exhausted };
   auto exhausted_resource = SystemVerilogConstraintResource::None;
@@ -1080,13 +1366,26 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
   const auto search = [&]() -> Outcome {
     for (auto& value : assigned_values) value.reset();
     std::vector<std::size_t> next_index(variables_.size());
+    // Per depth, the domain indices worth trying; empty when all are.
+    std::vector<std::vector<bool>> permitted(variables_.size());
     std::size_t depth{};
     while (true) {
       if (elapsed(limits_, clock_, start)) {
         exhausted_resource = SystemVerilogConstraintResource::ElapsedWork;
         return Outcome::Exhausted;
       }
+      // A search that proves long starts again on the narrowed values.
+      if (!narrowed && clause_evaluations - prepared > long_search) {
+        narrowed = true;
+        narrow();
+        std::ranges::fill(next_index, 0U);
+        depth = 0U;
+      }
       const auto variable = variable_order[depth];
+      if (next_index[depth] == 0U) {
+        reasons[depth] = { };
+        reasons[depth].connected = changing[variable];
+      }
       if (next_index[depth] == 0U && guarded_variable[variable]) {
         auto order = value_order(variable, true);
         std::erase_if(order, [&](const std::size_t index) {
@@ -1094,11 +1393,30 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
         });
         candidates[variable] = std::move(order);
       }
+      if (next_index[depth] == 0U) {
+        permitted[depth] = permitted_by(variable, reasons[depth]);
+      }
+      if (!permitted[depth].empty()) {
+        while (next_index[depth] < candidates[variable].size()) {
+          const auto index = candidates[variable][next_index[depth]];
+          if (index >= permitted[depth].size() || permitted[depth][index]) break;
+          ++next_index[depth];
+        }
+      }
       if (next_index[depth] >= candidates[variable].size()) {
-        next_index[depth] = 0;
-        assigned_values[variable].reset();
-        if (depth == 0) return Outcome::Unsatisfiable;
-        --depth;
+        // Another value of a variable no rejection follows from would fail
+        // the same way: back to the latest one that a rejection does.
+        const auto failed = std::move(reasons[depth]);
+        const auto latest = latest_of(failed, depth);
+        for (auto at = latest ? *latest + 1U : 0U; at <= depth; ++at) {
+          next_index[at] = 0U;
+          assigned_values[variable_order[at]].reset();
+        }
+        if (!latest) return Outcome::Unsatisfiable;
+        depth = *latest;
+        reasons[depth].connected |= failed.connected;
+        reasons[depth].all |= failed.all;
+        for (const auto index : failed.clauses) reasons[depth].add(index);
         continue;
       }
       if (search_steps >= limits_.maximum_search_steps) {
@@ -1108,7 +1426,7 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
       assigned_values[variable] = value_at(
           variable, candidates[variable][next_index[depth]++]);
       ++search_steps;
-      if (violated_after(variable)) continue;
+      if (violated_after(variable, reasons[depth])) continue;
       if (depth + 1U < variables_.size()) {
         ++depth;
         continue;
@@ -1125,6 +1443,7 @@ SystemVerilogConstraintSolver::solve(const std::uint64_t selection) const {
         if (enforced[index] && state == State::Violated) satisfied = false;
       }
       if (satisfied) return Outcome::Found;
+      reasons[depth].all = true;
     }
   };
   const auto retain_values = [&]() {

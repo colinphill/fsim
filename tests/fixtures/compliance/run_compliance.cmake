@@ -31,6 +31,9 @@
 # nowarn: the simulation prints no warning either (a fixture checking that
 # an engine-internal operation issues no diagnostic of its own).
 #
+# A VHDL fixture fails when a message cites the SystemVerilog standard: an
+# engine-internal operation issued a diagnostic of its own.
+#
 # Several tops (top=a top=b ...): a topic file holding several self-checking
 # designs (owner decision 2026-12-20, test corpus consolidation). The file is
 # compiled once; each top is then elaborated and simulated in turn, in the
@@ -467,6 +470,8 @@ if(top_count GREATER 1)
         set(problem "reported an error")
       elseif(no_warnings AND simulated MATCHES "warning\\[")
         set(problem "printed a warning")
+      elseif(FSIM_FIXTURE MATCHES "\\.vhdl?$" AND simulated MATCHES "IEEE 1800")
+        set(problem "printed a SystemVerilog message")
       elseif(NOT simulated MATCHES "(^|\n|: )PASS(\r?\n|$)")
         set(problem "did not print PASS")
       elseif(DEFINED ENV{FSIM_TEST_RERUN} AND NOT "$ENV{FSIM_TEST_RERUN}" STREQUAL "0")
@@ -539,6 +544,10 @@ endif()
 if(no_warnings AND step_output MATCHES "warning\\[")
   message(FATAL_ERROR
     "${fixture_name} printed a warning:\n${step_output}\nworkspace: ${workspace}")
+endif()
+if(FSIM_FIXTURE MATCHES "\\.vhdl?$" AND step_output MATCHES "IEEE 1800")
+  message(FATAL_ERROR
+    "${fixture_name} printed a SystemVerilog message:\n${step_output}\nworkspace: ${workspace}")
 endif()
 # VHDL reports print as "<location>: note[FSIM-HDL-REPORT]: PASS".
 if(NOT step_output MATCHES "(^|\n|: )PASS(\r?\n|$)")

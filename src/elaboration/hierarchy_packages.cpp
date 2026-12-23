@@ -36198,13 +36198,6 @@ bool HierarchyBuilder::compiled_vhdl_component_subtype_compatible(
     const semantic::vhdl::Declaration& entity_formal,
     const semantic::SpecializedHirUnit& working_specialization) const
 {
-    // The STD.STANDARD type or subtype (16.3) a mark denotes, as analysis
-    // stored it (12.3, 12.4): the row is the type's one identity.
-    const auto standard_row = [](const semantic::vhdl::SubtypeIndication& subtype) {
-        return subtype.written_type_mark && subtype.written_type_mark->analyzed
-            ? subtype.written_type_mark->standard
-            : support::StandardDeclaration::none;
-    };
     using DeclarationForm
         = semantic::vhdl::DeclarationForm;
     // Whether `subtype`'s written type mark denotes a formal generic type
@@ -36345,64 +36338,36 @@ bool HierarchyBuilder::compiled_vhdl_component_subtype_compatible(
     if (candidate_is_generic_type) {
         return true;
     }
-    // A type mark that denotes a native standard-package type itself
-    // (STD_LOGIC, UNSIGNED, ...; IEEE 1076-2019 16.7) is predefined: it is
-    // identified by its declaration, never by its spelling.
-    const auto native_type_mark = [&](
-                                      const semantic::vhdl::SubtypeIndication& subtype,
-                                      const semantic::ScopeId scope)
-        -> const semantic::VhdlNativeIntrinsic* {
-        const auto linked = compiled_vhdl_link_subtype(
-            working_specialization, subtype, scope);
-        if (!linked.type_mark.target.valid()) {
-            return nullptr;
-        }
-        const auto type = working_specialization.find_type(
-            linked.type_mark.target);
-        return type && type->vhdl != nullptr
-            ? compiled_vhdl_native_type_entry(
-                  working_specialization, *type->vhdl)
-            : nullptr;
-    };
-    if (!semantic::vhdl_same_base_type(
-            *compiled_, candidate_subtype, entity_subtype)) {
-        return false;
-    }
-    // A predefined type's constraints may depend on different generic names
-    // and defaults in the component and the entity: the occurrence shape is
-    // checked after the component generic map has specialized the bound
-    // entity.
-    if (standard_row(candidate_subtype) != support::StandardDeclaration::none
-        || standard_row(entity_subtype) != support::StandardDeclaration::none
-        || native_type_mark(candidate_subtype, candidate.scope) != nullptr
-        || native_type_mark(entity_subtype, entity_formal.scope) != nullptr) {
-        return true;
-    }
-    const auto array_shapes_match
-        = semantic::CompiledDesignResolver {
-              working_specialization
-          }
-              .vhdl_array_lengths_match(candidate_subtype, candidate.scope, entity_subtype, entity_formal.scope);
-    if (array_shapes_match
-        && !*array_shapes_match) {
-        return false;
-    }
-    const auto candidate_layout
-        = compiled_vhdl_named_signal_layout(
-            working_specialization,
-            candidate_subtype,
-            candidate.scope);
-    const auto entity_layout
-        = compiled_vhdl_named_signal_layout(
-            working_specialization,
-            entity_subtype,
-            entity_formal.scope);
-    return !candidate_layout || !entity_layout
-        || (candidate_layout->width
-                == entity_layout->width
-            && candidate_layout->domain
-                == entity_layout->domain);
+    // Bounds may depend on generics that the binding maps: the bound entity's
+    // specialized ports and generics are checked against their actuals.
+    return semantic::vhdl_same_base_type(
+        *compiled_, candidate_subtype, entity_subtype);
 }
+
+namespace {
+
+/// Whether a port of mode `actual` may be the actual of a formal port of mode
+/// `formal` (IEEE 1076-2008 6.5.6.3 a) to e)). A formal `in` with an actual
+/// `out`, `inout` or `buffer`, which a) allows, is refused: that actual has no
+/// source, so it drives its default value (14.7.3.2), which is not modeled.
+[[nodiscard]] bool vhdl_port_modes_associate(
+    const semantic::vhdl::Direction formal, const semantic::vhdl::Direction actual)
+{
+    using enum semantic::vhdl::Direction;
+    switch (formal) {
+    case input:
+        return actual == input;
+    case output:
+    case inout:
+    case buffer:
+        return actual != input;
+    case unknown:
+        break;
+    }
+    return true;
+}
+
+} // namespace
 
 bool HierarchyBuilder::compiled_vhdl_component_surface_matches(
     const std::span<const semantic::DeclarationId> locals,
@@ -36423,7 +36388,8 @@ bool HierarchyBuilder::compiled_vhdl_component_surface_matches(
         paired[(*pairing)[index]] = true;
         if (!local || local->vhdl == nullptr
             || !formal || formal->vhdl == nullptr
-            || (ports && local->vhdl->direction != formal->vhdl->direction)
+            || (ports && !vhdl_port_modes_associate(
+                    formal->vhdl->direction, local->vhdl->direction))
             || !compiled_vhdl_component_subtype_compatible(
                 *local->vhdl, *formal->vhdl, working_specialization)) {
             return false;

@@ -44,6 +44,134 @@ namespace {
         return result;
     }
 
+    using Operator = fsim::runtime::SystemVerilogConstraintExpressionOperator;
+
+    // A clause over 16-bit unsigned variables, read at 32 bits.
+    struct WideClause {
+        fsim::runtime::SystemVerilogConstraintExpression graph;
+        std::vector<fsim::runtime::SystemVerilogConstraintVariableId> reads;
+
+        std::size_t node(const Operator operation, std::vector<std::size_t> operands,
+            const std::size_t width)
+        {
+            fsim::runtime::SystemVerilogConstraintExpressionNode result;
+            result.operation = operation;
+            result.profile = { fsim::runtime::SystemVerilogConstraintDomainKind::BitVector,
+                width, false, "bit" };
+            result.operands.assign(operands.begin(), operands.end());
+            graph.nodes.push_back(std::move(result));
+            graph.root = graph.nodes.size() - 1U;
+            return graph.root;
+        }
+        std::size_t read(const fsim::runtime::SystemVerilogConstraintVariableId id)
+        {
+            const auto at = node(Operator::Variable, { }, 16U);
+            graph.nodes[at].variable = id;
+            reads.push_back(id);
+            return node(Operator::Convert, { at }, 32U);
+        }
+        std::size_t number(const std::uint64_t constant)
+        {
+            const auto at = node(Operator::Constant, { }, 32U);
+            graph.nodes[at].constant = value(32U, constant);
+            return at;
+        }
+        std::size_t binary(
+            const Operator operation, const std::size_t left, const std::size_t right)
+        {
+            return node(operation, { left, right },
+                operation >= Operator::Equal && operation <= Operator::GreaterEqual ? 1U : 32U);
+        }
+    };
+
+    // Searches whose every pair of values cannot be tried: a limit on the
+    // evaluations of clauses stands for the time they may take.
+    void test_long_constraint_searches()
+    {
+        using namespace fsim::runtime;
+        const auto solve = [](const std::size_t count, std::vector<WideClause> clauses) {
+            SystemVerilogConstraintSolver solver;
+            for (std::size_t index = 0; index < count; ++index) {
+                SystemVerilogConstraintVariable wide;
+                wide.canonical_identity = "wide" + std::to_string(index);
+                wide.profile = { SystemVerilogConstraintDomainKind::BitVector, 16U, false, "bit" };
+                wide.extent = SystemVerilogConstraintDomainExtent::Complete;
+                for (std::uint64_t number = 0; number < 65536U; ++number) {
+                    wide.domain.push_back(value(16U, number * 40503U & 65535U));
+                }
+                (void)solver.add_variable(std::move(wide));
+            }
+            for (std::size_t index = 0; index < clauses.size(); ++index) {
+                solver.add_clause(systemverilog_constraint_expression_clause(
+                    "clause" + std::to_string(index), clauses[index].reads, clauses[index].graph));
+            }
+            return solver.solve();
+        };
+        const auto product = [](const SystemVerilogConstraintVariableId left,
+                                 const SystemVerilogConstraintVariableId right,
+                                 const std::uint64_t result) {
+            WideClause clause;
+            const auto lhs = clause.read(left);
+            const auto rhs = clause.read(right);
+            clause.binary(Operator::Equal, clause.binary(Operator::Multiply, lhs, rhs),
+                clause.number(result));
+            return clause;
+        };
+        const auto small = [](const SystemVerilogConstraintVariableId id) {
+            WideClause clause;
+            clause.binary(Operator::LessEqual, clause.read(id), clause.number(3U));
+            return clause;
+        };
+        const auto word = [](const SystemVerilogConstraintSolveResult& result, const std::size_t id) {
+            return result.values.at(id).low_word().aval;
+        };
+
+        const auto factored = solve(2U, { product(0U, 1U, 1200U) });
+        require(factored.status == SystemVerilogConstraintSolveStatus::Satisfied
+                && word(factored, 0U) * word(factored, 1U) == 1200U
+                && factored.clause_evaluations < 4'000'000U,
+            "two 16-bit factors of a small product must be found without trying every pair");
+
+        const auto unrelated = solve(3U, { product(0U, 2U, 1200U) });
+        require(unrelated.status == SystemVerilogConstraintSolveStatus::Satisfied
+                && word(unrelated, 0U) * word(unrelated, 2U) == 1200U
+                && unrelated.clause_evaluations < 4'000'000U,
+            "a variable of no failed constraint must not be tried again for each of its values");
+
+        const auto impossible = solve(3U, { product(0U, 2U, 1200U), small(0U), small(2U) });
+        require(impossible.status == SystemVerilogConstraintSolveStatus::Unsatisfiable
+                && impossible.clause_evaluations < 4'000'000U,
+            "a product beyond its factors' ranges must be found unsatisfiable soon");
+        const auto prime = solve(3U, { product(0U, 2U, 65537U) });
+        require(prime.status == SystemVerilogConstraintSolveStatus::Unsatisfiable
+                && prime.clause_evaluations < 8'000'000U,
+            "a product no two 16-bit values give must be found unsatisfiable");
+
+        // Few values of the second variable are allowed, far from the first
+        // ones tried: the check that ranges decide must not see the value
+        // tried last.
+        WideClause pair;
+        const auto lhs = pair.read(0U);
+        const auto rhs = pair.read(1U);
+        pair.binary(Operator::Greater, rhs, pair.binary(Operator::Add, lhs, pair.number(65533U)));
+        const auto high = solve(2U, { pair });
+        require(high.status == SystemVerilogConstraintSolveStatus::Satisfied
+                && word(high, 1U) > word(high, 0U) + 65533U,
+            "a pair allowed only at the end of a range must be found");
+
+        // Without the first value 0 in reach, x / y is unknown for y == 0:
+        // `x / y >= 0` holds for no such y (11.4.3, 18.3).
+        WideClause quotient;
+        const auto dividend = quotient.read(0U);
+        const auto divisor = quotient.read(1U);
+        quotient.binary(Operator::GreaterEqual, quotient.binary(Operator::Divide, dividend, divisor),
+            quotient.number(0U));
+        const auto defined = solve(2U, { quotient });
+        require(defined.status == SystemVerilogConstraintSolveStatus::Satisfied
+                && word(defined, 1U) != 0U,
+            "a division by zero must not satisfy a constraint its range would");
+    }
+
 } // namespace
 
 void test_systemverilog_constraint_solver()
@@ -1169,6 +1297,8 @@ void test_systemverilog_constraint_solver()
     }
     require(reported,
         "a constraint that cannot be read must stop std::randomize");
+
+    test_long_constraint_searches();
 }
 
 } // namespace fsim::tests::runtime

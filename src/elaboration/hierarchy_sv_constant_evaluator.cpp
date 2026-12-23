@@ -19,6 +19,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/shared_cache_lock.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
+#include "hierarchy_sv_array_pattern.hpp"
 #include "hierarchy_sv_constant_operands.hpp"
 #include "hierarchy_sv_constant_enumerations.hpp"
 #include "hierarchy_sv_constant_strings.hpp"
@@ -58,15 +59,6 @@
 
 namespace fsim::elaboration {
 namespace {
-
-// An assignment pattern item with no choice at all (positional); a `key`
-// choice has an empty spelling too and is told apart by its marker.
-[[nodiscard]] bool unkeyed_choice(
-    const semantic::sv::AssignmentPatternAssociation& association) noexcept
-{
-    return association.choice_spelling.empty()
-        && association.choice_marker == support::ExpressionMarker::none;
-}
 
 using namespace sv_constant_values;
 
@@ -1049,19 +1041,9 @@ private:
             auto* array = find_local_array(declaration);
             return source && array != nullptr && copy_array(*array, *source);
         }
-        std::optional<semantic::ExpressionId> fallback;
-        std::vector<semantic::ExpressionId> positional;
-        for (const auto& association : view->systemverilog->associations) {
-            if (association.choice_marker == support::ExpressionMarker::sv_default_choice) {
-                fallback = association.value;
-            } else if (unkeyed_choice(association)) {
-                positional.push_back(association.value);
-            } else {
-                return false;
-            }
-        }
-        if (positional.size() != count && !(positional.empty() && fallback)) {
-            error_ = "unpacked array pattern size differs from the array";
+        const auto items = array_pattern_items(
+            *view->systemverilog, target->left, target->right);
+        if (!items) {
             return false;
         }
         // Items are evaluated before the array is written; a call among
@@ -1069,9 +1051,7 @@ private:
         std::vector<Value> elements;
         elements.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
-            auto element = evaluate_typed(
-                positional.empty() ? *fallback : positional[index],
-                element_type);
+            auto element = evaluate_typed(items->at(index), element_type);
             if (!element) {
                 return false;
             }
@@ -2818,8 +2798,6 @@ private:
         if (!left || !right || !width || *width == 0U) {
             return std::nullopt;
         }
-        // The elements come from the declaration's positional assignment
-        // pattern.
         const auto pattern = declaration->systemverilog->initializer
             ? specialization_.find_expression(
                   *declaration->systemverilog->initializer)
@@ -2834,15 +2812,27 @@ private:
         if (actual && actual->size() != count) {
             return std::nullopt;
         }
-        if (!actual && (!pattern || pattern->systemverilog == nullptr
-            || pattern->systemverilog->kind
-                != ExpressionKind::assignment_pattern
-            || pattern->systemverilog->associations.size() != count
-            || std::ranges::any_of(pattern->systemverilog->associations,
-                [](const auto& association) {
-                    return !unkeyed_choice(association);
-                }))) {
+        std::optional<ArrayPatternItems> items;
+        std::optional<LocalUnpackedArray> source;
+        if (!actual && !pattern) {
             return std::nullopt;
+        }
+        if (!actual && pattern->systemverilog != nullptr
+            && pattern->systemverilog->kind
+                == ExpressionKind::assignment_pattern) {
+            items = array_pattern_items(*pattern->systemverilog, *left, *right);
+            if (!items) {
+                return std::nullopt;
+            }
+        } else if (!actual) {
+            source = array_parameter_value(
+                *base_view->systemverilog->referenced_name->selected);
+            if (!source || source->elements.size() != count) {
+                if (error_.empty()) {
+                    error_ = "array parameter value is not a constant";
+                }
+                return std::nullopt;
+            }
         }
         const auto index = evaluate(record.operands.back());
         if (!index) {
@@ -2871,8 +2861,10 @@ private:
             return convert_hir_systemverilog_constant(
                 std::move(*element), element_type, error_, &specialization_);
         }
-        auto element = evaluate(
-            pattern->systemverilog->associations[ordinal].value);
+        if (source) {
+            return source->elements[ordinal];
+        }
+        auto element = evaluate_typed(items->at(ordinal), element_type);
         if (!element) {
             return std::nullopt;
         }
@@ -4181,37 +4173,14 @@ private:
             auto accumulated = Truth::false_value;
             for (std::size_t index = 1U;
                 index < record.operands.size(); ++index) {
-                const auto item = specialization_.find_expression(
-                    record.operands[index]);
-                auto matched = Truth::false_value;
-                if (item && item->systemverilog != nullptr
-                    && item->systemverilog->kind == ExpressionKind::call
-                    && item->systemverilog->marker
-                        == support::ExpressionMarker::inside_range
-                    && item->systemverilog->operands.size() == 2U) {
-                    const auto low = evaluate(
-                        item->systemverilog->operands.front());
-                    const auto high = evaluate(
-                        item->systemverilog->operands.back());
-                    if (!low || !high || !low->known() || !high->known()
-                        || !left->known()) {
-                        matched = Truth::unknown;
-                    } else if (compare_known(*low, *high) <= 0
-                        && compare_known(*left, *low) >= 0
-                        && compare_known(*left, *high) <= 0) {
-                        matched = Truth::true_value;
-                    }
-                } else {
-                    const auto value = evaluate(record.operands[index]);
-                    if (!value) {
-                        return std::nullopt;
-                    }
-                    matched = wildcard_equal(*left, *value);
+                const auto matched = inside_item(record.operands[index], *left);
+                if (!matched) {
+                    return std::nullopt;
                 }
-                if (matched == Truth::true_value) {
+                if (*matched == Truth::true_value) {
                     return logical_result(Truth::true_value);
                 }
-                if (matched == Truth::unknown) {
+                if (*matched == Truth::unknown) {
                     accumulated = Truth::unknown;
                 }
             }
@@ -4714,8 +4683,20 @@ private:
                 const auto child
                     = specialization_.find_declaration(child_id);
                 if (!child || child->systemverilog == nullptr
-                    || child->systemverilog->scope != *callable.nested_scope
-                    || child->systemverilog->initializer) {
+                    || child->systemverilog->scope != *callable.nested_scope) {
+                    continue;
+                }
+                // A local's initializer is evaluated once, where it is
+                // declared (6.21); a formal already has its actual's value.
+                if (child->systemverilog->initializer) {
+                    if (child->systemverilog->form
+                            == semantic::sv::DeclarationForm::variable
+                        && !frames_.back().values.contains(child_id)
+                        && !frames_.back().arrays.contains(child_id)
+                        && !initialize_declarations({ &child_id, 1U })) {
+                        frames_.pop_back();
+                        return std::nullopt;
+                    }
                     continue;
                 }
                 if (!initialize_local_array(
@@ -5020,27 +5001,15 @@ private:
             return std::nullopt;
         }
         if (pattern->systemverilog->kind == ExpressionKind::assignment_pattern) {
-            const auto& associations = pattern->systemverilog->associations;
-            std::optional<semantic::ExpressionId> fallback;
-            std::vector<semantic::ExpressionId> positional;
-            for (const auto& association : associations) {
-                if (association.choice_marker == support::ExpressionMarker::sv_default_choice) {
-                    fallback = association.value;
-                } else if (unkeyed_choice(association)) {
-                    positional.push_back(association.value);
-                } else {
-                    return std::nullopt;
-                }
-            }
-            if (positional.size() != result->elements.size()
-                && !(positional.empty() && fallback)) {
+            const auto items = array_pattern_items(
+                *pattern->systemverilog, result->left, result->right);
+            if (!items) {
                 return std::nullopt;
             }
             for (std::size_t index = 0; index < result->elements.size();
                  ++index) {
                 auto element = evaluate_typed(
-                    positional.empty() ? *fallback : positional[index],
-                    result->element_type);
+                    items->at(index), result->element_type);
                 if (!element) {
                     return std::nullopt;
                 }
@@ -5894,6 +5863,18 @@ private:
             *width / count };
     }
 
+    /// The items of an array's assignment pattern (hierarchy_sv_array_pattern).
+    [[nodiscard]] std::optional<ArrayPatternItems> array_pattern_items(
+        const semantic::sv::Expression& pattern, const std::int64_t left,
+        const std::int64_t right)
+    {
+        return ArrayPatternItems::of(pattern, left, right, error_,
+            [&](const semantic::ExpressionId choice) {
+                const auto key = evaluate(choice);
+                return key ? key->integer_value() : std::nullopt;
+            });
+    }
+
     /// An assignment pattern for a packed array: its items by position from
     /// the left bound, by index, or one `default:` for the elements no other
     /// item names, each converted to the element type (10.9.1).
@@ -5904,35 +5885,10 @@ private:
     {
         const auto count
             = support::index_distance(elements.left, elements.right) + 1U;
-        const bool positional = std::ranges::all_of(pattern.associations,
-            [](const auto& association) { return unkeyed_choice(association); });
-        if (positional && pattern.associations.size() != count) {
-            error_ = "an assignment pattern has "
-                + std::to_string(pattern.associations.size())
-                + " items for " + std::to_string(count)
-                + " array elements (IEEE 1800-2023 10.9.1)";
+        const auto items
+            = array_pattern_items(pattern, elements.left, elements.right);
+        if (!items) {
             return std::nullopt;
-        }
-        std::optional<semantic::ExpressionId> fallback;
-        std::map<std::int64_t, semantic::ExpressionId> keyed;
-        for (const auto& association : pattern.associations) {
-            if (positional) {
-                break;
-            }
-            if (association.choice_marker
-                == support::ExpressionMarker::sv_default_choice) {
-                fallback = association.value;
-                continue;
-            }
-            const auto key = association.choices.size() == 1U
-                ? evaluate(association.choices.front())
-                : std::nullopt;
-            const auto index = key ? key->integer_value() : std::nullopt;
-            if (!index) {
-                error_ = "packed array pattern key is not an index";
-                return std::nullopt;
-            }
-            keyed.insert_or_assign(*index, association.value);
         }
         const auto item_value = [&](const semantic::ExpressionId item)
             -> std::optional<Value> {
@@ -5959,29 +5915,18 @@ private:
         };
         PackedLogic4 packed {
             static_cast<std::size_t>(count * elements.width), Logic4::x };
-        std::optional<Value> fallback_value;
-        const auto step = elements.left >= elements.right ? -1 : 1;
+        std::optional<Value> value;
+        std::optional<semantic::ExpressionId> evaluated;
         for (std::uint64_t position { }; position < count; ++position) {
-            std::optional<Value> value;
-            if (positional) {
-                value = item_value(pattern.associations[position].value);
-            } else if (const auto found = keyed.find(elements.left
-                           + step * static_cast<std::int64_t>(position));
-                found != keyed.end()) {
-                value = item_value(found->second);
-            } else if (fallback) {
-                if (!fallback_value) {
-                    fallback_value = item_value(*fallback);
-                }
-                value = fallback_value;
-            } else {
-                error_ = "packed array pattern leaves an element "
-                         "unassigned";
+            // Neighbours that share the `default:` item share its value.
+            if (const auto item = items->at(position); item != evaluated) {
+                value = item_value(item);
+                evaluated = item;
             }
             if (!value) {
                 return std::nullopt;
             }
-            const auto fitted = resized(std::move(*value),
+            const auto fitted = resized(*value,
                 static_cast<std::uint32_t>(elements.width));
             const auto base = (count - 1U - position) * elements.width;
             for (std::uint64_t bit { }; bit < elements.width; ++bit) {
@@ -6750,41 +6695,57 @@ private:
             : std::nullopt;
     }
 
-    [[nodiscard]] std::optional<bool> match_inside_choice(
-        const semantic::ExpressionId expression,
-        const Value& selector)
+    /// Whether `value` lies in the value range `[low:high]` (IEEE 1800-2023
+    /// 11.4.13): `value >= low && value <= high`, so one bound that excludes
+    /// it decides though the other is unknown; empty when low exceeds high.
+    [[nodiscard]] Truth in_value_range(
+        const Value& value, const semantic::sv::Expression& range)
+    {
+        const auto low = evaluate(range.operands.front());
+        const auto high = evaluate(range.operands.back());
+        const bool low_known = low && low->known();
+        const bool high_known = high && high->known();
+        if (low_known && high_known && compare_known(*low, *high) > 0) {
+            return Truth::false_value;
+        }
+        if (!value.known()) {
+            return Truth::unknown;
+        }
+        if ((low_known && compare_known(value, *low) < 0)
+            || (high_known && compare_known(value, *high) > 0)) {
+            return Truth::false_value;
+        }
+        return low_known && high_known ? Truth::true_value : Truth::unknown;
+    }
+
+    /// Whether `value` matches one item of an `inside` list or choice: a value
+    /// range, else by wildcard equality (11.4.13, 12.5.4).
+    [[nodiscard]] std::optional<Truth> inside_item(
+        const semantic::ExpressionId expression, const Value& value)
     {
         const auto view = specialization_.find_expression(expression);
         if (!view || view->systemverilog == nullptr) {
             return std::nullopt;
         }
-        const auto& choice = *view->systemverilog;
-        if (choice.kind == ExpressionKind::call
-            && choice.marker == support::ExpressionMarker::inside_range) {
-            if (choice.operands.size() != 2U) {
-                return std::nullopt;
-            }
-            const auto left = evaluate(choice.operands.front());
-            const auto right = evaluate(choice.operands.back());
-            if (!left || !right || !left->known() || !right->known()
-                || !selector.known()) {
-                return std::nullopt;
-            }
-            const auto& low = compare_known(*left, *right) <= 0
-                ? *left : *right;
-            const auto& high = compare_known(*left, *right) <= 0
-                ? *right : *left;
-            return compare_known(selector, low) >= 0
-                && compare_known(selector, high) <= 0;
+        const auto& item = *view->systemverilog;
+        if (item.kind == ExpressionKind::call
+            && item.marker == support::ExpressionMarker::inside_range
+            && item.operands.size() == 2U) {
+            return in_value_range(value, item);
         }
         const auto candidate = evaluate(expression);
-        if (!candidate) {
-            return std::nullopt;
-        }
-        const auto matched = wildcard_equal(selector, *candidate);
-        return matched == Truth::unknown
+        return candidate
+            ? std::optional { wildcard_equal(value, *candidate) } : std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<bool> match_inside_choice(
+        const semantic::ExpressionId expression,
+        const Value& selector)
+    {
+        const auto matched = inside_item(expression, selector);
+        return !matched || *matched == Truth::unknown
             ? std::nullopt
-            : std::optional { matched == Truth::true_value };
+            : std::optional { *matched == Truth::true_value };
     }
 
     /// Whether a block-local variable without an initializer starts at its
@@ -6844,9 +6805,9 @@ private:
     }
 
     [[nodiscard]] bool initialize_declarations(
-        const semantic::sv::Statement& statement)
+        const std::span<const semantic::DeclarationId> declarations)
     {
-        for (const auto declaration_id : statement.declarations) {
+        for (const auto declaration_id : declarations) {
             const auto declaration
                 = specialization_.find_declaration(declaration_id);
             if (!declaration || declaration->systemverilog == nullptr) {
@@ -7064,7 +7025,7 @@ private:
     [[nodiscard]] Flow execute_loop(
         const semantic::sv::Statement& record)
     {
-        if (!initialize_declarations(record)) {
+        if (!initialize_declarations(record.declarations)) {
             return Flow::failed;
         }
         if (const auto condition = record.condition
@@ -7283,7 +7244,7 @@ private:
             return execute_statements(selected);
         }
         if (record.kind == Kind::block) {
-            if (!initialize_declarations(record)) {
+            if (!initialize_declarations(record.declarations)) {
                 return Flow::failed;
             }
             return execute_statements(record.statements);

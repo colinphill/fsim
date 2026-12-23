@@ -1,6 +1,6 @@
--- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) top=component_binding_one_base_type(sim) top=component_binding_local_defaults_by_name(sim) std=2008
+-- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) top=component_binding_one_base_type(sim) top=component_binding_local_defaults_by_name(sim) std=2008 top=component_binding_generic_map_ports(sim)
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 23 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== bf_vhdl_call_result_null_slice_equality ====
 -- A null slice, of a function's result with bounds only run time gives,
@@ -1318,6 +1318,56 @@ begin
   process
   begin
     wait for 2 ns;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+-- ==== component_binding_generic_map_ports ====
+-- A binding with only a generic map: the ports have the default aspect
+-- (IEEE 1076-2008 7.3.3), with the mapped generics' lengths, and a local
+-- `out` may be the actual of a formal `buffer` (6.5.6.3).
+package component_binding_generic_map_ports_pkg is
+  type rows is array (natural range <>) of integer;
+end package;
+
+use work.component_binding_generic_map_ports_pkg.all;
+entity component_binding_generic_map_ports_leaf is
+  generic (n : positive := 8);
+  port (x : in rows(0 to n - 1); i : in integer; q : buffer integer);
+end entity;
+
+architecture a of component_binding_generic_map_ports_leaf is
+begin
+  q <= x(n - 1) + i;
+end architecture;
+
+use work.component_binding_generic_map_ports_pkg.all;
+entity component_binding_generic_map_ports is
+end entity;
+
+architecture sim of component_binding_generic_map_ports is
+  component mapped is
+    port (x : in rows(0 to 3); i : in integer; q : out integer);
+  end component;
+  component component_binding_generic_map_ports_leaf is
+    generic (n : positive := 2);
+    port (x : in rows(0 to n - 1); i : in integer; q : out integer);
+  end component;
+  for all : mapped use entity work.component_binding_generic_map_ports_leaf
+    generic map (n => 4);
+  signal x : rows(0 to 3) := (1, 2, 3, 40);
+  signal i : integer := 5;
+  signal q, r : integer;
+begin
+  u1 : mapped port map (x => x, i => i, q => q);
+  u2 : component_binding_generic_map_ports_leaf
+    generic map (n => 3) port map (x => x(0 to 2), i => i, q => r);
+  process
+  begin
+    wait for 1 ns;
+    assert q = 45 report "ports of a binding with only a generic map" severity failure;
+    assert r = 8 report "port length by a generic, default binding" severity failure;
     report "PASS";
     wait;
   end process;

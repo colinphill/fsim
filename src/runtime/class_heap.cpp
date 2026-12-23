@@ -161,6 +161,7 @@ namespace {
     SystemVerilogClassPropertyValue property;
     property.kind = descriptor_property.kind;
     property.nested_handles = descriptor_property.nested_handles;
+    property.signed_value = descriptor_property.signed_value;
     const auto width = descriptor_property.kind
             == SystemVerilogClassPropertyKind::Integer
         ? std::size_t{64}

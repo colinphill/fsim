@@ -3,6 +3,7 @@
 
 #include "register_code.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -79,6 +80,24 @@ struct VhdlSliceBounds {
     [[nodiscard]] VhdlStringBounds start() const
     {
         return { left, descending_register, descending, std::nullopt };
+    }
+};
+
+/// The objects a process's LINE values designate, keyed by access value
+/// (32-bit, two-state): texts, left bounds (signed 32-bit), directions (1 =
+/// descending) and gaps (VhdlStringBoundsRegisters).
+struct VhdlLineHeap {
+    runtime::simir::ContainerRegisterId texts { };
+    runtime::simir::ContainerRegisterId lefts { };
+    runtime::simir::ContainerRegisterId descendings { };
+    runtime::simir::ContainerRegisterId gaps { };
+
+    static constexpr std::size_t table_count { 4U };
+    /// Every table, in one order everywhere.
+    [[nodiscard]] std::array<runtime::simir::ContainerRegisterId, table_count>
+    tables() const
+    {
+        return { texts, lefts, descendings, gaps };
     }
 };
 

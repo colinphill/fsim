@@ -2614,11 +2614,12 @@ private:
     hir_vhdl_shaped_call_profile(
         semantic::ExpressionId expression, bool open_rows = false) const;
     // A type conversion to an unconstrained array type of a value whose
-    // bounds are known only at run time (IEEE 1076-2008 9.3.6): its operand
-    // and that operand's profile.
+    // bounds are known only at run time (IEEE 1076-2008 9.3.6), of static
+    // length too with `static_length`: its operand and that operand's profile.
     [[nodiscard]] std::optional<
         std::pair<semantic::ExpressionId, HirVhdlShapedProfile>>
-    hir_vhdl_shaped_conversion(semantic::ExpressionId expression) const;
+    hir_vhdl_shaped_conversion(
+        semantic::ExpressionId expression, bool static_length = false) const;
     // An argument of a package subprogram call whose length is known only
     // when it is evaluated: a shaped call result or a conversion of one.
     [[nodiscard]] bool hir_vhdl_runtime_shaped_argument(
@@ -2683,7 +2684,8 @@ private:
     void check_hir_vhdl_conversion_index_range(
         const semantic::vhdl::SubtypeIndication& target,
         const semantic::vhdl::SubtypeIndication& operand_subtype,
-        semantic::ExpressionId operand, const frontend::SourceSpan& span);
+        semantic::ExpressionId operand, const frontend::SourceSpan& span,
+        std::optional<ContainerRegisterId> converted = { });
     void check_hir_vhdl_declared_index_range(
         const semantic::vhdl::SubtypeIndication& written,
         const frontend::SourceSpan& span,
@@ -3720,19 +3722,11 @@ private:
     // A STD.TEXTIO.LINE has true access semantics (IEEE 1076-2008 5.4.1,
     // 16.4; owner 12-03): LINE objects copy access values, and every LINE
     // designating one object sees its changes. The designated objects live
-    // in the process's LINE heap, keyed by handle (never reused, 0 = null):
-    // texts, left bounds (signed 32-bit), directions (1 = descending) and
-    // gaps (VhdlStringBoundsRegisters).
+    // in the process's LINE heap, keyed by handle (never reused, 0 = null).
     // A LINE object's string register is a view of heap[handle] that is
     // reloaded whenever another path may have changed that object.
-    struct HirVhdlLineHeap {
-        ContainerRegisterId texts { };
-        ContainerRegisterId lefts { };
-        ContainerRegisterId descendings { };
-        ContainerRegisterId gaps { };
-    };
-    std::optional<HirVhdlLineHeap> hir_vhdl_line_heap_;
-    [[nodiscard]] const HirVhdlLineHeap& hir_vhdl_line_heap();
+    std::optional<VhdlLineHeap> hir_vhdl_line_heap_;
+    [[nodiscard]] const VhdlLineHeap& hir_vhdl_line_heap();
     [[nodiscard]] bool hir_vhdl_line_heap_container(
         ContainerRegisterId container) const;
     // The owner of each LINE view (allocate_hir_vhdl_line_bounds).
@@ -3870,7 +3864,8 @@ private:
     [[nodiscard]] bool hir_vhdl_string_value_attribute(
         semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<semantic::ExpressionId>
-    hir_vhdl_qualified_operand_value(semantic::ExpressionId expression_id) const;
+    hir_vhdl_qualified_operand_value(
+        semantic::ExpressionId expression_id, bool range_only = false) const;
     [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
     hir_vhdl_qualified_integer_vector_subtype(
         semantic::ExpressionId expression) const;
@@ -11929,11 +11924,6 @@ hir_vhdl_element_symbols(
 
 // "; rejected <construct>" when the lowerer recorded why its last process
 // failed without a diagnostic of its own.
-[[nodiscard]] inline std::string hir_lowering_rejection_detail(
-    const Lowerer& lowerer)
-{
-    const auto& rejection = lowerer.hir_lowering_rejection();
-    return rejection ? "; rejected " + *rejection : std::string { };
-}
+[[nodiscard]] std::string hir_lowering_rejection_detail(const Lowerer& lowerer);
 
 } // namespace fsim::elaboration

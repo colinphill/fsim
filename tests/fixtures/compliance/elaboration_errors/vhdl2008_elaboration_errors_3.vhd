@@ -36,6 +36,12 @@
 -- fsim-expect-text: f wants 4
 -- fsim-expect: FSIM-ELAB-VHINIT-002 top=vhdl_variable_initializer_length_only_20261128 std=2008 only
 -- fsim-expect-text: does not have the length of the object's subtype
+-- fsim-expect: FSIM-ELAB-VHCOMP-007 top=component_default_port_without_formal std=2008 only
+-- fsim-expect-text: port profile is incompatible with entity
+-- fsim-expect: FSIM-ELAB-VHCOMP-006 top=component_default_generic_without_formal std=2008 only
+-- fsim-expect-text: generic profile is incompatible with entity
+-- fsim-expect: FSIM-ELAB-VHCOMP-007 top=component_generic_map_default_ports std=2008 only
+-- fsim-expect-text: port profile is incompatible with entity
 -- SPDX-License-Identifier: Apache-2.0
 -- Topic file: 19 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
@@ -540,4 +546,78 @@ begin
     report "PASS";
     wait;
   end process;
+end architecture;
+
+-- ==== component_default_port_without_formal ====
+-- IEEE 1076-2008 7.3.3: each local port needs a formal of the same simple
+-- name; locals are never paired by position.
+entity component_default_port_without_formal_sub is
+  port (a, b, c : in integer);
+end entity;
+
+architecture a of component_default_port_without_formal_sub is
+begin
+end architecture;
+
+entity component_default_port_without_formal is
+end entity;
+
+architecture sim of component_default_port_without_formal is
+  component component_default_port_without_formal_sub is
+    port (b, a, d : in integer);
+  end component;
+  signal s1, s2, s3 : integer := 0;
+begin
+  u : component_default_port_without_formal_sub
+    port map (b => s2, a => s1, d => s3);
+end architecture;
+
+-- ==== component_default_generic_without_formal ====
+-- IEEE 1076-2008 7.3.3: the same for each local generic.
+entity component_default_generic_without_formal_sub is
+  generic (a, b, c : integer);
+end entity;
+
+architecture a of component_default_generic_without_formal_sub is
+begin
+end architecture;
+
+entity component_default_generic_without_formal is
+end entity;
+
+architecture sim of component_default_generic_without_formal is
+  component component_default_generic_without_formal_sub is
+    generic (b, a, d : integer);
+  end component;
+begin
+  u : component_default_generic_without_formal_sub
+    generic map (b => 2, a => 1, d => 3);
+end architecture;
+
+-- ==== component_generic_map_default_ports ====
+-- IEEE 1076-2008 7.3.3: a binding indication with a generic map aspect only
+-- has the default port map aspect, so its local ports need formals of their
+-- names.
+entity component_generic_map_default_ports_sub is
+  generic (g : integer);
+  port (a, b : in integer);
+end entity;
+
+architecture a of component_generic_map_default_ports_sub is
+begin
+end architecture;
+
+entity component_generic_map_default_ports is
+end entity;
+
+architecture sim of component_generic_map_default_ports is
+  component other is
+    generic (k : integer);
+    port (b, d : in integer);
+  end component;
+  for u : other use entity work.component_generic_map_default_ports_sub
+    generic map (g => k);
+  signal s1, s2 : integer := 0;
+begin
+  u : other generic map (k => 1) port map (b => s2, d => s1);
 end architecture;

@@ -4,6 +4,7 @@
 // subprogram's `variable r : int3d(1 to x, 1 to y, 1 to z)`. Such an object
 // lives in a container register holding its shape and one packed payload;
 // see runtime::simir::VhdlShaped.
+#include "../semantic/vhdl_index_subtype.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -4135,10 +4136,12 @@ void Lowerer::check_hir_vhdl_shaped_string_bounds(
 void Lowerer::check_hir_vhdl_conversion_index_range(
     const semantic::vhdl::SubtypeIndication& target,
     const semantic::vhdl::SubtypeIndication& operand_subtype,
-    const semantic::ExpressionId operand, const frontend::SourceSpan& span)
+    const semantic::ExpressionId operand, const frontend::SourceSpan& span,
+    const std::optional<ContainerRegisterId> converted)
 {
     const auto effective = hir_effective_vhdl_subtype(target);
-    if (std::ranges::any_of((effective ? *effective : target).constraints,
+    // (`converted` has a target without a range: `target` shows its own.)
+    if (!converted && std::ranges::any_of((effective ? *effective : target).constraints,
             [](const semantic::vhdl::RangeConstraint& constraint) {
                 return constraint.kind == semantic::vhdl::RangeKind::array_index;
             })) {
@@ -4146,39 +4149,9 @@ void Lowerer::check_hir_vhdl_conversion_index_range(
     }
     // Index types that are not closely related (an enumeration and an
     // integer type) give the result the target's own nominal left bound.
-    const auto enumeration_indexed
-        = [&](const semantic::vhdl::SubtypeIndication& array) {
-              const auto* const definition = array.type_mark.target.valid()
-                  ? semantic::vhdl_base_type_definition(
-                        *specialized_hir_unit_, array.type_mark.target)
-                  : nullptr;
-              if (definition == nullptr || definition->array_dimensions.empty()) {
-                  return false;
-              }
-              const auto& name = definition->array_dimensions.front().index_subtype;
-              if (name.standard != support::StandardDeclaration::none) {
-                  return name.standard != support::StandardDeclaration::natural
-                      && name.standard != support::StandardDeclaration::positive
-                      && name.standard != support::StandardDeclaration::integer;
-              }
-              const auto declaration = name.selected
-                  ? specialized_hir_unit_->find_declaration(*name.selected)
-                  : std::nullopt;
-              if (!declaration || declaration->vhdl == nullptr) {
-                  return false;
-              }
-              const auto type = declaration->vhdl->declared_type
-                  ? *declaration->vhdl->declared_type
-                  : declaration->vhdl->subtype
-                  ? declaration->vhdl->subtype->type_mark.target
-                  : semantic::TypeId { };
-              const auto* const base = type.valid()
-                  ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, type)
-                  : nullptr;
-              return base != nullptr
-                  && base->form == semantic::vhdl::TypeForm::enumeration;
-          };
-    if (enumeration_indexed(target) != enumeration_indexed(operand_subtype)) {
+    const auto index = hir_vhdl_array_index_subtype(target);
+    const auto given = hir_vhdl_array_index_subtype(operand_subtype);
+    if (!index || (given && given->enumeration != index->enumeration)) {
         return;
     }
     // An IEEE fixed- or floating-point value with a negative bound is still
@@ -4198,20 +4171,42 @@ void Lowerer::check_hir_vhdl_conversion_index_range(
         || hir_vhdl_float_subtype(operand_subtype)) {
         return;
     }
-    const auto range = hir_expression_range(operand, hir_process_scope_);
-    const auto index = range ? hir_vhdl_array_index_subtype(target)
-                             : std::nullopt;
-    if (!index
-        || (range->descending ? range->left < range->right
-                              : range->left > range->right)) {
-        return;
-    }
-    if (std::min(range->left, range->right) >= index->minimum
-        && std::max(range->left, range->right) <= index->maximum) {
+    auto holds = RegisterId { };
+    if (converted) {
+        const auto query = [&](const VhdlShapedAttribute attribute) {
+            const auto bound = allocate_register(64U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::query, { }, *converted, bound, { }, { }, { },
+                0U, attribute, 64U, { } });
+            return bound;
+        };
+        const auto test = [&](const BinaryOperator operation, const RegisterId lhs,
+                              const RegisterId rhs) {
+            const auto result = allocate_register(1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary { operation, result, lhs, rhs });
+            return result;
+        };
+        const auto number = [&](const std::int64_t value) {
+            return load_integer(value, 64U, frontend::ValueDomain::Integer);
+        };
+        holds = test(BinaryOperator::bit_or,
+            test(BinaryOperator::equal, query(VhdlShapedAttribute::length), number(0)),
+            test(BinaryOperator::bit_and,
+                test(BinaryOperator::greater_equal_signed,
+                    query(VhdlShapedAttribute::low), number(index->minimum)),
+                test(BinaryOperator::less_equal_signed,
+                    query(VhdlShapedAttribute::high), number(index->maximum))));
+    } else if (const auto range = hir_expression_range(operand, hir_process_scope_);
+               range && !semantic::vhdl_range::is_null(
+                   range->left, range->right, range->descending)
+               && (std::min(range->left, range->right) < index->minimum
+                   || std::max(range->left, range->right) > index->maximum)) {
+        holds = load_integer(0, 1U, frontend::ValueDomain::Boolean);
+    } else {
         return;
     }
     process_.operations.emplace_back(Assert {
-        load_integer(0, 1U, frontend::ValueDomain::Boolean),
+        holds,
         "VHDL array index range is outside its index subtype (IEEE "
         "1076-2008 5.3.2.2)",
         AssertionSeverity::failure,
@@ -5155,7 +5150,7 @@ bool Lowerer::hir_vhdl_runtime_shaped_argument(
 
 std::optional<std::pair<semantic::ExpressionId, Lowerer::HirVhdlShapedProfile>>
 Lowerer::hir_vhdl_shaped_conversion(
-    const semantic::ExpressionId expression_id) const
+    const semantic::ExpressionId expression_id, const bool static_length) const
 {
     // A type conversion to an unconstrained array type has the bounds of
     // its operand (IEEE 1076-2008 9.3.6); of an operand whose bounds are
@@ -5224,6 +5219,11 @@ Lowerer::hir_vhdl_shaped_conversion(
     if (!profile) {
         profile = hir_vhdl_shaped_dynamic_slice(operand, true);
     }
+    if (!profile && static_length && hir_expression_width(operand, hir_process_scope_)) {
+        const auto given = hir_vhdl_expression_subtype(operand);
+        const auto open = given ? hir_effective_vhdl_subtype(*given) : std::nullopt;
+        profile = open ? hir_vhdl_shaped_open_profile(*open, false) : std::nullopt;
+    }
     // A STRING held as text whose bounds are known only at run time,
     // converted to another array of CHARACTER: the target's profile, with
     // the operand's characters and bounds (9.3.6, F-K-V180). The target is
@@ -5273,6 +5273,13 @@ void Lowerer::emit_hir_vhdl_shaped_conversion_check(
     const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span)
 {
     using frontend::ValueDomain;
+    const auto operand
+        = specialized_hir_unit_->find_expression(conversion)->vhdl->operands.front();
+    const auto to = hir_vhdl_expression_subtype(conversion);
+    const auto from = hir_vhdl_expression_subtype(operand);
+    if (to && from) {
+        check_hir_vhdl_conversion_index_range(*to, *from, operand, span, value);
+    }
     const auto target = hir_referenced_declaration(conversion);
     const auto declaration = target
         ? specialized_hir_unit_->find_declaration(*target) : std::nullopt;
@@ -5492,8 +5499,8 @@ Lowerer::hir_vhdl_shaped_concatenation_profile(
     }
     // Of null operands only: the right one's value and range (9.2.5). A
     // STRING one is text.
-    if (hir_vhdl_null_value(expression_id)
-        && !hir_expression_is_string(expression_id, hir_process_scope_)) {
+    if (!hir_expression_is_string(expression_id, hir_process_scope_)
+        && hir_vhdl_null_value(expression_id)) {
         const auto subtype = hir_vhdl_concatenation_subtype(expression_id);
         const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype) : std::nullopt;
         if (auto profile = effective ? hir_vhdl_shaped_open_profile(*effective, false)
@@ -5550,6 +5557,28 @@ Lowerer::HirPackedRange Lowerer::hir_vhdl_shaped_packed_range(
             inferred_value, width, hir_process_scope_)) {
         return *range;
     }
+    // A literal, a positional aggregate and a concatenation start at the left
+    // bound of the index subtype (9.3.2, 9.3.3.3, 9.2.5).
+    using Kind = semantic::vhdl::ExpressionKind;
+    const bool leading_form = value && value->vhdl != nullptr
+        && !value->vhdl->resolved_declaration
+        && (value->vhdl->kind == Kind::string_literal
+            || value->vhdl->kind == Kind::concatenation
+            || (value->vhdl->kind == Kind::binary
+                && value->vhdl->operator_symbol == support::VhdlOperator::concat)
+            || (value->vhdl->kind == Kind::aggregate
+                && std::ranges::all_of(value->vhdl->associations,
+                    [](const auto& association) { return association.positional(); })));
+    const auto index = leading_form && profile.element_width != 0U
+        ? hir_vhdl_array_index_subtype(profile.subtype) : std::nullopt;
+    const auto range = index
+        ? semantic::vhdl_range::leading(*index, width / profile.element_width)
+        : std::nullopt;
+    if (range) {
+        return HirPackedRange { range->left, range->right, range->descending };
+    }
+    // (A conversion or predefined shift of a slice whose bounds only run time
+    // gives: its elements are right, this range is not its operand's, 9.3.6.)
     const auto count = profile.element_width == 0U
         ? std::size_t { } : width / profile.element_width;
     return HirPackedRange { 0, static_cast<std::int64_t>(count) - 1, false };
@@ -5820,24 +5849,17 @@ Lowerer::lower_hir_vhdl_shaped_container(
                 || enumeration_literal)) {
             return true;
         }
+        if (hir_vhdl_expression_is_real(operand) && !hir_vhdl_array_valued(operand)) {
+            return true;
+        }
         const auto subtype = hir_vhdl_expression_subtype(operand);
         if (!subtype) {
             return false;
         }
-        auto type_id = subtype->type_mark.target;
-        while (type_id.valid()) {
-            const auto type = specialized_hir_unit_->find_type(type_id);
-            if (!type || type->vhdl == nullptr) {
-                return false;
-            }
-            if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
-                return false;
-            }
-            if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
-                && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
-                return true;
-            }
-            type_id = type->vhdl->base.type_mark.target;
+        if (subtype->type_mark.target.valid()) {
+            const auto* const type = semantic::vhdl_base_type_definition(
+                *specialized_hir_unit_, subtype->type_mark.target);
+            return type != nullptr && type->form != semantic::vhdl::TypeForm::array;
         }
         return subtype->builtin_type == semantic::vhdl::BuiltinTypeIdentity::none
             && subtype->executable_width
@@ -5894,21 +5916,23 @@ Lowerer::lower_hir_vhdl_shaped_container(
             return std::nullopt;
         }
         const auto width = register_width(*left);
-        const auto range = element_operand(operands.front())
-            ? hir_vhdl_shaped_packed_range(*profile, operands.front(), 0U)
-            : hir_vhdl_shaped_packed_range(*profile, operands.front(), width);
-        const auto count = static_cast<std::int64_t>(width / profile->element_width);
-        const auto right_bound = range.descending ? range.left - (count - 1)
-                                                  : range.left + (count - 1);
+        // The result starts at the left bound of the index subtype (9.2.5).
+        const auto index = hir_vhdl_array_index_subtype(profile->subtype);
+        const auto range = index
+            ? semantic::vhdl_range::leading(*index, width / profile->element_width)
+            : std::nullopt;
+        if (!range) {
+            return std::nullopt;
+        }
         const auto fill = load_hir_vhdl_shaped_element_default(*profile);
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::create,
             result,
             { },
             fill,
-            { load_integer(range.left, 64U, frontend::ValueDomain::Integer),
-                load_integer(right_bound, 64U, frontend::ValueDomain::Integer) },
-            { static_cast<std::uint8_t>(range.descending ? 1U : 0U) },
+            { load_integer(range->left, 64U, frontend::ValueDomain::Integer),
+                load_integer(range->right, 64U, frontend::ValueDomain::Integer) },
+            { static_cast<std::uint8_t>(range->descending ? 1U : 0U) },
             profile->type,
             0U,
             VhdlShapedAttribute::length,
@@ -6236,48 +6260,12 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         || source.operator_symbol == VhdlOperator::nor
         || source.operator_symbol == VhdlOperator::xnor;
     const auto domain = profile.element_domain;
-    // The result has the left operand's index range (9.2.2), but for the
-    // STD_LOGIC_1164 functions of STD_ULOGIC_VECTOR, whose RESULT is
-    // `1 to L'LENGTH` (16.7; audit r38 N4: 'LEFT of the left operand), and
-    // the NUMERIC_STD / NUMERIC_BIT ones of two UNSIGNED or SIGNED arrays,
-    // whose RESULT is `L'LENGTH - 1 downto 0` (16.8.5; audit r39 N2: 1 to
-    // N).
-    enum class Rebase : std::uint8_t { none, one_up, zero_down };
-    const auto rebase = [&] {
-        // (A NUMERIC_STD operator also carries the STD_LOGIC_1164 builtin
-        // identity: its package decides first, audit r39 N2.)
-        const auto* const native = hir_vhdl_native_callee(expression_id);
-        if (native != nullptr
-            && (native->package_id == semantic::VhdlNativePackage::ieee_numeric_std
-                || native->package_id == semantic::VhdlNativePackage::ieee_numeric_bit)) {
-            // With a scalar operand the 2008 bodies convert and call the
-            // STD_LOGIC_1164 function (1 to L'LENGTH) or the predefined BIT
-            // operator (the array operand's range): `UNSIGNED(L and
-            // STD_ULOGIC_VECTOR(R))` (audit r40 N1).
-            if (scalar_left || scalar_right) {
-                return native->package_id == semantic::VhdlNativePackage::ieee_numeric_std
-                    ? Rebase::one_up
-                    : Rebase::none;
-            }
-            return Rebase::zero_down;
-        }
-        using Builtin = semantic::vhdl::BuiltinOperatorIdentity;
-        switch (source.builtin_operator) {
-        case Builtin::ieee_std_logic_1164_not:
-        case Builtin::ieee_std_logic_1164_and:
-        case Builtin::ieee_std_logic_1164_or:
-        case Builtin::ieee_std_logic_1164_nand:
-        case Builtin::ieee_std_logic_1164_nor:
-        case Builtin::ieee_std_logic_1164_xor:
-        case Builtin::ieee_std_logic_1164_xnor:
-            return Rebase::one_up;
-        default:
-            break;
-        }
-        return native != nullptr && domain == Domain::Logic9 ? Rebase::one_up
-                                                              : Rebase::none;
-    }();
-    const bool rebased = rebase != Rebase::none;
+    // The result has the left operand's index range, or the one its package
+    // body declares.
+    using ResultForm = semantic::vhdl_range::OperatorResultForm;
+    const auto form = semantic::vhdl_operator_result_form(
+        hir_vhdl_native_callee(expression_id), scalar_left || scalar_right);
+    const bool rebased = form != ResultForm::operand;
     const auto result = allocate_container_register(profile.type);
     if (rebased) {
         const auto count = resize_register(length, 64U, true);
@@ -6289,10 +6277,10 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
             result,
             { },
             load_hir_vhdl_shaped_element_default(profile),
-            rebase == Rebase::one_up
+            form == ResultForm::one_up
                 ? std::vector<RegisterId> { load_integer(1, 64U, Domain::Integer), count }
                 : std::vector<RegisterId> { last, load_integer(0, 64U, Domain::Integer) },
-            { static_cast<std::uint8_t>(rebase == Rebase::zero_down ? 1U : 0U) },
+            { static_cast<std::uint8_t>(form == ResultForm::zero_down ? 1U : 0U) },
             profile.type,
             0U,
             VhdlShapedAttribute::length,
@@ -6353,11 +6341,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         combined = complement;
     }
     auto result_index = index;
-    if (rebase == Rebase::one_up) {
+    if (form == ResultForm::one_up) {
         result_index = allocate_register(width, Domain::Integer);
         process_.operations.emplace_back(Binary {
             BinaryOperator::add_signed, result_index, offset, step });
-    } else if (rebase == Rebase::zero_down) {
+    } else if (form == ResultForm::zero_down) {
         // From the left, L'LENGTH - 1 down to 0.
         const auto last = allocate_register(width, Domain::Integer);
         process_.operations.emplace_back(Binary {
@@ -8701,10 +8689,11 @@ bool Lowerer::hir_vhdl_calls_user_function(
             continue;
         }
         const auto& written = *node->vhdl;
-        if (written.interpretation
-                == semantic::vhdl::Interpretation::function_call
-            || semantic::vhdl::applied_operator(written).application
-                == semantic::vhdl::OperatorApplication::declared) {
+        // (Typing reads a predefined operation, MINIMUM too, as a function call.)
+        if (written.resolved_declaration
+            || (written.interpretation == semantic::vhdl::Interpretation::function_call
+                && written.predefined_operation == semantic::vhdl::PredefinedOperation::none
+                && written.resolved_standard == support::StandardDeclaration::none)) {
             return true;
         }
         pending.insert(pending.end(), written.operands.begin(),
@@ -9490,27 +9479,27 @@ bool Lowerer::hir_vhdl_shaped_runtime_operation(
     return relation_or_logical && hir_vhdl_shaped_runtime_value(expression_id);
 }
 
-// Whether an operand of static width of a logical operator over one-bit
+// Whether an operand of a logical operator over one-bit
 // elements (BIT, BOOLEAN, STD_ULOGIC) is an array rather than a scalar of
 // the element type: wider than one element, a string or bit string literal
 // (`"101"`, whose type the context gives), or of an array subtype.
 bool Lowerer::hir_vhdl_static_array_operand(const semantic::ExpressionId operand) const
 {
-    const auto width = hir_expression_width(operand, hir_process_scope_);
-    if (width && *width != 1U) {
-        return true;
-    }
     const auto expression = specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_expression(operand)
         : std::nullopt;
-    if (expression && expression->vhdl != nullptr
-        && (expression->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
-            || expression->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate)) {
-        return true;
+    // The type analysis gave it (12.5), also when its width is not known.
+    if (const auto type = expression && expression->vhdl != nullptr
+            ? expression->vhdl->type : semantic::vhdl::TypeIdentity { }; type) {
+        const auto* const declared = type.declared.valid()
+            ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, type.declared) : nullptr;
+        return (declared != nullptr && declared->form == semantic::vhdl::TypeForm::array)
+            || semantic::vhdl::standard_array_element(type.standard)
+                != support::StandardDeclaration::none;
     }
-    const auto composite = hir_vhdl_composite_root_type(operand);
-    return (composite && composite->first == semantic::vhdl::TypeForm::array)
-        || hir_vhdl_array_valued(operand);
+    // (A node a pass made without one.)
+    const auto width = hir_expression_width(operand, hir_process_scope_);
+    return (width && *width != 1U) || hir_vhdl_array_valued(operand);
 }
 
 } // namespace fsim::elaboration

@@ -76,9 +76,10 @@ public:
 
 private:
     [[nodiscard]] static IndexSubtype whole(
-        const std::int64_t low, const std::int64_t high) noexcept
+        const std::int64_t low, const std::int64_t high,
+        const bool enumeration = false) noexcept
     {
-        return { low, high, low, high, false, low, high };
+        return { low, high, low, high, false, low, high, enumeration };
     }
 
     [[nodiscard]] IndexSubtype integer_type() const
@@ -106,11 +107,11 @@ private:
             return integer;
         case StandardDeclaration::boolean:
         case StandardDeclaration::bit:
-            return whole(0, 1);
+            return whole(0, 1, true);
         case StandardDeclaration::severity_level:
-            return whole(0, 3);
+            return whole(0, 3, true);
         case StandardDeclaration::character:
-            return whole(0, 255);
+            return whole(0, 255, true);
         default:
             return std::nullopt;
         }
@@ -128,7 +129,7 @@ private:
         return IndexSubtype { known->left, known->right,
             known->descending ? known->right : known->left,
             known->descending ? known->left : known->right,
-            known->descending, type.base_minimum, type.base_maximum };
+            known->descending, type.base_minimum, type.base_maximum, type.enumeration };
     }
 
     [[nodiscard]] std::optional<IndexSubtype> of_subtype(
@@ -160,7 +161,7 @@ private:
                 return std::nullopt;
             }
             return whole(0, static_cast<std::int64_t>(
-                                definition.enumeration_literals.size() - 1U));
+                                definition.enumeration_literals.size() - 1U), true);
         }
         if (definition.form == vhdl::TypeForm::subtype
             || definition.form == vhdl::TypeForm::alias) {
@@ -214,6 +215,31 @@ private:
 };
 
 } // namespace
+
+vhdl_range::OperatorResultForm vhdl_operator_result_form(
+    const VhdlNativeIntrinsic* const callee, const bool scalar_operand) noexcept
+{
+    using vhdl_range::OperatorResultForm;
+    if (callee == nullptr) {
+        return OperatorResultForm::operand;
+    }
+    using Name = VhdlNativeName;
+    const auto name = callee->name;
+    const bool shift = name == Name::op_sll || name == Name::op_srl || name == Name::op_sla
+        || name == Name::op_sra || name == Name::op_rol || name == Name::op_ror;
+    switch (callee->package_id) {
+    case VhdlNativePackage::ieee_std_logic_1164:
+        return OperatorResultForm::one_up;
+    case VhdlNativePackage::ieee_numeric_std:
+        return scalar_operand ? OperatorResultForm::one_up
+            : shift ? OperatorResultForm::shifted : OperatorResultForm::zero_down;
+    case VhdlNativePackage::ieee_numeric_bit:
+        return scalar_operand ? OperatorResultForm::operand
+            : shift ? OperatorResultForm::shifted : OperatorResultForm::zero_down;
+    default:
+        return OperatorResultForm::operand;
+    }
+}
 
 std::optional<ArrayRange> vhdl_stored_range(const vhdl::RangeConstraint& range)
 {

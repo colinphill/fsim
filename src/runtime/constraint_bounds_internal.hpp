@@ -27,6 +27,20 @@ settled_systemverilog_constraint_expression(
 void sort_systemverilog_constraint_nodes(
     SystemVerilogConstraintExpression& expression);
 
+/// Splits `ascending`, the values the unassigned `variable` may take in its
+/// own order, into runs the predicate's ranges decide, the other variables
+/// holding `assignment`. `visit(first, last, holds)` gets each run
+/// [first, last) in ascending order: `holds` when every value of it
+/// satisfies the predicate, a single value the ranges do not decide
+/// otherwise; an excluded run comes as an empty one. It returns false to
+/// stop.
+void visit_systemverilog_constraint_candidates(
+    const SystemVerilogConstraintExpression& expression,
+    const SystemVerilogConstraintAssignment& assignment,
+    SystemVerilogConstraintVariableId variable,
+    std::span<const __int128> ascending,
+    const std::function<bool(std::size_t, std::size_t, bool)>& visit);
+
 /// The inclusive range of values a variable can take, read by its own
 /// signedness.
 struct SystemVerilogConstraintValueInterval {

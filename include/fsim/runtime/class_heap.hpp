@@ -236,6 +236,8 @@ struct SystemVerilogClassPropertyValue {
   std::optional<simir::ContainerValue> container;
   // The leaves of `container` are class handles.
   bool nested_handles{};
+  // The sign of the declared type (IEEE 1800-2023 6.11.3).
+  bool signed_value{};
   std::optional<SystemVerilogClassRandomState> random_state;
 };
 

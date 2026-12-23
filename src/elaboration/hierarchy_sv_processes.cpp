@@ -1613,4 +1613,10 @@ void HierarchyBuilder::initialize_constant_driven_nets()
     }
 }
 
+std::string hir_lowering_rejection_detail(const Lowerer& lowerer)
+{
+    const auto& rejection = lowerer.hir_lowering_rejection();
+    return rejection ? "; rejected " + *rejection : std::string { };
+}
+
 } // namespace fsim::elaboration

@@ -454,14 +454,8 @@ class Resolver final {
   // A type actual named `name`: the class it names, else the name kept.
   [[nodiscard]] Type named_type_actual(
       const support::ScopedName& name, const Scope& scope) const;
-  // The value of a specialization's parameter or local parameter, with the
-  // specialization's literal or named actuals substituted.
-  // Replaces `C#(...)::name` value references in a module constant.
   void resolve_class_owner_constants(
       Expression& expression, const Scope& scope, std::size_t depth);
-  void substitute_class_parameter_references(
-      Expression& expression, const Scope& scope,
-      std::vector<std::string> active = { }) const;
   // Whether a scoped name was marked as a class constant (its result type
   // with it), is one whose member selects name no packed member, or is none.
   struct ClassConstantMark {
@@ -479,16 +473,6 @@ class Resolver final {
   void resolve_module_constant(Expression& expression, const Scope& scope);
   void resolve_generate_constants(GenerateRegion& region, const Scope& scope);
   void resolve_range_constants(Type& type, const Scope& scope);
-  // With `scope`, an actual that names another specialization's parameter
-  // (`C#(15)::b`) takes that parameter's value.
-  [[nodiscard]] std::optional<Expression> class_specialization_parameter_value(
-      const SystemVerilogClassDeclaration& owner,
-      const std::vector<SystemVerilogClassTypeActual>& actuals,
-      std::string_view member, const Scope* scope = nullptr) const;
-  // The name of a specialization selection with its actuals, as the parser
-  // spells one (`C#(4,int)`).
-  [[nodiscard]] static std::string class_selection_spelling(
-      const Type& selection);
   // `parsed` carries the selection's actuals as the parser read them; it
   // applies when its spelling is `spelling`.
   // `name` is the selection's identifiers (`C`, `p::C`, `C::D`); `parsed`
@@ -702,10 +686,13 @@ class Resolver final {
   // The typedefs of the compilation-unit packages by library and name.
   std::map<std::pair<std::string, std::string>, std::vector<const Type*>>
       compilation_unit_aliases_;
-  [[nodiscard]] static const std::vector<SystemVerilogClassTypeActual>*
-  class_specialization_actuals(const Type& type);
-  [[nodiscard]] std::optional<Expression> class_scoped_parameter_value(
-      const Type& type, const Scope& scope) const;
+  // The value name a name the parser read as a type stands for (`C#(5)::p`,
+  // IEEE 1800-2023 8.25.1), when it is a value parameter or local parameter
+  // of the class it names.
+  [[nodiscard]] std::optional<Expression> class_value_name(const Type& named,
+      const SourceSpan& span, const Scope& scope) const;
+  [[nodiscard]] static Expression type_name_as_value(
+      const Type& named, const SourceSpan& span);
   // Records the typedef `path` in class_aliases_ (and, with unpacked
   // dimensions, in container_aliases_by_name_).
   void add_class_alias(support::ScopedName path, const Type& type);

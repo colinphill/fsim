@@ -709,6 +709,48 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     if (hir_vhdl_static_slice_direction_mismatch(value_id)) {
         lower_hir_vhdl_slice_direction_failure(value_id);
     }
+    // A qualified expression or conversion whose type mark is the operand's
+    // unconstrained array type is its operand, with its index range (9.3.5,
+    // 9.3.6).
+    if (const auto marked = specialized_hir_unit_->find_expression(value_id);
+        profile.constraints.size() == 1U && profile.outer_rank == 0U
+        && profile.element_domain != frontend::ValueDomain::String
+        && marked && marked->vhdl != nullptr
+        && marked->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && (marked->vhdl->interpretation == semantic::vhdl::Interpretation::conversion
+            || marked->vhdl->marker == support::ExpressionMarker::vhdl_qualified)
+        && marked->vhdl->operands.size() == 1U) {
+        if (const auto same = hir_vhdl_qualified_operand_value(value_id)) {
+            return lower_hir_vhdl_shaped_materialize(profile, *same, span);
+        }
+        const auto operand = marked->vhdl->operands.front();
+        const auto target = hir_vhdl_expression_subtype(value_id);
+        const auto source_subtype = hir_vhdl_expression_subtype(operand);
+        const auto effective = target ? hir_effective_vhdl_subtype(*target) : std::nullopt;
+        const auto node = specialized_hir_unit_->find_expression(operand);
+        // (A literal or aggregate takes its type from the mark.)
+        const bool written = node && node->vhdl != nullptr
+            && (node->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
+                || node->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate);
+        if (effective && source_subtype && !written
+            && hir_vhdl_indicated_index_constraint(*effective) == nullptr
+            && hir_vhdl_same_nominal_array_type(
+                *target, *source_subtype, marked->vhdl->scope)) {
+            return lower_hir_vhdl_shaped_materialize(profile, operand, span);
+        }
+        // So is one to another array type that holds its elements alike.
+        if (const auto converted = hir_vhdl_shaped_conversion(value_id, true);
+            converted && hir_expression_width(operand, hir_process_scope_)
+            && converted->second.type == profile.type) {
+            const auto value = lower_hir_vhdl_shaped_materialize(
+                converted->second, operand, span);
+            if (value) {
+                emit_hir_vhdl_shaped_conversion_check(
+                    value_id, *value, converted->second, span);
+            }
+            return value;
+        }
+    }
     // A qualified expression whose type mark is a constrained array subtype
     // converts its operand to that subtype (IEEE 1076-2008 9.3.5): of equal
     // length, else the length error (assign), with the mark's index range
@@ -1047,6 +1089,20 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
             applied.operation, source->vhdl->operands.size());
         if (support::is_logical(symbol) || symbol == support::VhdlOperator::not_) {
             return lower_hir_vhdl_shaped_logical(value, profile, span);
+        }
+        // A shift's elements in its left operand's index range (9.2.4).
+        if (const auto operand = support::is_shift(symbol)
+                ? hir_vhdl_qualified_operand_value(value, true) : std::nullopt) {
+            const auto container = lower_hir_vhdl_shaped_materialize(profile, *operand, span);
+            const auto shifted = container
+                ? lower_hir_vhdl_shaped_value(value, profile, std::nullopt) : std::nullopt;
+            if (!shifted) {
+                return std::nullopt;
+            }
+            const auto result = allocate_container_register(profile.type);
+            process_.operations.emplace_back(CopyContainerRegister { result, *container });
+            from_packed(result, *shifted);
+            return result;
         }
     }
     // A one-dimensional literal or aggregate: its own index range (9.3.2,

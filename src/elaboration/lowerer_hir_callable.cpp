@@ -474,18 +474,7 @@ namespace {
             // implicit interface mode is represented as input.
             return frontend::PortDirection::Inout;
         }
-        switch (formal.vhdl->direction) {
-        case semantic::vhdl::Direction::input:
-            return frontend::PortDirection::Input;
-        case semantic::vhdl::Direction::output:
-            return frontend::PortDirection::Output;
-        case semantic::vhdl::Direction::inout:
-        case semantic::vhdl::Direction::buffer:
-            return frontend::PortDirection::Inout;
-        case semantic::vhdl::Direction::unknown:
-            break;
-        }
-        return frontend::PortDirection::Unknown;
+        return compiled_port_direction(formal.vhdl->direction);
     }
 
     bool callable_copy_in(const frontend::PortDirection direction)
@@ -19038,8 +19027,16 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     // slice whose bounds are known only at run time does not, even when its
     // length is static. A qualification by an unconstrained mark is its
     // operand's value (9.3.5; audit r39 N4: `id(T'(v(k to m)))`).
+    // So does an input conversion or predefined operation of such a slice, which
+    // has its index range (9.3.6, 9.2.2).
     const auto value = hir_vhdl_qualified_operand_value(actual).value_or(actual);
-    const auto expression = specialized_hir_unit_->find_expression(value);
+    auto ranged = value;
+    while (const auto operand = direction == frontend::PortDirection::Input
+            && !hir_vhdl_predefined_string_type(*subtype)
+            ? hir_vhdl_qualified_operand_value(ranged, true) : std::nullopt) {
+        ranged = *operand;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(ranged);
     if (!expression || expression->vhdl == nullptr) {
         return std::nullopt;
     }
@@ -19072,18 +19069,18 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     if (runtime_shape && direction == frontend::PortDirection::Input) {
         // Any actual: lower_hir_vhdl_shaped_materialize gives a value of
         // static shape its own index range.
-    } else if (slice) {
+    } else if (slice || (ranged != value && hir_vhdl_runtime_range_profile(ranged))) {
         if (const auto shape = hir_vhdl_shape(value);
             shape && shape->complete()) {
             return std::nullopt;
         }
-    } else if (hir_expression_width(actual, hir_process_scope_)
-        || (!hir_vhdl_shaped_value_profile(actual)
+    } else if (hir_expression_width(value, hir_process_scope_)
+        || (!hir_vhdl_shaped_value_profile(value)
             // A call whose result has the bounds of the value it returns
             // (4.2.1), known only when it runs; of an array of open arrays,
             // its own bounds and its rows'.
-            && !hir_vhdl_shaped_call_profile(actual)
-            && !hir_vhdl_shaped_call_profile(actual, true))) {
+            && !hir_vhdl_shaped_call_profile(value)
+            && !hir_vhdl_shaped_call_profile(value, true))) {
         return std::nullopt;
     }
     // A STRING formal too has its actual's bounds (4.2.2.2).

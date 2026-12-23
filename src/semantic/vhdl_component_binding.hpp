@@ -21,8 +21,8 @@ namespace fsim::semantic {
 /// 7.3.3): for each local of the component the index in `formals` of the
 /// entity formal of the same simple name (15.4: extended identifiers keep
 /// their case). When a local has no such formal, which 7.3.3 makes an error,
-/// lists of one size still pair by position (see the definition); none
-/// otherwise.
+/// lists of one size without a common name still pair by position (see the
+/// definition); none otherwise.
 [[nodiscard]] std::optional<std::vector<std::size_t>>
 vhdl_default_binding_pairing(const CompiledDesign& design,
     std::span<const DeclarationId> locals,

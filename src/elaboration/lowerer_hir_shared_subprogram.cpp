@@ -2807,8 +2807,7 @@ Lowerer::lower_hir_shared_subprogram(
     // containers are the interface's last copies, in and out
     // (emit_hir_shared_invocation appends the caller's).
     if (child.hir_vhdl_line_heap_) {
-        const auto& heap = *child.hir_vhdl_line_heap_;
-        for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
+        for (const auto container : child.hir_vhdl_line_heap_->tables()) {
             interface.push_back(
                 { SubprogramRegisterKind::container, true, 0U, container });
         }
@@ -3318,13 +3317,12 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
     auto caller = hir_shared_frame_interface(frame);
     const auto& callee = design_.subprogram_records_.at(program).interface;
     // A program naming a LINE heap takes this process's (its interface's
-    // three copies after the formals', lower_hir_shared_subprogram), then
+    // copies after the formals', lower_hir_shared_subprogram), then
     // this frame's heap of each access type it takes from its invoker.
     const auto& heap_types = design_.subprogram_records_.at(program).caller_heaps;
     if (caller
-        && callee.size() == caller->size() + 3U + 2U * heap_types.size()) {
-        const auto& heap = hir_vhdl_line_heap();
-        for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
+        && callee.size() == caller->size() + VhdlLineHeap::table_count + 2U * heap_types.size()) {
+        for (const auto container : hir_vhdl_line_heap().tables()) {
             caller->push_back(
                 { SubprogramRegisterKind::container, true, 0U, container });
         }

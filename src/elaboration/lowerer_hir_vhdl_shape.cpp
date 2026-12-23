@@ -10,6 +10,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/trace.hpp"
+#include "../semantic/vhdl_index_subtype.hpp"
 #include "lowerer_internal.hpp"
 
 #include <limits>
@@ -565,6 +566,17 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
             layout.vhdl_array = info.vhdl_array;
             layout.packed_members = info.packed_members;
             object = metadata_shape<HirVhdlShape>(layout);
+            // An UNSIGNED or SIGNED signal is a native one-bit vector: its
+            // index range is stored as the packed one, with no array metadata.
+            const auto declared = specialized_hir_unit_->find_declaration(declaration);
+            if (dimensions == 1U && object.ranges.empty() && !info.vhdl_array
+                && info.packed_members.empty() && info.packed_range
+                && info.packed_range->width() == info.width && declared
+                && declared->vhdl != nullptr && declared->vhdl->subtype
+                && declared->vhdl->subtype->unconstrained) {
+                object.ranges.push_back(HirPackedRange { info.packed_range->left,
+                    info.packed_range->right, info.packed_range->descending });
+            }
         }
     }
     // An object of O'SUBTYPE where O is of a formal generic type: in the
@@ -605,8 +617,13 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
             ? specialized_hir_unit_->find_declaration(declaration)
             : std::nullopt;
         using Form = semantic::vhdl::DeclarationForm;
+        // A generic constant without an actual has its default (6.5.6.2).
+        const bool defaulted_generic = declared && declared->vhdl != nullptr
+            && declared->vhdl->form == Form::generic_constant
+            && declared->vhdl->initializer
+            && hir_constant_initializer(declaration) == declared->vhdl->initializer;
         if (declared && declared->vhdl != nullptr
-            && (declared->vhdl->form == Form::constant
+            && (declared->vhdl->form == Form::constant || defaulted_generic
                 || (vhdl_standard_ >= frontend::VhdlStandard::Vhdl2019
                     && (declared->vhdl->form == Form::signal
                         || declared->vhdl->form == Form::variable)))
@@ -682,6 +699,81 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_shape(
         complete_shape(*result, *facts);
     }
     return result;
+}
+
+// `T'(x)` whose type mark T denotes an array type or subtype with no index
+// or element constraint: every value of T's type belongs to it, so the value
+// is x's, with x's index ranges (IEEE 1076-2008 9.3.5). An aggregate or a
+// literal operand takes T as its context instead (9.3.2, 9.3.3).
+// With `range_only`, also the operand that gives an array value only its index
+// range: of a conversion that keeps the elements as they are held (9.3.6), of
+// a predefined logical or shift operator (9.2.2, 9.2.4); one step at a time.
+std::optional<semantic::ExpressionId>
+Lowerer::hir_vhdl_qualified_operand_value(
+    const semantic::ExpressionId expression_id, const bool range_only) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    if (range_only && expression && expression->vhdl != nullptr) {
+        const auto& operands = expression->vhdl->operands;
+        if (const auto conversion = hir_vhdl_shaped_conversion(expression_id, true)) {
+            return conversion->first;
+        }
+        if (const auto applied = semantic::vhdl::applied_operator(*expression->vhdl);
+            applied.application == semantic::vhdl::OperatorApplication::predefined) {
+            const auto symbol = semantic::vhdl::operator_of_predefined(
+                applied.operation, operands.size());
+            // (A shift's is evaluated once more for its range.)
+            if (support::is_shift(symbol) && !hir_vhdl_calls_user_function(operands.front())) {
+                return operands.front();
+            }
+            // The left operand, or the only one that is an array.
+            if (support::is_logical(symbol) || symbol == support::VhdlOperator::not_) {
+                return hir_vhdl_static_array_operand(operands.front())
+                    ? operands.front() : operands.back();
+            }
+        }
+    }
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || expression->vhdl->marker
+            != support::ExpressionMarker::vhdl_qualified
+        || expression->vhdl->operands.size() != 1U) {
+        return std::nullopt;
+    }
+    const auto operand_id = expression->vhdl->operands.front();
+    const auto operand = specialized_hir_unit_->find_expression(operand_id);
+    if (!operand || operand->vhdl == nullptr
+        || operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        || operand->vhdl->kind
+            == semantic::vhdl::ExpressionKind::string_literal) {
+        return std::nullopt;
+    }
+    const auto root = hir_vhdl_composite_root_type(expression_id);
+    const auto subtype = hir_vhdl_expression_subtype(expression_id);
+    const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
+                                   : std::nullopt;
+    // STD.STANDARD's array types (BIT_VECTOR, STRING, ...) have no root
+    // type here (audit r38 N3 / O2: `subtype T is bit_vector`,
+    // `T'(v8(k to 4))` then had a guessed width of one element).
+    const bool standard_array = !root && effective
+        && hir_vhdl_standard_array_builtin_type(*effective, expression->vhdl->scope,
+               hir_resolver())
+            != semantic::vhdl::BuiltinTypeIdentity::none;
+    if (!standard_array
+        && (!root || root->first != semantic::vhdl::TypeForm::array)) {
+        return std::nullopt;
+    }
+    if (!effective || !effective->unconstrained
+        || !effective->constraints.empty()
+        || !effective->element_constraints.empty()) {
+        return std::nullopt;
+    }
+    // (Its operand may be another one.)
+    return hir_vhdl_qualified_operand_value(operand_id).value_or(operand_id);
 }
 
 bool Lowerer::hir_vhdl_null_value(
@@ -1585,17 +1677,36 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 }
             }
         }
-    } else if (const auto* native = source.kind == Kind::binary
+    } else if (const auto* const native
+        = (source.kind == Kind::binary
+              && (support::is_shift(source.operator_symbol)
+                  || support::is_logical(source.operator_symbol)))
+                || (source.kind == Kind::unary
+                    && source.operator_symbol == support::VhdlOperator::not_)
             ? hir_vhdl_native_callee(expression_id) : nullptr;
-        native != nullptr
-        && native->package_id == semantic::VhdlNativePackage::ieee_std_logic_1164
-        && support::is_shift(source.operator_symbol)) {
-        // STD_LOGIC_1164's shift operators return `result (1 to l'length)`
-        // (IEEE 1076-2008 package body).
-        if (const auto length = hir_expression_width(
-                source.operands.front(), hir_process_scope_)) {
+        native != nullptr) {
+        // A logical or shift function of a standard package: the range its
+        // body declares for the array operand's length.
+        const auto scalar = [&](const semantic::ExpressionId operand) {
+            return hir_expression_width(operand, hir_process_scope_) == std::size_t { 1U }
+                && !hir_vhdl_array_valued(operand);
+        };
+        const bool logical = support::is_logical(source.operator_symbol)
+            && source.operands.size() == 2U;
+        const bool left_scalar = scalar(source.operands.front());
+        const bool one_scalar = logical
+            && left_scalar != scalar(source.operands.back());
+        const auto array = one_scalar && left_scalar
+            ? source.operands.back() : source.operands.front();
+        const auto form = semantic::vhdl_operator_result_form(native, one_scalar);
+        if (form == semantic::vhdl_range::OperatorResultForm::operand) {
+            facts = hir_vhdl_shape(array);
+        } else if (const auto length = one_scalar || !left_scalar
+                ? hir_expression_width(array, hir_process_scope_) : std::nullopt) {
+            const auto range = semantic::vhdl_range::operator_result(
+                form, { }, static_cast<std::int64_t>(*length));
             facts.emplace().ranges.push_back(
-                HirPackedRange { 1, static_cast<std::int64_t>(*length), false });
+                HirPackedRange { range.left, range.right, range.descending });
         }
     } else if (concatenation && !result) {
         // The predefined "&" yields its array operands' type (9.2.5); the

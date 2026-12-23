@@ -66,6 +66,7 @@ namespace {
     const SystemVerilogClassPropertyDescriptor& descriptor) {
   SystemVerilogClassPropertyValue result;
   result.kind = descriptor.kind;
+  result.signed_value = descriptor.signed_value;
   const auto width = descriptor.kind == SystemVerilogClassPropertyKind::Integer
       ? std::size_t{64}
       : descriptor.width;

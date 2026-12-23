@@ -1003,6 +1003,8 @@ src/elaboration/hierarchy_resolution.cpp
 src/elaboration/hierarchy_specify.cpp
 src/elaboration/hierarchy_specify_expression.cpp
 src/elaboration/hierarchy_sv_aliases.cpp
+src/elaboration/hierarchy_sv_array_pattern.cpp
+src/elaboration/hierarchy_sv_array_pattern.hpp
 src/elaboration/hierarchy_sv_configuration.cpp
 src/elaboration/hierarchy_sv_constant_enumerations.cpp
 src/elaboration/hierarchy_sv_constant_enumerations.hpp

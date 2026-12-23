@@ -1,3 +1,5 @@
+-- fsim-expect-run: top=vhdl_conversion_index_range_runtime_slice std=2008
+-- fsim-expect-text: VHDL array index range is outside its index subtype
 -- fsim-expect-run: top=vhdl_access_qualified_allocator_dynamic_bounds_20261126 std=2008
 -- fsim-expect-text: does not satisfy its access subtype
 -- fsim-expect-run: top=vhdl_access_subtype_allocator_assignment std=2008
@@ -572,6 +574,32 @@ begin
     report "before";
     b := v(3 downto 0)(i);
     report "after: " & bit'image(b);
+    wait;
+  end process;
+end architecture;
+
+-- ==== vhdl_conversion_index_range_runtime_slice ====
+-- IEEE 1076-2008 9.3.6, 5.3.2.2: the bounds of a converted slice known only
+-- at run time belong to the index subtype of the target type; those of a
+-- null slice need not.
+entity vhdl_conversion_index_range_runtime_slice is
+end entity;
+
+architecture test of vhdl_conversion_index_range_runtime_slice is
+  type integers is array (integer range <>) of integer;
+  type naturals is array (natural range <>) of natural;
+  function leftmost(v : naturals) return integer is
+  begin
+    return v'left;
+  end function;
+begin
+  process
+    variable v : integers(-2 to 3) := (others => 1);
+    variable z : integer := 0;
+  begin
+    if leftmost(naturals(v(z to 2))) = 0 and leftmost(naturals(v(z - 1 to z - 2))) = -1 then
+      report integer'image(leftmost(naturals(v(z - 1 to 2))));
+    end if;
     wait;
   end process;
 end architecture;

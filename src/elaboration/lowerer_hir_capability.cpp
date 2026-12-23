@@ -49,6 +49,7 @@
 #include "hierarchy_sv_constant_values.hpp"
 #include "scoped_bindings.hpp"
 #include "vhdl_lowering_index.hpp"
+#include "../semantic/vhdl_index_subtype.hpp"
 #include "../semantic/vhdl_range_rules.hpp"
 
 #include <algorithm>
@@ -5633,14 +5634,13 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
                     completed, *width, process_scope)) {
                 return range;
             }
-            // A constant whose initial value gives its range (6.4.2.2).
-            if (completed.form == semantic::vhdl::DeclarationForm::constant) {
-                if (const auto shape
-                    = hir_vhdl_object_shape(*selected, source.scope);
-                    shape && shape->ranges.size() == 1U
-                    && shape->ranges.front()) {
-                    return shape->ranges.front();
-                }
+            // The range the object has: a constant's from its initial value
+            // (6.4.2.2), a signal's or port's from elaboration (6.5.6.3).
+            if (const auto shape
+                = hir_vhdl_object_shape(*selected, source.scope);
+                shape && shape->ranges.size() == 1U
+                && shape->ranges.front()) {
+                return shape->ranges.front();
             }
             return std::nullopt;
         }
@@ -18168,57 +18168,6 @@ bool hir_vhdl_unshadowed_integer_vector(
             std_standard_integer_vector;
 }
 
-// `T'(x)` whose type mark T denotes an array type or subtype with no index
-// or element constraint: every value of T's type belongs to it, so the value
-// is x's, with x's index ranges (IEEE 1076-2008 9.3.5). An aggregate or a
-// literal operand takes T as its context instead (9.3.2, 9.3.3).
-std::optional<semantic::ExpressionId>
-Lowerer::hir_vhdl_qualified_operand_value(
-    const semantic::ExpressionId expression_id) const
-{
-    if (specialized_hir_unit_ == nullptr) {
-        return std::nullopt;
-    }
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (!expression || expression->vhdl == nullptr
-        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
-        || expression->vhdl->marker
-            != support::ExpressionMarker::vhdl_qualified
-        || expression->vhdl->operands.size() != 1U) {
-        return std::nullopt;
-    }
-    const auto operand_id = expression->vhdl->operands.front();
-    const auto operand = specialized_hir_unit_->find_expression(operand_id);
-    if (!operand || operand->vhdl == nullptr
-        || operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
-        || operand->vhdl->kind
-            == semantic::vhdl::ExpressionKind::string_literal) {
-        return std::nullopt;
-    }
-    const auto root = hir_vhdl_composite_root_type(expression_id);
-    const auto subtype = hir_vhdl_expression_subtype(expression_id);
-    const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
-                                   : std::nullopt;
-    // STD.STANDARD's array types (BIT_VECTOR, STRING, ...) have no root
-    // type here (audit r38 N3 / O2: `subtype T is bit_vector`,
-    // `T'(v8(k to 4))` then had a guessed width of one element).
-    const bool standard_array = !root && effective
-        && hir_vhdl_standard_array_builtin_type(*effective, expression->vhdl->scope,
-               hir_resolver())
-            != semantic::vhdl::BuiltinTypeIdentity::none;
-    if (!standard_array
-        && (!root || root->first != semantic::vhdl::TypeForm::array)) {
-        return std::nullopt;
-    }
-    if (!effective || !effective->unconstrained
-        || !effective->constraints.empty()
-        || !effective->element_constraints.empty()) {
-        return std::nullopt;
-    }
-    return operand_id;
-}
-
 std::optional<semantic::vhdl::SubtypeIndication>
 Lowerer::hir_vhdl_qualified_integer_vector_subtype(
     const semantic::ExpressionId expression_id) const
@@ -28620,8 +28569,12 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             // Counting aggregate associations loses array-valued elements,
             // and concatenations have no width in the unconstrained template.
             if (subtype && subtype->unconstrained
-                && declaration->vhdl->form
-                    == semantic::vhdl::DeclarationForm::constant) {
+                && (declaration->vhdl->form
+                        == semantic::vhdl::DeclarationForm::constant
+                    || declaration->vhdl->form
+                        == semantic::vhdl::DeclarationForm::generic_constant
+                    || declaration->vhdl->form
+                        == semantic::vhdl::DeclarationForm::alias)) {
                 const auto object_subtype
                     = hir_resolver().effective_vhdl_constant_object_subtype(
                         *selected,
@@ -33484,10 +33437,29 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         if (!unary_not && !binary_logic) {
             return std::nullopt;
         }
-        // numeric_std's logical operators on UNSIGNED/SIGNED keep their
-        // operand's type and return the normalized range L'LENGTH-1 downto 0
-        // (IEEE 1076-2008 16.8.5); the vector-vector forms need equal
-        // lengths.
+        // The array operand's type with the index range the operator's body
+        // declares for its result (16.7, 16.8.5).
+        const auto with_result_range = [&](
+            semantic::vhdl::SubtypeIndication result, const std::size_t length,
+            const bool scalar_operand) {
+            const auto declared = semantic::vhdl_range::operator_result(
+                semantic::vhdl_operator_result_form(
+                    hir_vhdl_native_callee(expression_id), scalar_operand),
+                { }, static_cast<std::int64_t>(length));
+            result.executable_width = length;
+            result.unconstrained = false;
+            result.constraints.clear();
+            semantic::vhdl::RangeConstraint range;
+            range.kind = semantic::vhdl::RangeKind::array_index;
+            range.left = declared.left;
+            range.right = declared.right;
+            range.descending = declared.descending;
+            range.direction_from_bounds = false;
+            range.source = source.source;
+            result.constraints.push_back(std::move(range));
+            return result;
+        };
+        // The vector-vector forms of numeric_std need equal lengths.
         const auto numeric_operand = [&](const semantic::ExpressionId operand)
             -> std::optional<std::pair<
                 semantic::vhdl::SubtypeIndication, std::size_t>> {
@@ -33506,9 +33478,6 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             }
             return std::pair { *subtype, *width };
         };
-        // With a STD_ULOGIC on either side the result has the range 1 to
-        // LENGTH of STD_LOGIC_1164's own operator (the package body's
-        // `UNSIGNED (STD_ULOGIC_VECTOR (L) or R)`).
         if (binary_logic) {
             const auto scalar_operand = [&](const semantic::ExpressionId operand) {
                 return hir_expression_width(operand, hir_process_scope_)
@@ -33522,19 +33491,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                     ? numeric_operand(scalar_left ? source.operands.back()
                                                   : source.operands.front())
                     : std::nullopt) {
-                auto result = array->first;
-                result.executable_width = array->second;
-                result.unconstrained = false;
-                result.constraints.clear();
-                semantic::vhdl::RangeConstraint range;
-                range.kind = semantic::vhdl::RangeKind::array_index;
-                range.left = 1;
-                range.right = static_cast<std::int64_t>(array->second);
-                range.descending = false;
-                range.direction_from_bounds = false;
-                range.source = source.source;
-                result.constraints.push_back(std::move(range));
-                return result;
+                return with_result_range(array->first, array->second, true);
             }
         }
         if (const auto left = numeric_operand(source.operands.front())) {
@@ -33548,21 +33505,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                         true);
             }
             if (matched) {
-                auto result = left->first;
-                result.executable_width = left->second;
-                result.unconstrained = false;
-                result.constraints.clear();
-                semantic::vhdl::RangeConstraint normalized_range;
-                normalized_range.kind
-                    = semantic::vhdl::RangeKind::array_index;
-                normalized_range.left
-                    = static_cast<std::int64_t>(left->second) - 1;
-                normalized_range.right = 0;
-                normalized_range.descending = true;
-                normalized_range.direction_from_bounds = false;
-                normalized_range.source = source.source;
-                result.constraints.push_back(std::move(normalized_range));
-                return result;
+                return with_result_range(left->first, left->second, false);
             }
         }
         const auto vector_operand = [&](const semantic::ExpressionId operand)
@@ -33651,20 +33594,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         }
         auto result = result_operand->first;
         result.domain = semantic::vhdl::ValueDomain::logic9;
-        result.executable_width = result_operand->second;
-        result.unconstrained = false;
         result.signed_value = false;
-        result.constraints.clear();
-        semantic::vhdl::RangeConstraint normalized_range;
-        normalized_range.kind
-            = semantic::vhdl::RangeKind::array_index;
-        normalized_range.left = 1;
-        normalized_range.right = static_cast<std::int64_t>(
-            result_operand->second);
-        normalized_range.descending = false;
-        normalized_range.source = source.source;
-        result.constraints.push_back(std::move(normalized_range));
-        return result;
+        return with_result_range(std::move(result), result_operand->second, false);
     }
     if (source.kind == semantic::vhdl::ExpressionKind::call
         && source.marker

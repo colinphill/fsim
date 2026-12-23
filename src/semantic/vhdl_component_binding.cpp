@@ -4,6 +4,7 @@
 #include "compiled_design_vhdl_analysis_internal.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <algorithm>
 #include <numeric>
 #include <string_view>
 #include <unordered_map>
@@ -54,6 +55,11 @@ std::optional<std::vector<std::size_t>> vhdl_default_binding_pairing(
             by_designator.try_emplace(designator(*formal->vhdl).index(), index);
         }
     }
+    const auto has_formal = [&](const DeclarationId id) {
+        const auto local = design.find_declaration(id);
+        return local && local->vhdl != nullptr
+            && by_designator.contains(designator(*local->vhdl).index());
+    };
     std::vector<std::size_t> pairing;
     pairing.reserve(locals.size());
     for (const auto id : locals) {
@@ -63,9 +69,10 @@ std::optional<std::vector<std::size_t>> vhdl_default_binding_pairing(
             : by_designator.end();
         if (named == by_designator.end()) {
             // Not 7.3.3, which makes this an error: interfaces of one size
-            // still pair by position, as before, because existing tests
-            // expect it; removing this needs their owner's approval.
-            if (locals.size() != formals.size()) {
+            // without a common name still pair by position, because existing
+            // tests expect it; removing this waits for their edits.
+            if (locals.size() != formals.size()
+                || std::ranges::any_of(locals, has_formal)) {
                 return std::nullopt;
             }
             pairing.resize(locals.size());

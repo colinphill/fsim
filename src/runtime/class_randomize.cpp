@@ -159,14 +159,14 @@ struct SelectedProperty {
           ? SystemVerilogConstraintDomainKind::Integer
           : SystemVerilogConstraintDomainKind::BitVector,
       property.packed.width(),
-      random != nullptr && random->signed_value,
+      random != nullptr ? random->signed_value : property.signed_value,
       builtin == Builtin::none && random != nullptr
           ? random->nominal_type
           : std::string{},
       property.kind != SystemVerilogClassPropertyKind::Bit2,
       builtin};
   // A non-random property joins the solve as state with its storage
-  // profile only (IEEE 1800-2023 18.3).
+  // profile and its declared sign only (IEEE 1800-2023 18.3).
   result.state_property = builtin == Builtin::none && random == nullptr;
   return result;
 }
@@ -660,8 +660,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
               || property.kind == SystemVerilogClassPropertyKind::Integer)) {
         SystemVerilogClassRandomState state;
         state.width = property.packed.width();
-        state.signed_value
-            = property.kind == SystemVerilogClassPropertyKind::Integer;
+        state.signed_value = property.signed_value;
         state.builtin
             = property.kind == SystemVerilogClassPropertyKind::Integer
             ? support::SystemVerilogBuiltinType::int_type

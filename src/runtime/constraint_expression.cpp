@@ -3,11 +3,15 @@
 #include "constraint_bounds_internal.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <functional>
 #include <map>
 #include <optional>
 #include <charconv>
 #include <ranges>
 #include <set>
+#include <span>
 #include <utility>
 
 namespace fsim::runtime {
@@ -1294,12 +1298,15 @@ struct Bounds {
   const auto range = bounds_range(width, signed_value);
   if (!value.bounded || !range.bounded) return range;
   if (value.low >= range.low && value.high <= range.high) return value;
-  if (value.low != value.high) return range;
+  // Values that wrap by the same number of periods keep their distance.
   const __int128 span = static_cast<__int128>(1) << width;
+  const auto length = value.high - value.low;
+  if (length >= span) return range;
   __int128 wrapped = value.low % span;
   if (wrapped < 0) wrapped += span;
   if (signed_value && wrapped > range.high) wrapped -= span;
-  return {true, wrapped, wrapped};
+  return wrapped + length > range.high
+      ? range : Bounds{true, wrapped, wrapped + length};
 }
 
 // A known value of at most 64 bits, read with `signed_value`.
@@ -1327,6 +1334,115 @@ struct Bounds {
                               : Bounds{true, 0, 1};
 }
 
+// The bits every value of a range shares, from the top: `ones` and `zeros`.
+// Nothing for a range that crosses zero in a signed type.
+struct SharedBits {
+  std::uint64_t ones{};
+  std::uint64_t zeros{};
+};
+[[nodiscard]] std::optional<SharedBits> shared_bits(
+    const Bounds& value, const std::size_t width) {
+  if (!value.bounded || width == 0U || width > 64U
+      || (value.low < 0 && value.high >= 0)) {
+    return std::nullopt;
+  }
+  const auto mask = width == 64U ? ~std::uint64_t{}
+                                 : (std::uint64_t{1} << width) - 1U;
+  const auto low = static_cast<std::uint64_t>(value.low) & mask;
+  const auto high = static_cast<std::uint64_t>(value.high) & mask;
+  const auto differing = std::bit_width(low ^ high);
+  const auto shared = differing >= 64 ? std::uint64_t{}
+      : mask & (~std::uint64_t{} << static_cast<unsigned>(differing));
+  return SharedBits{low & shared, ~low & shared};
+}
+
+[[nodiscard]] Bounds bitwise_bounds(const Operator operation,
+    const Bounds& left, const Bounds& right, const std::size_t width,
+    const bool signed_value) {
+  const auto full = bounds_range(width, signed_value);
+  if (!full.bounded) return full;
+  const auto a = shared_bits(left, width).value_or(SharedBits{});
+  const auto b = shared_bits(right, width).value_or(SharedBits{});
+  const auto bits = operation == Operator::BitwiseAnd
+      ? SharedBits{a.ones & b.ones, a.zeros | b.zeros}
+      : operation == Operator::BitwiseOr
+      ? SharedBits{a.ones | b.ones, a.zeros & b.zeros}
+      : SharedBits{(a.ones & b.zeros) | (a.zeros & b.ones),
+            (a.ones & b.ones) | (a.zeros & b.zeros)};
+  const auto mask = width == 64U ? ~std::uint64_t{}
+                                 : (std::uint64_t{1} << width) - 1U;
+  auto low = static_cast<__int128>(bits.ones);
+  auto high = static_cast<__int128>(~bits.zeros & mask);
+  if (signed_value) {
+    const auto sign = std::uint64_t{1} << (width - 1U);
+    const auto span = static_cast<__int128>(1) << width;
+    if ((bits.ones & sign) != 0U) {
+      low -= span;
+      high -= span;
+    } else if ((bits.zeros & sign) == 0U) {
+      return full;
+    }
+  }
+  return {true, low, high};
+}
+
+// A quotient of values that are not negative lies between those by the
+// greatest and the least divisor; a shift lies between those by the least and the greatest amount.
+[[nodiscard]] Bounds quotient_bounds(const Operator operation,
+    const Bounds& left, const Bounds& right, const std::size_t width,
+    const bool signed_value) {
+  const auto full = bounds_range(width, signed_value);
+  if (!full.bounded || !left.bounded || !right.bounded || right.low < 0) {
+    return full;
+  }
+  const auto amount = right.low;
+  if (operation == Operator::Divide || operation == Operator::Modulo) {
+    // (By zero the result is unknown: decide_by_bounds.)
+    if (left.low < 0 || right.high == 0) return full;
+    if (operation == Operator::Divide) {
+      return {true, left.low / right.high,
+          left.high / std::max(amount, __int128{1})};
+    }
+    if (amount != right.high) {
+      return {true, 0, std::min(right.high - 1, left.high)};
+    }
+    return left.low / amount == left.high / amount
+        ? Bounds{true, left.low % amount, left.high % amount}
+        : Bounds{true, 0, std::min(amount - 1, left.high)};
+  }
+  if (left.low < 0) {
+    // (A logical right shift of a negative value brings in zeros.)
+    if (amount != right.high || amount >= static_cast<__int128>(width)
+        || operation == Operator::ShiftRight) {
+      return full;
+    }
+  } else if (left.high == 0) {
+    return {true, 0, 0};
+  }
+  // No bit is left beyond this amount.
+  constexpr __int128 greatest = 64;
+  const auto shifted = [&](const __int128 value, const __int128 by) {
+    const auto factor = static_cast<__int128>(1)
+        << static_cast<unsigned>(std::min(by, greatest));
+    if (operation == Operator::ShiftLeft) return value * factor;
+    return value >= 0 ? value / factor : -((-value + factor - 1) / factor);
+  };
+  if (operation == Operator::ShiftLeft) {
+    return right.high + static_cast<__int128>(width) >= 126
+        ? full
+        : bounds_as(Bounds{true,
+                        shifted(left.low, left.low < 0 ? right.high : amount),
+                        shifted(left.high, right.high)},
+              width, signed_value);
+  }
+  return {true, shifted(left.low, right.high), shifted(left.high, amount)};
+}
+
+// How far the range of a node may be relied on: `partial` when its value is
+// in the range or unknown (a division by zero, 11.4.3), `none` when its
+// computed value says nothing about completions.
+enum class Trust : std::uint8_t { full, partial, none };
+
 // Decides a predicate over a partial assignment by the ranges its sums,
 // differences and comparisons can reach: `a.sum() with (int'(item == v))
 // == 3` fails once too few unassigned elements remain (IEEE 1800-2017
@@ -1334,35 +1450,77 @@ struct Bounds {
 // `===` reading an unassigned X is never trusted.
 [[nodiscard]] Truth decide_by_bounds(
     const SystemVerilogConstraintExpression& expression,
-    const SystemVerilogConstraintAssignment& assignment) {
-  std::vector<PackedLogic4> values;
-  const auto root = evaluate_graph(expression, assignment, true, &values);
-  std::vector<Bounds> bounds(expression.nodes.size());
+    const std::vector<PackedLogic4>& values,
+    std::vector<Bounds>& bounds,
+    std::vector<Trust>& trust,
+    const std::optional<SystemVerilogConstraintVariableId> ranged = {},
+    const Bounds& range = {},
+    const std::vector<bool>* const reread = nullptr) {
   // A `===` over an unassigned operand compares its X placeholder, so its
   // value and everything computed from it says nothing about completions.
-  std::vector<bool> tainted(expression.nodes.size());
+  bounds.resize(expression.nodes.size());
+  trust.resize(expression.nodes.size());
   for (std::size_t id = 0; id < expression.nodes.size(); ++id) {
+    if (reread != nullptr && !(*reread)[id]) continue;
     const auto& node = expression.nodes[id];
     const auto& profile = node.profile;
     const auto known = known_integer(values[id], profile.signed_value);
-    tainted[id] = std::ranges::any_of(node.operands,
-        [&](const auto operand) { return tainted[operand]; })
-        || ((node.operation == Operator::CaseEqual
-                || node.operation == Operator::CaseNotEqual)
-            && std::ranges::any_of(node.operands, [&](const auto operand) {
-                 return !bounds[operand].bounded
-                     || bounds[operand].low != bounds[operand].high;
-               }));
-    if (known && !tainted[id]) {
+    trust[id] = Trust::full;
+    for (const auto operand : node.operands) {
+      const auto exact = bounds[operand].bounded
+          && bounds[operand].low == bounds[operand].high;
+      const bool compares_placeholder
+          = (!exact || trust[operand] != Trust::full)
+          && (node.operation == Operator::CaseEqual
+              || node.operation == Operator::CaseNotEqual);
+      trust[id] = std::max(
+          trust[id], compares_placeholder ? Trust::none : trust[operand]);
+    }
+    if (known && trust[id] != Trust::none) {
+      trust[id] = Trust::full;
       bounds[id] = {true, *known, *known};
       continue;
+    }
+    if (node.operation == Operator::Divide
+        || node.operation == Operator::Modulo) {
+      const auto& divisor = bounds[node.operands[1]];
+      if (!divisor.bounded || (divisor.low <= 0 && divisor.high >= 0)) {
+        trust[id] = std::max(trust[id], Trust::partial);
+      }
     }
     const auto operand = [&](const std::size_t index) -> const Bounds& {
       return bounds[node.operands[index]];
     };
     switch (node.operation) {
       case Operator::Variable:
-        bounds[id] = bounds_range(profile.width, profile.signed_value);
+        bounds[id] = ranged == node.variable
+            ? bounds_as(range, profile.width, profile.signed_value)
+            : bounds_range(profile.width, profile.signed_value);
+        break;
+      case Operator::BitwiseNot: {
+        // The complement of v is -1 - v, read in the node's own type.
+        const auto& value = operand(0);
+        const auto full = bounds_range(profile.width, profile.signed_value);
+        const auto top = profile.signed_value ? __int128{-1} : full.high;
+        bounds[id] = value.bounded && full.bounded
+            ? bounds_as(Bounds{true, top - value.high, top - value.low},
+                  profile.width, profile.signed_value)
+            : full;
+        break;
+      }
+      case Operator::BitwiseAnd:
+      case Operator::BitwiseOr:
+      case Operator::BitwiseXor:
+        bounds[id] = bitwise_bounds(node.operation, operand(0), operand(1),
+            profile.width, profile.signed_value);
+        break;
+      case Operator::ShiftLeft:
+      case Operator::ShiftRight:
+      case Operator::ArithmeticShiftRight:
+      case Operator::Divide:
+      case Operator::Modulo:
+        bounds[id] = quotient_bounds(node.operation, operand(0), operand(1),
+            profile.width, profile.signed_value);
         break;
       case Operator::Convert:
         bounds[id] = bounds_as(
@@ -1488,9 +1646,24 @@ struct Bounds {
         break;
     }
   }
-  if (tainted[expression.root]) return Truth::Unknown;
-  if (truth(root) != Truth::Unknown) return truth(root);
-  return bounds_truth(bounds[expression.root]);
+  if (trust[expression.root] == Trust::none) return Truth::Unknown;
+  if (const auto root = truth(values[expression.root]); root != Truth::Unknown) {
+    return root;
+  }
+  const auto result = bounds_truth(bounds[expression.root]);
+  // An unknown predicate is not satisfied (18.3).
+  return result == Truth::True && trust[expression.root] != Trust::full
+      ? Truth::Unknown : result;
+}
+
+[[nodiscard]] Truth decide_by_bounds(
+    const SystemVerilogConstraintExpression& expression,
+    const SystemVerilogConstraintAssignment& assignment) {
+  std::vector<PackedLogic4> values;
+  std::vector<Bounds> bounds;
+  std::vector<Trust> trust;
+  (void)evaluate_graph(expression, assignment, true, &values);
+  return decide_by_bounds(expression, values, bounds, trust);
 }
 
 }  // namespace
@@ -1499,6 +1672,47 @@ PackedLogic4 evaluate_systemverilog_constraint_expression(
     const SystemVerilogConstraintExpression& expression,
     const SystemVerilogConstraintAssignment& assignment) {
   return evaluate_graph(expression, assignment, false);
+}
+
+void visit_systemverilog_constraint_candidates(
+    const SystemVerilogConstraintExpression& expression,
+    const SystemVerilogConstraintAssignment& assignment,
+    const SystemVerilogConstraintVariableId variable,
+    const std::span<const __int128> ascending,
+    const std::function<bool(std::size_t, std::size_t, bool)>& visit) {
+  std::vector<PackedLogic4> values;
+  std::vector<Bounds> bounds;
+  std::vector<Trust> trust;
+  (void)evaluate_graph(expression, assignment, true, &values);
+  (void)decide_by_bounds(expression, values, bounds, trust);
+  std::vector<bool> reread(expression.nodes.size());
+  for (std::size_t id = 0; id < expression.nodes.size(); ++id) {
+    const auto& node = expression.nodes[id];
+    reread[id] = (node.operation == Operator::Variable
+                     && node.variable == variable)
+        || std::ranges::any_of(node.operands,
+            [&](const auto operand) { return reread[operand]; });
+  }
+  std::vector<std::pair<std::size_t, std::size_t>> open;
+  if (!ascending.empty()) open.emplace_back(0U, ascending.size());
+  while (!open.empty()) {
+    const auto [first, last] = open.back();
+    open.pop_back();
+    const auto state = decide_by_bounds(expression, values, bounds, trust,
+        variable, Bounds{true, ascending[first], ascending[last - 1U]},
+        &reread);
+    if (state == Truth::False) {
+      if (!visit(first, first, false)) return;
+      continue;
+    }
+    if (state == Truth::True || last - first == 1U) {
+      if (!visit(first, last, state == Truth::True)) return;
+      continue;
+    }
+    const auto middle = first + (last - first) / 2U;
+    open.emplace_back(middle, last);
+    open.emplace_back(first, middle);
+  }
 }
 
 PackedLogic4 evaluate_systemverilog_constraint_expression_partially(

@@ -1152,6 +1152,7 @@ endif()
       src/elaboration/elaborated_design_cone_fusion.cpp
       src/elaboration/elaborated_design_static_kernel.cpp
       src/elaboration/elaboration_constants.cpp
+      src/elaboration/hierarchy_sv_array_pattern.cpp
       src/elaboration/hierarchy_sv_constant_evaluator.cpp
       src/elaboration/hierarchy_sv_constant_operands.cpp
       src/elaboration/hierarchy_sv_constant_strings.cpp

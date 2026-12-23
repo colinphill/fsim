@@ -5,6 +5,7 @@
 
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_native_intrinsics.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -22,6 +23,15 @@ using VhdlRangeEvaluator = std::function<std::optional<vhdl_range::ArrayRange>(
 /// The evaluator for constraints whose bounds are already known values.
 [[nodiscard]] std::optional<vhdl_range::ArrayRange> vhdl_stored_range(
     const vhdl::RangeConstraint& range);
+
+/// The index range of the result of a logical or shift operator that typing
+/// resolved to the native function `callee`, null for a predefined operator
+/// (IEEE 1076-2008 9.2.2, 9.2.4, and the package bodies of 16.7, 16.8.5). A
+/// logical operator with a `scalar_operand` of the element type and an array:
+/// the bodies of NUMERIC_STD convert and call STD_LOGIC_1164's function,
+/// those of NUMERIC_BIT the predefined operator.
+[[nodiscard]] vhdl_range::OperatorResultForm vhdl_operator_result_form(
+    const VhdlNativeIntrinsic* callee, bool scalar_operand) noexcept;
 
 /// The index subtype for index position `dimension` of the base type of the
 /// array subtype `array`; without a position, that of a one-dimensional

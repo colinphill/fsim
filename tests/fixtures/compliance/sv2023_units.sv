@@ -583,6 +583,38 @@ class sv_constraint_set;
   constraint c { x inside {4, 6, 9}; }
 endclass
 
+// Constraints whose every pair of 16-bit values cannot be tried (18.5).
+class sv_constraint_factors;
+  rand bit [15:0] a, unrelated, b;
+  constraint product { a * b == 32'd1200; }
+endclass
+class sv_constraint_impossible;
+  rand bit [15:0] a, unrelated, b;
+  constraint product { a * b == 32'd1200; }
+  constraint limits { a < 30; b < 30; }
+endclass
+class sv_constraint_offset;
+  rand bit [15:0] a;
+  rand bit [14:0] b;
+  constraint sum { (~b) + 32'd3946 * a == ~32'd77 + 32'd3946 * 32'd1234; }
+endclass
+
+// State properties of signed types, read by an inline constraint (6.11.3, 18.7).
+class sv_constraint_signed_leaf;
+  int far = -5;
+endclass
+class sv_constraint_signed_state;
+  rand bit signed [3:0] b;
+  rand int w;
+  byte low = -3;
+  const shortint fixed = -4;
+  bit signed [4:0] bits = -6;
+  bit [3:0] plain = 4'hd;
+  sv_constraint_signed_leaf leaf;
+  function new(); leaf = new; endfunction
+  function int own(); return this.randomize() with { b == low; }; endfunction
+endclass
+
 module sv_constraint_operand_types;
   sv_constraint_types #() o;
   sv_constraint_dist #() q;
@@ -597,7 +629,17 @@ module sv_constraint_operand_types;
   bit [79:0] v80;
   bit r;
   sv_constraint_enum e;
+  sv_constraint_signed_state state;
+  sv_constraint_factors factors;
+  sv_constraint_impossible impossible;
+  sv_constraint_offset offset;
+  bit [15:0] p, q16;
   int failures = 0;
+  // A value range one of whose bounds is unknown (11.4.13): the known bound
+  // decides where it excludes the value; one whose left bound is the greater
+  // is empty.
+  localparam logic [4:0] INSIDE_RANGES = {8'd5 inside {[8'hxx:8'd3]}, 8'd5 inside {[8'd6:8'hxx]},
+      8'd5 inside {[8'd1:8'hxx]}, 8'd3 inside {[5:1]}, 8'd3 inside {[1:5]}};
 `define CT(NAME, COND) if (!(COND)) begin failures++; $display("FAIL %s", NAME); end
   initial begin
     o = new; q = new; z = new; y = new;
@@ -650,6 +692,34 @@ module sv_constraint_operand_types;
     y.c.constraint_mode(0);
     ok = y.randomize() with { x == $countones(big) + (|ub) - {1'b1, 2'(nib)}; };
     `CT("randomize with operators", ok == 1 && y.x == -3)
+    state = new;
+    ok = state.randomize() with { b == low; w == fixed; };
+    `CT("a signed state property", ok == 1 && state.b == -3 && state.w == -4)
+    ok = state.randomize() with { b == leaf.far; w == bits; };
+    `CT("a signed property of a nested object", ok == 1 && state.b == -5 && state.w == -6)
+    ok = state.randomize() with { w == state.low + 1; b < 0; };
+    `CT("a signed property through a handle", ok == 1 && state.w == -2 && state.b < 0)
+    ok = state.own();
+    `CT("a signed property in a method", ok == 1 && state.b == -3)
+    ok = state.randomize() with { w == plain; };
+    `CT("an unsigned state property", ok == 1 && state.w == 13)
+    ok = state.randomize(low) with { low == -100; };
+    `CT("a listed state property keeps its sign", ok == 1 && state.low == -100)
+    `CT("a value range with an unknown bound", INSIDE_RANGES === 5'b00x01)
+    factors = new;
+    impossible = new;
+    offset = new;
+    repeat (3) begin
+      ok = factors.randomize();
+      `CT("16-bit factors of a small product", ok == 1 && factors.a * factors.b == 32'd1200)
+      ok = std::randomize(p, q16) with { p * q16 == 32'd1200; p > q16; };
+      `CT("std::randomize of 16-bit factors", ok == 1 && p * q16 == 32'd1200 && p > q16)
+      ok = impossible.randomize();
+      `CT("16-bit factors beyond their ranges", ok == 0)
+      ok = offset.randomize();
+      `CT("a complement and a product of 16-bit values", ok == 1
+          && (~32'(offset.b)) + 32'd3946 * offset.a == ~32'd77 + 32'd3946 * 32'd1234)
+    end
     if (failures == 0) $display("PASS");
   end
 `undef CT

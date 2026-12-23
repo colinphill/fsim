@@ -3045,7 +3045,7 @@ VhdlStringBoundsRegisters Lowerer::allocate_hir_vhdl_line_bounds(
     return bounds;
 }
 
-const Lowerer::HirVhdlLineHeap& Lowerer::hir_vhdl_line_heap()
+const VhdlLineHeap& Lowerer::hir_vhdl_line_heap()
 {
     if (!hir_vhdl_line_heap_) {
         // Keyed by handle (32-bit, two-state), as the access heaps are.
@@ -3066,7 +3066,7 @@ const Lowerer::HirVhdlLineHeap& Lowerer::hir_vhdl_line_heap()
         ContainerType descendings;
         descendings.element_width = 1U;
         descendings.two_state = true;
-        HirVhdlLineHeap heap;
+        VhdlLineHeap heap;
         heap.texts = keyed(std::move(texts));
         heap.gaps = keyed(lefts);
         heap.lefts = keyed(std::move(lefts));
@@ -3079,11 +3079,11 @@ const Lowerer::HirVhdlLineHeap& Lowerer::hir_vhdl_line_heap()
 bool Lowerer::hir_vhdl_line_heap_container(
     const ContainerRegisterId container) const
 {
-    return hir_vhdl_line_heap_
-        && (container == hir_vhdl_line_heap_->texts
-            || container == hir_vhdl_line_heap_->lefts
-            || container == hir_vhdl_line_heap_->gaps
-            || container == hir_vhdl_line_heap_->descendings);
+    if (!hir_vhdl_line_heap_) {
+        return false;
+    }
+    const auto tables = hir_vhdl_line_heap_->tables();
+    return std::ranges::find(tables, container) != tables.end();
 }
 
 RegisterId Lowerer::issue_hir_vhdl_line_object(
@@ -3118,17 +3118,11 @@ RegisterId Lowerer::issue_hir_vhdl_line_object(
 
 void Lowerer::erase_hir_vhdl_line_object(const RegisterId handle)
 {
-    const auto heap = hir_vhdl_line_heap();
     // Deleting a key that is absent (null, or already deallocated) leaves
     // the heap unchanged.
-    process_.operations.emplace_back(DeleteContainer {
-        heap.texts, handle, false });
-    process_.operations.emplace_back(DeleteContainer {
-        heap.lefts, handle, false });
-    process_.operations.emplace_back(DeleteContainer {
-        heap.descendings, handle, false });
-    process_.operations.emplace_back(DeleteContainer {
-        heap.gaps, handle, false });
+    for (const auto table : hir_vhdl_line_heap().tables()) {
+        process_.operations.emplace_back(DeleteContainer { table, handle, false });
+    }
 }
 
 void Lowerer::publish_hir_vhdl_line_view(const StringRegisterId line)

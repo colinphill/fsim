@@ -31,6 +31,7 @@ struct IndexSubtype {
     bool descending { };
     std::int64_t base_minimum { std::numeric_limits<std::int64_t>::min() };
     std::int64_t base_maximum { std::numeric_limits<std::int64_t>::max() };
+    bool enumeration { }; ///< Its values are positions of an enumeration type.
 };
 
 /// Whether `left to right` (or `left downto right`) is a null range (5.2.1).
@@ -46,6 +47,31 @@ struct IndexSubtype {
     const std::int64_t right, const bool descending) noexcept
 {
     return { left, right, descending, is_null(left, right, descending) };
+}
+
+/// Which index range the result of a logical or shift operator of
+/// one-dimensional arrays has: that of its (left) array operand (the
+/// predefined ones, 9.2.2, 9.2.4), or the one a package's body declares for
+/// its RESULT (vhdl_operator_result_form).
+enum class OperatorResultForm : std::uint8_t {
+    operand,
+    one_up, ///< `1 to L'LENGTH`
+    zero_down, ///< `L'LENGTH - 1 downto 0`
+    shifted, ///< As zero_down; of a null operand NAU or NAS, `0 downto 1`
+};
+
+/// The index range of such a result, of `length` elements.
+[[nodiscard]] constexpr ArrayRange operator_result(const OperatorResultForm form,
+    const ArrayRange& operand, const std::int64_t length) noexcept
+{
+    switch (form) {
+    case OperatorResultForm::one_up: return slice(1, length, false);
+    case OperatorResultForm::zero_down: return slice(length - 1, 0, true);
+    case OperatorResultForm::shifted:
+        return length == 0 ? slice(0, 1, true) : slice(length - 1, 0, true);
+    case OperatorResultForm::operand: break;
+    }
+    return operand;
 }
 
 /// The range of `length` elements starting at the left bound of the index

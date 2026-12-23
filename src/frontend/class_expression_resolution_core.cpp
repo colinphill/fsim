@@ -926,13 +926,13 @@ void Resolver::resolve_instance_overrides(
         if (auto scoped = resolve_class_scoped_type(
                 *override_value.type_value, scope)) {
           override_value.type_value = std::move(*scoped);
-        } else if (auto value = class_scoped_parameter_value(
-                       *override_value.type_value, scope)) {
+        } else if (auto value = class_value_name(*override_value.type_value,
+                       override_value.span, scope)) {
           // `m #(C#(5)::p)` names a parameter of the specialization, a
           // value actual (IEEE 1800-2017 8.25.1).
           override_value.value = std::move(*value);
           override_value.type_value.reset();
-          substitute_class_parameter_references(override_value.value, scope);
+          resolve_module_constant(override_value.value, scope);
         }
       }
     }
@@ -2069,7 +2069,6 @@ void Resolver::resolve_class_owner_constants(
 }
 void Resolver::resolve_module_constant(
     Expression& expression, const Scope& scope) {
-  substitute_class_parameter_references(expression, scope);
   resolve_class_scope_constants(expression, scope);
 }
 void Resolver::resolve_generate_constants(
@@ -2094,80 +2093,6 @@ void Resolver::resolve_range_constants(Type& type, const Scope& scope) {
     resolve_module_constant(range.right, scope);
   }
 }
-void Resolver::substitute_class_parameter_references(
-    Expression& expression, const Scope& scope,
-    std::vector<std::string> active) const {
-  // `active` holds the references being replaced on the path to
-  // `expression`; a value that refers back to one of them is a cycle and
-  // stays unreplaced.
-  if (expression.kind == ExpressionKind::Identifier
-      && expression.systemverilog_class_selection
-      && !expression.systemverilog_class_selection
-              ->systemverilog_class_parameter_actuals.empty()) {
-    const auto name = expression_scope_path(expression);
-    if (name.scoped()) {
-      const auto owners = resolve_class_name(name.qualifier(), scope);
-      if (owners.size() == 1U) {
-        if (auto value = class_specialization_parameter_value(*owners.front(),
-                expression.systemverilog_class_selection
-                    ->systemverilog_class_parameter_actuals,
-                name.last(), &scope)) {
-          if (std::ranges::find(active, expression.text) != active.end()) {
-            return;
-          }
-          active.push_back(expression.text);
-          const auto span = expression.span;
-          expression = std::move(*value);
-          expression.span = span;
-          substitute_class_parameter_references(
-              expression, scope, std::move(active));
-          return;
-        }
-      }
-    }
-  }
-  // `CFG::member` through `typedef C#(5) CFG;` (IEEE 1800-2017 8.25.1).
-  if (expression.kind == ExpressionKind::Identifier
-      && !expression.systemverilog_class_selection) {
-    const auto name = expression_scope_path(expression);
-    if (name.size() == 2U) {
-      const auto alias_name = name.qualifier();
-      const Type* alias{};
-      for (auto lexical = scope.lexical_path; !lexical.empty();
-           lexical = lexical.qualifier()) {
-        if (const auto found = class_aliases_.find(lexical.joined(alias_name));
-            found != class_aliases_.end()) {
-          alias = found->second;
-          break;
-        }
-      }
-      const auto* const actuals = alias != nullptr
-          ? class_specialization_actuals(*alias)
-          : nullptr;
-      if (actuals != nullptr) {
-        const auto owners = resolve_class_name(written_type_name(*alias), scope);
-        if (owners.size() == 1U) {
-          if (auto value = class_specialization_parameter_value(
-                  *owners.front(), *actuals, name.last(), &scope)) {
-            if (std::ranges::find(active, expression.text) != active.end()) {
-              return;
-            }
-            active.push_back(expression.text);
-            const auto span = expression.span;
-            expression = std::move(*value);
-            expression.span = span;
-            substitute_class_parameter_references(
-                expression, scope, std::move(active));
-            return;
-          }
-        }
-      }
-    }
-  }
-  for (auto& operand : expression.operands) {
-    substitute_class_parameter_references(operand, scope, active);
-  }
-}
 void Resolver::add_class_alias(support::ScopedName path, const Type& type) {
   const auto name = path.last();
   const auto [entry, inserted] = class_aliases_.try_emplace(std::move(path));
@@ -2181,415 +2106,40 @@ void Resolver::add_class_alias(support::ScopedName path, const Type& type) {
     container_aliases_by_name_[name].push_back(&type);
   }
 }
-std::string Resolver::class_selection_spelling(const Type& selection) {
-  // Display and identity text only: no reader takes it apart.
-  auto spelling = selection.named_type + "#(";
-  bool first = true;
-  for (const auto& actual : selection.systemverilog_class_parameter_actuals) {
-    spelling += first ? "" : ",";
-    first = false;
-    if (actual.name) spelling += "." + *actual.name + "(";
-    spelling += actual.type_actual
-        ? class_actual_type_spelling(*actual.type_actual)
-        : actual.value.text;
-    if (actual.name) spelling += ")";
-  }
-  return spelling + ")";
-}
-// The actuals of a class specialization when each is a positional literal
-// or name (`C#(5)`, `C#(N)`), the actuals class_specialization_parameter_value
-// binds; otherwise none.
-const std::vector<SystemVerilogClassTypeActual>*
-Resolver::class_specialization_actuals(const Type& type) {
-  const auto& actuals = type.systemverilog_class_parameter_actuals;
-  if (actuals.empty()) return nullptr;
-  for (const auto& actual : actuals) {
-    if (actual.name || actual.type_actual
-        || (actual.value.kind != ExpressionKind::IntegerLiteral
-            && actual.value.kind != ExpressionKind::Identifier)
-        || !actual.value.operands.empty()) {
-      return nullptr;
-    }
-  }
-  return &actuals;
-}
-std::optional<Expression> Resolver::class_scoped_parameter_value(
-    const Type& type, const Scope& scope) const {
-  const auto name = named_type_name(type);
+std::optional<Expression> Resolver::class_value_name(
+    const Type& named, const SourceSpan& span, const Scope& scope) const {
+  const auto name = named_type_name(named);
   if (!name.scoped()) return std::nullopt;
-  const auto* const actuals = class_specialization_actuals(type);
-  if (actuals == nullptr) return std::nullopt;
   const auto owners = resolve_class_name(name.qualifier(), scope);
   if (owners.size() != 1U) return std::nullopt;
-  return class_specialization_parameter_value(*owners.front(), *actuals,
-      name.last(), &scope);
-}
-std::optional<Expression> Resolver::class_specialization_parameter_value(
-    const SystemVerilogClassDeclaration& owner,
-    const std::vector<SystemVerilogClassTypeActual>& actuals,
-    const std::string_view member, const Scope* scope) const {
-  // The value an actual gives a value formal: a literal or a name, or, with
-  // `scope`, a literal parameter of another specialization (`D#(C#(15)::b)`,
-  // IEEE 1800-2023 8.25.1).
-  const auto actual_expression = [&](const SystemVerilogClassTypeActual& actual)
-      -> std::optional<Expression> {
-    if (actual.type_actual) {
-      // A name the parser read as a type is a value for a value formal.
-      const auto& named = *actual.type_actual;
-      if (scope != nullptr
-          && !named.systemverilog_class_parameter_actuals.empty()) {
-        auto value = class_scoped_parameter_value(named, *scope);
-        if (!value || !value->operands.empty()
-            || (value->kind != ExpressionKind::IntegerLiteral
-                && value->kind != ExpressionKind::LogicLiteral)) {
-          return std::nullopt;
-        }
-        return value;
-      }
-      if (named.named_type.empty() || named_type_scoped(named)) {
-        return std::nullopt;
-      }
-      return Expression{ExpressionKind::Identifier, named.named_type, {},
-          actual.span};
-    }
-    const auto& value = actual.value;
-    if (!value.operands.empty()) return std::nullopt;
-    if (value.kind == ExpressionKind::Identifier
-        && value.systemverilog_class_selection) {
-      const auto& selection = *value.systemverilog_class_selection;
-      const auto name = expression_scope_path(value);
-      if (scope == nullptr || !name.scoped()) {
-        return std::nullopt;
-      }
-      const auto owners =
-          resolve_class_name(named_type_name(selection), *scope);
-      if (owners.size() != 1U) return std::nullopt;
-      auto nested = class_specialization_parameter_value(*owners.front(),
-          selection.systemverilog_class_parameter_actuals, name.last(), scope);
-      if (!nested || !nested->operands.empty()
-          || (nested->kind != ExpressionKind::IntegerLiteral
-              && nested->kind != ExpressionKind::LogicLiteral)) {
-        return std::nullopt;
-      }
-      return nested;
-    }
-    if (value.kind != ExpressionKind::Identifier
-        && value.kind != ExpressionKind::IntegerLiteral
-        && value.kind != ExpressionKind::LogicLiteral) {
-      return std::nullopt;
-    }
-    return value;
-  };
-  // Each non-local formal takes the actual named for it, else the actual
-  // at its position (8.25).
-  std::map<std::string, Expression, std::less<>> values;
-  std::size_t position{};
-  for (const auto& parameter : owner.parameters) {
-    if (parameter.local) continue;
-    const SystemVerilogClassTypeActual* bound{};
-    for (const auto& actual : actuals) {
-      if (actual.name && *actual.name == parameter.name) bound = &actual;
-    }
-    if (bound == nullptr && position < actuals.size()
-        && !actuals[position].name) {
-      bound = &actuals[position];
-    }
-    ++position;
-    if (bound != nullptr) {
-      if (parameter.kind != ParameterKind::Value) continue;
-      auto value = actual_expression(*bound);
-      if (!value) return std::nullopt;
-      values.insert_or_assign(parameter.name, std::move(*value));
-    }
-  }
-  const auto selected = std::ranges::find_if(owner.parameters,
-      [&](const ParameterDeclaration& parameter) {
+  const auto& owner = *owners.front();
+  if (!std::ranges::any_of(owner.parameters, [&](const auto& parameter) {
         return parameter.kind == ParameterKind::Value
-            && parameter.name == member;
-      });
-  // The parameters whose defaults are being substituted on the path; a
-  // default that refers back to one of them has no value.
-  std::vector<std::string> active_parameters;
-  const auto substitute = [&](const auto& self, Expression value,
-                              const std::size_t depth)
-      -> std::optional<Expression> {
-    // `Inner#(W)::v`: the specialization's literal actuals replace its
-    // parameter names among a nested specialization's actuals.
-    if (value.kind == ExpressionKind::Identifier
-        && value.systemverilog_class_selection) {
-      auto selection = *value.systemverilog_class_selection;
-      bool replaced{};
-      for (auto& actual : selection.systemverilog_class_parameter_actuals) {
-        if (actual.type_actual || !actual.value.operands.empty()
-            || actual.value.kind != ExpressionKind::Identifier) {
-          continue;
-        }
-        if (const auto found = values.find(actual.value.text);
-            found != values.end()
-            && found->second.kind == ExpressionKind::IntegerLiteral) {
-          actual.value.kind = ExpressionKind::IntegerLiteral;
-          actual.value.text = found->second.text;
-          replaced = true;
-        }
-      }
-      if (replaced) {
-        // The name keeps naming the specialization its actuals select.
-        if (value.text.starts_with(selection.spelling)) {
-          const auto rest = value.text.substr(selection.spelling.size());
-          selection.spelling = class_selection_spelling(selection);
-          value.text = selection.spelling + rest;
-        }
-        value.systemverilog_class_selection
-            = std::make_shared<const Type>(std::move(selection));
-      }
-      return value;
-    }
-    // A sibling local parameter already resolved to the class's static
-    // property (`C::base` of a static property read) names it again.
-    if (value.kind == ExpressionKind::Call && value.operands.empty()
-        && value.marker == support::ExpressionMarker::sv_static_property
-        && value.marker_owner == owner.canonical_identity
-        && !value.marker_member.empty()) {
-      value = Expression{ExpressionKind::Identifier,
-          value.marker_member, {}, value.span};
-    }
-    // `$bits(t)` of a typedef of the class body (`typedef logic [a-1:0]
-    // t`) is the typedef's width under this specialization's parameters
-    // (IEEE 1800-2023 20.6.2, 8.25); inlined outside the class, the name
-    // would select another scope's type.
-    if (value.kind == ExpressionKind::Call && value.text == "$bits"
-        && value.operands.size() == 1U
-        && value.operands.front().kind == ExpressionKind::Identifier) {
-      const auto alias = std::ranges::find_if(owner.type_aliases,
-          [&](const auto& candidate) {
-            return candidate.name == value.operands.front().text;
-          });
-      if (alias != owner.type_aliases.end()) {
-        const auto& type = alias->type;
-        const bool vector = type.named_type.empty()
-            && type.packed_members.empty() && !type.systemverilog_container
-            && type.systemverilog_packed_dimensions.empty()
-            && (type.domain == ValueDomain::Logic4
-                || type.domain == ValueDomain::Bit2);
-        const auto span = value.span;
-        if (vector && type.packed_range_expression) {
-          auto left = self(self, type.packed_range_expression->left, depth + 1U);
-          auto right =
-              self(self, type.packed_range_expression->right, depth + 1U);
-          if (!left || !right) return std::nullopt;
-          const auto length = [&](const Expression& high,
-                                  const Expression& low) {
-            return Expression{ExpressionKind::Binary, "+",
-                {Expression{ExpressionKind::Binary, "-", {high, low}, span},
-                    Expression{ExpressionKind::IntegerLiteral, "1", {}, span}},
-                span};
-          };
-          return Expression{ExpressionKind::Call, "?:",
-              {Expression{ExpressionKind::Binary, ">=", {*left, *right}, span},
-                  length(*left, *right), length(*right, *left)},
-              span};
-        }
-        if (vector) {
-          if (const auto width = type.width()) {
-            return Expression{ExpressionKind::IntegerLiteral,
-                std::to_string(*width), {}, span};
-          }
-        }
-        return std::nullopt;
-      }
-    }
-    // `inner::v` through a class typedef of the class body (`typedef
-    // A#(y + 1) inner`): the typedef's actuals fold under this
-    // specialization's parameters and name the specialization whose
-    // parameter is read (IEEE 1800-2023 8.25.1); inlined outside the
-    // class, the typedef name would not resolve.
-    if (const auto written = expression_scope_path(value);
-        value.kind == ExpressionKind::Identifier && scope != nullptr
-        && written.size() == 2U && !value.systemverilog_class_selection) {
-      const auto alias = std::ranges::find_if(owner.type_aliases,
-          [&](const auto& candidate) {
-            return candidate.name == written.first();
-          });
-      if (alias != owner.type_aliases.end()) {
-        const auto& type = alias->type;
-        const auto base_path = type.systemverilog_class_name.empty()
-            ? named_type_name(type)
-            : support::scoped_name(type.systemverilog_class_name);
-        if (base_path.empty()) return std::nullopt;
-        const auto base = support::spelled(base_path);
-        const auto fold = [](const auto& fold_self, const Expression& folded)
-            -> std::optional<std::int64_t> {
-          if (folded.kind == ExpressionKind::IntegerLiteral
-              && folded.operands.empty() && !folded.text.empty()
-              && std::ranges::all_of(folded.text, [](const char character) {
-                   return std::isdigit(static_cast<unsigned char>(character))
-                       != 0;
-                 })
-              && folded.text.size() < 18U) {
-            return std::stoll(folded.text);
-          }
-          if (folded.kind != ExpressionKind::Binary
-              || folded.operands.size() != 2U) {
-            return std::nullopt;
-          }
-          const auto left = fold_self(fold_self, folded.operands[0]);
-          const auto right = fold_self(fold_self, folded.operands[1]);
-          if (!left || !right) return std::nullopt;
-          if (folded.text == "+") return *left + *right;
-          if (folded.text == "-") return *left - *right;
-          if (folded.text == "*") return *left * *right;
-          if (folded.text == "/" && *right != 0) return *left / *right;
-          return std::nullopt;
-        };
-        std::string specialization = base + "#(";
-        auto selection = std::make_shared<Type>();
-        set_named_type(*selection, base_path);
-        bool first = true;
-        for (const auto& actual : type.systemverilog_class_parameter_actuals) {
-          if (actual.type_actual) return std::nullopt;
-          auto replaced = self(self, actual.value, depth + 1U);
-          if (!replaced) return std::nullopt;
-          const auto folded = fold(fold, *replaced);
-          if (!folded) return std::nullopt;
-          if (!first) specialization += ", ";
-          first = false;
-          specialization += actual.name
-              ? "." + *actual.name + "(" + std::to_string(*folded) + ")"
-              : std::to_string(*folded);
-          auto& retained = selection->systemverilog_class_parameter_actuals
-              .emplace_back(actual);
-          retained.value = Expression{ExpressionKind::IntegerLiteral,
-              std::to_string(*folded), {}, actual.value.span};
-        }
-        specialization += ")";
-        const auto owners = resolve_class_name(base_path, *scope);
-        if (owners.size() != 1U) return std::nullopt;
-        const auto& member = written.last();
-        if (value.name_components.size() <= written.size()) {
-          return class_specialization_parameter_value(*owners.front(),
-              selection->systemverilog_class_parameter_actuals, member, scope);
-        }
-        // `inner::p.a`: the member of a structure constant is selected
-        // through the specialization the typedef names.
-        selection->spelling = specialization;
-        std::vector<NameComponent> components;
-        for (std::size_t position = 0U; position < base_path.size();
-             ++position) {
-          components.push_back({base_path.components[position], position != 0U});
-        }
-        components.push_back({member, true});
-        std::string text = specialization + "::" + member;
-        for (std::size_t position = written.size();
-             position < value.name_components.size(); ++position) {
-          components.push_back(value.name_components[position]);
-          text += "." + value.name_components[position].name;
-        }
-        value.text = std::move(text);
-        value.name_components.assign(components.begin(), components.end());
-        value.systemverilog_class_selection = std::move(selection);
-        return value;
-      }
-    }
-    // A member of a structure parameter (`c.depth`): its root is the
-    // actual's name, or else the value is not substituted here.
-    if (value.kind == ExpressionKind::Identifier
-        && value.text.find('.') != std::string::npos) {
-      const auto dot = value.text.find('.');
-      const auto root = std::string_view{value.text}.substr(0U, dot);
-      if (const auto found = values.find(root);
-          found != values.end()
-          && found->second.kind == ExpressionKind::Identifier) {
-        value.text = found->second.text + value.text.substr(dot);
-        return value;
-      }
-      const bool class_name = std::ranges::any_of(owner.parameters,
-          [&](const ParameterDeclaration& candidate) {
-            return candidate.name == root;
-          }) || std::ranges::any_of(owner.properties,
-          [&](const SystemVerilogClassProperty& candidate) {
-            return candidate.is_parameter
-                && candidate.declaration.name == root;
-          });
-      if (class_name) return std::nullopt;
-      return value;
-    }
-    if (value.kind == ExpressionKind::Identifier) {
-      if (const auto found = values.find(value.text); found != values.end()) {
-        return found->second;
-      }
-      const auto parameter = std::ranges::find_if(owner.parameters,
-          [&](const ParameterDeclaration& candidate) {
-            return candidate.kind == ParameterKind::Value
-                && candidate.name == value.text;
-          });
-      if (parameter != owner.parameters.end()) {
-        if (std::ranges::find(active_parameters, value.text)
-            != active_parameters.end()) {
-          return std::nullopt;
-        }
-        active_parameters.push_back(value.text);
-        auto replaced = self(self, parameter->default_value, depth + 1U);
-        active_parameters.pop_back();
-        return replaced;
-      }
-      // A sibling local parameter of the class body (8.25).
-      const auto sibling = std::ranges::find_if(owner.properties,
-          [&](const SystemVerilogClassProperty& candidate) {
-            return candidate.is_parameter
-                && candidate.declaration.name == value.text
-                && candidate.declaration.initializer;
-          });
-      if (sibling != owner.properties.end()) {
-        if (std::ranges::find(active_parameters, value.text)
-            != active_parameters.end()) {
-          return std::nullopt;
-        }
-        active_parameters.push_back(value.text);
-        auto replaced = self(self, *sibling->declaration.initializer, depth + 1U);
-        active_parameters.pop_back();
-        return replaced;
-      }
-      return value;
-    }
-    for (auto& operand : value.operands) {
-      auto replaced = self(self, std::move(operand), depth + 1U);
-      if (!replaced) return std::nullopt;
-      operand = std::move(*replaced);
-    }
-    return value;
-  };
-  if (selected == owner.parameters.end()) {
-    // A local parameter of the class body is kept as a constant property.
-    const auto property = std::ranges::find_if(owner.properties,
-        [&](const SystemVerilogClassProperty& candidate) {
-          return candidate.is_parameter
-              && candidate.declaration.name == member;
-        });
-    if (property == owner.properties.end()
-        || !property->declaration.initializer) {
-      return std::nullopt;
-    }
-    // An assignment pattern takes its layout from the declared type (IEEE
-    // 1800-2023 10.9); inlined bare it has none, so the constant is read
-    // through the class instead.
-    const auto aggregate = [](const auto& self_aggregate,
-                              const Expression& candidate) -> bool {
-      return candidate.kind == ExpressionKind::Aggregate
-          || std::ranges::any_of(candidate.operands,
-                 [&](const Expression& operand) {
-                   return self_aggregate(self_aggregate, operand);
-                 });
-    };
-    if (aggregate(aggregate, *property->declaration.initializer)) {
-      return std::nullopt;
-    }
-    return substitute(substitute, *property->declaration.initializer, 0U);
+            && parameter.name == name.last();
+      })
+      && !std::ranges::any_of(owner.properties, [&](const auto& property) {
+           return property.is_parameter
+               && property.declaration.name == name.last();
+         })) {
+    return std::nullopt;
   }
-  if (const auto found = values.find(selected->name); found != values.end()) {
-    return found->second;
+  return type_name_as_value(named, span);
+}
+Expression Resolver::type_name_as_value(
+    const Type& named, const SourceSpan& span) {
+  Expression value{ExpressionKind::Identifier, {}, {}, span};
+  set_expression_scoped_name(value, named_type_name(named));
+  // `D#(9)::v` keeps the specialization's actuals.
+  if (!named.systemverilog_class_parameter_actuals.empty()) {
+    auto owner = named;
+    if (named_type_scoped(owner)) {
+      set_named_type(owner, named_type_name(owner).qualifier());
+    }
+    set_systemverilog_type_name(owner, owner.named_type);
+    value.systemverilog_class_selection
+        = std::make_shared<const Type>(std::move(owner));
   }
-  if (!selected->default_value.valid()) return std::nullopt;
-  return substitute(substitute, selected->default_value, 0U);
+  return value;
 }
 [[nodiscard]] std::optional<ClassSelection> Resolver::resolve_class_selection(
     const support::ScopedName& name, const Scope& scope,
@@ -2779,27 +2329,7 @@ Resolver::resolve_own_class_selection(
       if (formal.kind != ParameterKind::Type && retained.type_actual) {
         // A name read as a type is a value here; `D#(C#(9)::b)` names a
         // parameter of a class specialization (IEEE 1800-2017 8.25.1).
-        if (auto value = class_scoped_parameter_value(
-                *retained.type_actual, scope)) {
-          retained.value = std::move(*value);
-          substitute_class_parameter_references(retained.value, scope);
-        } else {
-          retained.value = Expression{ExpressionKind::Identifier,
-              {}, {}, actual.span};
-          set_expression_scoped_name(
-              retained.value, named_type_name(*retained.type_actual));
-          // `D#(D#(9)::v)` keeps the inner specialization's actuals.
-          if (!retained.type_actual->systemverilog_class_parameter_actuals
-                   .empty()) {
-            auto owner_type = *retained.type_actual;
-            if (named_type_scoped(owner_type)) {
-              set_named_type(owner_type, named_type_name(owner_type).qualifier());
-            }
-            set_systemverilog_type_name(owner_type, owner_type.named_type);
-            retained.value.systemverilog_class_selection
-                = std::make_shared<const Type>(std::move(owner_type));
-          }
-        }
+        retained.value = type_name_as_value(*retained.type_actual, actual.span);
         retained.type_actual.reset();
       }
       if (formal.kind != ParameterKind::Type && !retained.value.valid()) {
@@ -2894,11 +2424,10 @@ void Resolver::normalize_selection_actuals(
     // `D#(C#(9)::b)` names a parameter of a class specialization: a value
     // actual of a value formal (IEEE 1800-2017 8.25.1).
     if (formal.kind == ParameterKind::Value && actual.type_actual) {
-      if (auto value = class_scoped_parameter_value(
-              *actual.type_actual, scope)) {
+      if (auto value = class_value_name(
+              *actual.type_actual, actual.span, scope)) {
         actual.value = std::move(*value);
         actual.type_actual.reset();
-        substitute_class_parameter_references(actual.value, scope);
       }
       continue;
     }
