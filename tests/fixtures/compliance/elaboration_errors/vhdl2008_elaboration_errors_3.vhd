@@ -43,7 +43,7 @@
 -- fsim-expect: FSIM-ELAB-VHCOMP-007 top=component_generic_map_default_ports std=2008 only
 -- fsim-expect-text: port profile is incompatible with entity
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 19 elaboration error designs, each its own case (run_elaboration_error.cmake).
+-- Topic file: 22 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
 -- ==== vhdl_array_length_static_slice ====
 -- IEEE 1076-2008 8.5, 10.6.2.1: the slice w8(2 downto 0) has 3 elements, not

@@ -1467,12 +1467,13 @@ enum class Trust : std::uint8_t { full, partial, none };
     const auto known = known_integer(values[id], profile.signed_value);
     trust[id] = Trust::full;
     for (const auto operand : node.operands) {
-      const auto exact = bounds[operand].bounded
-          && bounds[operand].low == bounds[operand].high;
+      // A range of one value does not help: the value compared is still the
+      // placeholder.
       const bool compares_placeholder
-          = (!exact || trust[operand] != Trust::full)
-          && (node.operation == Operator::CaseEqual
-              || node.operation == Operator::CaseNotEqual);
+          = (node.operation == Operator::CaseEqual
+              || node.operation == Operator::CaseNotEqual)
+          && !known_integer(values[operand],
+              expression.nodes[operand].profile.signed_value);
       trust[id] = std::max(
           trust[id], compares_placeholder ? Trust::none : trust[operand]);
     }

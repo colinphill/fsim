@@ -1242,6 +1242,13 @@ architecture sim of bf_vhdl_operator_result_index_range is
   end function;
   -- An evaluated constant has its value's range with its direction: one
   -- element, none, and the package functions' own result ranges.
+  -- A converted operand of a concatenation has the target's type, whose
+  -- index subtype gives the result its range (9.2.5, 9.3.6).
+  type positive_vector is array (positive range <>) of bit;
+  function id(x : positive_vector) return positive_vector is
+  begin
+    return x;
+  end function;
   constant one_down : bit_vector := ca(8 downto 8);
   constant one_up   : bit_vector := cb(3 to 3);
   constant null_down : bit_vector := ca(6 downto 9);
@@ -1306,6 +1313,13 @@ begin
     end procedure;
     variable one : std_logic_vector(8 downto 8) := "1";
     variable cv : std_logic_vector(2 to 7) := "101100";
+    procedure converted_joined(name : string; x : positive_vector) is
+    begin
+      if x'left /= 1 or x'right /= x'length or not x'ascending then
+        report name & ": got " & integer'image(x'left) & " and " & integer'image(x'right) severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
     procedure joined(x : down_vector) is
     begin
       if x'left /= 31 or x'right /= 28 or x'ascending or x /= "0010" then
@@ -1329,6 +1343,10 @@ begin
     held("alias of a constant", renamed, 7, 4, "0110", failures);
     nested(std_logic_vector'(std_logic_vector'(cl(n + 1 to n + 1))));
     joined(joined_result);
+    converted_joined("two conversions", positive_vector(id(ca)) & positive_vector(id(cb)));
+    converted_joined("conversion of a call", positive_vector(id(cb)) & positive_vector'("101"));
+    converted_joined("conversion of a static value", positive_vector(id(cb)) & positive_vector(cb));
+    held("conversion to BIT_VECTOR", id(cb) & bit_vector(id(positive_vector(cb(2 to 3)))), 0, 7, "10110010", failures);
     of_formals(ca, cb);
     shifted("one-element shift", one ror 1, 1);
     element_joined(std_logic_vector'(one(6 downto 9) & one(8)));

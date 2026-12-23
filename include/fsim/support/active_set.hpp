@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <vector>
 
 namespace fsim::support {
@@ -37,6 +38,27 @@ public:
 
 private:
     std::vector<Value> values_;
+};
+
+/// One level of a walk whose nesting `depth` counts; false when the walk is
+/// already `limit` levels deep.
+class BoundedNesting {
+public:
+    BoundedNesting(std::size_t& depth, const std::size_t limit) noexcept
+        : depth_ { depth }
+        , within_ { depth < limit }
+    {
+        ++depth_;
+    }
+    BoundedNesting(const BoundedNesting&) = delete;
+    BoundedNesting& operator=(const BoundedNesting&) = delete;
+    ~BoundedNesting() { --depth_; }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return within_; }
+
+private:
+    std::size_t& depth_;
+    bool within_;
 };
 
 } // namespace fsim::support

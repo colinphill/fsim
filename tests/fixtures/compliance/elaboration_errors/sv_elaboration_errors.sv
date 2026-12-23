@@ -28,8 +28,12 @@
 // fsim-expect-text: cannot be referenced hierarchically (IEEE 1800-2023 6.21, 9.3.5)
 // fsim-expect: FSIM-ELAB-PARAM-005 top=top_c15
 // fsim-expect-text: the first index of a part-select shall address a more significant bit than the second (IEEE 1800-2023 11.5.1)
+// fsim-expect: FSIM-ELAB-HIR-001 top=top_c16
+// fsim-expect-text: unsupported static class property expression
+// fsim-expect: FSIM-ELAB-HIR-001 top=top_c17
+// fsim-expect-text: unsupported static class property expression
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 15 elaboration error designs, each its own case (run_elaboration_error.cmake).
+// Topic file: 17 elaboration error designs, each its own case (run_elaboration_error.cmake).
 
 // ==== be1_sv_real_array_reduction ====
 // IEEE 1800-2023 7.12.3: the array reduction methods apply to unpacked
@@ -235,4 +239,23 @@ module top_c15;
   parameter logic [7:0] D = 8'b10010110;
   parameter logic [3:0] X = D[0:3];
   initial $display("%b", X);
+endmodule
+
+// ==== class constants without an end ====
+// IEEE 1800-2023 8.25: specializations that select each other without end
+// give their constants no value.
+class endless_c16 #(int N = 1);
+  localparam int X = endless_c16#(N + 1)::X;
+endclass
+module top_c16;
+  initial $display("%0d", endless_c16#(1)::X);
+endmodule
+class endless_a_c17 #(int N = 1);
+  localparam int X = endless_b_c17#(N)::X + 1;
+endclass
+class endless_b_c17 #(int N = 1);
+  localparam int X = endless_a_c17#(N)::X + 1;
+endclass
+module top_c17;
+  initial $display("%0d", endless_a_c17#(1)::X);
 endmodule

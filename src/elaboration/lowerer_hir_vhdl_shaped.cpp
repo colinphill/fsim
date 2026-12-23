@@ -5232,10 +5232,9 @@ Lowerer::hir_vhdl_shaped_conversion(
     // conversion without a shaped operand, `std_logic_vector(f(x))`,
     // derived each call's result subtype), except when the failure
     // channel records why a STRING operand was not taken.
-    std::optional<HirVhdlShapedProfile> text_target;
-    const bool character_target = !profile
-        && (text_target = hir_vhdl_shaped_open_profile(*effective, true))
-        && hir_vhdl_shaped_character_array(*text_target);
+    auto converted = hir_vhdl_shaped_open_profile(*effective, true);
+    const bool character_target
+        = !profile && converted && hir_vhdl_shaped_character_array(*converted);
     if (!profile
         && (character_target
             || support::trace_enabled(
@@ -5243,29 +5242,28 @@ Lowerer::hir_vhdl_shaped_conversion(
         && hir_expression_is_string(operand, hir_process_scope_)
         && !hir_expression_width(operand, hir_process_scope_)) {
         if (character_target) {
-            return std::pair { operand, std::move(*text_target) };
+            return std::pair { operand, std::move(*converted) };
         }
         if (support::trace_enabled(support::TraceChannel::hir_lower_failures)) {
             support::trace(support::TraceChannel::hir_lower_failures,
                 "vhdl shaped conversion "
                     + std::to_string(expression_id.value())
                     + ": STRING operand, target profile "
-                    + (text_target ? "no one-dimensional array of CHARACTER"
+                    + (converted ? "no one-dimensional array of CHARACTER"
                                    : "none"));
         }
         return std::nullopt;
     }
-    const auto converted = profile
-        ? hir_vhdl_shaped_open_profile(*effective, true)
-        : std::nullopt;
-    if (!converted || profile->constraints.size() != 1U
+    if (!profile || !converted || profile->constraints.size() != 1U
         || converted->constraints.size() != 1U
         || profile->outer_rank != 0U || converted->outer_rank != 0U
         || !profile->members.empty() || !converted->members.empty()
         || converted->type != profile->type) {
         return std::nullopt;
     }
-    return std::pair { operand, std::move(*profile) };
+    // The value has the target's type, whose index subtype a concatenation or
+    // logical operation around the conversion takes (9.3.6, 9.2.5).
+    return std::pair { operand, std::move(*converted) };
 }
 
 void Lowerer::emit_hir_vhdl_shaped_conversion_check(

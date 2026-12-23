@@ -23485,6 +23485,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         const auto value = implicit_parameter
             ? std::optional<std::int64_t> { }
             : hir_systemverilog_container_query(expression_id);
+        // The query's 32-bit answer in the width its context asks.
+        const auto answer_in_context = [&](const RegisterId answer) {
+            return std::optional { expected_width != 0U && expected_width != 32U
+                    ? resize_register(answer, expected_width, false)
+                    : answer };
+        };
         if (!value) {
             // A run-time dimension selects from a fixed type's dimension
             // table. Invalid or unknown dimensions return integer 'x (20.7).
@@ -23866,6 +23872,18 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                           destination, expected_width, true) }
                     : std::optional { destination };
             };
+            // A dimension's bounds as the function queries them (20.7).
+            const auto dimension_answer = [&](const std::int64_t left, const std::int64_t right) {
+                const auto low = std::min(left, right);
+                const auto high = std::max(left, right);
+                return constant_answer(call.system_tf == support::SystemTf::left ? left
+                        : call.system_tf == support::SystemTf::right ? right
+                        : call.system_tf == support::SystemTf::low   ? low
+                        : call.system_tf == support::SystemTf::high  ? high
+                        : call.system_tf == support::SystemTf::increment
+                        ? (left >= right ? 1 : -1)
+                        : high - low + 1);
+            };
             if (call.operands.size() == 2U) {
                 const auto requested
                     = hir_constant_integer(call.operands.back());
@@ -24022,16 +24040,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         call.operands.front(), hir_process_scope_);
                     range && hir_systemverilog_packed_shape(
                                  call.operands.front()).size() <= 1U) {
-                    const auto low = std::min(range->left, range->right);
-                    const auto high = std::max(range->left, range->right);
-                    return constant_answer(call.system_tf == support::SystemTf::left
-                            ? range->left
-                            : call.system_tf == support::SystemTf::right ? range->right
-                            : call.system_tf == support::SystemTf::low   ? low
-                            : call.system_tf == support::SystemTf::high  ? high
-                            : call.system_tf == support::SystemTf::increment
-                            ? (range->left >= range->right ? 1 : -1)
-                            : high - low + 1);
+                    return dimension_answer(range->left, range->right);
                 }
             }
             // An expression of a fixed-size unpacked type (an element of a
@@ -24040,15 +24049,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 && !receiver_type->dimensions.empty()
                 && call.system_tf != support::SystemTf::bits) {
                 const auto [left, right] = receiver_type->dimensions.front();
-                const std::int64_t low = std::min(left, right);
-                const std::int64_t high = std::max(left, right);
-                return constant_answer(call.system_tf == support::SystemTf::left ? left
-                        : call.system_tf == support::SystemTf::right ? right
-                        : call.system_tf == support::SystemTf::low   ? low
-                        : call.system_tf == support::SystemTf::high  ? high
-                        : call.system_tf == support::SystemTf::increment
-                        ? (left >= right ? 1 : -1)
-                        : high - low + 1);
+                return dimension_answer(left, right);
             }
             // A queue or dynamic array of class handles held by an object
             // (`obj.v`) is sized through the class heap; its indices run
@@ -24235,21 +24236,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     return std::nullopt;
                 }
             }
-            result = expected_width != 0U && expected_width != 32U
-                ? std::optional {
-                      resize_register(destination, expected_width, false)
-                  }
-                : std::optional { destination };
-            return result;
+            return answer_in_context(destination);
         }
         const auto destination = load_constant(
             unsigned_value(static_cast<std::uint32_t>(*value), 32U),
             frontend::ValueDomain::Bit2);
-        result = expected_width != 0U && expected_width != 32U
-            ? std::optional {
-                  resize_register(destination, expected_width, false)
-              }
-            : std::optional { destination };
+        result = answer_in_context(destination);
     } else if (const auto property
         = hir_class_property_profile(expression_id)) {
         if (report_assertion_class_property(*property, expression_id)) {
@@ -24265,6 +24257,13 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 return kind == Kind::ShortReal ? 2
                     : frontend::is_real_scalar_kind(kind) ? 1 : 0;
             };
+            // Specializations that select each other without end
+            // (`F#(N+1)::X` in F) give the constant no value.
+            thread_local std::size_t nested { };
+            const support::BoundedNesting nesting { nested, 256U };
+            if (!nesting) {
+                return std::nullopt;
+            }
             const auto read_kind = hir_systemverilog_scalar_kind(expression_id);
             const HirUnitSwap class_unit { *this,
                 hir_class_specialization_unit(

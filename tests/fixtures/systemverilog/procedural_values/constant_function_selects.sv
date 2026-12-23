@@ -75,6 +75,29 @@ class constant_untyped #(int W = 8);
   localparam byte NARROW = 9'd300 + W;
 endclass
 
+// A class constant that selects itself in another specialization has a value
+// where the operand that ends the recursion is the only one evaluated
+// (IEEE 1800-2023 8.25, 11.4.11).
+class constant_factorial #(int N = 5);
+  localparam int X = N < 2 ? 1 : N * constant_factorial#(N - 1)::X;
+  localparam UNTYPED = N < 2 ? 1 : N * constant_factorial#(N - 1)::UNTYPED;
+endclass
+// An inherited constant belongs to the specialization of the base that the
+// extends clause selects (8.13, 8.25).
+class constant_base #(int N = 2);
+  localparam int D = N * 3;
+endclass
+class constant_middle #(int M = 3) extends constant_base#(M + 1);
+  localparam int G = D + M;
+endclass
+class constant_outermost #(int K = 1) extends constant_middle#(K * 2);
+  localparam int H = D + G + K;
+endclass
+typedef constant_base#(7) constant_base_7;
+class constant_of_typedef extends constant_base_7;
+  localparam int E = D;
+endclass
+
 module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 5,
     parameter logic [3:0] X = 4'b0x0z);
   localparam int KEYED[4] = '{1: 1, default: 0};
@@ -177,6 +200,9 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
   endfunction
   localparam logic [5:0] READ_LOCAL = read_local();
   localparam logic [7:0] TWO_STATE = two_state(8'b1x0z111x);
+  logic [constant_middle#(2)::G - 1:0] inherited;
+  localparam int INHERITED = constant_outermost#(3)::H;
+  localparam int THROUGH_TYPEDEF = constant_of_typedef::E;
   initial begin
     #1;
     `define CK(NAME, GOT, WANT) if ((GOT) !== (WANT)) $display("%s is %b", NAME, GOT);
@@ -229,6 +255,12 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     `CK("class chain in method", chain.width(), 20)
     `CK("class chain with array", constant_chain#(9, '{3, 4})::S, 24)
     `CK("class chain in static method", constant_chain#(9, '{3, 4})::sum_width(), 24)
+    `CK("recursive class constant", constant_factorial#(4)::X, 24)
+    `CK("recursive untyped class constant", constant_factorial#(6)::UNTYPED, 720)
+    `CK("inherited class constant", constant_middle#(2)::G, 11)
+    `CK("inherited class constant as a range", $bits(inherited), 11)
+    `CK("constants inherited through two classes", INHERITED, 51)
+    `CK("constant inherited through a typedef", THROUGH_TYPEDEF, 21)
     `CK("class chain default", constant_chain#()::sum_width(), 14)
   end
 endmodule

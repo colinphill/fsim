@@ -593,6 +593,16 @@ class sv_constraint_impossible;
   constraint product { a * b == 32'd1200; }
   constraint limits { a < 30; b < 30; }
 endclass
+// A case equality is decided by its operands' values, not by a range that has
+// one value while a variable has none yet (11.4.5).
+class sv_constraint_identity;
+  rand bit [7:0] a, b;
+  constraint sum { a === ((b & 8'h0f) / 16) + 3; }
+endclass
+class sv_constraint_identity_product;
+  rand bit [3:0] a, b;
+  constraint product { (b * a) === (4'd0 - a); }
+endclass
 class sv_constraint_offset;
   rand bit [15:0] a;
   rand bit [14:0] b;
@@ -633,6 +643,8 @@ module sv_constraint_operand_types;
   sv_constraint_factors factors;
   sv_constraint_impossible impossible;
   sv_constraint_offset offset;
+  sv_constraint_identity identical;
+  sv_constraint_identity_product identical_product;
   bit [15:0] p, q16;
   int failures = 0;
   // A value range one of whose bounds is unknown (11.4.13): the known bound
@@ -709,11 +721,18 @@ module sv_constraint_operand_types;
     factors = new;
     impossible = new;
     offset = new;
+    identical = new;
+    identical_product = new;
     repeat (3) begin
       ok = factors.randomize();
       `CT("16-bit factors of a small product", ok == 1 && factors.a * factors.b == 32'd1200)
       ok = std::randomize(p, q16) with { p * q16 == 32'd1200; p > q16; };
       `CT("std::randomize of 16-bit factors", ok == 1 && p * q16 == 32'd1200 && p > q16)
+      ok = identical.randomize();
+      `CT("a case equality with a masked quotient", ok == 1 && identical.a == 3)
+      ok = identical_product.randomize();
+      `CT("a case equality with a product", ok == 1
+          && 4'(identical_product.b * identical_product.a) === 4'(4'd0 - identical_product.a))
       ok = impossible.randomize();
       `CT("16-bit factors beyond their ranges", ok == 0)
       ok = offset.randomize();

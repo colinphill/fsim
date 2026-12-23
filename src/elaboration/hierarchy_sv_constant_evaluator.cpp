@@ -8,6 +8,7 @@
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/systemverilog_literal.hpp"
 #include "specialization_cache.hpp"
+#include "../semantic/systemverilog_constant_name.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/systemverilog_scalar_folding.hpp"
@@ -113,171 +114,6 @@ void sv_const_printf(const char* const format, ...)
         = std::getenv("FSIM_SV_CONST_PROGRAM_VERIFY") != nullptr;
     return enabled;
 }
-
-/// Whether `scope` lies in a class or package body: one lowered for a
-/// caller's specialization (a method called through a handle, a package
-/// subprogram) keeps its lexical constants (IEEE 1800-2017 8.10, 26.3).
-[[nodiscard]] bool class_or_package_body(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::ScopeId scope)
-{
-    const auto& design = specialization.design();
-    std::optional<semantic::ScopeId> current { scope };
-    // Each step moves to the parent scope, so the walk ends.
-    while (current) {
-        const auto* record = design.find_scope(*current);
-        if (record == nullptr) {
-            return false;
-        }
-        // BD2 E1 R2: any class declared in this scope.
-        if (!design.systemverilog_classes_in_scope(record->id).empty()) {
-            return true;
-        }
-        const auto unit = design.find_unit(record->unit);
-        if (unit && unit->systemverilog != nullptr
-            && unit->systemverilog->kind
-                == semantic::sv::UnitKind::package) {
-            return true;
-        }
-        current = record->parent;
-    }
-    return false;
-}
-
-/// The declaration a dotted name starts with and the members it selects in it
-/// (`P.m.n`, IEEE 1800-2023 7.2.1).
-struct DottedName {
-    std::string_view root;
-    std::string_view path;
-};
-[[nodiscard]] std::optional<DottedName> dotted_name(
-    const semantic::sv::Expression& name)
-{
-    const std::string_view text { name.text };
-    const auto dot = text.find('.');
-    return dot == std::string_view::npos || dot == 0U
-        ? std::nullopt
-        : std::optional { DottedName {
-              text.substr(0U, dot), text.substr(dot + 1U) } };
-}
-
-/// Whether an expression is written in an instance of a bind directive: it
-/// originates from the directive (IEEE 1800-2023 23.11).
-[[nodiscard]] bool bind_actual(const semantic::CompiledDesign& design,
-    const semantic::sv::Expression& expression)
-{
-    const auto* const scope = design.find_scope(expression.scope);
-    const auto unit = scope != nullptr
-        ? design.find_unit(scope->unit) : std::nullopt;
-    if (!unit || unit->systemverilog == nullptr
-        || unit->systemverilog->binds.empty()) {
-        return false;
-    }
-    const auto& origins = design.semantics.origins();
-    std::optional<semantic::OriginId> origin { expression.origin };
-    // Each step moves to the parent origin, so the walk ends.
-    while (origin && origin->valid() && origin->value() < origins.size()) {
-        if (std::ranges::any_of(unit->systemverilog->binds,
-                [&](const semantic::sv::BindDirective& bind) {
-                    return bind.origin == *origin;
-                })) {
-            return true;
-        }
-        origin = origins[origin->value()].parent;
-    }
-    return false;
-}
-
-[[nodiscard]] std::optional<semantic::DeclarationId>
-resolve_constant_name_declaration(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::sv::Expression& expression)
-{
-    const auto selected = expression.referenced_name
-        ? expression.referenced_name->selected
-        : std::optional<semantic::DeclarationId> { };
-    if (selected
-        && specialization.design().systemverilog_constant_declaration(
-            *selected)) {
-        // The actuals of a bind instance are read as if the instantiation
-        // were written in its target (IEEE 1800-2023 23.11).
-        if (!bind_actual(specialization.design(), expression)) {
-            return selected;
-        }
-        const auto rebound = semantic::CompiledDesignResolver { specialization }
-                                 .resolve_systemverilog_constant(
-                                     semantic::sv::expression_path(expression),
-                                     specialization.scope(),
-                                     semantic::sv::reference_order(expression))
-                                 .unique();
-        if (rebound) {
-            return rebound;
-        }
-        return selected;
-    }
-
-    // A bind actual is parsed in the directive's lexical scope before its
-    // target occurrence is known. A target parameter name can consequently
-    // carry an implicit-net placeholder in the immutable HIR. Re-resolve only
-    // non-constant selections in the effective target specialization; real
-    // lexical and package constants retain their linked declaration. A class
-    // or package body resolves from its own scope first, then (for names a
-    // compilation-unit import provides) from the specialization's.
-    const auto source_order = semantic::sv::reference_order(expression);
-    std::vector<semantic::ScopeId> lookup_scopes;
-    if (class_or_package_body(specialization, expression.scope)) {
-        lookup_scopes.push_back(expression.scope);
-    }
-    lookup_scopes.push_back(specialization.scope());
-    for (const auto lookup_scope : lookup_scopes) {
-        if (const auto rebound
-            = semantic::CompiledDesignResolver { specialization }
-                  .resolve_systemverilog_constant(
-                      semantic::sv::expression_path(expression), lookup_scope, source_order)
-                  .unique()) {
-            return rebound;
-        }
-    }
-    // `P.m` selects a member of the structure constant P (IEEE 1800-2017
-    // 7.2.1); evaluate_name slices the member.
-    if (const auto dotted = dotted_name(expression); !selected && dotted) {
-        for (const auto lookup_scope : lookup_scopes) {
-            if (const auto prefix
-                = semantic::CompiledDesignResolver { specialization }
-                      .resolve_systemverilog_constant(
-                          semantic::sv::root_path(expression, dotted->root),
-                          lookup_scope, source_order)
-                      .unique()) {
-                return prefix;
-            }
-        }
-    }
-    return selected;
-}
-
-} // namespace
-
-std::optional<semantic::DeclarationId>
-systemverilog_constant_name_declaration(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::sv::Expression& expression)
-{
-    auto& constants = *specialization_cache(specialization).constants;
-    {
-        SharedCacheLock lock { constants.mutex };
-        if (const auto found = constants.name_declarations.find(&expression);
-            found != constants.name_declarations.end()) {
-            return found->second;
-        }
-    }
-    const auto result
-        = resolve_constant_name_declaration(specialization, expression);
-    SharedCacheLock lock { constants.mutex };
-    constants.name_declarations.emplace(&expression, result);
-    return result;
-}
-
-namespace {
 
 [[nodiscard]] std::optional<std::uint64_t> resolved_type_width(
     const semantic::sv::TypeReference& type,
@@ -512,6 +348,49 @@ namespace {
     }
     return frontend::is_real_scalar_kind(kind) ? kind : ScalarKind::None;
 }
+
+/// The declaration a dotted name starts with and the members it selects in it
+/// (`P.m.n`, IEEE 1800-2023 7.2.1).
+struct DottedName {
+    std::string_view root;
+    std::string_view path;
+};
+[[nodiscard]] std::optional<DottedName> dotted_name(
+    const semantic::sv::Expression& name)
+{
+    const std::string_view text { name.text };
+    const auto dot = text.find('.');
+    return dot == std::string_view::npos || dot == 0U
+        ? std::nullopt
+        : std::optional { DottedName {
+              text.substr(0U, dot), text.substr(dot + 1U) } };
+}
+
+} // namespace
+
+std::optional<semantic::DeclarationId>
+systemverilog_constant_name_declaration(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::Expression& expression)
+{
+    auto& constants = *specialization_cache(specialization).constants;
+    {
+        SharedCacheLock lock { constants.mutex };
+        if (const auto found = constants.name_declarations.find(&expression);
+            found != constants.name_declarations.end()) {
+            return found->second;
+        }
+    }
+    const auto dotted = dotted_name(expression);
+    const auto result
+        = semantic::resolve_systemverilog_constant_name(specialization, expression,
+            dotted ? dotted->root : std::string_view { });
+    SharedCacheLock lock { constants.mutex };
+    constants.name_declarations.emplace(&expression, result);
+    return result;
+}
+
+namespace {
 
 /// convert_hir_systemverilog_constant with the type's resolved width and
 /// sign.
@@ -950,6 +829,13 @@ private:
         std::vector<Frame>& frames;
         ~FramePop() { frames.pop_back(); }
     };
+
+    /// The frame of the class whose constants are being read, or frames_.rend().
+    [[nodiscard]] std::vector<Frame>::reverse_iterator active_class_frame()
+    {
+        return std::ranges::find_if(frames_.rbegin(), frames_.rend(),
+            [](const Frame& frame) { return frame.class_owner != nullptr; });
+    }
 
     /// The bits a member path selects in a structure's value.
     struct MemberSlice {
@@ -1454,6 +1340,10 @@ private:
                 specialization_, expression)) {
             return declared(*dependent);
         }
+        if (record.kind == ExpressionKind::class_static_property) {
+            const auto type = class_constant_type(record, declared);
+            return type ? type : of_value();
+        }
         const auto selected
             = systemverilog_constant_name_declaration(specialization_, record);
         const auto declaration = selected
@@ -1595,9 +1485,7 @@ private:
         const auto type = find_expression_type(expression);
         // A class frame binds the parameters its ranges read.
         if (!type_of_value_read_
-            && std::ranges::none_of(frames_, [](const Frame& frame) {
-                   return frame.class_owner != nullptr;
-               })) {
+            && active_class_frame() == frames_.rend()) {
             SharedCacheLock lock { constants.mutex };
             constants.expression_types.emplace(expression.value(), type);
         }
@@ -1646,10 +1534,7 @@ private:
         // A class local parameter is evaluated in the innermost class
         // frame and kept there, never in the specialization caches; a
         // static method's body reads its class's frame.
-        const auto class_frame = std::ranges::find_if(frames_.rbegin(),
-            frames_.rend(), [](const Frame& frame) {
-                return frame.class_owner != nullptr;
-            });
+        const auto class_frame = active_class_frame();
         if (class_frame != frames_.rend()) {
             const auto& properties = class_frame->class_owner->properties;
             const auto property = std::ranges::find(properties, declaration,
@@ -1676,6 +1561,22 @@ private:
                         declaration, *value);
                 }
                 return value;
+            }
+            // An inherited parameter or local parameter belongs to the
+            // specialization the extends clause selects (8.13, 8.25).
+            const auto path = base_class_path(*class_frame->class_owner,
+                [&](const semantic::sv::ClassDeclaration& base) {
+                    return std::ranges::find(base.parameters, declaration,
+                               &semantic::sv::ClassParameter::declaration)
+                            != base.parameters.end()
+                        || std::ranges::find(base.properties, declaration,
+                               &semantic::sv::ClassProperty::declaration)
+                            != base.properties.end();
+                });
+            if (path.size() > 1U) {
+                if (!push_base_class_frame(path)) return std::nullopt;
+                const FramePop pop { frames_ };
+                return value_for_declaration(declaration);
             }
         }
         // Outside every frame, a declaration's value depends only on the
@@ -4617,10 +4518,8 @@ private:
         // evaluated each time.
         std::string memo_key;
         if (array_formals.empty() && array_result == nullptr
-            && effects_ == nullptr && std::ranges::none_of(frames_, [&](const Frame& active) {
-                   return active.callable == callable.id
-                       || active.class_owner != nullptr;
-               })) {
+            && effects_ == nullptr && active_class_frame() == frames_.rend()
+            && std::ranges::find(frames_, callable.id, &Frame::callable) == frames_.end()) {
             memo_key = call_memo_key(callable.id, formals, frame.values);
             auto& constants = *specialization_cache(specialization_).constants;
             std::optional<SpecializationConstants::CallResult> known;
@@ -9452,6 +9351,16 @@ private:
             error_ = "class constant inherited through a parameterized base";
             return false;
         }
+        // Each class frame is charged as a call is, and their nesting is
+        // bounded: `F#(N+1)::X` in F has no value.
+        if (std::ranges::count_if(frames_, &Frame::class_owner) >= 256) {
+            // Nothing evaluated around this selection can have a value, so
+            // the remaining work is given up with it.
+            work_units_used_ = maximum_constant_work_units;
+            error_ = "class specializations select each other without end";
+            return false;
+        }
+        if (!consume_work(1U)) return false;
         std::vector<std::optional<Value>> bound(owner.parameters.size());
         // A fixed unpacked array value parameter is kept as a frame array
         // (10.9.1); its actual's items are evaluated here and take the
@@ -9600,13 +9509,9 @@ private:
     // specializations. A member named there without a class or handle
     // belongs to that specialization (IEEE 1800-2023 8.25).
     [[nodiscard]] bool evaluates_specialization_of(
-        const semantic::sv::ClassDeclaration& owner) const
+        const semantic::sv::ClassDeclaration& owner)
     {
-        const auto frame = std::ranges::find_if(frames_.rbegin(),
-            frames_.rend(), [](const Frame& active) {
-                return active.class_owner != nullptr;
-            });
-        if (frame != frames_.rend()) {
+        if (const auto frame = active_class_frame(); frame != frames_.rend()) {
             return frame->class_owner == &owner;
         }
         const auto& actuals
@@ -9617,6 +9522,48 @@ private:
                            &semantic::SpecializedHirActualIdentity::declaration)
                     != actuals.end();
             });
+    }
+
+    /// The classes from `derived` through its bases to the first that
+    /// `wanted` accepts; empty when there is none.
+    template <typename Wanted>
+    [[nodiscard]] std::vector<const semantic::sv::ClassDeclaration*>
+    base_class_path(const semantic::sv::ClassDeclaration& derived,
+        const Wanted& wanted) const
+    {
+        std::vector<const semantic::sv::ClassDeclaration*> path { &derived };
+        while (!wanted(*path.back())) {
+            const auto& base = path.back()->base;
+            const auto* const next = base
+                ? specialization_.design()
+                      .systemverilog_class_with_declaration_identity(
+                          base->declaration_identity)
+                : nullptr;
+            if (next == nullptr
+                || std::ranges::find(path, next) != path.end()) {
+                return { };
+            }
+            path.push_back(next);
+        }
+        return path;
+    }
+
+    // The frame of the last class of `path`, a base_class_path whose first
+    // class has the active frame: each extends clause's actuals are read in
+    // the class that writes it (8.13, 8.25).
+    [[nodiscard]] bool push_base_class_frame(
+        const std::vector<const semantic::sv::ClassDeclaration*>& path)
+    {
+        for (std::size_t index { 1U }; index < path.size(); ++index) {
+            const auto type = semantic::sv::relation_class_type(
+                specialization_.design().systemverilog_hir,
+                *path[index - 1U]->base);
+            const bool pushed = push_class_frame(*path[index], &type);
+            // The frame of a class on the way has given its actuals.
+            if (index > 1U) frames_.erase(frames_.end() - (pushed ? 2 : 1));
+            if (!pushed) return false;
+        }
+        return true;
     }
 
     // The frame of the class whose static member `record` selects, by the
@@ -9635,7 +9582,80 @@ private:
                   "here";
             return false;
         }
+        if (const auto active = active_class_frame();
+            !selection && active != frames_.rend()) {
+            const auto path = base_class_path(*active->class_owner,
+                [&](const auto& base) { return &base == &owner; });
+            if (path.size() > 1U) return push_base_class_frame(path);
+        }
         return push_class_frame(owner, selection ? &*selection : nullptr);
+    }
+
+    [[nodiscard]] static std::string_view class_constant_identity(
+        const semantic::sv::Expression& record)
+    {
+        return !record.class_member_identity.empty()
+            ? std::string_view { record.class_member_identity }
+            : record.marker == support::ExpressionMarker::sv_static_property
+            ? std::string_view { record.marker_argument }
+            : std::string_view { };
+    }
+
+    /// The first non-forward class holding the constant property or, named
+    /// by the identity's scope, the value parameter `record` selects.
+    [[nodiscard]] auto selected_class_constant(
+        const semantic::sv::Expression& record) const
+    {
+        const auto identity = class_constant_identity(record);
+        // The member's identifier and its class (gate BE R5).
+        return specialization_.design().systemverilog_class_constant(identity,
+            record.marker_member.empty()
+                ? identity : std::string_view { record.marker_member });
+    }
+
+    /// Runs `read` where the parameters of the class `record` selects a
+    /// constant of have their values (8.25); an empty result when they have
+    /// none.
+    template <typename Read>
+    auto in_selected_class(const semantic::sv::ClassDeclaration& owner,
+        const semantic::sv::Expression& record, Read&& read)
+        -> std::invoke_result_t<Read&>
+    {
+        // (A class without parameters can have a base with some.)
+        if ((owner.parameters.empty() && !owner.base)
+            || (!record.class_receiver && record.class_owner.empty()
+                && evaluates_specialization_of(owner))) {
+            return read();
+        }
+        if (!push_selected_class_frame(owner, record)) {
+            return std::nullopt;
+        }
+        const FramePop pop { frames_ };
+        // A specialization can select another one, to any depth it bounds.
+        return support::with_stack(read);
+    }
+
+    /// The type a class constant is declared with, in its specialization:
+    /// asked before its value, as `N * F#(N-1)::X` in F ends only when an
+    /// operand that is not selected is not evaluated (11.4.11). None when it
+    /// has the type of its value.
+    template <typename Declared>
+    [[nodiscard]] std::optional<ExpressionType> class_constant_type(
+        const semantic::sv::Expression& record, const Declared& declared)
+    {
+        const auto constant = selected_class_constant(record);
+        const auto* const type = constant.property != nullptr
+            ? &constant.property->type
+            : constant.formal != nullptr && constant.formal->type
+            ? &*constant.formal->type : nullptr;
+        if (constant.owner == nullptr || type == nullptr || type->type_of_value()) {
+            return std::nullopt;
+        }
+        const auto error = error_;
+        auto result = in_selected_class(
+            *constant.owner, record, [&] { return declared(*type); });
+        error_ = error;
+        return result;
     }
 
     // A class's local parameter or enumeration literal (`C::E_A`) has its
@@ -9645,19 +9665,8 @@ private:
         const semantic::sv::Expression& record,
         semantic::sv::TypeReference* const type = nullptr)
     {
-        const auto identity = !record.class_member_identity.empty()
-            ? std::string_view { record.class_member_identity }
-            : record.marker == support::ExpressionMarker::sv_static_property
-            ? std::string_view { record.marker_argument }
-            : std::string_view { };
-        // The member's identifier and its class (gate BE R5).
-        const auto member = !record.marker_member.empty()
-            ? std::string_view { record.marker_member }
-            : identity;
-        // The first non-forward class holding the property or, named by the
-        // identity's scope, the value parameter.
-        const auto constant_owner = specialization_.design()
-            .systemverilog_class_constant(identity, member);
+        const auto identity = class_constant_identity(record);
+        const auto constant_owner = selected_class_constant(record);
         const auto* const owner = constant_owner.owner;
         const auto* const property = constant_owner.property;
         const auto* const formal = constant_owner.formal;
@@ -9680,25 +9689,13 @@ private:
                 *type = *formal->type;
             }
         }
-        if (owner->parameters.empty() && property != nullptr) {
-            return value_for_declaration(property->declaration);
-        }
-        if (!record.class_receiver && record.class_owner.empty()
-            && evaluates_specialization_of(*owner)) {
-            return value_for_declaration(formal != nullptr
-                    ? formal->declaration : property->declaration);
-        }
         // A value parameter retained as a constant property takes the
         // specialization's actual, not its default (IEEE 1800-2017 8.25):
         // the lookup gives its formal with the property.
-        if (!push_selected_class_frame(*owner, record)) {
-            return std::nullopt;
-        }
-        const FramePop pop { frames_ };
-        if (formal != nullptr) {
-            return frames_.back().values.at(formal->declaration);
-        }
-        auto value = value_for_declaration(property->declaration);
+        auto value = in_selected_class(*owner, record, [&] {
+            return value_for_declaration(formal != nullptr
+                    ? formal->declaration : property->declaration);
+        });
         if (sv_const_trace()) {
             sv_const_printf(
                 "class constant '%s' = %s (%s)",
