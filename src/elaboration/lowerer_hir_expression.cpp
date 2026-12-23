@@ -23962,18 +23962,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 && !receiver_type->associative
                 && (call.system_tf == support::SystemTf::left || call.system_tf == support::SystemTf::low
                     || call.system_tf == support::SystemTf::increment)) {
-                const auto destination = load_constant(unsigned_value(
-                        call.system_tf == support::SystemTf::increment
-                            ? std::numeric_limits<std::uint32_t>::max()
-                            : 0U,
-                        32U), frontend::ValueDomain::Bit2);
-                result = expected_width != 0U && expected_width != 32U
-                    ? std::optional {
-                          resize_register(
-                              destination, expected_width, false)
-                      }
-                    : std::optional { destination };
-                return result;
+                return constant_answer(
+                    call.system_tf == support::SystemTf::increment ? -1 : 0);
             }
             // A string is a one-dimensional array of its characters, indexed
             // from 0 (IEEE 1800-2017 6.16, 20.7).
@@ -24101,10 +24091,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                             one });
                         length = last;
                     }
-                    return expected_width != 0U && expected_width != 32U
-                        ? std::optional { resize_register(
-                              length, expected_width, true) }
-                        : std::optional { length };
+                    return answer_in_context(length);
                 }
             }
             // A string has the bits of its characters now (20.6.2, 6.16).
@@ -24126,10 +24113,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     32U, frontend::ValueDomain::Integer);
                 process_.operations.emplace_back(IntegerBinary {
                     IntegerBinaryOperator::multiply, bits, length, eight });
-                return expected_width != 0U && expected_width != 32U
-                    ? std::optional { resize_register(
-                          bits, expected_width, true) }
-                    : std::optional { bits };
+                return answer_in_context(bits);
             }
             const auto container = lower_hir_static_container_value(
                 call.operands.front());

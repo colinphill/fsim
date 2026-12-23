@@ -67,16 +67,14 @@ namespace {
     return false;
 }
 
-/// Whether `expression` is written before the end of `declaration`, a formal
-/// argument or variable: the name is not declared there yet and hides nothing
-/// (IEEE 1800-2023 6.21, 23.9). `function [w-1:0] f; input [w-1:0] w;` reads
-/// the constant w twice.
-[[nodiscard]] bool follows_reference(const CompiledDesign& design,
+/// Whether `declaration`, a formal argument or variable, is known to end
+/// before `expression`: only then does it hide a constant of its name (IEEE
+/// 1800-2023 6.21, 23.9). `function [w-1:0] f; input [w-1:0] w;` reads the
+/// constant w twice. Positions in different files or macro expansions have no
+/// known order.
+[[nodiscard]] bool precedes_reference(const CompiledDesign& design,
     const sv::Declaration& declaration, const sv::Expression& expression)
 {
-    if (declaration.form == sv::DeclarationForm::function) {
-        return false;
-    }
     const auto* const declared
         = find_source_span(design.semantics, declaration.source);
     const auto* const written
@@ -84,7 +82,7 @@ namespace {
     return declared != nullptr && written != nullptr
         && declared->file == written->file
         && declared->expansion == written->expansion
-        && written->begin < declared->end;
+        && declared->end <= written->begin;
 }
 
 } // namespace
@@ -119,17 +117,17 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
     // A bind actual is parsed in the directive's lexical scope before its
     // target occurrence is known. A target parameter name can consequently
     // carry an implicit-net placeholder in the immutable HIR. Re-resolve only
-    // such a net, or a name declared only later, in the effective target
-    // specialization: a formal argument or variable hides a constant of the
-    // same name (23.9), and real lexical and package constants retain their
-    // linked declaration. A class
+    // such a net, any other name of a bind actual (23.11) and a name not
+    // declared yet in the effective target specialization: a formal argument
+    // or variable hides a constant of the same name (23.9), and real lexical
+    // and package constants retain their linked declaration. A class
     // or package body resolves from its own scope first, then (for names a
     // compilation-unit import provides) from the specialization's.
-    if (selected) {
+    if (selected && !bind_actual(specialization.design(), expression)) {
         const auto declaration = specialization.find_declaration(*selected);
         if (declaration && declaration->systemverilog != nullptr
             && declaration->systemverilog->form != sv::DeclarationForm::net
-            && !follows_reference(specialization.design(),
+            && precedes_reference(specialization.design(),
                 *declaration->systemverilog, expression)) {
             return selected;
         }

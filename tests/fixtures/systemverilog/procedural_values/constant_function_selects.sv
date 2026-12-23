@@ -82,6 +82,16 @@ class constant_factorial #(int N = 5);
   localparam int X = N < 2 ? 1 : N * constant_factorial#(N - 1)::X;
   localparam UNTYPED = N < 2 ? 1 : N * constant_factorial#(N - 1)::UNTYPED;
 endclass
+// The actual of a bind instance names the target's parameter, not a variable
+// of its name where the directive is written (23.11).
+int bound_width;
+module constant_bind_checker #(parameter int P = 1)();
+  int seen = P;
+endmodule
+module constant_bind_target #(parameter int bound_width = 4)();
+endmodule
+bind constant_bind_target constant_bind_checker #(.P(bound_width)) bound();
+
 class constant_sum #(int N = 1);
   localparam int X = N + (N > 1 ? constant_sum#(N - 1)::X : 0);
 endclass
@@ -256,6 +266,13 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     hidden_later = later_name;
   endfunction
   localparam int HIDDEN_LATER = $bits(hidden_later(21)) + hidden_later(21);
+  `define LATER_RANGE [later_name-1:0]
+  function automatic int hidden_later_macro(input logic `LATER_RANGE later_name);
+    return later_name + 1;
+  endfunction
+  localparam int HIDDEN_LATER_MACRO = hidden_later_macro(200);
+  constant_bind_target #(6) bind_target();
+  int growing[];
   localparam int HIDDEN_FORMAL = hides(5);
   localparam int HIDDEN_VARIABLE = hides_in_variable(5);
   localparam int INHERITED = constant_outermost#(3)::H;
@@ -314,7 +331,7 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     `CK("class chain in static method", constant_chain#(9, '{3, 4})::sum_width(), 24)
     `CK("recursive class constant", constant_factorial#(4)::X, 24)
     `CK("recursive untyped class constant", constant_factorial#(6)::UNTYPED, 720)
-    `CK("deep recursive class constant", constant_sum#(500)::X, 125250)
+    `CK("deep recursive class constant", constant_sum#(1000)::X, 500500)
     `CK("class constant of a static function", STATIC_WIDTH, 5)
     `CK("class constant of a function without arguments", STATIC_OWN, 32)
     `CK("arguments of another specialization's function", STATIC_OTHER, 5008)
@@ -326,6 +343,13 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     `CK("negative array bound in a wider variable", array_bound, -2)
     `CK("negative array bound in a cast", longint'($low(negative_bound)), -2)
     `CK("formal declared after the range that names a constant", HIDDEN_LATER, 29)
+    `CK("the same range from a macro", HIDDEN_LATER_MACRO, 201)
+    `CK("the same range from a macro at run time", hidden_later_macro(200), 201)
+    `CK("bind actual with the name of a variable", bind_target.bound.seen, 6)
+    growing = new[3];
+    array_bound = $increment(growing);
+    `CK("increment of a dynamic array in a wider variable", array_bound, -1)
+    `CK("increment of a dynamic array in a cast", longint'($increment(growing)), -1)
     `CK("formal hiding a constant", HIDDEN_FORMAL, 5)
     `CK("variable hiding a constant", HIDDEN_VARIABLE, 5)
     `CK("inherited class constant", constant_middle#(2)::G, 11)

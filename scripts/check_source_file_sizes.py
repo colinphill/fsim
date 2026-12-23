@@ -110,7 +110,7 @@ CEILINGS: dict[str, int] = {
     "src/elaboration/hierarchy_sv_constant_evaluator.cpp": 10302,
     "src/elaboration/lowerer_hir_callable.cpp": 35726,
     "src/elaboration/lowerer_hir_capability.cpp": 39901,
-    "src/elaboration/lowerer_hir_expression.cpp": 44947,
+    "src/elaboration/lowerer_hir_expression.cpp": 44931,
     "src/elaboration/lowerer_hir_file.cpp": 6556,
     "src/elaboration/lowerer_hir_process.cpp": 10519,
     "src/elaboration/lowerer_hir_statement.cpp": 34968,
