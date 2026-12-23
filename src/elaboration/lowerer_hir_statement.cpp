@@ -7278,25 +7278,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     return element;
                 };
-                auto type_id = effective->type_mark.target;
-                std::unordered_set<std::uint32_t> visited;
-                const semantic::vhdl::TypeDefinition* definition { };
-                while (type_id.valid()
-                    && visited.insert(type_id.value()).second) {
-                    const auto type
-                        = specialized_hir_unit_->find_type(type_id);
-                    if (!type || type->vhdl == nullptr) {
-                        break;
-                    }
-                    if (type->vhdl->form
-                            != semantic::vhdl::TypeForm::subtype
-                        && type->vhdl->form
-                            != semantic::vhdl::TypeForm::alias) {
-                        definition = type->vhdl;
-                        break;
-                    }
-                    type_id = type->vhdl->base.type_mark.target;
-                }
+                const auto* const definition = semantic::vhdl_base_type_definition(
+                    *specialized_hir_unit_, effective->type_mark.target);
                 // The predefined array type the mark denotes where it is
                 // written, not a type that merely spells like one (12.4).
                 // The IEEE packages' vectors (1164, NUMERIC_STD, the Synopsys
@@ -13536,28 +13519,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         if (!effective) {
                             return std::nullopt;
                         }
-                        auto type_id = effective->type_mark.target;
-                        std::unordered_set<std::uint32_t> visited;
-                        const semantic::vhdl::TypeDefinition* array { };
-                        while (type_id.valid()
-                            && visited.insert(type_id.value()).second) {
-                            const auto type
-                                = specialized_hir_unit_->find_type(type_id);
-                            if (!type || type->vhdl == nullptr) {
-                                return std::nullopt;
-                            }
-                            if (type->vhdl->form
-                                == semantic::vhdl::TypeForm::array) {
-                                array = type->vhdl;
-                                break;
-                            }
-                            if (type->vhdl->form
-                                    != semantic::vhdl::TypeForm::subtype
-                                && type->vhdl->form
-                                    != semantic::vhdl::TypeForm::alias) {
-                                break;
-                            }
-                            type_id = type->vhdl->base.type_mark.target;
+                        const auto* array = semantic::vhdl_base_type_definition(
+                            *specialized_hir_unit_, effective->type_mark.target);
+                        if (array != nullptr
+                            && array->form != semantic::vhdl::TypeForm::array) {
+                            array = nullptr;
                         }
                         if (array == nullptr) {
                             if (effective->executable_width) {
@@ -17350,19 +17316,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                           || specialized_hir_unit_->design().vhdl_same_root_across_editions(
                               target_root->second, source_root->second,
                               [&](semantic::TypeId type) -> std::optional<semantic::TypeId> {
-                                  std::unordered_set<std::uint32_t> visited;
-                                  while (type.valid() && visited.insert(type.value()).second) {
-                                      const auto found = specialized_hir_unit_->find_type(type);
-                                      if (!found || found->vhdl == nullptr) {
-                                          return std::nullopt;
-                                      }
-                                      if (found->vhdl->form != semantic::vhdl::TypeForm::subtype
-                                          && found->vhdl->form != semantic::vhdl::TypeForm::alias) {
-                                          return type;
-                                      }
-                                      type = found->vhdl->base.type_mark.target;
-                                  }
-                                  return std::nullopt;
+                                  const auto* const root = semantic::vhdl_base_type_definition(
+                                      *specialized_hir_unit_, type);
+                                  return root != nullptr ? std::optional { root->id }
+                                                         : std::nullopt;
                               });
                       if (target_root->first != source_root->first || !same_root) {
                           length_only = false;
@@ -19917,11 +19874,36 @@ bool Lowerer::lower_hir_statement_unsuspended(
         const bool tagged_aggregate_selector = aggregate_selector
             && aggregate_selector->type != nullptr
             && hir_tagged_union_aggregate(*aggregate_selector->type);
-        const auto selector_width = tagged_aggregate_selector
+        auto selector_width = tagged_aggregate_selector
             ? std::optional<std::size_t> { 1U }
             : sized_selector
             ? std::optional<std::size_t> { register_width(*sized_selector) }
             : hir_expression_width(*condition, hir_process_scope_);
+        // The case expression and every item form one context: real when
+        // one of them is, else of the widest width and signed only when all
+        // of them are (IEEE 1800-2023 12.5, 11.6.1, 11.8.1).
+        const bool case_context
+            = systemverilog && !inside_matching && !pattern_matching;
+        const auto is_real = [&](const semantic::ExpressionId item) {
+            return frontend::is_real_scalar_kind(
+                hir_systemverilog_scalar_kind(item));
+        };
+        bool case_real = case_context && is_real(*condition);
+        bool case_signed = case_context && hir_expression_signed(*condition);
+        auto case_width = selector_width;
+        for (const auto& alternative : alternatives) {
+            for (const auto item : alternative.choices) {
+                if (case_context) {
+                    case_real = case_real || is_real(item);
+                    case_signed = case_signed && hir_expression_signed(item);
+                    case_width = std::max(case_width,
+                        hir_expression_width(item, hir_process_scope_));
+                }
+            }
+        }
+        if (case_context && !case_real) {
+            selector_width = case_width;
+        }
         if (!selector_width || *selector_width == 0U) {
             trace_case_failure("selector-width", *condition);
             if (inside_matching || pattern_matching) {
@@ -20045,40 +20027,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     'H', '-' };
                 user_array_characters = true;
             } else {
-                auto element_type = element.type_mark.target;
-                std::unordered_set<std::uint32_t> visited_elements;
-                while (element_type.valid()
-                    && visited_elements.insert(element_type.value()).second) {
-                    const auto type
-                        = specialized_hir_unit_->find_type(element_type);
-                    if (!type || type->vhdl == nullptr) {
-                        break;
-                    }
-                    const auto& definition = *type->vhdl;
-                    if (definition.form
-                            == semantic::vhdl::TypeForm::subtype
-                        || definition.form
-                            == semantic::vhdl::TypeForm::alias) {
-                        element_type = definition.base.type_mark.target;
-                        continue;
-                    }
-                    if (definition.form
-                            == semantic::vhdl::TypeForm::enumeration) {
-                        user_array_literals.assign(
-                            definition.enumeration_literals.size(), '\0');
-                        for (const auto& literal
-                            : definition.enumeration_literals) {
-                            if (literal.spelling.size() == 3U
-                                && literal.spelling.front() == '\''
-                                && literal.spelling.back() == '\''
-                                && literal.ordinal
-                                    < user_array_literals.size()) {
-                                user_array_literals[literal.ordinal]
-                                    = literal.spelling[1];
-                            }
+                const auto* const definition = semantic::vhdl_base_type_definition(
+                    *specialized_hir_unit_, element.type_mark.target);
+                if (definition != nullptr
+                    && definition->form == semantic::vhdl::TypeForm::enumeration) {
+                    user_array_literals.assign(
+                        definition->enumeration_literals.size(), '\0');
+                    for (const auto& literal : definition->enumeration_literals) {
+                        if (literal.spelling.size() == 3U
+                            && literal.spelling.front() == '\''
+                            && literal.spelling.back() == '\''
+                            && literal.ordinal < user_array_literals.size()) {
+                            user_array_literals[literal.ordinal]
+                                = literal.spelling[1];
                         }
                     }
-                    break;
                 }
             }
             user_array_selector = !user_array_literals.empty();
@@ -21762,7 +21725,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 }
             }
         }
-        const auto selector = tagged_aggregate_selector
+        hir_unsigned_extension_ = case_context && !case_real && !case_signed;
+        auto selector = tagged_aggregate_selector
             ? std::optional { load_constant(
                   unsigned_value(0U, 1U), frontend::ValueDomain::Bit2) }
             : sized_selector ? sized_selector
@@ -21774,6 +21738,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
         if (!selector) {
             trace_case_failure("selector-lowering", *condition);
             return false;
+        }
+        // (A concatenation, for one, keeps its own width when it is lowered.)
+        if (case_context && !case_real && register_width(*selector) != *selector_width) {
+            selector = resize_register(*selector, *selector_width, case_signed);
         }
         const auto one = load_constant(
             PackedLogic4(1U, Logic4::one), frontend::ValueDomain::Logic4);
@@ -22896,18 +22864,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     widened, value, value, kind, kind, ScalarKind::Real });
                 return widened;
             };
-            if (systemverilog && !inside_matching && !pattern_matching) {
+            if (case_context) {
                 const auto selector_kind
                     = hir_systemverilog_scalar_kind(*condition);
-                const bool case_real = frontend::is_real_scalar_kind(selector_kind)
-                    || std::ranges::any_of(alternatives,
-                        [&](const auto& alternative) {
-                            return std::ranges::any_of(alternative.choices,
-                                [&](const auto item) {
-                                    return frontend::is_real_scalar_kind(
-                                        hir_systemverilog_scalar_kind(item));
-                                });
-                        });
                 if (case_real) {
                     const auto choice_kind
                         = hir_systemverilog_scalar_kind(choice);
@@ -22938,6 +22897,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 = contextual_array_aggregate_choice
                 ? &*selector_subtype
                 : nullptr;
+            if (case_context) {
+                choice_width = std::max(choice_width, selector_width);
+                hir_unsigned_extension_ = !case_signed;
+            }
             auto lowered = lower_hir_expression(
                 choice, *choice_width,
                 frontend::SystemVerilogScalarKind::None,
@@ -22946,31 +22909,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 trace_case_failure("choice-lowering", choice);
                 return std::nullopt;
             }
-            auto comparison_selector = *selector;
-            if (systemverilog) {
-                // The case expression and every case item form one
-                // context: signed only when all of them are (IEEE
-                // 1800-2017 12.5, 11.8.1).
-                const bool all_signed = selector_operand.signed_value
-                    && std::ranges::all_of(alternatives,
-                        [&](const auto& alternative) {
-                            return std::ranges::all_of(alternative.choices,
-                                [&](const auto item) {
-                                    return hir_expression_signed(item);
-                                });
-                        });
-                auto case_selector = selector_operand;
-                case_selector.signed_value = all_signed;
-                const auto operands = size_integral_comparison(
-                    case_selector,
-                    InsideIntegralOperand {
-                        *lowered,
-                        register_width(*lowered),
-                        all_signed,
-                    });
-                comparison_selector = operands.lhs;
-                lowered = operands.rhs;
+            if (case_context && register_width(*lowered) != *choice_width) {
+                lowered = resize_register(*lowered, *choice_width, case_signed);
             }
+            auto comparison_selector = *selector;
             // An x or z of an item is compared literally (IEEE 1800-2023
             // 12.5), so a two-state selector takes the item's states.
             if (systemverilog
@@ -24055,28 +23997,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         const auto find_array_definition = [&](
                                                                semantic::TypeId type_id)
                             -> const semantic::vhdl::TypeDefinition* {
-                            std::unordered_set<std::uint32_t> visited;
-                            while (type_id.valid()
-                                && visited.insert(type_id.value()).second) {
-                                const auto type
-                                    = specialized_hir_unit_->find_type(type_id);
-                                if (!type || type->vhdl == nullptr) {
-                                    return nullptr;
-                                }
-                                const auto& definition = *type->vhdl;
-                                if (definition.form
-                                    == semantic::vhdl::TypeForm::array) {
-                                    return type->vhdl;
-                                }
-                                if (definition.form
-                                        != semantic::vhdl::TypeForm::subtype
-                                    && definition.form
-                                        != semantic::vhdl::TypeForm::alias) {
-                                    return nullptr;
-                                }
-                                type_id = definition.base.type_mark.target;
-                            }
-                            return nullptr;
+                            const auto* const definition
+                                = semantic::vhdl_base_type_definition(
+                                    *specialized_hir_unit_, type_id);
+                            return definition != nullptr
+                                    && definition->form == semantic::vhdl::TypeForm::array
+                                ? definition
+                                : nullptr;
                         };
                         auto type_id = prefix_subtype->type_mark.target;
                         if (!type_id.valid()) {

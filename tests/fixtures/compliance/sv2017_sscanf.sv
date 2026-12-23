@@ -941,6 +941,44 @@ module sv_two_state_results;
       8'b0000_1xx0: whole = 2;
     endcase
     check(whole, 2, "casex item with an x");
+    // The case expression and its items take the widest width before they
+    // are computed, unsigned unless all are signed (12.5, 11.8.2).
+    b = 8'hf0;
+    whole = 0;
+    case (~b)
+      8'h0f: whole = 1;
+      16'hff0f: whole = 2;
+    endcase
+    check(whole, 2, "case expression narrower than an item");
+    whole = 0;
+    case (b + 8'h20)
+      8'h10: whole = 1;
+      9'h110: whole = 2;
+    endcase
+    check(whole, 2, "case expression with a carry");
+    whole = 0;
+    case (16'hff0f)
+      8'h0f: whole = 1;
+      ~b: whole = 2;
+    endcase
+    check(whole, 2, "case item narrower than the expression");
+    whole = 0;
+    case (ones[3:0])
+      1: whole = 1;
+      '1: whole = 2;
+    endcase
+    check(whole, 0, "case item '1 beside a 32-bit item");
+    case (ones[3:0])
+      4'd1: whole = 1;
+      '1: whole = 2;
+    endcase
+    check(whole, 2, "case item '1");
+    whole = 0;
+    case ({b[7], 1'b0})
+      {2'b01, b[4:3]}: whole = 1;
+      4'b0010: whole = 2;
+    endcase
+    check(whole, 2, "case concatenation narrower than an item");
     if (failures == 0) $display("PASS");
     $finish;
   end
