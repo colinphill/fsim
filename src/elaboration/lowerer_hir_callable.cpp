@@ -18544,7 +18544,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_view_position(
 
 std::optional<VhdlStringBounds>
 Lowerer::lower_hir_vhdl_string_actual_base(
-    const semantic::ExpressionId actual)
+    const semantic::ExpressionId actual, const std::uint64_t slices_before)
 {
     const auto node = specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_expression(actual)
@@ -18581,43 +18581,14 @@ Lowerer::lower_hir_vhdl_string_actual_base(
                            return constraint.kind == semantic::vhdl::RangeKind::array_index;
                        });
            }()) {
-        return lower_hir_vhdl_string_actual_base(node->vhdl->operands.front());
-    }
-    // A slice by a range attribute (`s(s'RANGE)`, 8.5) has the range the
-    // attribute denotes, possibly known only at run time (audit r27 S1:
-    // taken as 1 ascending).
-    if (node->vhdl->kind == semantic::vhdl::ExpressionKind::index
-        && node->vhdl->operands.size() == 2U
-        && [&] {
-               const auto selector = specialized_hir_unit_->find_expression(
-                   node->vhdl->operands[1]);
-               return selector && selector->vhdl != nullptr
-                   && selector->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                   && selector->vhdl->predefined_attribute
-                   && (*selector->vhdl->predefined_attribute
-                           == semantic::vhdl::PredefinedAttribute::range
-                       || *selector->vhdl->predefined_attribute
-                           == semantic::vhdl::PredefinedAttribute::reverse_range);
-           }()) {
-        // A name sliced by its own range, `s(s'RANGE)`, is that name's
-        // range (a shaped formal's included).
-        const auto selector = specialized_hir_unit_->find_expression(node->vhdl->operands[1]);
-        const auto base_declaration = hir_referenced_declaration(node->vhdl->operands[0]);
-        const auto base_name = specialized_hir_unit_->find_expression(node->vhdl->operands[0]);
-        if (selector && selector->vhdl->operands.size() == 1U
-            && *selector->vhdl->predefined_attribute
-                == semantic::vhdl::PredefinedAttribute::range
-            && base_declaration && base_name && base_name->vhdl != nullptr
-            && base_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && hir_referenced_declaration(selector->vhdl->operands.front()) == base_declaration) {
-            return lower_hir_vhdl_string_actual_base(node->vhdl->operands[0]);
-        }
+        return lower_hir_vhdl_string_actual_base(
+            node->vhdl->operands.front(), slices_before);
     }
     // A slice has the range it writes, or the one its range attribute
     // denotes (8.5), as its evaluation computed it.
     if (hir_vhdl_slice_form(actual)) {
         if (const auto* const evaluated
-            = hir_vhdl_string_slices_.find(register_code(), actual)) {
+            = hir_vhdl_string_slices_.find(register_code(), actual, slices_before)) {
             return code.of(*evaluated);
         }
         const auto bounds = lower_hir_vhdl_slice_bounds(actual);
@@ -34825,7 +34796,6 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         // declares its own (14.4.2.5).
         hir_vhdl_shaped_locals_.erase(child.value());
         ++hir_vhdl_shaped_generation_;
-        hir_vhdl_text_bounds_.erase(child.value());
         const auto record = specialized_hir_unit_->find_declaration(child);
         if (!record) {
             restore_context();

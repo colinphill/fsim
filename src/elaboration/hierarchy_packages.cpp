@@ -26607,7 +26607,8 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
     const std::string& path,
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
-    ContainerMap& container_objects)
+    ContainerMap& container_objects,
+    std::optional<semantic::vhdl::SubtypeIndication>* const null_subtype)
 {
     if ((declaration.form != semantic::vhdl::DeclarationForm::constant
             && declaration.form
@@ -26625,17 +26626,18 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
         specialization, *declaration.initializer);
     // A folded value of a constrained subtype keeps the folding paths; an
     // unconstrained one needs the shape its value gives. A STRING value is
-    // text wherever it is read, but the value a function call returns, and
-    // the index range it has, are those of the one call elaboration makes.
+    // text wherever it is read when its index range is static too.
     const bool text = subtype
         && subtype->domain == semantic::vhdl::ValueDomain::string;
     if (!subtype
         || (text
-            && !vhdl_extremum_call(specialization, *declaration.initializer)
-            && (specialization.evaluate_string_expression(
-                    *declaration.initializer)
-                || !vhdl_expression_calls_function(
-                    specialization, *declaration.initializer)))
+            && (subtype->unconstrained
+                    ? vhdl_text_range_static(specialization, *declaration.initializer,
+                          *subtype, declaration.scope, signals, read_only_signals,
+                          container_objects)
+                    : specialization.evaluate_string_expression(*declaration.initializer)
+                        || !vhdl_expression_calls_function(
+                            specialization, *declaration.initializer)))
         || (!subtype->unconstrained && !impure
             && specialization.evaluate_vhdl_constant_expression(
                 *declaration.initializer))) {
@@ -26661,6 +26663,13 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
         subtype = open ? std::optional { std::move(open->first) } : std::nullopt;
         if (open) {
             known = std::move(open->second);
+        }
+        // A null value has no bits to hold: only its index range.
+        if (known && known->width() == 0U) {
+            if (null_subtype != nullptr) {
+                *null_subtype = std::move(subtype);
+            }
+            return std::nullopt;
         }
         // Index bounds that do not fold, such as `1 to f(x)'length` of a
         // function whose result has the bounds of the value it returns,
@@ -26705,6 +26714,17 @@ HierarchyBuilder::compiled_vhdl_open_object(
 {
     auto subtype = compiled_vhdl_initialized_object_subtype(specialization,
         initializer, declared, scope, signals, read_only_signals, container_objects);
+    // A null literal or slice (9.3.2, 8.5) has no elements to evaluate; a
+    // function's call runs whatever length its result has.
+    if (subtype && !vhdl_expression_calls_function(specialization, initializer)
+        && std::ranges::any_of(subtype->constraints,
+            [](const semantic::vhdl::RangeConstraint& range) {
+                return range.kind == semantic::vhdl::RangeKind::array_index
+                    && range.left && range.right
+                    && semantic::vhdl_range::is_null(*range.left, *range.right, range.descending);
+            })) {
+        return std::pair { std::move(*subtype), std::optional { PackedLogic4 { 0U } } };
+    }
     if (subtype && !subtype->unconstrained
         && compiled_vhdl_named_signal_layout(specialization, *subtype, scope)) {
         return std::pair { std::move(*subtype), std::optional<PackedLogic4> { } };
@@ -26718,7 +26738,8 @@ HierarchyBuilder::compiled_vhdl_open_object(
             completed.constraints.push_back(returned->first);
             completed.unconstrained = false;
             completed.executable_width = returned->second.width();
-            if (compiled_vhdl_named_signal_layout(specialization, completed, scope)) {
+            if (returned->first.null
+                || compiled_vhdl_named_signal_layout(specialization, completed, scope)) {
                 return std::pair { std::move(completed),
                     std::optional { std::move(returned->second) } };
             }
@@ -29547,7 +29568,8 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         vhdl_port_shape_identities,
     const std::string_view standard,
     const std::string_view declaring_unit_compatibility_profile,
-    const semantic::vhdl::Declaration& declaration)
+    const semantic::vhdl::Declaration& declaration,
+    semantic::SpecializedHirUnit* const region_unit)
 {
     // The declaration's storage in the occurrence being elaborated (Block
     // H2).
@@ -30064,9 +30086,11 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         const auto subtype = semantic::CompiledDesignResolver {
             working_specialization
         }.effective_vhdl_subtype(*declaration.subtype, declaration.scope);
-        // A STRING generic's elaborated value is read as a string.
+        // A STRING generic's elaborated value is read as a string; a null
+        // value has no bits, only the range its declaration has.
         if (subtype
-            && subtype->domain == semantic::vhdl::ValueDomain::string) {
+            && (subtype->domain == semantic::vhdl::ValueDomain::string
+                || (actual->vhdl_elaborated_bits->empty() && !subtype->unconstrained))) {
             return true;
         }
         const auto name = working_path + "." + compiled_vhdl_path_segment(declaration);
@@ -30123,12 +30147,43 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         const bool impure = declaration.initializer
             && vhdl_expression_calls_impure(
                 working_specialization, *declaration.initializer);
+        std::optional<semantic::vhdl::SubtypeIndication> null_subtype;
         auto id = unconstrained || impure
             ? add_compiled_vhdl_evaluated_constant_signal(
                   working_specialization, declaration, constant_name,
                   vhdl_object_owner_, working_path, working_signals, working_read_only_signals,
-                  container_objects)
+                  container_objects, region_unit != nullptr ? &null_subtype : nullptr)
             : std::nullopt;
+        // The constant is the null array its one evaluation gave (6.4.2.2,
+        // 14.4.2.1): that index range, and no elements in place of the
+        // initial value's expression.
+        if (null_subtype) {
+            const auto written = working_specialization.find_expression(*declaration.initializer);
+            semantic::vhdl::Expression none;
+            none.id = written->vhdl->id;
+            none.scope = written->vhdl->scope;
+            none.source = written->vhdl->source;
+            none.origin = written->vhdl->origin;
+            none.type = written->vhdl->type;
+            none.kind = semantic::vhdl::ExpressionKind::string_literal;
+            none.text = "\"\"";
+            none.decoded_string.emplace();
+            auto evaluated = declaration;
+            std::string identity;
+            append_vhdl_index_ranges(identity, null_subtype->constraints);
+            evaluated.subtype = std::move(null_subtype);
+            vhdl_port_shape_identities.emplace_back(
+                "__vhdl_null_constant." + constant_name, std::move(identity));
+            if (!region_unit->replace(std::move(none))
+                || !region_unit->replace(std::move(evaluated))) {
+                report("FSIM-ELAB-HIR-001",
+                    "compiled VHDL constant '" + declaration.name
+                        + "' could not take the range of its null value",
+                    compiled_source_span(*compiled_, declaration.source));
+                return false;
+            }
+            return true;
+        }
         if (!id) {
             id = add_compiled_vhdl_constant_signal(
                 working_specialization, declaration, constant_name,
@@ -33168,10 +33223,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             || formal->vhdl->form
                 != semantic::vhdl::DeclarationForm::generic_constant
             || !formal->vhdl->subtype || !binding.expression
-            || names_object(names_object, *binding.expression, 0U)
-            || (!without_call
-                && !calls_function(calls_function, *binding.expression, 0U)
-                && !vhdl_extremum_call(working_specialization, *binding.expression))) {
+            || names_object(names_object, *binding.expression, 0U)) {
             return std::nullopt;
         }
         const auto declared = semantic::CompiledDesignResolver {
@@ -33187,75 +33239,14 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         auto containers = evaluation->container_objects != nullptr
             ? *evaluation->container_objects
             : ContainerMap { };
-        // A STRING value is a string object; its bounds are 1 to its
-        // length, POSITIVE'LEFT upward (IEEE 1076-2008 5.3.2.2, 9.3.2).
-        if (declared->domain == semantic::vhdl::ValueDomain::string) {
-            // A call of a function with an unconstrained result has the index
-            // range of the value the function returns (4.2.1, 5.3.2.2); the
-            // run that gives the range gives the value (14.4.2.1).
-            const auto call = working_specialization.find_expression(*binding.expression);
-            const auto callee = call && call->vhdl != nullptr
-                    && call->vhdl->referenced_name && call->vhdl->referenced_name->selected
-                ? working_specialization.find_declaration(
-                      *call->vhdl->referenced_name->selected)
-                : std::nullopt;
-            const auto result_subtype = callee && callee->vhdl != nullptr
-                    && callee->vhdl->form == semantic::vhdl::DeclarationForm::function
-                    && callee->vhdl->callable && callee->vhdl->callable->return_type
-                ? semantic::CompiledDesignResolver { working_specialization }
-                      .effective_vhdl_subtype(
-                          *callee->vhdl->callable->return_type, callee->vhdl->scope)
-                : std::nullopt;
-            std::optional<std::pair<semantic::vhdl::RangeConstraint, PackedLogic4>> returned;
-            if ((result_subtype && result_subtype->unconstrained)
-                || vhdl_extremum_call(working_specialization, *binding.expression)) {
-                returned = evaluate_compiled_vhdl_call_result(working_specialization,
-                    *binding.expression, std::string { evaluation->path }, signals,
-                    read_only, containers);
-                if (!returned || returned->second.width() % 8U != 0U
-                    || returned->second.width() / 8U > maximum_string_bytes) {
-                    return std::nullopt;
-                }
-            }
-            const auto text = returned ? std::optional { std::string { } }
-                                       : evaluate_compiled_vhdl_string(
-                                             working_specialization, *binding.expression,
-                                             std::string { evaluation->path }, signals,
-                                             read_only, containers);
-            if (!text || text->size() > maximum_string_bytes) {
-                return std::nullopt;
-            }
-            semantic::vhdl::RangeConstraint index;
-            index.kind = semantic::vhdl::RangeKind::array_index;
-            index.left = 1;
-            index.right = static_cast<std::int64_t>(text->size());
-            index.null = text->empty();
-            if (returned) {
-                index = returned->first;
-            }
-            auto subtype = *declared;
-            std::erase_if(subtype.constraints,
-                [](const semantic::vhdl::RangeConstraint& range) {
-                    return range.kind
-                        == semantic::vhdl::RangeKind::array_index;
-                });
-            subtype.constraints.insert(subtype.constraints.begin(), index);
-            subtype.unconstrained = false;
-            if (returned) {
-                subtype.executable_width = returned->second.width();
-                return std::pair { std::move(subtype), std::move(returned->second) };
-            }
-            subtype.executable_width = text->size() * 8U;
-            std::string bits;
-            bits.reserve(text->size() * 8U);
-            for (const auto character : *text) {
-                for (int bit = 7; bit >= 0; --bit) {
-                    bits += ((static_cast<unsigned char>(character) >> bit)
-                                & 1U) != 0U ? '1' : '0';
-                }
-            }
-            return std::pair { std::move(subtype),
-                PackedLogic4::from_msb_string(bits) };
+        // A STRING actual is text when its index range is static too.
+        if (!without_call
+            && (declared->domain == semantic::vhdl::ValueDomain::string
+                    ? vhdl_text_range_static(working_specialization, *binding.expression,
+                          *declared, formal->vhdl->scope, signals, read_only, containers)
+                    : !calls_function(calls_function, *binding.expression, 0U)
+                        && !vhdl_extremum_call(working_specialization, *binding.expression))) {
+            return std::nullopt;
         }
         auto open = compiled_vhdl_open_object(
             working_specialization, *binding.expression,
@@ -37260,7 +37251,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     container_objects, vhdl_port_shape_identities,
                     architecture.standard,
                     unit.compatibility_profile,
-                    *declaration->vhdl)) {
+                    *declaration->vhdl, &*specialized)) {
                 return false;
             }
             // A local package instance's copy, or a local package, is a
@@ -42226,7 +42217,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
                 container_objects, vhdl_port_shape_identities,
                 architecture.standard,
                 architecture.compatibility_profile,
-                *declaration->vhdl)) {
+                *declaration->vhdl, &materialization.specialization)) {
             return false;
         }
     }

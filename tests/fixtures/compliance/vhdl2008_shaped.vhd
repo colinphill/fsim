@@ -1098,6 +1098,17 @@ architecture sim of bf_vhdl_operator_result_index_range is
   constant null_up   : bit_vector := cb(5 to 2);
   constant cl : std_logic_vector(2 to 7) := "101100";
   constant logic_shift : std_logic_vector := cl sll 1;
+  -- Only the evaluation of these initial values gives their ranges.
+  function text_id(x : string) return string is
+  begin
+    return x;
+  end function;
+  constant letters : string(3 to 8) := "behcfa";
+  constant null_text : string := minimum(text_id(letters(6 to 3)), letters(4 to 6));
+  constant qualified_text : string := string'(text_id(letters(4 to 6)));
+  constant converted_text : string := string(text_id(letters(5 to 6)));
+  constant called_null : bit_vector := id(ca(6 downto 9));
+  constant least_null : bit_vector := minimum(ca(8 downto 6), id(cb(5 to 2)));
 begin
   u : entity work.operator_result_range_generic
     generic map ("generic xor", id(ca(8 downto 6)) xor cb(3 to 5), 8, 6, "010");
@@ -1105,6 +1116,8 @@ begin
     generic map ("generic &", ("" & cb(5 to 2)) & id(ca(8 downto 6)), 0, 2, "001");
   w : entity work.operator_result_range_generic
     generic map ("generic maximum", maximum(ca(8 downto 6), cb(3 to 5)), 3, 5, "011");
+  x : entity work.operator_result_range_generic
+    generic map ("null generic", id(ca(6 downto 9)), 6, 9, "");
   process
     variable failures : natural := 0;
     variable n : integer := 3;
@@ -1153,6 +1166,14 @@ begin
       report "FAIL: null ascending constant" severity failure;
     assert logic_shift'left = 1 and logic_shift'right = cl'length and logic_shift'ascending
       report "FAIL: range of a STD_LOGIC_1164 shift constant" severity failure;
+    assert null_text'left = 6 and null_text'right = 3 and null_text'length = 0
+      report "FAIL: null STRING constant" severity failure;
+    assert qualified_text'left = 4 and qualified_text'right = 6 and qualified_text(4) = 'e' and qualified_text = "ehc"
+      report "FAIL: STRING constant of a qualified call" severity failure;
+    assert converted_text'left = 5 and converted_text'right = 6 and converted_text = "hc"
+      report "FAIL: STRING constant of a converted call" severity failure;
+    held("null called constant", called_null, 6, 9, "", failures);
+    held("null minimum constant", least_null, 5, 2, "", failures);
     held("null aggregate", bit_vector'(7 downto 9 => '1'), 9, 7, "", failures);
     assert failures = 0 report "FAIL" severity failure;
     report "PASS";

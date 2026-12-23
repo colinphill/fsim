@@ -2270,17 +2270,14 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
     }
     const auto declaration = specialized_hir_unit_->find_declaration(declaration_id);
     if (!declaration || declaration->vhdl == nullptr
-        || declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
+        || (declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::variable)
         || !declaration->vhdl->initializer) {
         return;
     }
-    // A constant of the unconstrained STRING subtype has its initial
-    // value's index range (6.4.2.2), recorded here when only run time gives
-    // it: a copy of a shaped STRING object (a shaped formal holding a
-    // function result, 4.2.2.2) its container's left bound and direction
-    // (audit r25 O2); a slice (8.5) the range it writes or its range
-    // attribute denotes (audit r27 S1); through a qualified expression or a
-    // conversion to STRING (9.3.5, 9.3.6), its operand's (audit r26 F2).
+    // A constant or variable of the unconstrained STRING subtype has its
+    // initial value's index range (6.4.2.2, 6.4.2.4), recorded here when only
+    // run time gives it.
     const auto unconstrained_string = declaration->vhdl->subtype && [&] {
         const auto subtype = hir_effective_vhdl_subtype(*declaration->vhdl->subtype);
         return subtype && subtype->unconstrained && hir_vhdl_predefined_string_type(*subtype)
@@ -2290,191 +2287,16 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
                 });
     }();
     if (unconstrained_string) {
-        auto value = *declaration->vhdl->initializer;
-        for (std::size_t depth { }; depth < 16U; ++depth) {
-            const auto node = specialized_hir_unit_->find_expression(value);
-            // A name sliced by its own range, `s(s'RANGE)` (8.5), is that
-            // name's range.
-            if (node && node->vhdl != nullptr
-                && node->vhdl->kind == semantic::vhdl::ExpressionKind::index
-                && node->vhdl->operands.size() == 2U) {
-                const auto base_name = specialized_hir_unit_->find_expression(
-                    node->vhdl->operands[0]);
-                const auto selector = specialized_hir_unit_->find_expression(
-                    node->vhdl->operands[1]);
-                const auto base_declaration = hir_referenced_declaration(node->vhdl->operands[0]);
-                if (base_name && base_name->vhdl != nullptr
-                    && base_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                    && selector && selector->vhdl != nullptr
-                    && selector->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                    && selector->vhdl->operands.size() == 1U
-                    && selector->vhdl->predefined_attribute
-                    && *selector->vhdl->predefined_attribute
-                        == semantic::vhdl::PredefinedAttribute::range
-                    && base_declaration
-                    && hir_referenced_declaration(selector->vhdl->operands.front())
-                        == base_declaration) {
-                    value = node->vhdl->operands[0];
-                    continue;
-                }
-            }
-            if (!node || node->vhdl == nullptr
-                || node->vhdl->kind != semantic::vhdl::ExpressionKind::call
-                || node->vhdl->operands.size() != 1U
-                || !(node->vhdl->marker == support::ExpressionMarker::vhdl_qualified
-                    || hir_vhdl_string_identity_conversion(*node->vhdl, value))) {
-                break;
-            }
-            // (A qualified expression's constrained type mark gives its
-            // own range.)
-            if (node->vhdl->marker == support::ExpressionMarker::vhdl_qualified) {
-                const auto marked = hir_vhdl_expression_subtype(value);
-                const auto effective = marked ? hir_effective_vhdl_subtype(*marked) : std::nullopt;
-                if (!effective
-                    || std::ranges::any_of(effective->constraints,
-                        [](const semantic::vhdl::RangeConstraint& constraint) {
-                            return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                        })) {
-                    break;
-                }
-            }
-            value = node->vhdl->operands.front();
+        const auto value = *declaration->vhdl->initializer;
+        if (hir_expression_range(value, hir_process_scope_)) {
+            return;
         }
-        const auto node = specialized_hir_unit_->find_expression(value);
-        // (Copies made here: the constant keeps the range its declaration
-        // gave, whatever later changes the registers it came from, audit
-        // r28 F1.)
-        const auto record = [&](const VhdlStringBounds& base) {
+        // (Copies: the constant keeps the range its declaration gave,
+        // whatever later changes the registers it came from, audit r28 F1.)
+        if (const auto base = lower_hir_vhdl_string_actual_base(value, slices_before)) {
             hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
                 HirVhdlStringConstantBounds { active_hir_callable_,
-                    VhdlStringBoundsCode { register_code() }.keep(base) });
-        };
-        // A function result has the bounds its return gave (KF-1217-3),
-        // through a qualified expression or a conversion too.
-        if (const auto found = hir_vhdl_string_value_bounds_.find(value.value());
-            found != hir_vhdl_string_value_bounds_.end()) {
-            record(found->second.bounds());
-            return;
-        }
-        // The object a LINE designates (`l.all`) has the range its
-        // allocation gave (9.3.7), held in the LINE's bounds registers when
-        // it has them (KF-1217-69); copied now, as a later DEALLOCATE or
-        // write of the LINE changes them.
-        if (node && node->vhdl != nullptr
-            && node->vhdl->kind == semantic::vhdl::ExpressionKind::call
-            && node->vhdl->marker == support::ExpressionMarker::vhdl_dereference) {
-            if (const auto* const line = hir_vhdl_line_bounds(value)) {
-                record(line->bounds());
-                return;
-            }
-        }
-        if (node && node->vhdl != nullptr
-            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
-            if (const auto* const local = hir_vhdl_shaped_prefix(value)) {
-                if (const auto base = lower_hir_vhdl_shaped_string_base(
-                        *local, hir_source_span(node->vhdl->source), true)) {
-                    record(*base);
-                }
-                return;
-            }
-        }
-        const auto runtime_slice = node && node->vhdl != nullptr
-            && ((node->vhdl->kind == semantic::vhdl::ExpressionKind::slice
-                    && node->vhdl->operands.size() == 3U
-                    && node->vhdl->range_direction
-                        != semantic::vhdl::WrittenRangeDirection::none)
-                || (node->vhdl->kind == semantic::vhdl::ExpressionKind::index
-                    && node->vhdl->operands.size() == 2U
-                    && [&] {
-                           const auto selector = specialized_hir_unit_->find_expression(
-                               node->vhdl->operands[1]);
-                           return selector && selector->vhdl != nullptr
-                               && selector->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                               && selector->vhdl->predefined_attribute
-                               && (*selector->vhdl->predefined_attribute
-                                       == semantic::vhdl::PredefinedAttribute::range
-                                   || *selector->vhdl->predefined_attribute
-                                       == semantic::vhdl::PredefinedAttribute::reverse_range);
-                       }()))
-            && !hir_expression_range(value, hir_process_scope_);
-        // (A name reached through a qualified expression, a conversion or a
-        // slice by its own range: the lookup of the constant's bounds sees
-        // only the initializer.)
-        const auto peeled_runtime_name = value != *declaration->vhdl->initializer
-            && node && node->vhdl != nullptr
-            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && !hir_expression_range(value, hir_process_scope_);
-        // A slice's bounds as its value's evaluation left them (once, audit
-        // r28 F1b); one lowered without that record (a shaped prefix's)
-        // has them derived again here only when that has no side effect:
-        // bounds of activation-invariant expressions (literals, constants,
-        // constant formals, their attributes, predefined operators) or the
-        // range of a name's range attribute.
-        if (runtime_slice) {
-            if (const auto* const evaluated = hir_vhdl_string_slices_.find(
-                    register_code(), value, slices_before)) {
-                record(VhdlStringBoundsCode { register_code() }.of(*evaluated));
-                return;
-            }
-            // (Right after the initial value's evaluation, with no function
-            // call in the bounds, evaluating them again gives the same
-            // values and changes nothing.)
-            const auto call_free = [&](const auto& self, const semantic::ExpressionId id,
-                                       const std::size_t depth) -> bool {
-                const auto found = specialized_hir_unit_->find_expression(id);
-                if (depth > 64U || !found || found->vhdl == nullptr) {
-                    return false;
-                }
-                const auto& operand = *found->vhdl;
-                const auto operands = [&] {
-                    return std::ranges::all_of(operand.operands,
-                        [&](const semantic::ExpressionId next) {
-                            return self(self, next, depth + 1U);
-                        });
-                };
-                switch (operand.kind) {
-                case semantic::vhdl::ExpressionKind::integer_literal:
-                case semantic::vhdl::ExpressionKind::real_literal:
-                case semantic::vhdl::ExpressionKind::boolean_literal:
-                case semantic::vhdl::ExpressionKind::logic_literal:
-                    return true;
-                case semantic::vhdl::ExpressionKind::name:
-                    // An object, literal or type mark; a function called
-                    // without parameters is a name too (audit r29 G1).
-                    return operand.interpretation == semantic::vhdl::Interpretation::object
-                        || operand.interpretation
-                            == semantic::vhdl::Interpretation::enumeration_literal
-                        || operand.interpretation == semantic::vhdl::Interpretation::type_mark;
-                case semantic::vhdl::ExpressionKind::unary:
-                case semantic::vhdl::ExpressionKind::binary:
-                    return semantic::vhdl::applied_operator(operand).application
-                            == semantic::vhdl::OperatorApplication::predefined
-                        && operands();
-                case semantic::vhdl::ExpressionKind::call:
-                    return operand.predefined_attribute.has_value()
-                        && operand.interpretation == semantic::vhdl::Interpretation::attribute
-                        && operands();
-                default:
-                    return false;
-                }
-            };
-            const bool side_effect_free = std::ranges::all_of(
-                std::span { node->vhdl->operands }.subspan(1U),
-                [&](const semantic::ExpressionId bound) {
-                    return call_free(call_free, bound, 0U);
-                });
-            if (side_effect_free) {
-                if (const auto base = lower_hir_vhdl_string_actual_base(value)) {
-                    record(*base);
-                }
-            }
-            return;
-        }
-        if (peeled_runtime_name) {
-            if (const auto base = lower_hir_vhdl_string_actual_base(value)) {
-                record(*base);
-                return;
-            }
+                    VhdlStringBoundsCode { register_code() }.keep(*base) });
         }
     }
 }
@@ -4077,58 +3899,11 @@ bool Lowerer::initialize_hir_declarations(
                 }
             }
             if (initializer && !retained_static) {
-                hir_vhdl_text_bounds_.erase(declaration_id.value());
-                // In a function whose result has the bounds of the value it
-                // returns (4.2.1), an object of an unconstrained STRING
-                // subtype takes the index range of its initial value
-                // (6.4.2.4): a call result whose bounds are known only when
-                // it is evaluated is kept as a shaped value beside the text,
-                // so that a shaped use of the object (its return) has them.
-                const auto bounds_profile = [&]()
-                    -> std::optional<HirVhdlShapedProfile> {
-                    if (declaration->vhdl == nullptr
-                        || !declaration->vhdl->subtype
-                        || !active_hir_callable_
-                        || *active_hir_callable_ >= hir_callable_frames_.size()
-                        || !hir_callable_frames_[*active_hir_callable_]
-                                .vhdl_shaped_result
-                        || std::ranges::any_of(
-                            declaration->vhdl->subtype->constraints,
-                            [](const semantic::vhdl::RangeConstraint& range) {
-                                return range.kind
-                                    == semantic::vhdl::RangeKind::array_index;
-                            })) {
-                        return std::nullopt;
-                    }
-                    const auto effective = hir_effective_vhdl_subtype(
-                        *declaration->vhdl->subtype);
-                    if (!effective || !effective->unconstrained
-                        || !hir_vhdl_predefined_string_type(*effective)) {
-                        return std::nullopt;
-                    }
-                    return hir_vhdl_shaped_call_profile(*initializer);
-                }();
-                std::optional<StringRegisterId> initial;
-                if (bounds_profile) {
-                    const auto shaped = lower_hir_vhdl_shaped_call(
-                        *initializer, *bounds_profile);
-                    if (!shaped) {
-                        return init_failed(__LINE__);
-                    }
-                    const auto text = allocate_string_register();
-                    process_.operations.emplace_back(FormatContainerPattern {
-                        text, *shaped });
-                    hir_vhdl_text_bounds_.insert_or_assign(
-                        declaration_id.value(), *shaped);
-                    initial = text;
-                } else {
-                    initial = lower_hir_string_expression(
-                        *initializer,
-                        declaration->vhdl != nullptr
-                                && declaration->vhdl->subtype
-                            ? &*declaration->vhdl->subtype
-                            : nullptr);
-                }
+                const auto initial = lower_hir_string_expression(
+                    *initializer,
+                    declaration->vhdl != nullptr && declaration->vhdl->subtype
+                        ? &*declaration->vhdl->subtype
+                        : nullptr);
                 if (!initial) {
                     return init_failed(__LINE__);
                 }
@@ -6841,34 +6616,6 @@ std::optional<Process> Lowerer::lower_hir_vhdl_result_object(
         description, frontend::Language::Vhdl2008, hierarchy);
 }
 
-std::optional<Process> Lowerer::lower_hir_elaboration_string(
-    const semantic::ExpressionId expression,
-    const StringObjectId object,
-    const std::string_view hierarchy)
-{
-    [[maybe_unused]] const HirEffectiveVhdlSubtypeCacheScope cache_scope {
-        *this
-    };
-    if (specialized_hir_unit_ == nullptr
-        || object >= design_.string_objects_.size()) {
-        return std::nullopt;
-    }
-    const auto source = specialized_hir_unit_->find_expression(expression);
-    if (!source || source->vhdl == nullptr) {
-        return std::nullopt;
-    }
-    HirProcessDescription description;
-    description.source = source->vhdl->source;
-    description.name = "$elaboration_string";
-    description.input_actual = expression;
-    description.input_actual_string_object = object;
-    description.kind = frontend::ProcessKind::VhdlProcess;
-    description.initial = true;
-    description.require_wildcard_dependency = false;
-    return lower_hir_process_body(
-        description, frontend::Language::Vhdl2008, hierarchy);
-}
-
 std::optional<Process> Lowerer::lower_hir_package_initializer(
     const semantic::DeclarationId declaration_id,
     const SignalId destination,
@@ -8100,7 +7847,6 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_package_support_objects_.clear();
     hir_vhdl_shaped_locals_.clear();
     ++hir_vhdl_shaped_generation_;
-    hir_vhdl_text_bounds_.clear();
     hir_vhdl_line_bounds_.clear();
     hir_vhdl_line_value_bounds_.clear();
     hir_vhdl_string_value_bounds_.clear();
@@ -8694,6 +8440,10 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
         std::optional<ContainerRegisterId> container;
         if (profile) {
             container = lower_hir_vhdl_shaped_call(actual, *profile);
+            if (!container) {
+                process_ = { };
+                return std::nullopt;
+            }
         } else if (hir_expression_is_string(actual, hir_process_scope_)) {
             // A concatenation stores no subtype of its own: it is a STRING.
             auto text_subtype = hir_vhdl_expression_subtype(actual);
@@ -8710,11 +8460,20 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 ? lower_hir_vhdl_shaped_string_value(*profile, actual,
                       hir_source_span(description.source), true)
                 : std::nullopt;
+            if (text && !*text) {
+                process_ = { };
+                return std::nullopt;
+            }
             container = text ? *text : std::nullopt;
-        } else if (auto value = lower_hir_vhdl_shaped_container(
-                       actual, hir_source_span(description.source))) {
-            container = value->first;
-            profile = std::move(value->second);
+        }
+        // Any other value, and a STRING the rule above leaves to its shape
+        // (`string(f(x))`, 9.3.6), is evaluated as a container.
+        if (!container) {
+            if (auto value = lower_hir_vhdl_shaped_container(
+                    actual, hir_source_span(description.source))) {
+                container = value->first;
+                profile = std::move(value->second);
+            }
         }
         if (!container) {
             process_ = { };

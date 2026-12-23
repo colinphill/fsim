@@ -1048,7 +1048,10 @@ private:
             vhdl_port_shape_identities,
         std::string_view standard,
         std::string_view declaring_unit_compatibility_profile,
-        const semantic::vhdl::Declaration& declaration);
+        const semantic::vhdl::Declaration& declaration,
+        // The same unit when this region owns it: a constant whose value is
+        // a null array gets the value's index range in its declaration.
+        semantic::SpecializedHirUnit* region_unit = nullptr);
     // A report or assertion an elaboration-time evaluation issued (IEEE
     // 1076-2008 10.3, 10.4): its severity, message and place.
     struct VhdlElaborationReport {
@@ -1254,7 +1257,9 @@ private:
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
-        ContainerMap& container_objects);
+        ContainerMap& container_objects,
+        // Set, with no signal made, to the subtype a null value gives.
+        std::optional<semantic::vhdl::SubtypeIndication>* null_subtype = nullptr);
     // A read-only signal named `name` of the constrained composite
     // `subtype` holding `known`, or else `expression` evaluated at
     // elaboration. It is not registered by name.
@@ -1285,12 +1290,13 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects);
-    // A STRING expression evaluated when its region is elaborated (IEEE
-    // 1076-2008 14.4.2.1), such as a function-call generic actual.
-    std::optional<std::string> evaluate_compiled_vhdl_string(
+    /// Whether a STRING initial value folds as text and its index range is
+    /// static: no evaluation is needed to have both.
+    bool vhdl_text_range_static(
         const semantic::SpecializedHirUnit& specialization,
-        semantic::ExpressionId expression,
-        const std::string& path,
+        semantic::ExpressionId value,
+        const semantic::vhdl::SubtypeIndication& declared,
+        semantic::ScopeId scope,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects);

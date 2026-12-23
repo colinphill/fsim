@@ -7199,18 +7199,6 @@ VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
                     == semantic::vhdl::DeclarationForm::variable)
             && hir_vhdl_indicated_index_constraint(*object->vhdl->subtype)
                 == nullptr) {
-            // A copy of another STRING whose bounds only run time gives (an
-            // unconstrained formal, another such constant): that value's
-            // bounds (6.4.2.2; audit r20 R9: taken as 1 ascending).
-            if (const auto initial_name = specialized_hir_unit_->find_expression(
-                    *object->vhdl->initializer);
-                initial_name && initial_name->vhdl != nullptr
-                && initial_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                && *object->vhdl->initializer != prefix
-                && hir_vhdl_runtime_string_prefix(*object->vhdl->initializer)
-                && !hir_expression_range(*object->vhdl->initializer, hir_process_scope_)) {
-                return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
-            }
             // A function result has the bounds its return gave, which the
             // call left in registers of the activation whose declarative part
             // initialized the constant (KF-1217-3); elsewhere (another
@@ -7248,56 +7236,6 @@ VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
                 && initialized_here(found->second.activation)) {
                 return found->second.bounds.source();
             }
-            // A slice of such a value by its own range, `x(x'range)`, has
-            // that range (8.5; KF-1217-1: taken as 1 ascending).
-            if (const auto sliced = specialized_hir_unit_->find_expression(
-                    *object->vhdl->initializer);
-                sliced && sliced->vhdl != nullptr
-                && sliced->vhdl->kind == semantic::vhdl::ExpressionKind::index
-                && sliced->vhdl->operands.size() == 2U
-                && sliced->vhdl->operands.front() != prefix) {
-                const auto base = sliced->vhdl->operands[0];
-                const auto base_name = specialized_hir_unit_->find_expression(base);
-                const auto range = specialized_hir_unit_->find_expression(
-                    sliced->vhdl->operands[1]);
-                const auto base_declaration = hir_referenced_declaration(base);
-                if (base_name && base_name->vhdl != nullptr
-                    && base_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                    && range && range->vhdl != nullptr
-                    && range->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                    && range->vhdl->operands.size() == 1U
-                    && range->vhdl->predefined_attribute
-                    && *range->vhdl->predefined_attribute
-                        == semantic::vhdl::PredefinedAttribute::range
-                    && base_declaration
-                    && hir_referenced_declaration(range->vhdl->operands.front())
-                        == base_declaration
-                    && hir_vhdl_runtime_string_prefix(base)
-                    && !hir_expression_range(base, hir_process_scope_)) {
-                    return hir_vhdl_runtime_string_bounds(base);
-                }
-            }
-            // A qualified expression or a conversion to STRING of such a
-            // value has the operand's index range (IEEE 1076-2008 9.3.5,
-            // 9.3.6; KF-1217-1: taken as 1 ascending).
-            if (const auto initial_call = specialized_hir_unit_->find_expression(
-                    *object->vhdl->initializer);
-                initial_call && initial_call->vhdl != nullptr
-                && initial_call->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                && initial_call->vhdl->operands.size() == 1U
-                && initial_call->vhdl->operands.front() != prefix
-                && (initial_call->vhdl->marker == support::ExpressionMarker::vhdl_qualified
-                    || hir_vhdl_string_identity_conversion(
-                        *initial_call->vhdl, *object->vhdl->initializer))) {
-                const auto operand = initial_call->vhdl->operands.front();
-                const auto operand_name = specialized_hir_unit_->find_expression(operand);
-                if (operand_name && operand_name->vhdl != nullptr
-                    && operand_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                    && hir_vhdl_runtime_string_prefix(operand)
-                    && !hir_expression_range(operand, hir_process_scope_)) {
-                    return hir_vhdl_runtime_string_bounds(operand);
-                }
-            }
             const auto object_scope = object->vhdl->scope.valid()
                 ? object->vhdl->scope
                 : hir_process_scope_;
@@ -7323,6 +7261,12 @@ VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
                 return VhdlStringRangeSource::of_range(*range);
             }
         }
+    }
+    // A value whose shape is static has that range: a conversion or a
+    // qualified expression its operand's (9.3.5, 9.3.6).
+    if (const auto shape = hir_vhdl_shape(prefix);
+        shape && shape->complete() && shape->ranges.size() == 1U) {
+        return VhdlStringRangeSource::of_range(*shape->ranges.front());
     }
     return hir_vhdl_runtime_string_bounds(hir_vhdl_expression_subtype(prefix));
 }

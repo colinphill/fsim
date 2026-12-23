@@ -991,86 +991,6 @@ HierarchyBuilder::evaluate_compiled_vhdl_call_result(
     return std::pair { range, std::move(result.value.elements.front()) };
 }
 
-std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::ExpressionId expression,
-    const std::string& path,
-    SignalMap& signals,
-    ReadOnlySignalSet& read_only_signals,
-    ContainerMap& container_objects)
-{
-    const auto diagnostics_before = diagnostics_.size();
-    const auto processes_before = design_.process_count();
-    // The value runs into a scratch string object that is removed again.
-    const auto scratch = static_cast<StringObjectId>(
-        design_.string_objects_.size());
-    design_.string_objects_.push_back(
-        StringObject { path + ".@elaboration-string", std::string { } });
-    const auto remove_scratch = [&] {
-        if (design_.string_objects_.size() != scratch + 1U) {
-            throw std::logic_error(
-                "VHDL elaboration-time evaluation created string objects");
-        }
-        design_.string_objects_.pop_back();
-    };
-    StringMap strings;
-    ReadOnlyStringSet read_only_strings;
-    ReadOnlyContainerSet read_only_containers;
-    Lowerer lowerer {
-        design_,
-        signals,
-        read_only_signals,
-        strings,
-        read_only_strings,
-        container_objects,
-        read_only_containers,
-        diagnostics_,
-    };
-    lowerer.set_specialized_hir_unit(&specialization);
-    // The bodies the program calls are the design's shared subprogram
-    // programs (REPLAN R4): the run copies the ones it invokes.
-    lowerer.set_vhdl_lowering_index(
-        &vhdl_lowering_index_);
-    lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
-            ? active_vhdl_instance_occurrence_
-            : vhdl_storage_occurrence_);
-    lowerer.set_package_constant_signal(
-        [&](const semantic::DeclarationId constant) {
-            return compiled_vhdl_package_constant_signal(
-                specialization, constant);
-        });
-    lowerer.set_package_protected_object(
-        [&](const semantic::DeclarationId object) {
-            return compiled_vhdl_package_protected_object(
-                specialization, object);
-        });
-    auto process = lowerer.lower_hir_elaboration_string(
-        expression, scratch, path);
-    if (!process || lowerer.has_generated_processes()
-        || design_.process_count() != processes_before
-        || diagnostics_.size() != diagnostics_before) {
-        for (auto index = diagnostics_before; index < diagnostics_.size();
-             ++index) {
-            trace_evaluation("string lowering", diagnostics_[index].message);
-        }
-        diagnostics_.resize(diagnostics_before);
-        remove_scratch();
-        return std::nullopt;
-    }
-    std::optional<std::string> value;
-    try {
-        runtime::simir::Interpreter interpreter;
-        static_cast<void>(run_compiled_vhdl_elaboration_program(
-            interpreter, std::move(*process), std::nullopt));
-        value = interpreter.string_object_value(scratch);
-    } catch (const std::exception& error) {
-        trace_evaluation("string run", error.what());
-    }
-    diagnostics_.resize(diagnostics_before);
-    remove_scratch();
-    return value;
-}
-
 std::optional<semantic::vhdl::SubtypeIndication>
 HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
     const semantic::SpecializedHirUnit& specialization,
@@ -1120,5 +1040,19 @@ HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
         trace_evaluation("shape", "initial value has no known shape");
     }
     return subtype;
+}
+
+bool HierarchyBuilder::vhdl_text_range_static(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId value,
+    const semantic::vhdl::SubtypeIndication& declared,
+    const semantic::ScopeId scope,
+    SignalMap& signals,
+    ReadOnlySignalSet& read_only_signals,
+    ContainerMap& container_objects)
+{
+    return specialization.evaluate_string_expression(value)
+        && compiled_vhdl_initialized_object_subtype(specialization, value, declared,
+            scope, signals, read_only_signals, container_objects);
 }
 } // namespace fsim::elaboration

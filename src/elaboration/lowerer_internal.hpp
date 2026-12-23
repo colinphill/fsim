@@ -994,12 +994,6 @@ public:
         semantic::ExpressionId expression,
         ContainerObjectId object,
         std::string_view hierarchy);
-    /// Lower a STRING expression into a one-shot program that writes its
-    /// value to `object`, for evaluation when its region is elaborated.
-    [[nodiscard]] std::optional<Process> lower_hir_elaboration_string(
-        semantic::ExpressionId expression,
-        StringObjectId object,
-        std::string_view hierarchy);
     /// Lower one exact package variable declaration initializer as a
     /// synchronous, one-shot SystemVerilog initial process. The declaration
     /// supplies both the retained initializer expression and its lexical
@@ -3634,7 +3628,8 @@ private:
     // (a concatenation, 9.2.5; 'IMAGE and the other values whose range the
     // standard leaves to the implementation, held from 1).
     [[nodiscard]] std::optional<VhdlStringBounds>
-    lower_hir_vhdl_string_actual_base(semantic::ExpressionId actual);
+    lower_hir_vhdl_string_actual_base(
+        semantic::ExpressionId actual, std::uint64_t slices_before = 0U);
     // A shaped object's left bound and direction, queried from its
     // container's shape at run time.
     [[nodiscard]] std::optional<VhdlStringBounds> lower_hir_vhdl_shaped_string_base(
@@ -9357,12 +9352,6 @@ private:
     // Verify mode: a cache hit's fresh computation is running
     // (lookup_hir_vhdl_expression_subtype).
     mutable bool hir_vhdl_expression_subtype_verifying_ { };
-    // A VHDL object of an unconstrained STRING subtype held as text whose
-    // initial value's index range is known only when it is evaluated (a
-    // shaped call result): that value, by declaration. The object keeps
-    // the value's index range (IEEE 1076-2019 6.4.2.4, 5.3.2.2), which a
-    // shaped use of the object reads from it.
-    std::unordered_map<std::uint32_t, ContainerRegisterId> hir_vhdl_text_bounds_;
     // The value of each VHDL loop parameter while an unrolled iteration of
     // its loop is lowered (IEEE 1076-2008 10.10). hir_constant_integer sees
     // them only while a call captures its actuals' shapes.
