@@ -111,19 +111,15 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
         return selected;
     }
 
-    // A bind actual is parsed in the directive's lexical scope before its
-    // target occurrence is known. A target parameter name can consequently
-    // carry an implicit-net placeholder in the immutable HIR. Re-resolve only
-    // such a net, any other name of a bind actual (23.11) and a name not
-    // declared yet in the effective target specialization: a formal argument
-    // or variable hides a constant of the same name (23.9), and real lexical
-    // and package constants retain their linked declaration. A class
-    // or package body resolves from its own scope first, then (for names a
-    // compilation-unit import provides) from the specialization's.
+    // A declaration of the name hides a constant from its own place on (IEEE
+    // 1800-2023 6.21, 23.9), a net as much as a variable or a formal. Names
+    // of a bind actual resolve in the target instead (23.11): its lexical
+    // scope can hold an implicit net that only stands for a target parameter.
+    // A class or package body resolves from its own scope first, then (for
+    // names a compilation-unit import provides) from the specialization's.
     if (selected && !bind_actual(specialization.design(), expression)) {
         const auto declaration = specialization.find_declaration(*selected);
         if (declaration && declaration->systemverilog != nullptr
-            && declaration->systemverilog->form != sv::DeclarationForm::net
             && !written_before(specialization.design(), expression,
                 *declaration->systemverilog)) {
             return selected;

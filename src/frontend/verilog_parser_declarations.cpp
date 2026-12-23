@@ -1071,19 +1071,17 @@ void VerilogParser::parse_modport(
               end.kind = TokenKind::EndOfFile;
               end.span = keyword_token.span;
               header.push_back(std::move(end));
-              auto saved_tokens = std::move(tokens_);
-              const auto saved_index = close + 1U;
-              tokens_ = std::move(header);
-              index_ = 0;
               std::optional<FunctionDeclaration> function;
               std::optional<TaskDeclaration> task;
-              if (*explicit_function) {
-                function = parse_function(keyword_token, true);
-              } else {
-                task = parse_task(keyword_token, true);
+              {
+                const SavedTokenReading reading { *this, std::move(header) };
+                if (*explicit_function) {
+                  function = parse_function(keyword_token, true);
+                } else {
+                  task = parse_task(keyword_token, true);
+                }
               }
-              tokens_ = std::move(saved_tokens);
-              index_ = saved_index;
+              index_ = close + 1U;
               const bool declared = function
                   ? declares_callable(unit, *function)
                   : declares_callable(unit, *task);
@@ -3151,17 +3149,11 @@ GenerateRegion VerilogParser::generate_gate_array(const Token& instance_start,
   end.kind = TokenKind::EndOfFile;
   end.span = instance_start.span;
   out.push_back(std::move(end));
-  auto saved_tokens = std::move(tokens_);
-  const auto saved_index = index_;
-  const auto saved_synthetic_stream = synthetic_token_stream_;
-  tokens_ = std::move(out);
-  index_ = 0;
-  synthetic_token_stream_ = true;
-  auto region = parse_iterative_generate(instance_start);
+  auto region = [&] {
+    const SavedTokenReading reading { *this, std::move(out) };
+    return parse_iterative_generate(instance_start);
+  }();
   region.gate_array = true;
-  tokens_ = std::move(saved_tokens);
-  index_ = saved_index;
-  synthetic_token_stream_ = saved_synthetic_stream;
   // The declared range, parsed from the bounds as written.
   const auto parse_bound = [&](const std::size_t which) {
     std::vector<Token> bound(tokens_.begin()
@@ -3171,17 +3163,8 @@ GenerateRegion VerilogParser::generate_gate_array(const Token& instance_start,
     end.kind = TokenKind::EndOfFile;
     end.span = instance_start.span;
     bound.push_back(std::move(end));
-    auto outer_tokens = std::move(tokens_);
-    const auto outer_index = index_;
-    const auto outer_synthetic = synthetic_token_stream_;
-    tokens_ = std::move(bound);
-    index_ = 0;
-    synthetic_token_stream_ = true;
-    auto parsed = parse_expression();
-    tokens_ = std::move(outer_tokens);
-    index_ = outer_index;
-    synthetic_token_stream_ = outer_synthetic;
-    return parsed;
+    const SavedTokenReading reading { *this, std::move(bound) };
+    return parse_expression();
   };
   region.gate_array_left = parse_bound(0U);
   region.gate_array_right = parse_bound(1U);

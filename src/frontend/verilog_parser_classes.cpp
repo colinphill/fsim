@@ -872,14 +872,13 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       // The synthesized `super.new(...)` parses them again and reports
       // their errors, so this pass drops the diagnostics it adds.
       if (base_constructor_arguments.size() > 2U && declaration.base) {
-        auto saved_tokens = std::move(tokens_);
-        const auto saved_index = index_;
         const auto saved_diagnostics = diagnostics_.size();
-        tokens_ = base_constructor_arguments;
+        auto source = base_constructor_arguments;
         Token end;
         end.kind = TokenKind::EndOfFile;
         end.span = base_constructor_arguments.back().span;
-        tokens_.push_back(std::move(end));
+        source.push_back(std::move(end));
+        const SavedTokenReading reading { *this, std::move(source) };
         index_ = 1U;
         while (!at(TokenKind::RightParen) && !at_end()) {
           std::string argument_name;
@@ -911,8 +910,6 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
             diagnostics_.begin()
                 + static_cast<std::ptrdiff_t>(saved_diagnostics),
             diagnostics_.end());
-        tokens_ = std::move(saved_tokens);
-        index_ = saved_index;
       }
     }
     if (interface_class) {
@@ -1271,10 +1268,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       tokens.push_back(synthetic(TokenKind::Identifier, "endfunction"));
     }
     tokens.push_back(synthetic(TokenKind::EndOfFile, ""));
-    auto saved_tokens = std::move(tokens_);
-    const auto saved_index = index_;
-    tokens_ = std::move(tokens);
-    index_ = 0;
+    const SavedTokenReading reading { *this, std::move(tokens) };
     if (constructor == declaration.methods.end()) {
       const auto method_start = advance();
       declaration.methods.push_back(parse_class_method(
@@ -1287,8 +1281,6 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       constructor->statements.insert(
           constructor->statements.begin(), std::move(*call));
     }
-    tokens_ = std::move(saved_tokens);
-    index_ = saved_index;
   }
 
   expect_keyword("endclass", false, "FSIM-SV-PARSE-259");

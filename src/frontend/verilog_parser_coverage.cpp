@@ -1600,21 +1600,17 @@ VerilogParser::parse_covergroup_declaration(
         const coverage_parser_detail::CoverageConstantFolder folder
             = [this, &parameters](const std::span<const Token> tokens)
             -> std::optional<std::int64_t> {
-            auto saved_tokens = std::move(tokens_);
-            const auto saved_index = index_;
             const auto saved_diagnostics = diagnostics_.size();
-            tokens_.assign(tokens.begin(), tokens.end());
+            std::vector<Token> source { tokens.begin(), tokens.end() };
             Token end;
             end.kind = TokenKind::EndOfFile;
             end.span = tokens.back().span;
-            tokens_.push_back(std::move(end));
-            index_ = 0;
+            source.push_back(std::move(end));
+            const SavedTokenReading reading { *this, std::move(source) };
             const auto expression = parse_expression();
             const bool whole
                 = at_end() && diagnostics_.size() == saved_diagnostics;
             diagnostics_.resize(saved_diagnostics);
-            tokens_ = std::move(saved_tokens);
-            index_ = saved_index;
             return whole
                 ? coverage_parser_detail::fold_coverage_constant_expression(
                     expression, parameters)
@@ -1635,16 +1631,14 @@ VerilogParser::parse_covergroup_declaration(
                       || option.value_tokens.empty()) {
                       return;
                   }
-                  auto saved_tokens = std::move(tokens_);
-                  const auto saved_index = index_;
                   const auto saved_diagnostics = diagnostics_.size();
-                  tokens_.assign(
-                      option.value_tokens.begin(), option.value_tokens.end());
+                  auto source = option.value_tokens;
                   Token end;
                   end.kind = TokenKind::EndOfFile;
                   end.span = option.value_tokens.back().span;
-                  tokens_.push_back(std::move(end));
-                  index_ = 0;
+                  source.push_back(std::move(end));
+                  std::optional<SavedTokenReading> reading;
+                  reading.emplace(*this, std::move(source));
                   const auto first_reference = implicit_net_references_.size();
                   auto expression = parse_expression();
                   const bool whole = at_end();
@@ -1660,8 +1654,7 @@ VerilogParser::parse_covergroup_declaration(
                                       return formal.name == reference.name;
                                   });
                       });
-                  tokens_ = std::move(saved_tokens);
-                  index_ = saved_index;
+                  reading.reset();
                   if (diagnostics_.size() != saved_diagnostics) {
                       return;
                   }

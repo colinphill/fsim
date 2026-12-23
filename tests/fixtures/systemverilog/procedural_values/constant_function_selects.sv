@@ -377,8 +377,46 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
   end
 endmodule
 
+// A variable and a net hide the compilation unit's constant of their name
+// (6.21, 23.9), also where the parser reads the use a second time: the
+// arguments of a base class (8.17) and a covergroup's option (19.7).
+localparam int HIDDEN_OUTSIDE = 4;
+
+module hiding_declarations;
+  int HIDDEN_OUTSIDE = 7;
+  int sampled;
+  class base_given;
+    int given;
+    function new(int value); given = value; endfunction
+  endclass
+  class derived_given extends base_given(int'(HIDDEN_OUTSIDE + 1));
+    int own;
+    function new(); own = 1; endfunction
+  endclass
+  covergroup counted;
+    option.at_least = int'(HIDDEN_OUTSIDE + 1);
+    coverpoint sampled { bins one = {1}; }
+  endgroup
+  counted group;
+  if (1) begin : with_net
+    wire [7:0] HIDDEN_OUTSIDE = 9;
+    initial begin
+      #1;
+      `CK("net hiding a constant in a cast", int'(HIDDEN_OUTSIDE + 1), 10)
+      `CK("net hiding a constant in a size cast", 8'(HIDDEN_OUTSIDE), 8'd9)
+    end
+  end
+  initial begin
+    automatic derived_given object = new;
+    group = new;
+    `CK("variable hiding a constant in base class arguments", object.given, 8)
+    `CK("variable hiding a constant in a covergroup option", group.option.at_least, 8)
+  end
+endmodule
+
 module top;
   constant_values values();
+  hiding_declarations hiding();
   parameterized_result r40();
   parameterized_result #(72) r72();
   int arr[5];

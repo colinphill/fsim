@@ -950,17 +950,8 @@ Statement VerilogParser::parse_procedural_foreach_statement(
         end.kind = TokenKind::EndOfFile;
         end.span = start.span;
         tokens.push_back(std::move(end));
-        auto saved_tokens = std::move(tokens_);
-        const auto saved_index = index_;
-        const auto saved_synthetic_stream = synthetic_token_stream_;
-        tokens_ = std::move(tokens);
-        index_ = 0;
-        synthetic_token_stream_ = true;
-        auto parsed = parse_expression();
-        tokens_ = std::move(saved_tokens);
-        index_ = saved_index;
-        synthetic_token_stream_ = saved_synthetic_stream;
-        return parsed;
+        const SavedTokenReading reading { *this, std::move(tokens) };
+        return parse_expression();
     };
     // The queries name the loop variables, a skipped position's too: they
     // are the statement's own names while the queries are read.

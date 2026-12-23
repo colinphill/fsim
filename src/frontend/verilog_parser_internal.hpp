@@ -1418,6 +1418,31 @@ class VerilogParser final : private detail::ParserBase {
   // Synthetic randsequence token vectors do not share the preprocessed input
   // ordinal space. Their references intentionally carry ordinal zero.
   bool synthetic_token_stream_ { };
+
+  /// Reads other tokens (saved or synthesized) from their first one while it
+  /// lives, then continues where the parser was. The one way to do that:
+  /// names read there have no place in the input's order.
+  class SavedTokenReading {
+   public:
+    SavedTokenReading(VerilogParser& parser, std::vector<Token> tokens)
+        : parser_(parser),
+          tokens_(std::exchange(parser.tokens_, std::move(tokens))),
+          index_(std::exchange(parser.index_, 0U)),
+          synthetic_(std::exchange(parser.synthetic_token_stream_, true)) {}
+    SavedTokenReading(const SavedTokenReading&) = delete;
+    SavedTokenReading& operator=(const SavedTokenReading&) = delete;
+    ~SavedTokenReading() {
+      parser_.tokens_ = std::move(tokens_);
+      parser_.index_ = index_;
+      parser_.synthetic_token_stream_ = synthetic_;
+    }
+
+   private:
+    VerilogParser& parser_;
+    std::vector<Token> tokens_;
+    std::size_t index_;
+    bool synthetic_;
+  };
   std::string compatibility_profile_ { "none" };
   KeywordSet keyword_set_;
   std::vector<KeywordSet> keyword_stack_;

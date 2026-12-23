@@ -311,18 +311,9 @@ VerilogParser::parse_compiled_assertion_declaration(std::vector<Token> source)
     end.kind = TokenKind::EndOfFile;
     end.span = source.back().span;
     source.push_back(std::move(end));
-    auto saved_tokens = std::move(tokens_);
-    const auto saved_index = index_;
-    const auto saved_synthetic = synthetic_token_stream_;
-    tokens_ = std::move(source);
-    index_ = 0;
-    synthetic_token_stream_ = true;
+    const SavedTokenReading reading { *this, std::move(source) };
     const auto start = advance();
-    auto declaration = parse_assertion_declaration(start, kind);
-    tokens_ = std::move(saved_tokens);
-    index_ = saved_index;
-    synthetic_token_stream_ = saved_synthetic;
-    return declaration;
+    return parse_assertion_declaration(start, kind);
 }
 
 void VerilogParser::import_package_assertion_declarations(DesignUnit& unit)

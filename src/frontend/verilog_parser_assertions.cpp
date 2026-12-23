@@ -1566,11 +1566,8 @@ std::vector<Sensitivity> VerilogParser::assertion_clock_events(
     if (tokens.empty()) {
         return { };
     }
-    auto saved_tokens = std::move(tokens_);
-    const auto saved_index = index_;
     const auto saved_diagnostics = diagnostics_.size();
     auto saved_guard = std::move(event_guard_);
-    tokens_.clear();
     Token open = tokens.front();
     open.kind = TokenKind::LeftParen;
     open.text = "(";
@@ -1580,16 +1577,14 @@ std::vector<Sensitivity> VerilogParser::assertion_clock_events(
     Token end = tokens.back();
     end.kind = TokenKind::EndOfFile;
     end.text.clear();
-    tokens_.push_back(std::move(open));
-    tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
-    tokens_.push_back(std::move(close));
-    tokens_.push_back(std::move(end));
-    index_ = 0;
+    std::vector<Token> source { std::move(open) };
+    source.insert(source.end(), tokens.begin(), tokens.end());
+    source.push_back(std::move(close));
+    source.push_back(std::move(end));
+    const SavedTokenReading reading { *this, std::move(source) };
     auto events = parse_sensitivity();
     const bool complete = at_end() && diagnostics_.size() == saved_diagnostics;
     diagnostics_.resize(saved_diagnostics);
-    tokens_ = std::move(saved_tokens);
-    index_ = saved_index;
     event_guard_ = std::move(saved_guard);
     if (!complete) {
         events.clear();
@@ -1630,23 +1625,19 @@ std::optional<Expression> VerilogParser::assertion_expression(
             return std::nullopt;
         }
     }
-    auto saved_tokens = std::move(tokens_);
-    const auto saved_index = index_;
     const auto saved_diagnostics = diagnostics_.size();
-    tokens_.assign(tokens.begin(), tokens.end());
+    std::vector<Token> source { tokens.begin(), tokens.end() };
     Token end;
     end.kind = TokenKind::EndOfFile;
     end.span = tokens.back().span;
-    tokens_.push_back(std::move(end));
-    index_ = 0;
+    source.push_back(std::move(end));
+    const SavedTokenReading reading { *this, std::move(source) };
     std::optional<Expression> result;
     auto parsed = parse_expression();
     if (at_end() && diagnostics_.size() == saved_diagnostics) {
         result = std::move(parsed);
     }
     diagnostics_.resize(saved_diagnostics);
-    tokens_ = std::move(saved_tokens);
-    index_ = saved_index;
     return result;
 }
 
