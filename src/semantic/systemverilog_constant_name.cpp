@@ -67,22 +67,19 @@ namespace {
     return false;
 }
 
-/// Whether `declaration`, a formal argument or variable, is known to end
-/// before `expression`: only then does it hide a constant of its name (IEEE
-/// 1800-2023 6.21, 23.9). `function [w-1:0] f; input [w-1:0] w;` reads the
-/// constant w twice. Positions in different files or macro expansions have no
-/// known order.
-[[nodiscard]] bool precedes_reference(const CompiledDesign& design,
-    const sv::Declaration& declaration, const sv::Expression& expression)
+/// Whether `expression` is written before `declaration` declares its name:
+/// it does not hide a constant of the name there yet (IEEE 1800-2023 6.21,
+/// 23.9). `function [w-1:0] f; input [w-1:0] w;` reads the constant w twice.
+/// Another unit's declarations are complete where this one is analyzed.
+[[nodiscard]] bool written_before(const CompiledDesign& design,
+    const sv::Expression& expression, const sv::Declaration& declaration)
 {
-    const auto* const declared
-        = find_source_span(design.semantics, declaration.source);
-    const auto* const written
-        = find_source_span(design.semantics, expression.source);
-    return declared != nullptr && written != nullptr
-        && declared->file == written->file
-        && declared->expansion == written->expansion
-        && declared->end <= written->begin;
+    const auto* const written = design.find_scope(expression.scope);
+    const auto* const declared = design.find_scope(declaration.scope);
+    return written != nullptr && declared != nullptr
+        && written->unit == declared->unit
+        && sv::reference_order(expression) != 0U
+        && sv::reference_order(expression) < declaration.declared_order;
 }
 
 } // namespace
@@ -127,8 +124,8 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
         const auto declaration = specialization.find_declaration(*selected);
         if (declaration && declaration->systemverilog != nullptr
             && declaration->systemverilog->form != sv::DeclarationForm::net
-            && precedes_reference(specialization.design(),
-                *declaration->systemverilog, expression)) {
+            && !written_before(specialization.design(), expression,
+                *declaration->systemverilog)) {
             return selected;
         }
     }

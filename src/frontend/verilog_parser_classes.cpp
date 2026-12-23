@@ -248,6 +248,8 @@ bool VerilogParser::parse_class_property(
           std::move(type),
           std::move(initializer),
           span};
+      property.declaration.systemverilog_declared_order
+          = systemverilog_source_order();
       property.visibility = visibility;
       property.is_static = is_static;
       property.is_const = is_const;

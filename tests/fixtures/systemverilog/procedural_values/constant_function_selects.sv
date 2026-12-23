@@ -273,6 +273,12 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
   localparam int HIDDEN_LATER_MACRO = hidden_later_macro(200);
   constant_bind_target #(6) bind_target();
   int growing[];
+  `define READ_HIDING(X) (X)
+  function automatic int hides_in_macro(input int hiding);
+    int covered;
+    covered = 7;
+    return `READ_HIDING(int'(hiding + 1)) + `READ_HIDING(8'(covered)) * 100;
+  endfunction
   localparam int HIDDEN_FORMAL = hides(5);
   localparam int HIDDEN_VARIABLE = hides_in_variable(5);
   localparam int INHERITED = constant_outermost#(3)::H;
@@ -350,6 +356,17 @@ module constant_values #(parameter logic [3:0] U = 4'hf, parameter shortint W = 
     array_bound = $increment(growing);
     `CK("increment of a dynamic array in a wider variable", array_bound, -1)
     `CK("increment of a dynamic array in a cast", longint'($increment(growing)), -1)
+    begin
+      int covered;
+      logic [31:0] marked;
+      covered = 7;
+      marked = 0;
+      marked[covered] = 1;
+      `CK("variable hiding a constant in a macro argument", int'(covered + 1), 8)
+      `CK("bit selected by such a variable", marked[covered], 1'b1)
+      `CK("cast of such a variable", 8'(covered), 8'd7)
+    end
+    `CK("formal and variable hiding constants in a macro", hides_in_macro(5), 706)
     `CK("formal hiding a constant", HIDDEN_FORMAL, 5)
     `CK("variable hiding a constant", HIDDEN_VARIABLE, 5)
     `CK("inherited class constant", constant_middle#(2)::G, 11)

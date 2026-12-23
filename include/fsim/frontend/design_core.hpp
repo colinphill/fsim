@@ -1482,6 +1482,9 @@ struct SignalDeclaration {
     // A net or variable the frontend generated for an assertion construct
     // (IEEE 1800-2023 16): no declaration of the source, so no VPI object.
     bool synthesized { };
+    // SystemVerilog: the one-based parser-token ordinal from which on the name
+    // is declared (IEEE 1800-2023 6.21, 23.9); zero is unknown.
+    std::uint64_t systemverilog_declared_order { };
     // VHDL: the written identifier of the declaration when it is not its
     // decoded name `name` (an extended identifier with its backslashes, a
     // basic identifier in its written case), else empty; the parser sets it
@@ -1543,6 +1546,9 @@ struct VariableDeclaration {
     // A variable the frontend generated for an assertion construct (IEEE
     // 1800-2023 16): no declaration of the source, so no VPI object.
     bool synthesized { };
+    // SystemVerilog: the one-based parser-token ordinal from which on the name
+    // is declared (IEEE 1800-2023 6.21, 23.9); zero is unknown.
+    std::uint64_t systemverilog_declared_order { };
     // VHDL: the written identifier of the declaration when it is not its
     // decoded name `name` (an extended identifier with its backslashes, a
     // basic identifier in its written case), else empty; the parser sets it
@@ -1585,6 +1591,9 @@ struct FunctionArgument {
         , vhdl_file(argument_vhdl_file)
     {
     }
+    // SystemVerilog: the one-based parser-token ordinal from which on the name
+    // is declared (IEEE 1800-2023 6.21, 23.9); zero is unknown.
+    std::uint64_t systemverilog_declared_order { };
     // VHDL: the written identifier of the declaration when it is not its
     // decoded name `name` (an extended identifier with its backslashes, a
     // basic identifier in its written case), else empty; the parser sets it
@@ -2759,6 +2768,9 @@ struct FunctionDeclaration {
     std::string visibility_owner;
     std::vector<VhdlAttributeDeclaration> vhdl_attributes;
     std::vector<VhdlGroupDeclaration> vhdl_groups;
+    // SystemVerilog: the one-based parser-token ordinal from which on the name
+    // is declared (IEEE 1800-2023 6.21, 23.9); zero is unknown.
+    std::uint64_t systemverilog_declared_order { };
     // VHDL: the written identifier of the declaration when it is not its
     // decoded name `name` (an extended identifier with its backslashes, a
     // basic identifier in its written case), else empty; the parser sets it
@@ -2793,6 +2805,9 @@ struct TaskArgument {
         , default_value(std::move(argument_default))
     {
     }
+    // SystemVerilog: the one-based parser-token ordinal from which on the name
+    // is declared (IEEE 1800-2023 6.21, 23.9); zero is unknown.
+    std::uint64_t systemverilog_declared_order { };
 };
 
 /// Typed source-level SystemVerilog task.

@@ -2114,6 +2114,10 @@ struct Declaration {
     // matched case item or if statement (IEEE 1800-2023 12.6): its type and
     // value are the matched member's, bound by the match; no storage.
     bool pattern_variable { };
+    // The parser-token order from which on an object or function is declared
+    // under its name (6.21, 23.9), comparable with Name::source_order in its
+    // unit; zero is unknown.
+    std::uint64_t declared_order { };
     /// The interned `name` (IEEE 1800-2023 5.6), set by the builders'
     /// declaration index and intern_names.
     support::SymbolId symbol { };

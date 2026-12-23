@@ -2246,6 +2246,7 @@ namespace {
             output.source = variable_source;
             output.origin = variable_origin;
             output.synthesized = input.synthesized;
+            output.declared_order = input.systemverilog_declared_order;
             output.type
                 = type_reference(input.type, input.span, scope, variable_origin);
             output.declared_value = model_.add_value(

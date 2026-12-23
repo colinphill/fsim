@@ -915,6 +915,8 @@ class VerilogParser final : private detail::ParserBase {
     // export's generated service declarations repeat.
     std::vector<Token> type_tokens;
     std::vector<Token> dimension_tokens;
+    // FunctionArgument::systemverilog_declared_order.
+    std::uint64_t declared_order{};
   };
 
   std::vector<AnsiCallableFormal> parse_ansi_callable_formals(

@@ -241,6 +241,7 @@ FunctionDeclaration VerilogParser::parse_function(
   if (class_scoped_name && !function.lifetime_explicit) {
     automatic_callable_ = true;
   }
+  function.systemverilog_declared_order = systemverilog_source_order();
   (void)parse_optional_container_dimension(
       function.return_type);
 
@@ -314,6 +315,7 @@ FunctionDeclaration VerilogParser::parse_function(
       argument.reference = formal.reference;
       argument.const_reference = formal.const_reference;
       argument.static_reference = formal.static_reference;
+      argument.systemverilog_declared_order = formal.declared_order;
       argument.default_value = std::move(formal.default_value);
     }
     }
@@ -441,6 +443,8 @@ FunctionDeclaration VerilogParser::parse_function(
             std::move(argument_type),
             direction,
             argument_name.span});
+        function.arguments.back().systemverilog_declared_order
+            = systemverilog_source_order();
         function.arguments.back().reference = reference;
         function.arguments.back().const_reference = const_reference;
         function.arguments.back().static_reference = static_reference;
@@ -923,6 +927,7 @@ VerilogParser::parse_ansi_callable_formals(
     current_procedural_types_.insert_or_assign(argument_name.text, type);
     auto& formal = formals.emplace_back();
     formal.name = argument_name;
+    formal.declared_order = systemverilog_source_order();
     formal.type = std::move(type);
     formal.direction = direction;
     formal.reference = reference;
@@ -1055,6 +1060,7 @@ TaskDeclaration VerilogParser::parse_task(
       argument.reference = formal.reference;
       argument.const_reference = formal.const_reference;
       argument.static_reference = formal.static_reference;
+      argument.systemverilog_declared_order = formal.declared_order;
       argument.default_value = std::move(formal.default_value);
     }
     }
@@ -1193,6 +1199,8 @@ TaskDeclaration VerilogParser::parse_task(
             std::move(argument_type),
             direction,
             argument_name.span});
+        task.arguments.back().systemverilog_declared_order
+            = systemverilog_source_order();
         task.arguments.back().reference = reference;
         task.arguments.back().const_reference = const_reference;
         task.arguments.back().static_reference = static_reference;

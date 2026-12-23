@@ -727,6 +727,7 @@ template <typename Input>
     if (initializer) {
         output.initializer = expression(*initializer, scope, output.origin);
     }
+    output.declared_order = input.systemverilog_declared_order;
     if constexpr (requires { input.synthesized; }) {
         output.synthesized = input.synthesized;
     }
@@ -937,6 +938,7 @@ template <typename Input>
         input.name,
         input.span,
         parent);
+    declaration(id).declared_order = input.systemverilog_declared_order;
     const auto declaration_source = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto function_scope = nested_scope(

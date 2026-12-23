@@ -522,6 +522,8 @@ Statement VerilogParser::parse_procedural_for_statement_body(
                     name.text, std::move(type), std::nullopt,
                     span_from(name, previous()) });
                 extra_declarations.back().systemverilog_automatic = true;
+                extra_declarations.back().systemverilog_declared_order
+                    = systemverilog_source_order();
             }
         }
     }

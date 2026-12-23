@@ -1408,6 +1408,8 @@ void VerilogParser::parse_generate_declaration(
           std::move(declaration_type),
           std::move(initializer),
           span_from(start, previous()));
+      body.variables.back().systemverilog_declared_order
+          = systemverilog_source_order();
       ++current_generate_names_[name.text];
       local_names.push_back(name.text);
     } else {
@@ -1418,6 +1420,8 @@ void VerilogParser::parse_generate_declaration(
           false,
           span_from(start, previous()),
           net_delay});
+      body.signals.back().systemverilog_declared_order
+          = systemverilog_source_order();
       ++current_generate_names_[name.text];
       local_names.push_back(name.text);
     }

@@ -593,6 +593,7 @@ void VerilogParser::parse_module_ports(DesignUnit& unit) {
       unit.systemverilog_port_slots->push_back(port_name.text);
       SignalDeclaration declaration{
           port_name.text, spec.type, spec.direction, true, port_name.span};
+      declaration.systemverilog_declared_order = systemverilog_source_order();
       if (spec.direction == PortDirection::Unknown) {
         non_ansi_ports_.insert(port_name.text);
       }
@@ -1795,6 +1796,8 @@ void VerilogParser::parse_virtual_interface_declaration(
           std::move(variable_type),
           std::move(initializer),
           span_from(start, previous())});
+      variables.back().systemverilog_declared_order
+          = systemverilog_source_order();
     }
     if (!match(TokenKind::Comma)) break;
   }
@@ -1875,6 +1878,8 @@ void VerilogParser::parse_event_declaration(
           PortDirection::Unknown,
           false,
           name.span});
+      unit.signals.back().systemverilog_declared_order
+          = systemverilog_source_order();
       if (initializer) {
           Statement alias;
           alias.kind = StatementKind::Assignment;
@@ -2212,6 +2217,7 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
             spec.direction,
             true,
             span_from(start, previous())};
+        declaration.systemverilog_declared_order = systemverilog_source_order();
         if (!non_ansi_ports_.contains(declaration.name)
             || !body_port_declarations_.insert(
                     declaration.name).second) {
@@ -2392,6 +2398,7 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
             std::move(initializer),
             span_from(start, previous())};
         variable.systemverilog_const = systemverilog_const;
+        variable.systemverilog_declared_order = systemverilog_source_order();
         unit.variables.push_back(std::move(variable));
         if (construction) {
           Statement assignment;
@@ -2446,6 +2453,7 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
         name.text, std::move(declaration_type), spec.direction,
         spec.direction != PortDirection::Unknown,
         span_from(start, previous()), net_delay};
+    declaration.systemverilog_declared_order = systemverilog_source_order();
     declaration.drive_strength = drive_strength;
     declaration.charge_strength = charge_strength;
     declaration.charge_decay = charge_decay;
@@ -2760,6 +2768,8 @@ void VerilogParser::parse_procedural_declaration(Statement& block) {
         std::move(initializer),
         span_from(name, previous())});
     block.declarations.back().systemverilog_static = static_lifetime;
+    block.declarations.back().systemverilog_declared_order
+        = systemverilog_source_order();
     // A parameter of a task, function or block is a constant of that scope
     // (IEEE 1800-2017 6.20.1), usable in its declarations' ranges.
     block.declarations.back().systemverilog_local_parameter
