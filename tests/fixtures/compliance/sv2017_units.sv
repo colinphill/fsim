@@ -375,7 +375,8 @@ endmodule
 // the interface's default parameters would be empty; an implicit enum value
 // following a sized literal that is negative as an int (6.19); a parameter
 // of an interface port (25.10); and a part-select in a generate arm, without
-// a block of its own, that the instance leaves out (27.5).
+// a block of its own, that the instance leaves out (27.5). A function called
+// by another function of its interface reads that instance's parameter (25.7).
 `define CHECK(what, ok) \
   if (!(ok)) begin \
     $display("FAIL %s", what); \
@@ -394,6 +395,8 @@ endinterface
 
 interface width_if #(parameter int W = 4) ();
   logic [W-1:0] data;
+  function int own_width(); return W; endfunction
+  function int twice_width(); return own_width() * 2; endfunction
 endinterface
 
 class shifter #(parameter int W = 8);
@@ -435,6 +438,7 @@ module child #(parameter bit ASCENDING = 1) (width_if port);
     `CHECK("implicit enum value", HIGH == 32'hdeadbef0)
     `CHECK("interface port parameter", PORT_WIDTH == 6)
     `CHECK("generate arm left out", part == 5)
+    `CHECK("a nested call reads its instance's parameter", port.twice_width() == 12)
     if (failures == 0) begin
       $display("PASS");
     end

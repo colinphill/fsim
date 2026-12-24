@@ -2666,23 +2666,22 @@ public:
             if (type.container && type.container->associative_index)
                 bind_type(*type.container->associative_index, scope);
         }
-        std::unordered_set<std::uint32_t> item_scopes;
         const auto add_regions = [&](const auto& self,
                                      const std::vector<sv::GenerateRegion>& regions)
             -> void {
             for (const auto& region : regions) {
-                item_scopes.insert(region.scope.value());
+                item_scopes_.insert(region.scope.value());
                 self(self, region.nested);
             }
         };
         for (const auto& unit : units) {
-            item_scopes.insert(unit.scope.value());
+            item_scopes_.insert(unit.scope.value());
             add_regions(add_regions, unit.generates);
         }
         for (const auto& declaration : classes)
-            item_scopes.insert(declaration.scope.value());
+            item_scopes_.insert(declaration.scope.value());
         for (auto& declaration : declarations)
-            settle_constant_form(declaration, hir, item_scopes);
+            settle_constant_form(declaration, hir);
         for (auto& declaration : classes) {
             for (auto& parameter : declaration.parameters) {
                 if (parameter.type)
@@ -3141,6 +3140,10 @@ private:
         if (resolved.status == semantic::CompiledResolutionStatus::unique) {
             name.selected = resolved.unique();
             name.overloads = resolved.candidates;
+            if (const auto around = declared_around(name, *unit, resolver)) {
+                name.selected = around;
+                name.overloads = { *around };
+            }
             return NameOutcome::unique;
         } else if (!name.selected
             && resolved.status == semantic::CompiledResolutionStatus::not_found) {
@@ -3155,6 +3158,37 @@ private:
             }
         }
         return NameOutcome::not_found;
+    }
+
+    // A declaration of a block or subprogram hides one of its name around
+    // it from its own place on (IEEE 1800-2023 6.21, 23.9): `int x [P];
+    // localparam int P = 2;` reads the outer P for x. The declaration that
+    // `name`, written before the selected one, denotes; none when the name
+    // is written after it or nothing around it has the name.
+    std::optional<semantic::DeclarationId> declared_around(const sv::Name& name,
+        const sv::Unit& unit,
+        const semantic::CompiledDesignResolver& resolver) const
+    {
+        std::optional<semantic::DeclarationId> around;
+        if (name.source_order == 0U || !name.components.empty())
+            return around;
+        for (auto current = name.selected; current;) {
+            const auto declaration = design_.find_declaration(*current);
+            if (!declaration || declaration->systemverilog == nullptr
+                || name.source_order >= declaration->systemverilog->declared_order
+                || item_scopes_.contains(
+                    declaration->systemverilog->scope.value()))
+                break;
+            const auto* const scope
+                = design_.find_scope(declaration->systemverilog->scope);
+            if (scope == nullptr || !scope->parent || scope->unit != unit.id)
+                break;
+            current = resolver.resolve_systemverilog(sv::name_path(name),
+                *scope->parent, { }, std::nullopt, name.source_order).unique();
+            if (current)
+                around = current;
+        }
+        return around;
     }
 
     // A name selected through a type parameter (`V::t`) denotes a member
@@ -3645,10 +3679,8 @@ private:
     // its elements and members (IEEE 1800-2023 6.20.2, 7.2, 7.4.2); any
     // other structure is one value. A type written by its typedef's name
     // (`localparam arr_t K = '{...}`) is known once the name is bound.
-    // `item_scopes` are the scopes of the units, generate blocks and classes.
-    static void settle_constant_form(sv::Declaration& declaration,
-        const sv::Hir& hir,
-        const std::unordered_set<std::uint32_t>& item_scopes)
+    void settle_constant_form(
+        sv::Declaration& declaration, const sv::Hir& hir) const
     {
         if (declaration.form != sv::DeclarationForm::local_parameter
             || !declaration.initializer || !declaration.type
@@ -3659,10 +3691,14 @@ private:
             = sv::systemverilog_structure_definition(hir, *declaration.type)
             != nullptr;
         if (!structure
-            || (!item_scopes.contains(declaration.scope.value())
+            || (!item_scopes_.contains(declaration.scope.value())
                 && sv::systemverilog_boxed_aggregate(hir, *declaration.type))) {
             declaration.form = sv::DeclarationForm::variable;
             declaration.array_local_parameter = !structure;
+            if (!structure) {
+                declaration.type = sv::systemverilog_array_alias_type(
+                    hir, *declaration.type);
+            }
         }
     }
 
@@ -4122,6 +4158,8 @@ private:
     std::unordered_set<std::uint32_t> reported_ambiguous_;
     std::vector<semantic::ExpressionId> type_operators_;
     std::unordered_map<std::uint32_t, semantic::ScopeId> semantic_type_scopes_;
+    // The scopes of the units, generate blocks and classes.
+    std::unordered_set<std::uint32_t> item_scopes_;
 };
 
 } // namespace

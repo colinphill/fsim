@@ -594,6 +594,20 @@ namespace {
         }
     }
 
+    // Whether an unqualified call of `callee` in the body of `caller` runs on
+    // the instance `caller` runs on: a subroutine of the same module or
+    // interface (IEEE 1800-2023 23.8, 25.7).
+    [[nodiscard]] bool runs_on_callers_instance(
+        const semantic::SpecializedHirUnit& unit,
+        const InterfaceReceiver& receiver, const semantic::DeclarationId caller,
+        const semantic::sv::Declaration& callee)
+    {
+        const auto declaration = receiver.empty()
+            ? std::nullopt : unit.find_declaration(caller);
+        return declaration && declaration->systemverilog != nullptr
+            && declaration->systemverilog->scope == callee.scope;
+    }
+
 } // namespace
 
 std::optional<ContainerType> Lowerer::hir_typed_pattern_container_type(
@@ -7121,7 +7135,7 @@ Lowerer::hir_class_task_profile(
         // by the class-body resolver; a nonvoid function's result is
         // discarded (IEEE 1800-2017 13.4.1).
         if (!selected_declaration
-            && identity.find_first_of(".:") == std::string_view::npos) {
+            && !call.task_callee && call.task.components.empty()) {
             const auto function = [](
                 const semantic::CompiledDeclarationView& view) {
                 return view.systemverilog != nullptr
@@ -7317,7 +7331,8 @@ Lowerer::hir_class_task_profile(
         // A simple name declared neither here nor in a visible scope names
         // a task or function of the nearest enclosing instance whose module
         // declares it (IEEE 1800-2023 23.8).
-        if (!selected_declaration) {
+        if (!selected_declaration && !call.task_callee
+            && call.task.components.empty()) {
             for (const bool function : { false, true }) {
                 if (const auto enclosing
                     = hir_upward_callable(identity, function)) {
@@ -7369,19 +7384,14 @@ Lowerer::hir_class_task_profile(
     if (!declaration || declaration->systemverilog == nullptr) {
         return std::nullopt;
     }
-    // An unqualified call from one interface task to another runs on the
-    // caller's instance (IEEE 1800-2017 25.7).
     if (!class_call && interface_receiver.empty()
-        && identity.find_first_of(".:") == std::string_view::npos
+        && !call.task_callee && call.task.components.empty()
         && active_hir_callable_
         && *active_hir_callable_ < hir_callable_frames_.size()) {
         const auto& caller = hir_callable_frames_[*active_hir_callable_];
-        const auto caller_declaration = !caller.interface_receiver.empty()
-            ? specialized_hir_unit_->find_declaration(caller.declaration)
-            : std::nullopt;
-        if (caller_declaration && caller_declaration->systemverilog != nullptr
-            && caller_declaration->systemverilog->scope
-                == declaration->systemverilog->scope) {
+        if (runs_on_callers_instance(*specialized_hir_unit_,
+                caller.interface_receiver, caller.declaration,
+                *declaration->systemverilog)) {
             interface_receiver = caller.interface_receiver;
         }
     }
@@ -22059,9 +22069,8 @@ std::optional<std::pair<semantic::DeclarationId, InterfaceReceiver>>
 Lowerer::hir_upward_callable(
     const std::string_view name, const bool function) const
 {
-    // A simple name only; a class method is outside the instance hierarchy.
+    // A class method is outside the instance hierarchy.
     if (specialized_hir_unit_ == nullptr || name.empty()
-        || name.find_first_of(".:$") != std::string_view::npos
         || hir_class_receiver_register_
         || (active_hir_callable_
             && *active_hir_callable_ < hir_callable_frames_.size()
@@ -22106,41 +22115,6 @@ Lowerer::hir_upward_callable(
                 break;
             }
         }
-    }
-    if (!semantic::lookup_verify_enabled()) {
-        return keyed;
-    }
-    // Verify mode: the old walk up the hierarchy path text.
-    Result old;
-    for (auto ancestor = hierarchy_; !old;) {
-        const auto dot = ancestor.rfind('.');
-        if (dot == std::string::npos) {
-            break;
-        }
-        ancestor.resize(dot);
-        const auto* const found = design_.find_specialization(ancestor);
-        if (found == nullptr || !found->source_unit) {
-            continue;
-        }
-        const auto* const unit = hir_unit_by_id(
-            specialized_hir_unit_->design(), *found->source_unit);
-        if (unit == nullptr) {
-            continue;
-        }
-        old = hir_instance_callable(unit->name, name, function);
-    }
-    if (old.has_value() != keyed.has_value()
-        || (old && (old->first != keyed->first
-            || old->second.text != keyed->second.text))) {
-        std::fprintf(stderr,
-            "hir_upward_callable: '%.*s' from '%s': keyed %d '%s', text %d "
-            "'%s'\n",
-            static_cast<int>(name.size()), name.data(), hierarchy_.c_str(),
-            keyed ? static_cast<int>(keyed->first.value()) : -1,
-            keyed ? keyed->second.text.c_str() : "",
-            old ? static_cast<int>(old->first.value()) : -1,
-            old ? old->second.text.c_str() : "");
-        semantic::lookup_mismatch("hir_upward_callable");
     }
     return keyed;
 }
@@ -22381,31 +22355,25 @@ Lowerer::hir_interface_function_profile_by_text(
             }
         }
     }
-    // An unqualified call from a function or task of a module instance
-    // called by its path to another of that module runs on the same
-    // instance (IEEE 1800-2023 23.8), as a task call does.
-    if (call.kind == semantic::sv::ExpressionKind::call
-        && !call.text.empty()
-        && call.text.find_first_of(".:$") == std::string::npos
+    const bool simple_name = call.kind == semantic::sv::ExpressionKind::call
+        && call.call_kind == semantic::sv::CallKind::user
+        && !call.text.empty() && !call.member_call && !call.hierarchical
+        && !call.member_select
+        && (!call.referenced_name || call.referenced_name->components.empty());
+    if (simple_name
         && active_hir_callable_
         && *active_hir_callable_ < hir_callable_frames_.size()) {
         const auto& caller = hir_callable_frames_[*active_hir_callable_];
-        const auto callee = caller.interface_receiver.is_instance_path()
-            ? hir_referenced_declaration(expression_id)
-            : std::nullopt;
+        const auto callee = hir_referenced_declaration(expression_id);
         const auto callee_declaration = callee
             ? specialized_hir_unit_->find_declaration(*callee)
-            : std::nullopt;
-        const auto caller_declaration = callee_declaration
-            ? specialized_hir_unit_->find_declaration(caller.declaration)
             : std::nullopt;
         if (callee_declaration && callee_declaration->systemverilog != nullptr
             && callee_declaration->systemverilog->callable
             && callee_declaration->systemverilog->callable->function
-            && caller_declaration
-            && caller_declaration->systemverilog != nullptr
-            && caller_declaration->systemverilog->scope
-                == callee_declaration->systemverilog->scope) {
+            && runs_on_callers_instance(*specialized_hir_unit_,
+                caller.interface_receiver, caller.declaration,
+                *callee_declaration->systemverilog)) {
             return HirInterfaceFunctionProfile {
                 *callee, caller.interface_receiver, { } };
         }
@@ -22413,9 +22381,8 @@ Lowerer::hir_interface_function_profile_by_text(
     // A plain call of a function no visible scope declares names the
     // function of the nearest enclosing instance whose module declares it
     // (IEEE 1800-2023 23.8), run on that instance.
-    if (call.kind == semantic::sv::ExpressionKind::call
+    if (simple_name
         && call.marker == support::ExpressionMarker::none
-        && call.system_tf == support::SystemTf::none
         && !(call.referenced_name && call.referenced_name->selected)
         && !hir_referenced_declaration(expression_id)) {
         if (const auto enclosing = hir_upward_callable(call.text, true)) {

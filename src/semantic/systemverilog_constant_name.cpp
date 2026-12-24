@@ -88,37 +88,9 @@ std::optional<DeclarationId> resolve_systemverilog_constant_name(
     const SpecializedHirUnit& specialization, const sv::Expression& expression,
     const std::string_view dotted_root)
 {
-    auto selected = expression.referenced_name
+    const auto selected = expression.referenced_name
         ? expression.referenced_name->selected
         : std::optional<DeclarationId> { };
-    // A constant of a block declared after `expression` does not hide one
-    // of its name around the block yet (6.21, 23.9): `localparam Q = P;
-    // localparam P = 2;` reads the outer P for Q.
-    while (selected && !bind_actual(specialization.design(), expression)) {
-        const auto declaration = specialization.find_declaration(*selected);
-        const auto* const scope = declaration
-                && declaration->systemverilog != nullptr
-                && written_before(specialization.design(), expression,
-                    *declaration->systemverilog)
-                && specialization.design().systemverilog_constant_declaration(
-                    *selected)
-            ? specialization.design().find_scope(
-                  declaration->systemverilog->scope)
-            : nullptr;
-        if (scope == nullptr || !scope->parent) {
-            break;
-        }
-        const auto outer = CompiledDesignResolver { specialization }
-                               .resolve_systemverilog_constant(
-                                   sv::expression_path(expression),
-                                   *scope->parent,
-                                   sv::reference_order(expression))
-                               .unique();
-        if (!outer || *outer == *selected) {
-            break;
-        }
-        selected = outer;
-    }
     if (selected
         && specialization.design().systemverilog_constant_declaration(
             *selected)) {

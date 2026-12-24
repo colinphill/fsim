@@ -1578,12 +1578,24 @@ module sv_array_size_names;
   typedef int three_t [3];
   typedef string text_t;
   typedef struct { int number; string text; } mixed_t;
+  typedef byte small_t;
+  typedef small_t smalls_t [2];
+  typedef text_t texts_t [2];
   int in_array, in_text, in_number, in_mixed;
+  int from_element, sized_by_element, in_small, in_texts;
   initial begin : typed
     localparam three_t A = '{5, 6, 7};
     localparam text_t T = "hey";
     localparam mixed_t M = '{8, "four"};
+    localparam int E = A[2];
+    localparam smalls_t B = '{-1, 'h34};
+    localparam texts_t W = '{"ab", "c"};
+    int sized [A[0]];
     in_array = A[1];
+    from_element = E;
+    sized_by_element = $size(sized);
+    in_small = B[1][5:4];
+    in_texts = W[0].len();
     in_text = T.len();
     in_number = M.number;
     in_mixed = M.text.len();
@@ -1591,12 +1603,16 @@ module sv_array_size_names;
   // A block's constant hides one around it from its own place on (6.21,
   // 23.9).
   localparam int HIDDEN = 9;
-  int before_hiding, after_hiding, by_own_name;
+  int before_hiding, after_hiding, by_own_name, size_before, width_before;
   initial begin : hiding
+    int sized [HIDDEN];
+    bit [HIDDEN-1:0] bits;
     localparam int BEFORE = HIDDEN;
     localparam int HIDDEN = 2;
     localparam int AFTER = HIDDEN;
     before_hiding = BEFORE;
+    size_before = $size(sized);
+    width_before = $bits(bits);
     after_hiding = AFTER;
   end
   initial begin : own_name
@@ -1693,6 +1709,12 @@ module sv_array_size_names;
     check("its string member", in_mixed, 4);
     check("a constant before the block hides its name", before_hiding, 9);
     check("a constant after the block hides its name", after_hiding, 2);
+    check("a size before the block hides its name", size_before, 9);
+    check("a width before the block hides its name", width_before, 9);
+    check("a constant from an element of a constant", from_element, 7);
+    check("a size from an element of a constant", sized_by_element, 5);
+    check("an element of a named type", in_small, 3);
+    check("an element of a named string type", in_texts, 2);
     check("a constant of its own name's outer value", by_own_name, 10);
     if (failures == 0) $display("PASS");
   end

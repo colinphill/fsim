@@ -1908,41 +1908,24 @@ const semantic::SpecializedHirUnit* Lowerer::hir_callee_unit(
     if (systemverilog_instance_units_ == nullptr || receiver.empty()) {
         return nullptr;
     }
-    const auto text = [&]() -> const semantic::SpecializedHirUnit* {
-        // A path through an interface port denotes the instance connected
-        // to it (IEEE 1800-2023 25.3), whose specialization the callee
-        // runs in (25.7).
-        const auto path
-            = hir_interface_instance_path(receiver.path_from(hierarchy_));
-        const auto found = systemverilog_instance_units_->find(path);
-        return found != systemverilog_instance_units_->end() && found->second
-                && found->second.get() != specialized_hir_unit_
-            ? found->second.get()
-            : nullptr;
+    // A unit other than the lowered one, or the unit of the calling frame:
+    // a call within the callee's unit runs there too (25.7).
+    const auto callee = [&](const semantic::SpecializedHirUnit* const unit) {
+        const bool own = unit == specialized_hir_unit_
+            && (!active_hir_callable_
+                || *active_hir_callable_ >= hir_callable_frames_.size()
+                || hir_callable_frames_[*active_hir_callable_].callee_unit
+                    != unit);
+        return own ? nullptr : unit;
     };
     // The receiver's occurrence (gate BE H3).
     if (receiver.occurrence && occurrence_interface_tables_ != nullptr) {
         const auto& units = occurrence_interface_tables_->specializations;
         const auto found = units.find(receiver.occurrence->value());
-        const auto* const keyed = found != units.end() && found->second
-                && found->second.get() != specialized_hir_unit_
-            ? found->second.get()
-            : nullptr;
-        if (semantic::lookup_verify_enabled() && text() != keyed) {
-            std::fprintf(stderr, "hir_callee_unit: receiver '%s' from '%s'\n",
-                receiver.text.c_str(), hierarchy_.c_str());
-            semantic::lookup_mismatch("hir_callee_unit");
-        }
-        return keyed;
+        return found != units.end() ? callee(found->second.get()) : nullptr;
     }
     // A receiver without an occurrence runs in no other specialization
-    // (gate BE H6); the path only verifies that.
-    if (semantic::lookup_verify_enabled() && text() != nullptr) {
-        std::fprintf(stderr,
-            "hir_callee_unit: receiver '%s' from '%s' has no occurrence\n",
-            receiver.text.c_str(), hierarchy_.c_str());
-        semantic::lookup_mismatch("hir_callee_unit");
-    }
+    // (gate BE H6).
     return nullptr;
 }
 
