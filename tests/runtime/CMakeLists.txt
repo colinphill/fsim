@@ -3935,7 +3935,7 @@ endforeach()
 function(fsim_add_uvm_save_restart_test FSIM_NAME FSIM_ENGINE FSIM_RELEASE
     FSIM_ROOT FSIM_SOURCE FSIM_EXPECTED)
   cmake_parse_arguments(
-    PARSE_ARGV 6 FSIM_OPTION "NORMALIZE_IDS;NO_EXECUTOR" "" "RESTARTS")
+    PARSE_ARGV 6 FSIM_OPTION "NORMALIZE_IDS" "" "RESTARTS")
   list(JOIN FSIM_OPTION_RESTARTS "," FSIM_RESTARTS_TEXT)
   set(FSIM_TEST_NAME
     fsim.systemverilog.save-restart.${FSIM_NAME}-${FSIM_RELEASE}.${FSIM_ENGINE})
@@ -3952,7 +3952,6 @@ function(fsim_add_uvm_save_restart_test FSIM_NAME FSIM_ENGINE FSIM_RELEASE
       "-DFSIM_UVM_ROOT=${FSIM_ROOT}"
       "-DFSIM_UVM_RELEASE=${FSIM_RELEASE}"
       "-DFSIM_NORMALIZE_IDS=${FSIM_OPTION_NORMALIZE_IDS}"
-      "-DFSIM_NO_EXECUTOR=${FSIM_OPTION_NO_EXECUTOR}"
       "-DFSIM_WORK_DIR=${PROJECT_BINARY_DIR}/tests/save-restart/${FSIM_NAME}-${FSIM_RELEASE}-${FSIM_ENGINE}"
       -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunUvmSaveRestartCase.cmake")
   set_tests_properties(${FSIM_TEST_NAME}
@@ -4007,17 +4006,16 @@ foreach(FSIM_UVM_RELEASE_NAME IN ITEMS 1.2 2020.3.1)
     fsim_add_uvm_save_restart_test(uvm-constructors ${FSIM_ENGINE}
       ${FSIM_UVM_RELEASE_NAME} "${FSIM_UVM_RELEASE_ROOT}"
       uvm_constructors.sv uvm_constructors.expected)
-    # Functions of classes deriving from the library run as compiled code:
-    # the host class executor runs none of the design's class code.
+    # Functions of classes deriving from the library run as compiled code.
     fsim_add_uvm_save_restart_test(uvm-user-functions ${FSIM_ENGINE}
       ${FSIM_UVM_RELEASE_NAME} "${FSIM_UVM_RELEASE_ROOT}"
-      uvm_user_functions.sv uvm_user_functions.expected NO_EXECUTOR)
+      uvm_user_functions.sv uvm_user_functions.expected)
     # A user driver calls methods on `req`, the REQ property it inherits from
     # uvm_driver #(pkt): the receiver's class is the one the extends clause
     # binds REQ to (IEEE 1800-2023 8.25, 8.13).
     fsim_add_uvm_save_restart_test(uvm-driver-req ${FSIM_ENGINE}
       ${FSIM_UVM_RELEASE_NAME} "${FSIM_UVM_RELEASE_ROOT}"
-      uvm_driver_req.sv uvm_driver_req.expected NO_EXECUTOR)
+      uvm_driver_req.sv uvm_driver_req.expected)
   endforeach()
 endforeach()
 # The separate-library flow alone, UVM 1.2: uvm_top = uvm_root::get() and the
@@ -4257,7 +4255,7 @@ endforeach()
 # callbacks and methods of a class declared in a module or a generate block
 # run as generated code in the scope that made the class (6.22, 27.4); a
 # method called on a member of a class type parameter runs the bound class's
-# (8.25). No call enters the host class executor.
+# (8.25).
 set(FSIM_CLASS_SCOPE_FIXTURES
   "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/class_scopes")
 foreach(FSIM_ENGINE IN ITEMS v4 interpreter)
@@ -4278,7 +4276,6 @@ foreach(FSIM_ENGINE IN ITEMS v4 interpreter)
         "-DFSIM_TOP=top"
         "-DFSIM_ENGINE=${FSIM_ENGINE}"
         "-DFSIM_EXPECTED=${FSIM_CLASS_SCOPE_FIXTURES}/${FSIM_CASE}.expected"
-        "-DFSIM_NO_CLASS_EXECUTOR=1"
         "-DFSIM_WORK_DIR=${PROJECT_BINARY_DIR}/tests/class-scopes-${FSIM_CASE_NAME}/${FSIM_ENGINE}"
         -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunScopeTaskCase.cmake")
     set_tests_properties(${FSIM_NAME}

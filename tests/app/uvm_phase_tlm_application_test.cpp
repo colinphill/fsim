@@ -1072,12 +1072,6 @@ ExerciseResult exercise(fsim::app::BuiltProject project,
   });
   const auto run = simulation.run();
   assert(run.status == fsim::runtime::RunStatus::completed && run.time == 5);
-  // A compiled run enters the host class executor never (owner decision):
-  // the phase methods, the constructor chains and the factory's creations
-  // run as generated code.
-  if (engine == fsim::app::SimulationEngine::compiled) {
-    assert(simulation.class_execution_statistics().invocations == 0U);
-  }
   const std::string source_line{
       "FSIM-UVM-PHASE-TLM-SOURCE payload=37 result=42 pass=1\n"};
   const std::string smoke_line{

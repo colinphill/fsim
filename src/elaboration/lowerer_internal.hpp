@@ -7637,24 +7637,6 @@ private:
     // Store the cached properties back to the object, and reload them.
     void flush_hir_class_container_caches();
     void reload_hir_class_container_caches();
-    // Class function calls are lowered as subroutines unless a retry of the
-    // process turned this off; the flag below records that one was.
-    bool lower_class_functions_ { true };
-    bool class_functions_lowered_ { };
-    // Class functions whose bodies failed to lower in this process; a
-    // retry leaves only calls to them (or to a dispatch reaching them) to
-    // the runtime.
-    std::unordered_set<std::uint32_t> hir_failed_class_functions_;
-    std::unordered_set<std::uint32_t> hir_interpreted_class_functions_;
-    [[nodiscard]] bool hir_class_function_interpreted(
-        semantic::DeclarationId declaration) const;
-    // Whether `declaration` is a class function other than a constructor.
-    [[nodiscard]] bool hir_class_function_declaration(
-        semantic::DeclarationId declaration) const;
-    [[nodiscard]] std::optional<Process> lower_hir_process_body_attempts(
-        const HirProcessDescription& description,
-        frontend::Language language,
-        std::string_view hierarchy);
     [[nodiscard]] std::optional<Process> lower_hir_process_body_once(
         const HirProcessDescription& description,
         frontend::Language language,

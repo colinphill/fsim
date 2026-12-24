@@ -15,10 +15,6 @@
 #      `fsim simulate --engine ENGINE --restart FILE` must print the expected
 #      file, the part of the uninterrupted output after the save.
 #
-# FSIM_NO_EXECUTOR, when true, runs the design once more with the run profile
-# (FSIM_PROFILE_PHASES) and requires that the host class executor ran no class
-# code: the functions of the design's classes run as compiled code.
-#
 # FSIM_NORMALIZE_IDS, when true, replaces each instance id ("@12", and the
 # padding after one that ends a table row) with "@N" in every output.
 #
@@ -98,24 +94,6 @@ fsim_step("${FSIM_RUN_DIR}" "elaborate" 0
 fsim_step("${FSIM_RUN_DIR}" "simulate" 0
   simulate --engine "${FSIM_ENGINE}" ${FSIM_SAVE_ARGS})
 fsim_compare("the saving run" "${FSIM_EXPECTED}")
-
-if(FSIM_NO_EXECUTOR)
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E env FSIM_PROFILE_PHASES=1
-      "${FSIM_EXECUTABLE}" simulate --engine "${FSIM_ENGINE}"
-    WORKING_DIRECTORY "${FSIM_RUN_DIR}"
-    RESULT_VARIABLE FSIM_PROFILE_RESULT
-    ERROR_VARIABLE FSIM_PROFILE_ERROR
-    OUTPUT_QUIET
-    TIMEOUT 1200)
-  if(NOT FSIM_PROFILE_RESULT EQUAL 0)
-    message(FATAL_ERROR "profiled simulate returned ${FSIM_PROFILE_RESULT}")
-  endif()
-  if(NOT FSIM_PROFILE_ERROR MATCHES "fsim-profile: class-executor invocations=0\n")
-    message(FATAL_ERROR
-      "the host class executor ran class code of the design:\n${FSIM_PROFILE_ERROR}")
-  endif()
-endif()
 
 foreach(FSIM_RESTART IN LISTS FSIM_RESTARTS)
   string(REPLACE "=" ";" FSIM_PARTS "${FSIM_RESTART}")

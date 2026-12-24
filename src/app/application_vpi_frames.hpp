@@ -71,10 +71,6 @@ public:
         // registers: a shared subprogram program's frames index its tables,
         // and `lowering` is numbered within it (gate BF P1).
         runtime::simir::DebugFrameProgram program;
-        // The serial of the host class executor's frame when the callable is
-        // a method the host executor runs, whose automatic variables the VPI
-        // reads (IEEE 1800-2023 37.43); 0 for a frame of generated code.
-        std::uint64_t host_serial { };
         // The statement of the caller that activated the frame, where its
         // call is (vpiOrigin, 37.43 details 5 and 6), and the statement the
         // frame executes (the frame to stmt transition).

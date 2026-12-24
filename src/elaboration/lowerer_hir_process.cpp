@@ -7720,8 +7720,21 @@ std::optional<Process> Lowerer::lower_hir_process_body(
     const std::string_view hierarchy)
 {
     implicit_virtual_interface_reported_ = false;
-    auto lowered = lower_hir_process_body_attempts(
+    const auto diagnostics_before = diagnostics_.size();
+    const auto processes_before = design_.process_count();
+    auto lowered = lower_hir_process_body_once(
         description, language, hierarchy);
+    // Two passes are deferred to the second one, when every instance is
+    // elaborated: a virtual call that must test the classes of instances not
+    // yet elaborated, and a failed pass (one that reported errors failed
+    // too) that missed a hierarchical name.
+    if (hierarchical_reference_retry_
+        && (hir_class_dispatch_deferred_
+            || (hierarchical_reference_missed_
+                && diagnostics_.size() != diagnostics_before
+                && design_.process_count() == processes_before))) {
+        lowered.reset();
+    }
     implicit_sensitivity_process_.reset();
     // The reads of the final attempt through hierarchical names belong to
     // the process that is published with its identifier.
@@ -7743,97 +7756,6 @@ std::optional<Process> Lowerer::lower_hir_process_body(
     }
     hierarchical_marks_.clear();
     hir_assertion_controls_ = { };
-    return lowered;
-}
-
-std::optional<Process> Lowerer::lower_hir_process_body_attempts(
-    const HirProcessDescription& description,
-    const frontend::Language language,
-    const std::string_view hierarchy)
-{
-    // A process whose lowered class function bodies cannot all be lowered
-    // is lowered again with calls to the failing functions left to the
-    // runtime interpreter, and as a last resort with every class function
-    // call left there.
-    const auto diagnostics_before = diagnostics_.size();
-    const auto processes_before = design_.process_count();
-    const struct InterpretedClassFunctions {
-        Lowerer& lowerer;
-        ~InterpretedClassFunctions()
-        {
-            lowerer.hir_interpreted_class_functions_.clear();
-            lowerer.hir_failed_class_functions_.clear();
-        }
-    } interpreted_scope { *this };
-    std::optional<Process> lowered;
-    for (;;) {
-        class_functions_lowered_ = false;
-        hir_failed_class_functions_.clear();
-        lowered = lower_hir_process_body_once(
-            description, language, hierarchy);
-        // A virtual call that must test the classes of instances not yet
-        // elaborated defers the whole process to the second pass.
-        if (hierarchical_reference_retry_ && hir_class_dispatch_deferred_) {
-            return std::nullopt;
-        }
-        // A pass that reported errors failed too, even if it produced a
-        // process.
-        if ((lowered && diagnostics_.size() == diagnostics_before)
-            || !class_functions_lowered_ || !lower_class_functions_
-            || design_.process_count() != processes_before) {
-            return lowered;
-        }
-        // A hierarchical name not yet elaborated (a virtual interface
-        // member read in a lowered class function) defers the whole
-        // process to the second pass; the interpreter cannot resolve it
-        // either.
-        if (hierarchical_reference_retry_ && hierarchical_reference_missed_) {
-            return std::nullopt;
-        }
-        // A function of a class that is not part of the UVM library, a
-        // class deriving from the library included, is lowered or reported:
-        // leaving its calls to the host class executor would run the body
-        // outside the generated code. The failing statement's
-        // FSIM-ELAB-HIR-001 diagnostic stays and fails the elaboration.
-        const auto uvm_function = [&](const std::uint32_t declaration) {
-            for (const auto& candidate :
-                specialized_hir_unit_->design().systemverilog_hir.classes()) {
-                for (const auto& method : candidate.methods) {
-                    if (method.declaration.value() == declaration) {
-                        return hir_uvm_library_identity(
-                            candidate.canonical_identity);
-                    }
-                }
-            }
-            return false;
-        };
-        if (!std::ranges::all_of(hir_failed_class_functions_, uvm_function)) {
-            return lowered;
-        }
-        bool narrowed { };
-        for (const auto declaration : hir_failed_class_functions_) {
-            narrowed = hir_interpreted_class_functions_.insert(declaration)
-                           .second
-                || narrowed;
-        }
-        if (!narrowed) {
-            break;
-        }
-        if (elaboration_detail::trace_lowering_failures()) {
-            for (auto index = diagnostics_before;
-                 index < diagnostics_.size(); ++index) {
-                std::cerr << "[fsim-hir-lower] class-function body left to "
-                             "the runtime after "
-                          << diagnostics_[index].code << ": "
-                          << diagnostics_[index].message << '\n';
-            }
-        }
-        diagnostics_.resize(diagnostics_before);
-    }
-    // Nothing left to narrow: the failing bodies' FSIM-ELAB-HIR-001
-    // diagnostics stand. The process is not lowered again with every class
-    // function call left to the host class executor.
-    hir_interpreted_class_functions_.clear();
     return lowered;
 }
 

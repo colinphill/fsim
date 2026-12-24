@@ -165,19 +165,6 @@ struct NativeCacheStatistics {
         NativeCacheStatistics) = default;
 };
 
-/// In-memory execution-path telemetry for executable SystemVerilog class
-/// bodies. A nonzero frontend_adapter_fallbacks count identifies an attempted
-/// path which has not yet been implemented by the compiled-HIR evaluator.
-struct SystemVerilogClassExecutionStatistics {
-    std::size_t hir_constructors { };
-    std::size_t hir_functions { };
-    std::size_t hir_tasks { };
-    std::size_t frontend_adapter_fallbacks { };
-    /// How many times the host class executor was entered: a function,
-    /// task or constructor body that no generated code runs.
-    std::uint64_t invocations { };
-};
-
 struct ClassPackedTraceValue {
     std::string path;
     runtime::PackedLogic4 value;
@@ -655,28 +642,6 @@ public:
         std::size_t local_index, std::string_view value,
         std::size_t newer_activations = 0U,
         const runtime::simir::DebugFrameProgram& frame = { });
-    /// An automatic variable of a frame of a method the host class executor
-    /// runs (IEEE 1800-2023 37.43 detail 1): its HIR declaration index and
-    /// name, and whether it holds a string.
-    struct HostFrameVariable {
-        std::uint32_t declaration { };
-        std::string name;
-        bool string_value { };
-    };
-    /// The automatic variables of such a frame (`frame` is the serial its
-    /// execution points carry), in declaration order; empty once it ended.
-    [[nodiscard]] std::vector<HostFrameVariable> host_frame_variables(
-        std::uint64_t frame) const;
-    /// The value of one of them while the frame runs, and a value written to
-    /// it with no delay (37.43 detail 3); none or false once the frame ended.
-    [[nodiscard]] std::optional<runtime::PackedLogic4> read_host_frame_packed(
-        std::uint64_t frame, std::uint32_t declaration) const;
-    [[nodiscard]] std::optional<std::string> read_host_frame_string(
-        std::uint64_t frame, std::uint32_t declaration) const;
-    bool write_host_frame_packed(std::uint64_t frame,
-        std::uint32_t declaration, const runtime::PackedLogic4& value);
-    bool write_host_frame_string(std::uint64_t frame,
-        std::uint32_t declaration, std::string_view value);
     /// Triggers the event object a handle register holds (vpi_put_value on
     /// a frame's automatic event, IEEE 1800-2023 37.43).
     bool trigger_dynamic_event(std::uint64_t handle);
@@ -703,8 +668,6 @@ public:
     // its identity on first use (IEEE 1800-2023 6.22, 27.4); null when none.
     [[nodiscard]] const semantic::sv::ClassSpecialization*
     class_specialization(std::string_view identity) const;
-    [[nodiscard]] SystemVerilogClassExecutionStatistics
-    class_execution_statistics() const noexcept;
     [[nodiscard]] runtime::SystemVerilogClassHeap& class_heap() noexcept;
     [[nodiscard]] const runtime::SystemVerilogClassHeap&
     class_heap() const noexcept;

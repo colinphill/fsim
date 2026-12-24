@@ -13069,8 +13069,7 @@ private:
     void record_call_result(const VpiFrameModel::Frame& frame)
     {
         const auto* const owner = frames_->thread(frame.thread);
-        if (!frame.has_call_site || owner == nullptr
-            || frame.host_serial != 0U) {
+        if (!frame.has_call_site || owner == nullptr) {
             return;
         }
         // The slots of the program's call-result table, not its debug
@@ -13653,9 +13652,7 @@ private:
     // and containers) are all frame variables: `local` indexes the table of
     // `storage`. `scope_name` is the full name of the task or function that
     // declares it, empty when the call was not found.
-    // `host` is a variable of a frame of a method the host class executor
-    // runs: `local` is its HIR declaration index.
-    enum class FrameStorage : std::uint8_t { packed, string, container, host };
+    enum class FrameStorage : std::uint8_t { packed, string, container };
     struct FrameVariable {
         std::uint64_t frame { };
         std::size_t local { };
@@ -13675,99 +13672,7 @@ private:
         // (`Process::call_frames`): a reference to that declaration reads
         // it.
         std::optional<std::uint32_t> declaration;
-        // A host frame's variable that holds a string.
-        bool host_string { };
     };
-
-    // The executor's serial of a frame of a method the host class executor
-    // runs; none for a frame of generated code.
-    [[nodiscard]] static std::optional<std::uint64_t> host_frame_serial(
-        const VpiFrameModel::Frame& frame)
-    {
-        return frame.host_serial != 0U ? std::optional { frame.host_serial }
-                                       : std::nullopt;
-    }
-
-    // The executor's serial of the frame a host frame variable belongs to.
-    [[nodiscard]] std::optional<std::uint64_t> host_frame_of(
-        const FrameVariable& variable) const
-    {
-        const auto* const frame = frames_->frame(variable.frame);
-        return frame != nullptr && variable.storage == FrameStorage::host
-            ? host_frame_serial(*frame)
-            : std::nullopt;
-    }
-
-    // The HIR declaration of a host frame variable.
-    [[nodiscard]] const semantic::sv::Declaration* host_frame_declaration(
-        const FrameVariable& variable) const
-    {
-        return variable.storage == FrameStorage::host
-            ? simulation_.systemverilog_hir().find_declaration(
-                  semantic::DeclarationId::from_index(
-                      static_cast<std::uint32_t>(variable.local)))
-            : nullptr;
-    }
-
-    // The automatic variables of a host frame (37.43 detail 1), in the
-    // method's declaration order: formals, then locals.
-    [[nodiscard]] std::vector<fsim_vpi_handle_v1> host_frame_automatics(
-        const VpiFrameModel::Frame& frame, const std::uint64_t serial,
-        const std::string& scope_name)
-    {
-        std::vector<fsim_vpi_handle_v1> objects;
-        for (auto& variable : simulation_.host_frame_variables(serial)) {
-            const auto key = std::pair { frame.serial,
-                static_cast<std::size_t>(variable.declaration)
-                    | (static_cast<std::size_t>(FrameStorage::host) << 40U) };
-            auto found = frame_variable_index_.find(key);
-            if (found == frame_variable_index_.end()) {
-                const auto* const declaration
-                    = simulation_.systemverilog_hir().find_declaration(
-                        semantic::DeclarationId::from_index(
-                            variable.declaration));
-                // A class handle is a variable whose declared type is a
-                // class type (8.4), not an array of them.
-                const bool class_handle = !variable.string_value
-                    && declaration != nullptr && declaration->type
-                    && !declaration->type->class_identity.empty()
-                    && !declaration->type->container_form
-                    && declaration->type->unpacked_dimensions.empty()
-                    && !declaration->type->virtual_interface;
-                frame_variables_.push_back({ frame.serial,
-                    variable.declaration, std::move(variable.name),
-                    FrameStorage::host, scope_name, class_handle,
-                    std::nullopt, false, false, variable.declaration,
-                    variable.string_value });
-                found = frame_variable_index_
-                            .emplace(key, frame_variables_.size() - 1U)
-                            .first;
-            }
-            objects.push_back(tagged(Tag::frame_variable, found->second));
-        }
-        return objects;
-    }
-
-    // Whether a host frame variable's value is signed: its declared type's
-    // signedness, which the integer atom types have (6.11).
-    [[nodiscard]] bool host_frame_signed(const FrameVariable& variable) const
-    {
-        const auto* const declaration = host_frame_declaration(variable);
-        if (declaration == nullptr || !declaration->type) {
-            return false;
-        }
-        switch (vpi_hir_variable_type(
-            simulation_.systemverilog_hir(), *declaration->type)) {
-        case vpiIntVar:
-        case vpiIntegerVar:
-        case vpiByteVar:
-        case vpiShortIntVar:
-        case vpiLongIntVar:
-            return true;
-        default:
-            return declaration->type->signed_value;
-        }
-    }
 
     // Whether an automatic variable is an array of events: its container
     // local holds one event handle per element.
@@ -13898,14 +13803,6 @@ private:
         if (const auto* const local = frame_variable_container(variable)) {
             return local->source;
         }
-        if (const auto* const declaration = host_frame_declaration(variable)) {
-            const auto& spans = simulation_.semantics().source_spans();
-            if (declaration->source.value() < spans.size()) {
-                const auto& span = spans[declaration->source.value()];
-                return runtime::simir::SourceLocation { span.logical_name.str(),
-                    span.begin.line, span.begin.column };
-            }
-        }
         return std::nullopt;
     }
 
@@ -13932,11 +13829,11 @@ private:
     // The object a frame of a class method runs on (`this`, IEEE 1800-2023
     // 8.11), by its heap handle: the receiver local the lowering bound to
     // the method and tagged with the frame's lowering; none for a frame of
-    // any other callable, of the host executor, or with a null receiver.
+    // any other callable or with a null receiver.
     [[nodiscard]] std::optional<std::uint64_t> frame_receiver(
         const VpiFrameModel::Frame& frame)
     {
-        if (frame.callee_declaration == 0U || host_frame_serial(frame)) {
+        if (frame.callee_declaration == 0U) {
             return std::nullopt;
         }
         const auto* const owner = frames_->thread(frame.thread);
@@ -14070,11 +13967,6 @@ private:
                 scope_name = declared->full_name;
             }
         }
-        // A host frame's variables are the executor's (no debug local of
-        // the process is the frame's).
-        if (const auto serial = host_frame_serial(frame)) {
-            return host_frame_automatics(frame, *serial, scope_name);
-        }
         const auto& program = simulation_.frame_program(frame.design_process, frame.program);
         bool own_pass { true };
         const auto consider = [&](const runtime::simir::DebugFrameLocal& owner,
@@ -14178,8 +14070,7 @@ private:
                     bound_event && entry.storage == FrameStorage::packed,
                     bound != program.call_frames.locals.end()
                         ? std::optional { bound->declaration }
-                        : std::nullopt,
-                    false });
+                        : std::nullopt });
                 found = frame_variable_index_
                             .emplace(key, frame_variables_.size() - 1U)
                             .first;
@@ -14225,12 +14116,6 @@ private:
     [[nodiscard]] std::optional<PackedLogic4> frame_variable_value_unchecked(
         const FrameVariable& variable)
     {
-        if (const auto serial = host_frame_of(variable)) {
-            return variable.class_handle
-                ? simulation_.read_host_frame_packed(
-                      *serial, static_cast<std::uint32_t>(variable.local))
-                : std::nullopt;
-        }
         const auto* const frame = frames_->frame(variable.frame);
         const auto* const owner
             = frame != nullptr ? frames_->thread(frame->thread) : nullptr;
@@ -14253,30 +14138,6 @@ private:
     [[nodiscard]] std::optional<Value> frame_variable_value(
         const FrameVariable& variable)
     {
-        if (const auto serial = host_frame_of(variable)) {
-            const auto declaration = static_cast<std::uint32_t>(variable.local);
-            Value value;
-            if (variable.host_string) {
-                auto text = simulation_.read_host_frame_string(
-                    *serial, declaration);
-                if (!text) {
-                    return std::nullopt;
-                }
-                value.kind = Value::Kind::string;
-                value.text = std::move(*text);
-                return value;
-            }
-            if (variable.class_handle) {
-                return std::nullopt;
-            }
-            auto bits = simulation_.read_host_frame_packed(*serial, declaration);
-            if (!bits) {
-                return std::nullopt;
-            }
-            value.bits = std::move(*bits);
-            value.is_signed = host_frame_signed(variable);
-            return value;
-        }
         const auto* const frame = frames_->frame(variable.frame);
         const auto* const owner
             = frame != nullptr ? frames_->thread(frame->thread) : nullptr;
@@ -14331,9 +14192,6 @@ private:
                              "(IEEE 1800-2023 37.43 detail 3)";
             error_ = true;
             return FSIM_VPI_STATUS_INVALID_ARGUMENT;
-        }
-        if (const auto serial = host_frame_of(*variable)) {
-            return put_host_frame_variable(*variable, *serial, input, result);
         }
         const auto newer = frame_variable_newer(*variable);
         // The frame's program and activation: a shared program's frame, or
@@ -14421,55 +14279,6 @@ private:
         }
     }
 
-    // vpi_put_value with no delay on a variable of a host frame (37.43
-    // detail 3): a string takes a string value, a packed variable a value of
-    // its width; a two-state variable holds no unknown bit. A class handle's
-    // value is opaque (37.33 detail 2).
-    fsim_vpi_status_v1 put_host_frame_variable(const FrameVariable& variable,
-        const std::uint64_t serial, const p_vpi_value input,
-        fsim_vpi_service_result_v1& result)
-    {
-        const auto declaration = static_cast<std::uint32_t>(variable.local);
-        if (input == nullptr) {
-            return FSIM_VPI_STATUS_NOT_FOUND;
-        }
-        if (variable.host_string) {
-            if (input->format != vpiStringVal
-                || !simulation_.write_host_frame_string(serial, declaration,
-                    input->value.str != nullptr ? input->value.str : "")) {
-                return FSIM_VPI_STATUS_NOT_FOUND;
-            }
-            return succeed(result);
-        }
-        const auto current
-            = simulation_.read_host_frame_packed(serial, declaration);
-        const auto* const declared = host_frame_declaration(variable);
-        if (!current || variable.class_handle || current->width() == 0U
-            || declared == nullptr || !declared->type) {
-            return FSIM_VPI_STATUS_NOT_FOUND;
-        }
-        const auto width = current->width();
-        const auto value = input_value(*input, width);
-        if (!value || value->kind != Value::Kind::bits) {
-            return FSIM_VPI_STATUS_NOT_FOUND;
-        }
-        auto bits = value_bits(*value, width);
-        const auto type = vpi_hir_variable_type(
-            simulation_.systemverilog_hir(), *declared->type);
-        if (type == vpiIntVar || type == vpiByteVar || type == vpiShortIntVar
-            || type == vpiLongIntVar || type == vpiBitVar) {
-            for (std::size_t bit = 0U; bit < width; ++bit) {
-                if (bits.get(bit) != Logic4::one) {
-                    bits.set(bit, Logic4::zero);
-                }
-            }
-        }
-        if (!simulation_.write_host_frame_packed(serial, declaration, bits)) {
-            return FSIM_VPI_STATUS_NOT_FOUND;
-        }
-        return succeed(result);
-    }
-
     // A two-state built-in type (IEEE 1800-2023 6.11): int, byte, shortint,
     // longint and bit.
     [[nodiscard]] static bool frame_variable_two_state(
@@ -14504,7 +14313,7 @@ private:
         const FrameVariable& variable) const
     {
         if (!variable.declaration || variable.storage != FrameStorage::packed
-            || variable.element || host_frame_of(variable)) {
+            || variable.element) {
             return nullptr;
         }
         const auto* const declaration
@@ -14526,18 +14335,6 @@ private:
         }
         if (frame_variable_event_array(variable)) {
             return vpiNamedEventArray;
-        }
-        if (const auto* const declaration = host_frame_declaration(variable)) {
-            if (variable.class_handle) {
-                return vpiClassVar;
-            }
-            if (variable.host_string) {
-                return vpiStringVar;
-            }
-            return declaration->type
-                ? vpi_hir_variable_type(
-                      simulation_.systemverilog_hir(), *declaration->type)
-                : vpiUndefined;
         }
         if (frame_variable_string(variable) != nullptr) {
             return vpiStringVar;
@@ -14609,21 +14406,6 @@ private:
             if (local != nullptr) {
                 return succeed(result, 0U, local->width);
             }
-            // A host frame's packed variable has its declared width, a
-            // string its current length.
-            if (const auto serial = host_frame_of(*variable)) {
-                const auto declaration
-                    = static_cast<std::uint32_t>(variable->local);
-                if (variable->host_string) {
-                    const auto text
-                        = simulation_.read_host_frame_string(*serial, declaration);
-                    return succeed(result, 0U,
-                        text ? text->size() : undefined);
-                }
-                const auto bits
-                    = simulation_.read_host_frame_packed(*serial, declaration);
-                return succeed(result, 0U, bits ? bits->width() : undefined);
-            }
             // A string or a container reports its current length.
             if (frame_variable_string(*variable) != nullptr) {
                 const auto* const frame = frames_->frame(variable->frame);
@@ -14645,13 +14427,6 @@ private:
             }
             return succeed(result, 0U, undefined);
         case vpiSigned:
-            if (variable->storage == FrameStorage::host) {
-                return succeed(result, 0U,
-                    !variable->host_string && !variable->class_handle
-                            && host_frame_signed(*variable)
-                        ? 1U
-                        : 0U);
-            }
             return succeed(result, 0U,
                 local != nullptr && frame_variable_signed(*local) ? 1U : 0U);
         case vpiAutomatic:

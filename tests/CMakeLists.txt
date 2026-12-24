@@ -169,9 +169,6 @@ fsim_add_verify_index_guard(sim-run-lookup sim-run-lookup
 fsim_add_verify_index_guard(sim-coverage-maps sim-coverage-maps
   "application_simulation_impl_core.cpp: coverage maps"
   "${FSIM_VERIFY_GUARD_SV_COVERAGE}" top)
-fsim_add_verify_index_guard(class-hir-spec-maps class-hir-spec-maps
-  "application_class_hir_execution.cpp: specialization maps"
-  "${FSIM_VERIFY_GUARD_SV}" top)
 fsim_add_verify_index_guard(vhdl-exec-builder vhdl-exec-builder
   "application_vhdl_executable_hir.cpp:" "${FSIM_VERIFY_GUARD_VHDL}" top)
 fsim_add_verify_index_guard(vhdl-hir-lookups vhdl-hir-lookups

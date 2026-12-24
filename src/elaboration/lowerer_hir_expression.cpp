@@ -22273,10 +22273,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 default_specialization = true;
             }
         }
-        const auto* const lowerable = lower_class_functions_
-                && (default_specialization
-                    || specialization.has_value()
-                        == specialization_id.has_value())
+        const auto* const lowerable = default_specialization
+                || specialization.has_value() == specialization_id.has_value()
             ? hir_lowerable_constructor_class(class_identity, specialization_id)
             : nullptr;
         if (lowerable != nullptr) {
@@ -22317,7 +22315,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             });
             if (lower_hir_class_construction(*lowerable, handle,
                     associations, allocation.source, specialization_id)) {
-                class_functions_lowered_ = true;
                 // The constructor chain has completed (IEEE 1800-2023
                 // 38.36.1 cbCreateObj); only the probe plan runs the point.
                 emit_debug_point(DebugPointKind::class_constructed,
@@ -22326,8 +22323,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             }
             rollback_hir_lowering(mark, frames);
         }
-        // A constructor chain runs as generated code or is reported: the
-        // host class executor never runs it (IEEE 1800-2023 8.7). The
+        // A constructor chain runs as generated code or is reported
+        // (IEEE 1800-2023 8.7). The
         // simulation's UVM services build an object of a UVM library class
         // that is, or derives from, uvm_object (hir_uvm_native_class).
         if (!hir_uvm_native_class(class_identity)) {

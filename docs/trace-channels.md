@@ -173,7 +173,6 @@ variable is read, as of the commit that added the channels).
 
 | Variable | Sites (file:line) | What it prints | Channel |
 | --- | --- | --- | --- |
-| `FSIM_CLASS_HIR_TRACE` | src/app/application_class_hir_execution.cpp:9850 | class HIR execution: expressions that produced no value | stays (runtime class execution) |
 | `FSIM_D4_TYPING_CENSUS` | src/semantic/compiled_design_vhdl_typing.cpp:5977 | (file) typing census of untyped expressions | vhdl-typing |
 | `FSIM_KERNEL_DIFF_A` | src/runtime/simir_static_kernel_native_units.cpp:3825 | (name) first body of a kernel body diff | stays (diff tool) |
 | `FSIM_KERNEL_DIFF_B` | src/runtime/simir_static_kernel_native_units.cpp:3826 | (name) second body of a kernel body diff | stays (diff tool) |

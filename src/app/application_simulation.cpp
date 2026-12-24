@@ -437,15 +437,6 @@ runtime::RunResult Simulation::run(
                 std::cerr << helper << ':' << count << ',';
             }
             std::cerr << '\n';
-            // The host class executor runs class code that no generated
-            // code runs; a compiled run enters it never.
-            std::cerr << "fsim-profile: class-executor invocations="
-                      << impl_->class_hir_execution.invocations() << '\n';
-            for (const auto& [site, count]
-                : impl_->class_hir_execution.invocation_sites()) {
-                std::cerr << "fsim-profile: class-executor-site " << site
-                          << " count=" << count << '\n';
-            }
             std::cerr << "fsim-profile: subprogram-programs programs="
                       << counts.subprogram_programs
                       << " operations=" << counts.subprogram_operations

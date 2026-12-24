@@ -5,6 +5,11 @@ Owner decision (2026-10-12): class functions and constructors are lowered
 through the HIR lowerer, as class tasks already are, instead of extending the
 runtime class-HIR interpreter.
 
+Completed 2026-12-24: every class function, task, constructor and
+randomization callback runs as generated code, the runtime class-HIR
+interpreter is deleted, and a body that cannot be lowered is reported at
+elaboration. The text below describes the state before that work.
+
 ## Current state
 
 - Class tasks called from a process are lowered as deferred SimIR

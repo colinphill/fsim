@@ -725,13 +725,11 @@ src/app/application_acc_scheduler.cpp
 src/app/application_analysis.cpp
 src/app/application_build.cpp
 src/app/application_check.cpp
-src/app/application_class_declared_type.cpp
-src/app/application_class_declared_type.hpp
 src/app/application_class_execution.cpp
 src/app/application_class_execution.hpp
-src/app/application_class_hir_execution.cpp
-src/app/application_class_hir_execution.hpp
 src/app/application_class_inspection.cpp
+src/app/application_class_method_lookup.cpp
+src/app/application_class_method_lookup.hpp
 src/app/application_class_randomization.cpp
 src/app/application_compiled_design.cpp
 src/app/application_compiled_environment.cpp

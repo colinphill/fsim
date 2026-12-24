@@ -660,45 +660,6 @@ std::string Simulation::read_process_string_local(
         process, local_index, newer_activations, frame);
 }
 
-std::vector<Simulation::HostFrameVariable> Simulation::host_frame_variables(
-    const std::uint64_t frame) const
-{
-    std::vector<HostFrameVariable> variables;
-    for (auto& variable : impl_->class_hir_execution.frame_variables(frame)) {
-        variables.push_back({ variable.declaration.value(),
-            std::move(variable.name), variable.string_value });
-    }
-    return variables;
-}
-
-std::optional<runtime::PackedLogic4> Simulation::read_host_frame_packed(
-    const std::uint64_t frame, const std::uint32_t declaration) const
-{
-    return impl_->class_hir_execution.read_frame_packed(
-        frame, semantic::DeclarationId::from_index(declaration));
-}
-
-std::optional<std::string> Simulation::read_host_frame_string(
-    const std::uint64_t frame, const std::uint32_t declaration) const
-{
-    return impl_->class_hir_execution.read_frame_string(
-        frame, semantic::DeclarationId::from_index(declaration));
-}
-
-bool Simulation::write_host_frame_packed(const std::uint64_t frame,
-    const std::uint32_t declaration, const runtime::PackedLogic4& value)
-{
-    return impl_->class_hir_execution.write_frame_packed(
-        frame, semantic::DeclarationId::from_index(declaration), value);
-}
-
-bool Simulation::write_host_frame_string(const std::uint64_t frame,
-    const std::uint32_t declaration, const std::string_view value)
-{
-    return impl_->class_hir_execution.write_frame_string(
-        frame, semantic::DeclarationId::from_index(declaration), value);
-}
-
 void Simulation::write_process_string_local(
     const runtime::simir::ProcessId process, const std::size_t local_index,
     const std::string_view value, const std::size_t newer_activations,
@@ -759,18 +720,7 @@ Simulation::class_specializations() const noexcept
 const semantic::sv::ClassSpecialization*
 Simulation::class_specialization(const std::string_view identity) const
 {
-    const auto& designed = impl_->built.compiled_systemverilog_class_specializations;
-    const auto found = std::ranges::find(designed, identity,
-        &semantic::sv::ClassSpecialization::specialization_identity);
-    return found != designed.end()
-        ? &*found
-        : impl_->generated_class_specialization(identity);
-}
-
-SystemVerilogClassExecutionStatistics
-Simulation::class_execution_statistics() const noexcept
-{
-    return impl_->class_hir_execution.statistics();
+    return impl_->find_class_specialization(identity);
 }
 
 runtime::SystemVerilogClassHeap& Simulation::class_heap() noexcept

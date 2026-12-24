@@ -1696,8 +1696,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_run.cpp
       src/app/application_class_randomization.cpp
       src/app/application_class_execution.cpp
-      src/app/application_class_declared_type.cpp
-      src/app/application_class_hir_execution.cpp
+      src/app/application_class_method_lookup.cpp
       src/app/application_vhdl_debug.cpp
       src/app/application_vpi.cpp
       src/app/application_foreign_run_state.cpp

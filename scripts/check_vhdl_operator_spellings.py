@@ -66,7 +66,6 @@ EXEMPT_GLOBS = (
     # The SystemVerilog compiled environment (package import/export *::*).
     "src/app/application_compiled_environment_sv*.cpp",
     # SystemVerilog class methods executed on the class HIR (IEEE 1800 8).
-    "src/app/application_class_hir_execution.cpp",
     # randomize() constraints (IEEE 1800 18): SystemVerilog only.
     "src/app/application_constraint_lowering.cpp",
     # DPI-C argument types (IEEE 1800 35): a SystemVerilog interface.

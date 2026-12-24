@@ -10,31 +10,11 @@ namespace fsim::app {
 [[nodiscard]] runtime::PackedLogic4 Simulation::Impl::invoke_source_function(
     const runtime::SystemVerilogClassHandle handle,
     const std::string_view canonical_identity,
-    const runtime::simir::ClassMethodHook builtin,
     std::vector<runtime::PackedLogic4>& actuals,
     std::vector<std::string>& string_actuals,
     const std::span<const std::string> actual_names,
-    const std::span<const runtime::simir::CallActualRole> actual_roles,
-    const std::span<const std::uint8_t> actual_directions,
-    const bool virtual_dispatch,
-    const bool randomize_no_properties,
-    const application_detail::SystemVerilogClassHirExecution::ActualReferences
-        actual_references,
-    const std::optional<runtime::simir::ProcessId> report_process)
+    const std::span<const runtime::simir::CallActualRole> actual_roles)
 {
-    // The built-in randomization methods, called from a method body (IEEE
-    // 1800-2017 18.6, 18.8).
-    if (builtin == runtime::simir::ClassMethodHook::builtin_randomize) {
-        return invoke_source_randomize(handle, actual_names, { },
-            randomize_no_properties, report_process);
-    }
-    if (builtin == runtime::simir::ClassMethodHook::builtin_rand_mode
-        || builtin
-            == runtime::simir::ClassMethodHook::builtin_constraint_mode) {
-        return invoke_source_randomization_mode(handle,
-            builtin == runtime::simir::ClassMethodHook::builtin_rand_mode,
-            canonical_identity, actuals);
-    }
     // A lowered constructor chain has reached the UVM library's constructor:
     // the simulation's UVM services make the base state it would, from its
     // actuals (IEEE 1800.2-2020 5.3.2, 13.1.2).
@@ -361,21 +341,9 @@ namespace fsim::app {
         if (wrapper != 0)
             return runtime::PackedLogic4::from_aval_bval(64, wrapper, 0);
     }
-    if (const auto* method = class_hir_execution.method(
-            handle, canonical_identity, virtual_dispatch)) {
-        if (method->static_method) {
-            throw std::invalid_argument {
-                "instance class call selected a static HIR function"
-            };
-        }
-        return class_hir_execution.invoke_function(
-            *method, handle, actuals, string_actuals, actual_names,
-            actual_roles, actual_directions, actual_references,
-            report_process);
-    }
     throw std::invalid_argument {
-        "compiled HIR class method '" + std::string { canonical_identity }
-        + "' is not executable"
+        "class method '" + std::string { canonical_identity }
+        + "' runs as generated code only"
     };
 }
 
@@ -541,11 +509,7 @@ Simulation::Impl::invoke_source_static_function(
     std::vector<runtime::PackedLogic4>& actuals,
     std::vector<std::string>& string_actuals,
     const std::span<const std::string> actual_names,
-    const std::span<const runtime::simir::CallActualRole> actual_roles,
-    const std::span<const std::uint8_t> actual_directions,
-    const application_detail::SystemVerilogClassHirExecution::ActualReferences
-        actual_references,
-    const std::optional<runtime::simir::ProcessId> report_process)
+    const std::span<const runtime::simir::CallActualRole> actual_roles)
 {
     constexpr std::string_view registry_create_prefix {
         "@uvm-registry-create:"
@@ -876,6 +840,10 @@ Simulation::Impl::invoke_source_static_function(
     if (constexpr std::string_view singleton { "@uvm-singleton:" };
         canonical_identity.starts_with(singleton)) {
         const std::string identity { canonical_identity.substr(singleton.size()) };
+        // The core service is the one the library's static `inst` holds.
+        if (const auto inst = uvm_coreservice_property(identity); !inst.empty()) {
+            return class_static_property_value(identity, inst);
+        }
         const auto singleton_handle = uvm_singleton(identity);
         return runtime::PackedLogic4::from_aval_bval(64, singleton_handle, 0);
     }
@@ -1084,7 +1052,7 @@ Simulation::Impl::invoke_source_static_function(
         if (wrapper != 0)
             return runtime::PackedLogic4::from_aval_bval(64, wrapper, 0);
     }
-    // The registry's `get` the class executor calls on the registry
+    // The registry's `get` called on the registry
     // itself: the type wrapper of the class its type parameter names (IEEE
     // 1800.2-2020 8.2.4.2.1).
     if (actuals.empty() && !static_specialization.empty()
@@ -1099,93 +1067,9 @@ Simulation::Impl::invoke_source_static_function(
         }
         return runtime::PackedLogic4::from_aval_bval(64, wrapper, 0);
     }
-    // A static method runs in the specialization the call names, which
-    // has static properties of its own (IEEE 1800-2023 8.25.1); its entry
-    // there carries the method as that specialization sees it. Every call
-    // names one: the lowered call and the class executor's alike.
-    const auto* method = static_specialization.empty()
-        ? nullptr
-        : class_hir_execution.specialization_method(
-            static_specialization, canonical_identity);
-    if (method != nullptr && (!method->static_method || method->pure)) {
-        method = nullptr;
-    }
-    if (method != nullptr) {
-        // The member lives in the specialization of the class declaring
-        // it, a base of the named one when inherited.
-        std::string running;
-        std::vector<std::string> followed;
-        for (std::string current { static_specialization };
-             !current.empty()
-             && std::ranges::find(followed, current) == followed.end();) {
-            const semantic::sv::ClassSpecialization* named { };
-            try {
-                named = &class_specialization(current);
-            } catch (const std::out_of_range&) {
-                break;
-            }
-            if (named->declaration_identity == method->owner_identity) {
-                running = named->specialization_identity;
-                break;
-            }
-            followed.push_back(std::move(current));
-            current = named->base ? named->base->specialization_identity
-                                  : std::string { };
-        }
-        return class_hir_execution.invoke_function(
-            *method, 0, actuals, string_actuals, actual_names, actual_roles,
-            actual_directions, actual_references, report_process, running);
-    }
     throw std::invalid_argument {
-        "compiled HIR class static method '"
-        + std::string { canonical_identity } + "' is not executable"
-        + (static_specialization.empty()
-                  ? std::string { " (the call names no specialization)" }
-                  : " in specialization '"
-                      + std::string { static_specialization } + "'")
+        "class static method '" + std::string { canonical_identity }
+        + "' runs as generated code only"
     };
-}
-
-void Simulation::Impl::invoke_source_constructor(
-    const semantic::sv::ClassSpecialization& specialization,
-    const runtime::SystemVerilogClassHandle handle,
-    const std::span<const runtime::PackedLogic4> actuals,
-    const std::span<const std::string> string_actuals,
-    const std::span<const std::string> actual_names,
-    const std::optional<runtime::simir::ProcessId> report_process)
-{
-    // The unmodified UVM library constructors bootstrap their own singleton
-    // scheduler, report server, resource pool, and component hierarchy. Those
-    // facilities are simulation-owned services in fsim, so executing the
-    // upstream constructor bodies would duplicate state and recursively pull
-    // the complete reference scheduler into each source allocation. The host
-    // services initialize the corresponding object/component state after the
-    // user-derived constructor returns.
-    if (support::uvm_library(specialization.uvm_role)) {
-        return;
-    }
-    const bool outermost = source_function_dispatch_depth == 0U;
-    ClassChangeWatch changes { *this, outermost };
-    ++source_function_dispatch_depth;
-    bool invoked { };
-    try {
-        invoked = class_hir_execution.invoke_constructor(
-            specialization.specialization_identity, handle, actuals,
-            string_actuals, actual_names, report_process);
-    } catch (...) {
-        --source_function_dispatch_depth;
-        // Constructor writes to static class storage survive a failed
-        // construction, just as writes made by a function do.
-        changes.publish_quietly();
-        throw;
-    }
-    --source_function_dispatch_depth;
-    if (!invoked) {
-        throw std::invalid_argument {
-            "compiled HIR constructor '" + specialization.declaration_identity
-            + "' is not executable"
-        };
-    }
-    changes.publish();
 }
 } // namespace fsim::app

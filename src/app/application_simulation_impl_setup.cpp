@@ -16,7 +16,6 @@
 #include "fsim/support/parallel_for.hpp"
 #include "../runtime/simir_process_program.hpp"
 #include "application_class_execution.hpp"
-#include "application_class_hir_execution.hpp"
 #include "application_internal.hpp"
 #include "application_uvm_registry.hpp"
 #include "application_vpi_frames.hpp"
@@ -1046,11 +1045,11 @@ Simulation::Impl::Impl(
           uvm_components,
           uvm_phases,
           uvm_roots_by_scope)
-    , class_hir_execution(
-          built.compiled_systemverilog_class_specializations,
-          built.systemverilog_hir,
-          class_heap,
-          &built.semantics)
+    , class_method_lookup(
+          [this](const std::string_view identity) {
+              return find_class_specialization(identity);
+          },
+          built.systemverilog_hir, class_heap)
     , design_process_count(built.design.process_count())
     , simulation_control_tasks(built.design.uses_simulation_control())
     , class_static_containers(class_static_container_objects(built.design))
@@ -1080,163 +1079,6 @@ Simulation::Impl::Impl(
         [this](const runtime::SystemVerilogUvmComponentSnapshot& object) {
             class_owner_parameter_values.erase(object.object);
         });
-    class_hir_execution.set_generated_specialization_service(
-        [this](const std::string_view identity) {
-            return generated_class_specialization(identity);
-        });
-    class_hir_execution.set_construct_service(
-        [this](const std::string_view class_identity,
-            const std::span<const runtime::PackedLogic4> actuals,
-            const std::span<const std::string> string_actuals,
-            const std::span<const std::string> actual_names,
-            const runtime::SystemVerilogClassHandle owner_handle) {
-            // The executor names a specialization, or a class by its
-            // declaration; the object's declared type is the class.
-            const auto& selected = class_specialization(class_identity);
-            return construct_class(class_identity,
-                runtime::simir::ClassConstruction::run_constructor,
-                selected.declaration_identity, actuals, string_actuals,
-                actual_names, "$class", 0U, std::nullopt, owner_handle);
-        });
-    class_hir_execution.set_owner_parameter_service(
-        [this](const runtime::SystemVerilogClassHandle handle,
-            const semantic::DeclarationId declaration,
-            const std::string_view static_specialization) {
-            application_detail::SystemVerilogClassHirExecution::
-                OwnerParameterBinding result;
-            // A class value parameter read inside a method takes the value
-            // of the object's specialization or of the base specialization
-            // that declares it (IEEE 1800-2017 8.25); in a static method,
-            // the value of the specialization the method runs in (IEEE
-            // 1800-2023 8.25.1).
-            if (class_heap.contains(handle)
-                || !static_specialization.empty()) {
-                std::string identity = class_heap.contains(handle)
-                    ? class_heap.object(handle).specialization_identity
-                    : std::string { static_specialization };
-                std::vector<std::string> followed;
-                while (!identity.empty()) {
-                    // A specialization chain that returns to one already
-                    // followed ends the walk.
-                    if (std::ranges::find(followed, identity)
-                        != followed.end()) {
-                        break;
-                    }
-                    followed.push_back(identity);
-                    // A specialization the run made is found with the
-                    // classes of generated scopes.
-                    const auto compiled = std::ranges::find(
-                        built.compiled_systemverilog_class_specializations,
-                        identity,
-                        &semantic::sv::ClassSpecialization::
-                            specialization_identity);
-                    const auto* found = compiled
-                            != built.compiled_systemverilog_class_specializations
-                                .end()
-                        ? &*compiled
-                        : generated_class_specialization(identity);
-                    if (found == nullptr) {
-                        break;
-                    }
-                    const auto parameter = std::ranges::find(
-                        found->parameters, declaration,
-                        &semantic::sv::SpecializedClassParameter::
-                            declaration);
-                    if (parameter != found->parameters.end()) {
-                        if (const auto& constant = parameter->integral;
-                            constant && constant->value) {
-                            result.context_available = true;
-                            result.found = true;
-                            result.value
-                                = runtime::PackedLogic4::from_aval_bval(
-                                    constant->width,
-                                    static_cast<std::uint64_t>(*constant->value),
-                                    0U);
-                            result.signed_value = constant->signed_value;
-                            return result;
-                        }
-                        break;
-                    }
-                    identity = found->base
-                        ? found->base->specialization_identity
-                        : std::string { };
-                }
-            }
-            const auto owner = class_owner_parameter_values.find(handle);
-            if (owner == class_owner_parameter_values.end()) {
-                return result;
-            }
-            result.context_available = true;
-            if (owner->second.owner_design_process) {
-                const semantic::design::ProcessOccurrence*
-                    owner_occurrence = nullptr;
-                if (const auto listed
-                    = run_lookup().processes_by_runtime_index.find(
-                        *owner->second.owner_design_process);
-                    listed != run_lookup().processes_by_runtime_index.end()) {
-                    if (listed->second.size() > 1U) {
-                        throw std::logic_error {
-                            "class owner process context is ambiguous"
-                        };
-                    }
-                    owner_occurrence = listed->second.front();
-                }
-                if (owner_occurrence == nullptr) {
-                    throw std::logic_error {
-                        "class owner process context is stale"
-                    };
-                }
-                const auto* exact = exact_specialization(
-                    built.design_ir, owner_occurrence->specialization);
-                if (exact == nullptr) {
-                    throw std::logic_error {
-                        "class owner process has no exact specialization"
-                    };
-                }
-                const auto& owner_specialization = *exact;
-                if (owner_specialization.language
-                        == semantic::Language::system_verilog
-                    && owner_specialization.unit.valid()
-                    && owner_specialization.instance.valid()) {
-                    const semantic::design::InstanceOccurrence*
-                        owner_instance = nullptr;
-                    if (const auto listed = run_lookup().instances_by_id.find(
-                            owner_specialization.instance.value());
-                        listed != run_lookup().instances_by_id.end()) {
-                        if (listed->second.size() > 1U) {
-                            throw std::logic_error {
-                                "class owner instance context is ambiguous"
-                            };
-                        }
-                        owner_instance = listed->second.front();
-                    }
-                    if (owner_instance != nullptr && owner_instance->path.valid()) {
-                        result.owner_unit = owner_specialization.unit;
-                        result.owner_path = std::string {
-                            built.design_ir.path(owner_instance->path)
-                        };
-                    }
-                }
-            }
-            const auto binding = owner->second.parameters.find(declaration);
-            if (binding == owner->second.parameters.end()) {
-                return result;
-            }
-            result.found = true;
-            result.value = binding->second;
-            return result;
-        });
-    class_hir_execution.set_output_services(
-        [this](const std::string_view text, const bool newline) {
-            if (output_hook) {
-                output_hook(0U, text, newline,
-                    interpreter->scheduler().now(),
-                    interpreter->scheduler().delta());
-            }
-        },
-        [this] {
-            return static_cast<std::uint64_t>(interpreter->scheduler().now());
-        });
     // A displayed UVM report prints on the simulation output (IEEE
     // 1800.2-2020 6.4.2); the composed record ends in its newline.
     uvm_reports.server().set_display_sink([this](const std::string_view text) {
@@ -1258,39 +1100,6 @@ Simulation::Impl::Impl(
                 toggle_class_heap_change();
             }
         });
-    class_hir_execution.set_string_property_services(
-        [this](const runtime::SystemVerilogClassHandle handle,
-            const std::string_view property) -> std::optional<std::string> {
-            try {
-                const auto& value = class_heap.property(handle, property);
-                if (value.kind == runtime::SystemVerilogClassPropertyKind::String) {
-                    return value.string;
-                }
-            } catch (const std::exception&) {
-            }
-            return std::nullopt;
-        },
-        [this](const runtime::SystemVerilogClassHandle handle,
-            const std::string_view property, const std::string_view text) {
-            try {
-                auto& value = class_heap.property(handle, property);
-                if (value.kind == runtime::SystemVerilogClassPropertyKind::String) {
-                    value.string = std::string { text };
-                    return true;
-                }
-            } catch (const std::exception&) {
-            }
-            return false;
-        });
-    class_hir_execution.set_class_property_container_read_service(
-        [this](const runtime::SystemVerilogClassHandle handle,
-            const std::string_view property)
-            -> std::optional<runtime::simir::ContainerValue> {
-            if (!class_heap.contains(handle)) {
-                return std::nullopt;
-            }
-            return class_heap.property(handle, property).container;
-        });
     const auto invoke_source_with_notifications = [this](auto&& invoke) {
         const bool outermost = source_function_dispatch_depth == 0U;
         ClassChangeWatch changes { *this, outermost };
@@ -1311,329 +1120,6 @@ Simulation::Impl::Impl(
         changes.publish();
         return result;
     };
-    class_hir_execution.set_runtime_services(
-        [this, invoke_source_with_notifications](
-            const auto handle, const auto identity, const auto builtin,
-            auto& actuals, auto& string_actuals, const auto names,
-            const auto roles, const auto directions,
-            const bool virtual_dispatch,
-            const bool randomize_no_properties,
-            const auto actual_references) {
-            return invoke_source_with_notifications([&] {
-                return invoke_source_function(handle, identity, builtin,
-                    actuals,
-                    string_actuals, names, roles, directions, virtual_dispatch,
-                    randomize_no_properties, actual_references);
-            });
-        },
-        [this, invoke_source_with_notifications](
-            const auto identity, auto& actuals, auto& string_actuals,
-            const auto names, const auto roles, const auto directions,
-            const auto actual_references, const auto static_specialization) {
-            return invoke_source_with_notifications([&] {
-                return invoke_source_static_function(identity,
-                    static_specialization, actuals, string_actuals, names,
-                    roles, directions, actual_references);
-            });
-        },
-        [this](const auto handle, const auto property) {
-            return packed_property_value(class_heap.property(handle, property));
-        },
-        [this](const auto handle, const auto property, const auto& value) {
-            assign_property_value(
-                class_heap.property(handle, property), property, value,
-                class_heap.object(handle).specialization_identity);
-        },
-        [this](const auto property, const auto handle,
-            const auto specialization) {
-            const auto [owner, name] = static_property_parts(property);
-            seed_uvm_coreservice(owner, name);
-            return packed_property_value(class_static_store.property(
-                static_property_specialization(owner, handle, specialization),
-                name));
-        },
-        [this](const auto property, const auto& value, const auto handle,
-            const auto specialization) {
-            const auto [owner, name] = static_property_parts(property);
-            assign_property_value(class_static_store.property(
-                static_property_specialization(owner, handle, specialization),
-                name),
-                property, value);
-        });
-    // A static string property a class method reads or writes, in the
-    // specialization the method selected (IEEE 1800-2023 8.25.1).
-    class_hir_execution.set_static_string_property_write_service(
-        [this](const std::string_view property,
-            const std::string_view specialization,
-            const std::string_view text) {
-            const auto [owner, name] = static_property_parts(property);
-            auto& stored = class_static_store.property(
-                static_property_specialization(owner, 0U, specialization),
-                name);
-            if (stored.kind != runtime::SystemVerilogClassPropertyKind::String) {
-                return false;
-            }
-            stored.string = std::string { text };
-            return true;
-        });
-    // The specialization a class type names in a class method, its actuals
-    // seen in the running specialization (IEEE 1800-2023 8.25).
-    class_hir_execution.set_class_type_specialization_service(
-        [this](const semantic::sv::TypeReference& type,
-            const std::string_view context) {
-            return class_type_specialization(type, context);
-        });
-    class_hir_execution.set_class_handle_container_write_service(
-        [this](const auto owner, const auto property, const auto key,
-            const auto value) {
-            auto& storage = class_heap.property(owner, property);
-            if (!storage.handle_container
-                || storage.handle_container->kind()
-                    != runtime::SystemVerilogClassContainerKind::AssociativeArray) {
-                throw std::invalid_argument {
-                    "class property is not an associative handle container"
-                };
-            }
-            storage.handle_container->set(
-                class_heap, std::string { key }, value);
-        });
-    class_hir_execution.set_class_handle_queue_write_service(
-        [this](const auto owner, const auto property, const auto values) {
-            auto& storage = class_heap.property(owner, property);
-            if (!storage.handle_container
-                || storage.handle_container->kind()
-                    != runtime::SystemVerilogClassContainerKind::Queue) {
-                throw std::invalid_argument {
-                    "class property is not a class-handle queue"
-                };
-            }
-            // The library's find_all and get_children push_back onto the
-            // queue (uvm_root.svh m_find_all_recurse, uvm_component.svh
-            // get_children): the matches follow what the queue holds.
-            for (const auto component : values) {
-                storage.handle_container->push_back(class_heap, component);
-            }
-        });
-    // `uvm_top.find_all` and `uvm_top.get_children` answer from the native
-    // hierarchy and write the class property queue the call names.
-    class_hir_execution.set_root_container_method_service(
-        [this](const auto handle) { return is_uvm_root_handle(handle); },
-        [this](const auto receiver, const support::UvmRole method,
-            const std::string_view pattern, const auto start)
-            -> std::optional<std::vector<runtime::SystemVerilogClassHandle>> {
-            if (!is_uvm_root_handle(receiver)) {
-                return std::nullopt;
-            }
-            if (method == support::UvmRole::component_get_children) {
-                return uvm_root_top_components();
-            }
-            return uvm_find_all(pattern, start);
-        });
-    // An array of class handles a class method changes in place: an
-    // object's, or a static one of the specialization the method selected
-    // (IEEE 1800-2023 7.8, 7.10, 8.25.1).
-    class_hir_execution.set_class_handle_container_update_service(
-        [this](const runtime::SystemVerilogClassHandle owner,
-            const std::string_view property,
-            const std::string_view specialization,
-            const application_detail::SystemVerilogClassHirExecution::
-                ClassHandleContainerChange& change) {
-            auto& storage = owner != 0U
-                ? class_heap.property(owner, property)
-                : [&]() -> runtime::SystemVerilogClassPropertyValue& {
-                      const auto [declaring, name]
-                          = static_property_parts(property);
-                      return class_static_store.property(
-                          static_property_specialization(
-                              declaring, 0U, specialization),
-                          name);
-                  }();
-            if (!storage.handle_container) {
-                throw std::invalid_argument {
-                    "class property is not an array of class handles"
-                };
-            }
-            change(*storage.handle_container, class_heap);
-        });
-    class_hir_execution.set_class_handle_fixed_array_write_service(
-        [this](const auto owner, const auto property, const auto index,
-            const auto value) {
-            auto& storage = class_heap.property(owner, property);
-            if (!storage.handle_container
-                || storage.handle_container->kind()
-                    != runtime::SystemVerilogClassContainerKind::FixedArray) {
-                throw std::invalid_argument {
-                    "class property is not a fixed class-handle array"
-                };
-            }
-            storage.handle_container->set(class_heap, index, value);
-        });
-    // A class's static array, queue or associative array of values that a
-    // process of the design names is the container object elaboration made
-    // for it, which class methods share with those processes (IEEE
-    // 1800-2023 8.9, 8.25.1); one no process names lives in the static
-    // store.
-    const auto static_value_container = [this](
-        const std::string_view identity,
-        const std::string_view specialization) {
-        return class_static_container_object(identity, specialization);
-    };
-    class_hir_execution.set_static_property_value_read_service(
-        [this, static_value_container](const std::string_view identity,
-            const std::string_view specialization)
-            -> std::optional<runtime::SystemVerilogClassPropertyValue> {
-            try {
-                const auto [owner, name] = static_property_parts(identity);
-                seed_uvm_coreservice(owner, name);
-                auto stored = class_static_store.property(
-                    static_property_specialization(owner, 0U, specialization),
-                    name);
-                if (stored.kind
-                        == runtime::SystemVerilogClassPropertyKind::Container
-                    && !stored.handle_container && !stored.nested_handles) {
-                    if (const auto object = static_value_container(
-                            identity, specialization)) {
-                        stored.container
-                            = interpreter->container_object_value_snapshot(
-                                *object);
-                    }
-                }
-                return stored;
-            } catch (const std::exception&) {
-                return std::nullopt;
-            }
-        });
-    class_hir_execution.set_static_property_container_write_service(
-        [this, static_value_container](const std::string_view identity,
-            const std::string_view specialization,
-            runtime::simir::ContainerValue value) {
-            const auto [owner, name] = static_property_parts(identity);
-            auto& stored = class_static_store.property(
-                static_property_specialization(owner, 0U, specialization),
-                name);
-            if (stored.kind
-                    != runtime::SystemVerilogClassPropertyKind::Container
-                || stored.handle_container || stored.nested_handles) {
-                return false;
-            }
-            if (const auto object
-                = static_value_container(identity, specialization)) {
-                interpreter->deposit_container_object(
-                    *object, std::move(value));
-            } else {
-                stored.container = std::move(value);
-            }
-            return true;
-        });
-    const auto package_variable
-        = [this](const semantic::DeclarationId declaration_id)
-        -> const semantic::sv::Declaration* {
-        const auto* found
-            = built.systemverilog_hir.find_declaration(declaration_id);
-        if (found == nullptr
-            || (found->form != semantic::sv::DeclarationForm::variable
-                && found->form != semantic::sv::DeclarationForm::net)) {
-            return nullptr;
-        }
-        const bool package_member = run_lookup().package_declarations.contains(
-            (static_cast<std::uint64_t>(found->scope.value()) << 32U)
-            | declaration_id.value());
-        return package_member ? &*found : nullptr;
-    };
-    const auto package_runtime_object = [this, package_variable](
-        const semantic::DeclarationId declaration_id,
-        const semantic::design::ObjectKind kind)
-        -> std::optional<std::uint64_t> {
-        const auto* declaration = package_variable(declaration_id);
-        if (declaration == nullptr || !declaration->declared_value) {
-            return std::nullopt;
-        }
-        std::optional<std::uint64_t> runtime_index;
-        for (const auto& object : built.design_ir.objects()) {
-            if (object.kind != kind
-                || object.declaration_value != declaration->declared_value) {
-                continue;
-            }
-            if (runtime_index && *runtime_index != object.runtime_index) {
-                throw std::logic_error {
-                    "package declaration has multiple runtime storage identities"
-                };
-            }
-            runtime_index = object.runtime_index;
-        }
-        return runtime_index;
-    };
-    class_hir_execution.set_package_global_services(
-        [this, package_runtime_object](const semantic::DeclarationId id)
-            -> std::optional<runtime::PackedLogic4> {
-            const auto index = narrow_runtime_index<runtime::simir::SignalId>(
-                package_runtime_object(
-                    id, semantic::design::ObjectKind::signal));
-            if (!index) {
-                return std::nullopt;
-            }
-            return interpreter->signal_value_snapshot(*index);
-        },
-        [this, package_runtime_object](const semantic::DeclarationId id,
-            const runtime::PackedLogic4& value) {
-            const auto index = narrow_runtime_index<runtime::simir::SignalId>(
-                package_runtime_object(
-                    id, semantic::design::ObjectKind::signal));
-            if (!index) {
-                return false;
-            }
-            const auto current = interpreter->signal_value_snapshot(*index);
-            interpreter->deposit_signal(*index,
-                application_detail::SystemVerilogClassExecution::resize_packed(
-                    value, current.width()));
-            return true;
-        },
-        [this, package_runtime_object](
-            const semantic::DeclarationId id) -> std::optional<std::string> {
-            const auto index
-                = narrow_runtime_index<runtime::simir::StringObjectId>(
-                    package_runtime_object(
-                        id, semantic::design::ObjectKind::string));
-            if (!index) {
-                return std::nullopt;
-            }
-            return interpreter->string_object_value(*index);
-        },
-        [this, package_runtime_object](
-            const semantic::DeclarationId id, const std::string_view value) {
-            const auto index
-                = narrow_runtime_index<runtime::simir::StringObjectId>(
-                    package_runtime_object(
-                        id, semantic::design::ObjectKind::string));
-            if (!index) {
-                return false;
-            }
-            interpreter->deposit_string_object(*index, value);
-            return true;
-        },
-        [this, package_runtime_object](const semantic::DeclarationId id)
-            -> std::optional<runtime::simir::ContainerValue> {
-            const auto index
-                = narrow_runtime_index<runtime::simir::ContainerObjectId>(
-                    package_runtime_object(
-                        id, semantic::design::ObjectKind::container));
-            if (!index) {
-                return std::nullopt;
-            }
-            return interpreter->container_object_value_snapshot(*index);
-        },
-        [this, package_runtime_object](const semantic::DeclarationId id,
-            runtime::simir::ContainerValue value) {
-            const auto index
-                = narrow_runtime_index<runtime::simir::ContainerObjectId>(
-                    package_runtime_object(
-                        id, semantic::design::ObjectKind::container));
-            if (!index) {
-                return false;
-            }
-            interpreter->deposit_container_object(*index, std::move(value));
-            return true;
-        });
     apply_time_resolution(*interpreter, built);
     interpreter->set_system_command_hook(
         [](const std::optional<std::string_view> command) {
@@ -1756,7 +1242,7 @@ Simulation::Impl::Impl(
     register_systemverilog_uvm_registry_types(
         run_lookup().uvm, uvm_registry);
     interpreter->set_class_allocate_context_hook(
-        [this](const runtime::simir::ProcessId report_process,
+        [this](const runtime::simir::ProcessId,
             const runtime::simir::ProcessId owner_design_process,
             const std::string_view scope,
             const std::string_view specialization,
@@ -1767,8 +1253,7 @@ Simulation::Impl::Impl(
             const std::span<const std::string> actual_names) {
             return construct_class(
                 specialization, construction, declared_type, actuals, string_actuals,
-                actual_names, scope, 0U, owner_design_process, 0U,
-                report_process);
+                actual_names, scope, 0U, owner_design_process);
         });
     // A string class property read or written from a process travels as
     // the single string actual of a call with the hook
@@ -1904,10 +1389,10 @@ Simulation::Impl::Impl(
             std::vector<std::string>& string_actuals,
             const std::span<const std::string> names,
             const std::span<const runtime::simir::CallActualRole> roles,
-            const std::span<const std::uint8_t> directions,
+            const std::span<const std::uint8_t>,
             const std::span<const runtime::SystemVerilogConstraintTemplate>
                 inline_constraints,
-            const bool virtual_dispatch,
+            const bool,
             const bool randomize_no_properties) {
             if (hook == runtime::simir::ClassMethodHook::string_property_read) {
                 // A read changes nothing a wait or a change hook could see.
@@ -1917,7 +1402,7 @@ Simulation::Impl::Impl(
             return invoke_source_with_notifications([&] {
                 // A lowered randomize() step (18.6.1).
                 if (hook == runtime::simir::ClassMethodHook::randomize_callback) {
-                    run_randomize_callback(handle, method, report_process);
+                    report_randomize_callback(handle, method);
                     return runtime::PackedLogic4::from_aval_bval(1U, 0U, 0U);
                 }
                 if (runtime::simir::randomize_step_hook(hook)
@@ -2039,13 +1524,12 @@ Simulation::Impl::Impl(
                     ? invoke_checked_class_cast(handle, method)
                     : hook == runtime::simir::ClassMethodHook::builtin_randomize
                     ? invoke_source_randomize(handle, names,
-                          inline_constraints, randomize_no_properties,
-                          report_process)
+                          inline_constraints, randomize_no_properties)
                     : hook
                         == runtime::simir::ClassMethodHook::builtin_randomize_solve
                     ? invoke_source_randomize(handle, names,
                           inline_constraints, randomize_no_properties,
-                          report_process, true)
+                          true)
                     : hook == runtime::simir::ClassMethodHook::builtin_rand_mode
                         || hook
                             == runtime::simir::ClassMethodHook::
@@ -2056,19 +1540,15 @@ Simulation::Impl::Impl(
                                   builtin_rand_mode,
                           method, actuals)
                     : invoke_source_function(
-                          handle, method, runtime::simir::ClassMethodHook::none,
-                          actuals, string_actuals,
-                          names, roles, directions, virtual_dispatch,
-                          randomize_no_properties, {}, report_process);
+                          handle, method, actuals, string_actuals, names,
+                          roles);
                 return result;
             });
         });
     interpreter->set_class_static_property_read_hook(
         [this](const std::string_view property) {
             const auto [owner, name] = static_property_parts(property);
-            seed_uvm_coreservice(owner, name);
-            return packed_property_value(
-                class_static_store.property(owner, name));
+            return class_static_property_value(owner, name);
         });
     interpreter->set_class_static_property_write_hook(
         [this](const std::string_view property,
@@ -2094,14 +1574,14 @@ Simulation::Impl::Impl(
         });
     interpreter->set_class_static_method_call_context_hook(
         [this, access_string_property, invoke_source_with_notifications](
-            const runtime::simir::ProcessId report_process,
+            const runtime::simir::ProcessId,
             const std::string_view method,
             const runtime::simir::ClassMethodHook hook,
             std::vector<runtime::PackedLogic4>& actuals,
             std::vector<std::string>& string_actuals,
             const std::span<const std::string> names,
             const std::span<const runtime::simir::CallActualRole> roles,
-            const std::span<const std::uint8_t> directions,
+            const std::span<const std::uint8_t>,
             const std::string_view static_specialization) {
             if (hook == runtime::simir::ClassMethodHook::string_property_read) {
                 const auto [owner, name] = static_property_parts(method);
@@ -2120,7 +1600,7 @@ Simulation::Impl::Impl(
                 }
                 return invoke_source_static_function(method,
                     static_specialization, actuals, string_actuals, names,
-                    roles, directions, {}, report_process);
+                    roles);
             });
         });
     interpreter->set_coverage_sample_hook(
@@ -2796,109 +2276,6 @@ Simulation::Impl::Impl(
             const SimulationTick time,
             const std::uint64_t delta) {
             dispatch_report(process, message, severity, source, time, delta);
-        });
-    class_hir_execution.set_report_service(
-        [this, dispatch_report](
-            const std::optional<runtime::simir::ProcessId> process,
-            const std::string_view message,
-            const runtime::simir::AssertionSeverity severity,
-            const semantic::SourceSpanId source_span) {
-            runtime::simir::SourceLocation source;
-            const auto& spans = built.semantics.source_spans();
-            if (source_span.value() < spans.size()) {
-                const auto& span = spans[source_span.value()];
-                std::string path = span.logical_name.str();
-                const auto& files = built.semantics.source_files();
-                if (path.empty() && span.file.value() < files.size()) {
-                    path = files[span.file.value()].physical_name;
-                }
-                source = runtime::simir::SourceLocation {
-                    std::move(path), span.begin.line, span.begin.column
-                };
-            }
-            dispatch_report(
-                process,
-                message,
-                severity,
-                source,
-                interpreter->scheduler().now(),
-                interpreter->scheduler().delta());
-        });
-    class_hir_execution.set_assertion_services(
-        [this](const semantic::StatementId statement) {
-            const auto found
-                = executor_assertion_controls.find(statement.value());
-            return found == executor_assertion_controls.end()
-                ? semantic::sva::control_default
-                : assertion_word(assertion_controls[found->second]);
-        },
-        [this](const std::optional<runtime::simir::ProcessId> process,
-            const runtime::simir::ExecutionPointKind kind,
-            const semantic::SourceSpanId source_span) {
-            // The execution probes reach the foreign interfaces only
-            // (simulate --foreign-probes), as generated code's do.
-            if (!foreign_probes || execution_point_observers.empty()) {
-                return;
-            }
-            runtime::simir::SourceLocation source;
-            const auto& spans = built.semantics.source_spans();
-            if (source_span.value() < spans.size()) {
-                const auto& span = spans[source_span.value()];
-                std::string path = span.logical_name.str();
-                const auto& files = built.semantics.source_files();
-                if (path.empty() && span.file.value() < files.size()) {
-                    path = files[span.file.value()].physical_name;
-                }
-                source = runtime::simir::SourceLocation {
-                    std::move(path), span.begin.line, span.begin.column
-                };
-            }
-            const auto id = process.value_or(runtime::simir::ProcessId { });
-            const runtime::simir::ExecutionPoint point {
-                id, id, 0U, kind, std::move(source)
-            };
-            auto observers = execution_point_observers;
-            for (const auto& [_, observer] : observers) {
-                observer(interpreter->scheduler(), point);
-            }
-        });
-    // The frames of the methods the host class executor runs, carrying the
-    // executor's frame serial the VPI reads their automatic variables by
-    // (IEEE 1800-2023 37.43).
-    class_hir_execution.set_frame_probe(
-        [this](const std::optional<runtime::simir::ProcessId> process,
-            const runtime::simir::ExecutionPointKind kind,
-            const semantic::SourceSpanId source_span,
-            const std::uint64_t frame, const std::string_view callee,
-            const semantic::DeclarationId declaration) {
-            if (!foreign_probes || execution_point_observers.empty()) {
-                return false;
-            }
-            runtime::simir::SourceLocation source;
-            const auto& spans = built.semantics.source_spans();
-            if (source_span.value() < spans.size()) {
-                const auto& span = spans[source_span.value()];
-                std::string path = span.logical_name.str();
-                const auto& files = built.semantics.source_files();
-                if (path.empty() && span.file.value() < files.size()) {
-                    path = files[span.file.value()].physical_name;
-                }
-                source = runtime::simir::SourceLocation {
-                    std::move(path), span.begin.line, span.begin.column
-                };
-            }
-            const auto id = process.value_or(runtime::simir::ProcessId { });
-            runtime::simir::ExecutionPoint point {
-                id, id, 0U, kind, std::move(source)
-            };
-            point.callee = std::string { callee };
-            point.host_frame_serial = frame;
-            point.callee_declaration = declaration.value() + 1U;
-            auto observers = execution_point_observers;
-            for (const auto& [_, observer] : observers) {
-                observer(interpreter->scheduler(), point);
-            }
-            return true;
         });
     interpreter->scheduler().set_safe_point_hook(
         [this](
@@ -3601,7 +2978,6 @@ void Simulation::Impl::build_assertion_controls()
 {
     assertion_controls.clear();
     concurrent_assertion_controls.clear();
-    executor_assertion_controls.clear();
     assertion_control_names.clear();
     assertion_control_blocks.clear();
     assertion_control_tables.clear();
@@ -3681,32 +3057,6 @@ void Simulation::Impl::build_assertion_controls()
             assertion_controls.push_back(std::move(control));
         }
         assertion_controls[index].sites.push_back(site);
-    }
-    // The immediate assertions of the HIR, as the class executor runs
-    // them: no hierarchical scope or name, so only a control task call
-    // without list items selects them (20.11).
-    for (const auto& statement : built.systemverilog_hir.statements()) {
-        if (statement.kind != semantic::sv::StatementKind::assertion
-            || statement.assertion_message.starts_with(
-                "concurrent assertion '")) {
-            continue;
-        }
-        using Directive = semantic::sv::Statement::ImmediateDirective;
-        AssertionControl control;
-        control.type = !statement.delay && !statement.output_postponed
-            ? semantic::sva::control_simple_immediate
-            : statement.output_postponed
-            ? semantic::sva::control_final_deferred
-            : semantic::sva::control_observed_deferred;
-        control.directive
-            = statement.immediate_directive == Directive::assumption
-            ? semantic::sva::control_assume
-            : statement.immediate_directive == Directive::cover
-            ? semantic::sva::control_cover
-            : semantic::sva::control_assert;
-        executor_assertion_controls.emplace(
-            statement.id.value(), assertion_controls.size());
-        assertion_controls.push_back(std::move(control));
     }
     // The names list items select them by (20.11).
     for (std::size_t index = 0U; index < assertion_controls.size(); ++index) {

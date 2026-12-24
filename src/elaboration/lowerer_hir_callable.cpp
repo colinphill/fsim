@@ -7062,8 +7062,8 @@ Lowerer::hir_class_task_profile(
     if (identity.empty()) {
         return std::nullopt;
     }
-    const auto native_uvm
-        = class_call && hir_uvm_library_identity(identity);
+    const auto native_uvm = class_call
+        && support::uvm_service_call(identity, hir_uvm_role(identity));
     // A uvm_config_db or uvm_resource_db call runs on the native UVM
     // database.
     if (static_call && identity.starts_with("@uvm-")) {
@@ -7100,17 +7100,13 @@ Lowerer::hir_class_task_profile(
                 identity, static_call);
         selected = method_resolution.unique();
         // A class function called as a statement (a void function, or a
-        // discarded result) runs like a task when class functions are
-        // lowered (13.4.1).
+        // discarded result) runs like a task (13.4.1).
         if (selected == nullptr
             || (!native_uvm
                 && selected->kind
                     != semantic::sv::ClassMethodKind::task
-                && !(lower_class_functions_
-                    && selected->kind
-                        == semantic::sv::ClassMethodKind::function
-                    && !hir_class_function_interpreted(
-                        selected->declaration)))
+                && selected->kind
+                    != semantic::sv::ClassMethodKind::function)
             // A call through a handle dispatches to the object's override,
             // so a pure virtual prototype supplies only the signature
             // (IEEE 1800-2017 8.21).
@@ -7427,7 +7423,7 @@ Lowerer::hir_class_task_profile(
     }
     const auto& callable = *declaration->systemverilog;
     const bool statement_function
-        = ((class_call && lower_class_functions_) || instance_function)
+        = (class_call || instance_function)
         && callable.callable && callable.callable->function;
     if (!callable.callable
         || (!native_uvm
@@ -7918,41 +7914,6 @@ void Lowerer::rollback_hir_lowering(
     }
 }
 
-bool Lowerer::hir_class_function_declaration(
-    const semantic::DeclarationId declaration) const
-{
-    // BD2 E1 R1b: the first method declared by `declaration`, from the holder
-    // index.
-    const auto& design = specialized_hir_unit_->design();
-    const auto member = hir_first_member_holder(design, declaration, true);
-    if (!member) {
-        return false;
-    }
-    const auto& method = design.systemverilog_hir
-                             .classes()[member->class_position]
-                             .methods[member->member_position];
-    return method.kind == semantic::sv::ClassMethodKind::function
-        && method.name != "new";
-}
-
-bool Lowerer::hir_class_function_interpreted(
-    const semantic::DeclarationId declaration) const
-{
-    if (hir_interpreted_class_functions_.empty()) {
-        return false;
-    }
-    if (hir_interpreted_class_functions_.contains(declaration.value())) {
-        return true;
-    }
-    // A virtual call is dispatched as a whole: one override left to the
-    // runtime leaves the call there.
-    return std::ranges::any_of(hir_class_method_overrides(declaration),
-        [&](const HirClassOverride& item) {
-            return hir_interpreted_class_functions_.contains(
-                item.declaration.value());
-        });
-}
-
 bool Lowerer::hir_uvm_method_runs_in_host(
     const semantic::DeclarationId declaration,
     const std::string_view owner_identity) const
@@ -7960,11 +7921,9 @@ bool Lowerer::hir_uvm_method_runs_in_host(
     // A method of a class that extends the UVM library is lowered like
     // any other (the simulation's UVM services answer the library calls
     // in its body), a static one and one a macro of the library declares
-    // (`get_type_name`, `create`) included. Two kinds stay with the
+    // (`get_type_name`, `create`) included. One kind stays with the
     // services: the registration macros' `get_type` and `get_object_type`,
-    // which the simulation's registry answers, and a method whose body calls
-    // a static method of the library outside those the services answer
-    // (`uvm_coreservice_t::get`), which the class executor runs.
+    // which the simulation's registry answers.
     if (hir_uvm_library_identity(owner_identity)
         || !hir_class_derives_from_uvm(owner_identity)) {
         return false;
@@ -7974,7 +7933,6 @@ bool Lowerer::hir_uvm_method_runs_in_host(
         return found->second;
     }
     bool host { };
-    const auto record = specialized_hir_unit_->find_declaration(declaration);
     const auto& design = specialized_hir_unit_->design();
     // A static method hiding the library's `get_type` and an override of
     // its `get_object_type` (the registration macros', IEEE 1800.2-2020
@@ -8017,48 +7975,6 @@ bool Lowerer::hir_uvm_method_runs_in_host(
                         });
                 })) {
             host = true;
-        }
-    }
-    if (!host && record && record->systemverilog != nullptr
-        && record->systemverilog->nested_scope) {
-        const auto callable_scope = *record->systemverilog->nested_scope;
-        // BD2 E1 R1c: the expressions of the callable's scope and the scopes
-        // nested in it, from the per-scope expression index, collected and
-        // sorted into table order so the profile memos and the early exit
-        // run in the old order.
-        std::vector<std::uint32_t> positions;
-        std::vector<semantic::ScopeId> pending { callable_scope };
-        while (!pending.empty()) {
-            const auto scope = pending.back();
-            pending.pop_back();
-            for (const auto position :
-                design.systemverilog_expressions_in_scope(scope)) {
-                positions.push_back(position);
-            }
-            for (const auto child : design.scope_children(scope)) {
-                pending.push_back(child);
-            }
-        }
-        std::ranges::sort(positions);
-        for (const auto position : positions) {
-            const auto source_id
-                = design.systemverilog_hir.expressions()[position].id;
-            const auto expression
-                = specialized_hir_unit_->find_expression(source_id);
-            if (!expression || expression->systemverilog == nullptr
-                || !semantic::scope_within(design.semantics,
-                    expression->systemverilog->scope, callable_scope)) {
-                continue;
-            }
-            const auto called
-                = hir_class_method_profile(source_id, callable_scope);
-            if (called && called->static_method
-                && called->receiver == std::nullopt
-                && hir_uvm_library_identity(called->identity)
-                && !called->identity.starts_with('@')) {
-                host = true;
-                break;
-            }
         }
     }
     hir_uvm_host_methods_.emplace(declaration.value(), host);
@@ -8456,8 +8372,7 @@ std::optional<RegisterId> Lowerer::lower_hir_uvm_lowered_create(
 {
     constexpr std::string_view create_prefix { "@uvm-registry-create:" };
     const bool run_test = profile.identity == "@uvm-run-test-construct";
-    if (!lower_class_functions_
-        || (!run_test && !profile.identity.starts_with(create_prefix))) {
+    if (!run_test && !profile.identity.starts_with(create_prefix)) {
         return std::nullopt;
     }
     const auto call = specialized_hir_unit_->find_expression(expression);
@@ -8755,7 +8670,6 @@ std::optional<RegisterId> Lowerer::lower_hir_uvm_lowered_create(
         { static_cast<std::uint8_t>(frontend::PortDirection::Input) }, 1U,
         { 0U }, { } });
     reload_hir_class_container_caches();
-    class_functions_lowered_ = true;
     if (expected_width != 0U && expected_width != 64U) {
         return resize_register(handle, expected_width, false);
     }
@@ -8930,7 +8844,6 @@ bool Lowerer::lower_uvm_api_dispatch()
     // A design with no uvm_component has no phase to dispatch.
     const auto* const library
         = hir_class_with_role(design, support::UvmRole::component, false);
-    class_functions_lowered_ = true;
     const auto host_query = [&](const std::string& identity,
                                 const std::size_t width) {
         const auto result = allocate_register(
@@ -9162,7 +9075,6 @@ bool Lowerer::lower_uvm_pending_chains(
 bool Lowerer::lower_uvm_construct_drain()
 {
     using namespace runtime::simir;
-    class_functions_lowered_ = true;
     const auto next = allocate_register(64U, frontend::ValueDomain::Bit2);
     const auto top = static_cast<InstructionIndex>(process_.operations.size());
     process_.operations.emplace_back(ClassStaticMethodCall {
@@ -10658,24 +10570,11 @@ Lowerer::lower_hir_class_function_call(
     const std::optional<RegisterId> receiver)
 {
     // Methods the runtime provides (randomization, process and UVM
-    // services) keep their runtime calls. A process-wide class-function
-    // retry may still inline a call with typed container actuals: the runtime
-    // ClassMethodCall payload has no container-register actual slot.
-    const bool has_container_actual = std::ranges::any_of(
-        profile.actuals, &HirClassMethodActual::container);
-    const bool retry_input_container_actuals
-        = !lower_class_functions_ && receiver.has_value()
-        && has_container_actual
-        && std::ranges::all_of(profile.actuals,
-            [](const HirClassMethodActual& actual) {
-                return !actual.container
-                    || actual.direction == frontend::PortDirection::Input;
-            });
-    if ((!lower_class_functions_ && !retry_input_container_actuals)
-        || profile.static_method != !receiver
+    // services) keep their runtime calls.
+    if (profile.static_method != !receiver
         || profile.builtin != runtime::simir::ClassMethodHook::none
         || profile.identity.empty() || profile.identity.starts_with('@')
-        || (hir_uvm_library_identity(profile.identity)
+        || (support::uvm_service_method(hir_uvm_role(profile.identity))
             && !profile.static_method)) {
         return std::nullopt;
     }
@@ -10715,8 +10614,7 @@ Lowerer::lower_hir_class_function_call(
         || ((!method->defined || method->pure) && !pure_dispatch)
         || method->kind != semantic::sv::ClassMethodKind::function
         || std::ranges::find(runtime_methods, method->name)
-            != runtime_methods.end()
-        || hir_class_function_interpreted(profile.declaration)) {
+            != runtime_methods.end()) {
         return std::nullopt;
     }
     const auto record = specialized_hir_unit_->find_expression(expression);
@@ -11189,7 +11087,6 @@ Lowerer::lower_hir_class_function_call(
         process_.operations[exit] = Jump {
             static_cast<InstructionIndex>(process_.operations.size()) };
     }
-    class_functions_lowered_ = true;
     return result;
 }
 
@@ -11297,7 +11194,7 @@ std::optional<RegisterId> Lowerer::lower_hir_class_method_call(
         }
         rollback_hir_lowering(mark, frames);
         // A function of a class outside the UVM library runs as generated
-        // code or is reported; the host class executor never runs it. The
+        // code or is reported. The
         // simulation's UVM services answer only the methods that run in the
         // host (hir_uvm_method_runs_in_host), for the call or any override
         // a virtual call dispatches to.
@@ -11318,7 +11215,7 @@ std::optional<RegisterId> Lowerer::lower_hir_class_method_call(
                     });
         };
         if (!profile->identity.starts_with('@')
-            && !hir_uvm_library_identity(profile->identity)
+            && !support::uvm_service_method(hir_uvm_role(profile->identity))
             && !runs_in_host()) {
             report("FSIM-ELAB-HIR-001",
                 "class function '" + profile->identity
@@ -11542,7 +11439,7 @@ std::optional<RegisterId> Lowerer::lower_hir_class_method_call(
     }
     // `clone()` of a uvm_object: the copy's constructor chain and do_copy
     // run in this process (IEEE 1800.2-2020 5.3.8).
-    if (receiver && !profile->static_method && lower_class_functions_
+    if (receiver && !profile->static_method
         && profile->actuals.empty() && !profile->string_result
         && profile->result_width == 64U
         && hir_uvm_role(profile->identity) == support::UvmRole::object_clone) {
@@ -11601,7 +11498,7 @@ std::optional<RegisterId> Lowerer::lower_hir_class_method_call(
     reload_hir_class_container_caches();
     // A factory create allocates an object of a user class without
     // constructing it; this process runs its constructor chain.
-    if (lower_class_functions_ && profile->result_width == 64U
+    if (profile->result_width == 64U
         && support::uvm_factory_creates(hir_uvm_role(profile->identity))) {
         flush_hir_class_container_caches();
         const bool drained = lower_uvm_construct_drain();
@@ -11701,12 +11598,7 @@ Lowerer::hir_randomize_callback_classes(const support::SymbolId name) const
             || !record || record->systemverilog == nullptr
             || !record->systemverilog->callable
             || !record->systemverilog->callable->formals.empty()
-            || !type || type->string || type->container
-            || hir_uvm_library_identity(candidate.canonical_identity)
-            || hir_class_function_interpreted(method->declaration)
-            || (!scoped
-                && class_method_reads_enclosing_unit_parameter(
-                    *specialized_hir_unit_, method->declaration));
+            || !type || type->string || type->container;
         if (!host && scoped) {
             // Each generate iteration and each design element instance has
             // a class of its own (IEEE 1800-2023 6.22, 27.4, 8.2); its
@@ -11775,8 +11667,8 @@ bool Lowerer::lower_hir_randomize_callback(const semantic::SourceSpanId source,
     const RegisterId object, const std::vector<HirClassOverride>& classes,
     const std::string_view name)
 {
-    // The runtime runs a callback no generated code runs: that of a class
-    // listed without one, or of a class this list does not know.
+    // The runtime reports a callback that is not a nonstatic void function
+    // without arguments, listed without a declaration.
     const auto runtime_callback = [&] {
         const auto discarded = allocate_register(
             1U, frontend::ValueDomain::Bit2);
@@ -11925,9 +11817,6 @@ bool Lowerer::lower_hir_randomize_with_callbacks(
     const semantic::ExpressionId expression, const RegisterId receiver,
     ClassMethodCall solve)
 {
-    if (!lower_class_functions_) {
-        return false;
-    }
     const auto record = specialized_hir_unit_->find_expression(expression);
     // The built-in callbacks' names (IEEE 1800-2023 18.6.1), interned once.
     static const auto pre_randomize
@@ -11995,7 +11884,6 @@ bool Lowerer::lower_hir_randomize_with_callbacks(
         ended, receiver, { }, { }, { }, { }, 1U, false, { }, { },
         ClassMethodHook::randomize_end,
     });
-    class_functions_lowered_ = true;
     return true;
 }
 
@@ -12737,8 +12625,8 @@ bool Lowerer::lower_hir_class_task_call(
             profile->specialization = exact;
         }
     }
-    const auto native_uvm
-        = hir_uvm_library_identity(profile->identity);
+    const auto native_uvm = support::uvm_service_call(
+        profile->identity, hir_uvm_role(profile->identity));
     std::optional<RegisterId> receiver;
     if (profile->receiver) {
         receiver = lower_hir_expression(*profile->receiver, 64U);
@@ -14101,9 +13989,6 @@ bool Lowerer::lower_hir_class_task_invocation(
         return false;
     }
     const bool function = callable->systemverilog->callable->function;
-    if (function) {
-        class_functions_lowered_ = true;
-    }
     bool virtual_dispatch { };
     // BD2 E1 R1: the classes holding the method, from the class index.
     hir_any_class_holding_member(specialized_hir_unit_->design(),
@@ -35139,12 +35024,6 @@ bool Lowerer::lower_pending_hir_callables()
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - body_start)
                             .count()));
-        }
-        if (!lowered && hir_callable_frames_[callable].function
-            && hir_class_function_declaration(
-                hir_callable_frames_[callable].declaration)) {
-            hir_failed_class_functions_.insert(
-                hir_callable_frames_[callable].declaration.value());
         }
         // An interface's own task or function may write the interface's
         // signals that a modport gives the caller as inputs (IEEE

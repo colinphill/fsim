@@ -2441,9 +2441,6 @@ struct ExecutionPoint {
     // The invocation identity of the lowering of the callable (the debug
     // locals of that lowering carry the same number); 0 when unknown.
     std::uint32_t callee_lowering { };
-    // The serial of the executing frame of a method the host class executor
-    // runs (frame points only); 0 for a frame of generated code.
-    std::uint64_t host_frame_serial { };
     // The forking thread of a thread_start point; none for a process.
     std::optional<ProcessId> parent_process;
 

@@ -724,19 +724,20 @@ Simulation::Impl::build_run_lookup() const
     return maps;
 }
 
-[[nodiscard]] const semantic::sv::ClassSpecialization&
-Simulation::Impl::class_specialization(const std::string_view identity) const
+const semantic::sv::ClassSpecialization*
+Simulation::Impl::find_class_specialization(
+    const std::string_view identity) const
 {
     const auto& maps = run_lookup();
     if (!maps.specialization_by_identity.contains(identity)) {
         if (const auto* generated = generated_class_specialization(identity)) {
-            return *generated;
+            return generated;
         }
     }
     // The first specialization of the identity, else the one the bare class
     // name denotes: the only one of the declaration, or its default (the
     // maps are the indexed answer, the table scans the old one).
-    const auto* const found = semantic::checked_find(
+    return semantic::checked_find(
         "application_simulation_impl_core.cpp:class_specialization: specialization by identity",
         [&]() -> const semantic::sv::ClassSpecialization* {
             if (const auto same = maps.specialization_by_identity.find(identity);
@@ -777,6 +778,12 @@ Simulation::Impl::class_specialization(const std::string_view identity) const
             }
             return old_found == table.end() ? nullptr : &*old_found;
         });
+}
+
+[[nodiscard]] const semantic::sv::ClassSpecialization&
+Simulation::Impl::class_specialization(const std::string_view identity) const
+{
+    const auto* const found = find_class_specialization(identity);
     if (found == nullptr) {
         throw std::out_of_range {
             "SystemVerilog class specialization '" + std::string { identity }
@@ -1052,7 +1059,6 @@ void Simulation::Impl::add_constraint_state_variables(
     const std::span<const runtime::SystemVerilogConstraintTemplate>
         source_constraints,
     const bool no_properties,
-    const std::optional<runtime::simir::ProcessId> calling_process,
     const bool callbacks_lowered)
 {
     // The generated code ran pre_randomize and runs post_randomize; the
@@ -1145,7 +1151,7 @@ void Simulation::Impl::add_constraint_state_variables(
     const auto prior_properties = object.properties;
     const auto callback_on = [&](const runtime::SystemVerilogClassHandle target,
                                  const std::string_view name) {
-        run_randomize_callback(target, name, calling_process);
+        report_randomize_callback(target, name);
     };
     const auto callback = [&](const std::string_view name) {
         if (lowered == nullptr) {
@@ -2172,15 +2178,14 @@ void Simulation::Impl::add_constraint_state_variables(
         32, result.language_result(), 0);
 }
 
-void Simulation::Impl::run_randomize_callback(
+void Simulation::Impl::report_randomize_callback(
     const runtime::SystemVerilogClassHandle target,
-    const std::string_view name,
-    const std::optional<runtime::simir::ProcessId> calling_process)
+    const std::string_view name) const
 {
     if (target == 0U) {
         return;
     }
-    const auto* method = class_hir_execution.method_named(target, name);
+    const auto* method = class_method_lookup.method_named(target, name);
     if (method == nullptr)
         return;
     const auto owner = randomize_callback_owner(*method);
@@ -2194,20 +2199,10 @@ void Simulation::Impl::run_randomize_callback(
             + " of class '" + owner
             + "' must be a nonstatic zero-argument void function" };
     }
-    std::vector<runtime::PackedLogic4> actuals;
-    std::vector<std::string> string_actuals;
-    // A callback that cannot complete is an error of the run, not a
-    // randomization failure, which only an unsatisfiable solve is
-    // (IEEE 1800-2023 18.6.1, 18.6.3).
-    try {
-        // The callbacks run in the process that called randomize()
-        // (18.6.1), whose random number stream they draw from (18.14).
-        (void)class_hir_execution.invoke_function(*method, target,
-            actuals, string_actuals, { }, { }, { }, { }, calling_process);
-    } catch (const std::exception& error) {
-        throw std::runtime_error { std::string { name } + " of class '"
-            + owner + "' failed in randomize(): " + error.what() };
-    }
+    // Generated code runs every other callback in the process that called
+    // randomize() (18.6.1).
+    throw std::invalid_argument { std::string { name } + " of class '" + owner
+        + "' runs as generated code only" };
 }
 
 const semantic::Unit* Simulation::Impl::declaring_unit(
@@ -2271,7 +2266,7 @@ std::string Simulation::Impl::randomize_callback_error(
     for (const auto& context :
         std::ranges::reverse_view { randomize_callback_contexts }) {
         const auto* method
-            = class_hir_execution.method_named(context.target, context.name);
+            = class_method_lookup.method_named(context.target, context.name);
         if (method == nullptr) {
             continue;
         }
@@ -2641,7 +2636,7 @@ std::string Simulation::Impl::static_property_specialization(
     const runtime::SystemVerilogClassHandle handle,
     const std::string_view specialization) const
 {
-    // The class executor selected the specialization: the one a static
+    // The call selected the specialization: the one a static
     // method runs in, or the one a selection names (IEEE 1800-2023 8.25.1).
     if (!specialization.empty()) {
         return std::string { specialization };
@@ -2796,8 +2791,7 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     const std::string_view allocation_scope,
     const runtime::SystemVerilogUvmRootHandle requested_root,
     const std::optional<runtime::simir::ProcessId> owner_design_process,
-    const runtime::SystemVerilogClassHandle owner_context_handle,
-    const std::optional<runtime::simir::ProcessId> report_process)
+    const runtime::SystemVerilogClassHandle owner_context_handle)
 {
     // A lowered constructor allocates the object for a constructor the
     // elaborated process runs itself. An API construction allocates a UVM
@@ -3076,13 +3070,15 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
         // The UVM base state exists once `super.new` has run, so a
         // user-derived constructor may already report through it; the
         // simulation's UVM services stand in for the library constructors.
-        class_hir_execution.set_census_scope(std::string { allocation_scope }
-            + (interpreter && interpreter->scheduler().running()
-                    ? " in-run" : " idle"));
         if (run_constructor) {
-            invoke_source_constructor(
-                specialization, handle, actuals, string_actuals, actual_names,
-                report_process);
+            // The simulation makes the state of a library class itself; the
+            // constructor of any other runs as generated code.
+            if (!support::uvm_library(specialization.uvm_role)) {
+                throw std::invalid_argument {
+                    "the constructor of class '" + std::string { identity }
+                    + "' runs as generated code only"
+                };
+            }
         } else if (api_chain) {
             if (deferred_uvm_base) {
                 auto& pending = uvm_pending_constructions.at(handle);

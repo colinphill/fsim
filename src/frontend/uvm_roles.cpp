@@ -197,6 +197,21 @@ constexpr std::array method_roles {
     MemberRole { UvmRole::none, "post_shutdown_phase", UvmRole::post_shutdown_phase },
 };
 
+// The roles methods have only in a library whose package declares a function.
+// The core service's getter runs `uvm_init` when there is no service (IEEE
+// 1800.2-2020 F.4.1.3). The native services stand for that initialization, so
+// the getter is theirs; the library of UVM 1.2 has no such function, and its
+// getter only makes the service.
+struct FunctionMethodRole {
+    std::string_view function;
+    MemberRole method;
+};
+
+constexpr std::array function_method_roles {
+    FunctionMethodRole { "uvm_init",
+        { UvmRole::coreservice, "get", UvmRole::singleton_get } },
+};
+
 constexpr std::array property_roles {
     MemberRole { UvmRole::coreservice, "inst", UvmRole::coreservice_inst },
     MemberRole { UvmRole::driver, "seq_item_port", UvmRole::driver_seq_item_port },
@@ -332,6 +347,20 @@ void parser_library::record_uvm_library_roles(DesignUnit& package)
         package.uvm_declaration_roles.push_back({ std::string { name }, role });
     for (auto& declaration : package.systemverilog_classes)
         record_class(declaration);
+    for (const auto& [function, method] : function_method_roles) {
+        if (std::ranges::find(package.functions, function,
+                &FunctionDeclaration::name)
+            == package.functions.end())
+            continue;
+        for (auto& declaration : package.systemverilog_classes) {
+            if (declaration.uvm_role != method.owner)
+                continue;
+            const auto found = std::ranges::find(declaration.methods,
+                method.name, &SystemVerilogClassMethod::name);
+            if (found != declaration.methods.end())
+                found->uvm_role = method.role;
+        }
+    }
     RoleInheritance inheritance;
     for (auto& declaration : package.systemverilog_classes)
         inheritance.classes.emplace(declaration.name, &declaration);

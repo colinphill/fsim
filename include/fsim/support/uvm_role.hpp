@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace fsim::support {
 
@@ -208,6 +209,23 @@ template <typename Roles, typename Name>
 [[nodiscard]] constexpr bool uvm_library(const UvmRole role) noexcept
 {
     return role != UvmRole::none;
+}
+
+/// Whether the simulation's native services answer a call of a library method
+/// with role `role`. Any other library method runs its own body, as a method
+/// of any class does.
+[[nodiscard]] constexpr bool uvm_service_method(const UvmRole role) noexcept
+{
+    return uvm_library(role) && role != UvmRole::member
+        && role != UvmRole::object_do_copy;
+}
+
+/// Whether they answer a call of `identity`: a service of their own (`@...`)
+/// or a library method with role `role`.
+[[nodiscard]] constexpr bool uvm_service_call(
+    const std::string_view identity, const UvmRole role) noexcept
+{
+    return identity.starts_with('@') || uvm_service_method(role);
 }
 
 } // namespace fsim::support

@@ -2,7 +2,7 @@
 #pragma once
 
 #include "application_class_execution.hpp"
-#include "application_class_hir_execution.hpp"
+#include "application_class_method_lookup.hpp"
 #include "application_functional_coverage.hpp"
 #include "application_internal.hpp"
 #include "application_uvm_registry.hpp"
@@ -348,8 +348,6 @@ struct Simulation::Impl {
         const std::span<const runtime::SystemVerilogConstraintTemplate>
             inline_constraints,
         bool no_properties,
-        std::optional<runtime::simir::ProcessId> calling_process
-        = std::nullopt,
         bool callbacks_lowered = false);
 
     // A randomize() call whose pre_randomize and post_randomize callbacks
@@ -398,11 +396,11 @@ struct Simulation::Impl {
     // unit), nullptr when it has none.
     [[nodiscard]] const semantic::Unit* declaring_unit(
         semantic::DeclarationId declaration) const;
-    // Run `name` (pre_randomize or post_randomize) of `target`'s class in
-    // the class executor, if it has one (18.6.1).
-    void run_randomize_callback(runtime::SystemVerilogClassHandle target,
-        std::string_view name,
-        std::optional<runtime::simir::ProcessId> calling_process);
+    // Report `name` (pre_randomize or post_randomize) of `target`'s class,
+    // if it has one, as a callback no generated code runs: one that is not a
+    // nonstatic void function without arguments (18.6.1).
+    void report_randomize_callback(runtime::SystemVerilogClassHandle target,
+        std::string_view name) const;
     // A lowered randomize() step or process-kill step `hook` (`callback`
     // names the callback of a callback step).
     [[nodiscard]] runtime::PackedLogic4 invoke_lowered_randomize_step(
@@ -500,18 +498,10 @@ struct Simulation::Impl {
     [[nodiscard]] runtime::PackedLogic4 invoke_source_function(
         const runtime::SystemVerilogClassHandle handle,
         const std::string_view canonical_identity,
-        const runtime::simir::ClassMethodHook builtin,
         std::vector<runtime::PackedLogic4>& actuals,
         std::vector<std::string>& string_actuals,
         const std::span<const std::string> actual_names,
-        const std::span<const runtime::simir::CallActualRole> actual_roles,
-        const std::span<const std::uint8_t> actual_directions,
-        const bool virtual_dispatch,
-        bool randomize_no_properties,
-        application_detail::SystemVerilogClassHirExecution::ActualReferences
-            actual_references = {},
-        std::optional<runtime::simir::ProcessId> report_process
-            = std::nullopt);
+        const std::span<const runtime::simir::CallActualRole> actual_roles);
 
     // `static_specialization` is the specialization the static method runs
     // in (IEEE 1800-2023 8.25.1); empty when the call names none.
@@ -521,21 +511,7 @@ struct Simulation::Impl {
         std::vector<runtime::PackedLogic4>& actuals,
         std::vector<std::string>& string_actuals,
         const std::span<const std::string> actual_names,
-        const std::span<const runtime::simir::CallActualRole> actual_roles,
-        const std::span<const std::uint8_t> actual_directions,
-        application_detail::SystemVerilogClassHirExecution::ActualReferences
-            actual_references = {},
-        std::optional<runtime::simir::ProcessId> report_process
-            = std::nullopt);
-
-    void invoke_source_constructor(
-        const semantic::sv::ClassSpecialization& specialization,
-        const runtime::SystemVerilogClassHandle handle,
-        const std::span<const runtime::PackedLogic4> actuals,
-        const std::span<const std::string> string_actuals,
-        const std::span<const std::string> actual_names,
-        std::optional<runtime::simir::ProcessId> report_process
-            = std::nullopt);
+        const std::span<const runtime::simir::CallActualRole> actual_roles);
 
     [[nodiscard]] runtime::SystemVerilogClassHandle allocate_class(
         const std::string_view specialization_identity,
@@ -558,9 +534,7 @@ struct Simulation::Impl {
         const runtime::SystemVerilogUvmRootHandle requested_root = 0,
         const std::optional<runtime::simir::ProcessId> owner_design_process
             = std::nullopt,
-        const runtime::SystemVerilogClassHandle owner_context_handle = 0U,
-        std::optional<runtime::simir::ProcessId> report_process
-            = std::nullopt);
+        const runtime::SystemVerilogClassHandle owner_context_handle = 0U);
 
     using PackedSnapshot = std::map<
         std::pair<runtime::SystemVerilogClassHandle, std::string>,
@@ -831,6 +805,13 @@ struct Simulation::Impl {
     /// rest a second time). A set of `inst` by `uvm_coreservice_t::set`
     /// is kept.
     void seed_uvm_coreservice(std::string_view owner, std::string_view name);
+    /// The name of that static property when `owner` is the library's core
+    /// service class, else empty.
+    [[nodiscard]] std::string_view uvm_coreservice_property(
+        std::string_view owner) const;
+    /// The value of a packed static class property.
+    [[nodiscard]] runtime::PackedLogic4 class_static_property_value(
+        std::string_view owner, std::string_view name);
     /// The signals of the library's variables that hold a singleton
     /// (`uvm_top`, `uvm_cmdline_proc`), by variable name; searched once, the
     /// optional is empty when the design has none.
@@ -1193,6 +1174,11 @@ struct Simulation::Impl {
         class_specialization_recipes;
     [[nodiscard]] const semantic::sv::ClassSpecialization*
     generated_class_specialization(std::string_view identity) const;
+    // The specialization an identity names: the first of that identity, else
+    // the one the bare class name denotes. Null when there is none;
+    // class_specialization is the same and throws instead.
+    [[nodiscard]] const semantic::sv::ClassSpecialization*
+    find_class_specialization(std::string_view identity) const;
     // The specialization index the run makes classes with: built from the
     // design on first use, then shared by every run-time specialization.
     [[nodiscard]] semantic::sv::ClassSpecializationIndex&
@@ -1314,10 +1300,8 @@ struct Simulation::Impl {
 
     application_detail::SystemVerilogClassExecution class_execution;
 
-    /// Parser-independent executable class-body path. The adjacent
-    /// class_execution object is the explicitly bounded frontend adapter for
-    /// heap layout, UVM services, constraints, and unsupported residuals.
-    application_detail::SystemVerilogClassHirExecution class_hir_execution;
+    /// Which method of an object or a specialization a call runs.
+    application_detail::ClassMethodLookup class_method_lookup;
 
     /// The elaborated design's process count, taken before the interpreter
     /// takes its processes (a run-time split plans over them).
@@ -1828,8 +1812,7 @@ struct Simulation::Impl {
         // Its assertion type (Table 20-6) and directive type (Table 20-7).
         std::uint32_t type { };
         std::uint32_t directive { };
-        // The DesignIR scope of its process (none for an immediate
-        // assertion the class executor runs), the task or function and
+        // The DesignIR scope of its process, the task or function and
         // named blocks between that scope and it, outermost first, and its
         // label (empty for an unlabelled immediate assertion or expect
         // statement): its name as data (gate BE R5).
@@ -1853,11 +1836,6 @@ struct Simulation::Impl {
     std::vector<AssertionControl> assertion_controls;
     std::map<runtime::simir::ProcessId, std::size_t>
         concurrent_assertion_controls;
-    // The immediate assertions the class executor runs (a class method
-    // called outside generated code), by HIR statement. They have no
-    // control sites; the executor reads their word (assertion_word).
-    std::unordered_map<std::uint32_t, std::size_t>
-        executor_assertion_controls;
     // The control word (sva::control_*) of an assertion's state.
     [[nodiscard]] static std::int64_t assertion_word(
         const AssertionControl& control) noexcept;

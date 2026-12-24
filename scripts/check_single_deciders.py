@@ -97,7 +97,6 @@ CEILINGS: dict[str, dict[str, int]] = {
     "include/fsim/support/systemverilog_builtin_type.hpp": {"def:sv-layout": 1},
     "include/fsim/support/vhdl_operator.hpp": {"clause:9.2.5": 1},
     "include/fsim/support/vhdl_reflection_declarations.hpp": {"clause:9.2.5": 1},
-    "src/app/application_class_hir_execution.cpp": {"def:sv-layout": 3, "def:type-test": 2},
     "src/app/application_design_artifact_codec_internal.hpp": {"raw:range-kind-read": 1},
     "src/app/application_vhdl_hir_projection.cpp": {"def:constant-eval": 1, "raw:range-kind-read": 4},
     "src/app/application_vhdl_hir_types.cpp": {"raw:range-kind-read": 3},

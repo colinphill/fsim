@@ -177,7 +177,7 @@ Simulation::Impl::execute_uvm_function_phase(
         [&](const runtime::SystemVerilogClassHandle component,
             const support::UvmRole method_name) {
             if (const auto* method
-                = class_hir_execution.uvm_component_method(component, method_name)) {
+                = class_method_lookup.uvm_component_method(component, method_name)) {
                 if (method->kind
                         != semantic::sv::ClassMethodKind::function
                     || method->static_method || method->formals.size() > 1U) {
@@ -238,7 +238,7 @@ Simulation::Impl::execute_uvm_task_phase(const runtime::SystemVerilogUvmPhaseHan
                 ? support::UvmRole::phase_ready_to_end
                 : support::UvmRole::phase_ended;
             if (const auto* method
-                = class_hir_execution.uvm_component_method(component, method_name)) {
+                = class_method_lookup.uvm_component_method(component, method_name)) {
                 if (method->kind
                         != semantic::sv::ClassMethodKind::function
                     || method->static_method || method->formals.size() > 1U) {
@@ -263,7 +263,7 @@ Simulation::Impl::execute_uvm_task_phase(const runtime::SystemVerilogUvmPhaseHan
         [&](const runtime::SystemVerilogClassHandle component,
             const runtime::SystemVerilogUvmPhaseHandle callback_phase,
             const runtime::SystemVerilogUvmPhaseProcessHandle process) {
-            if (const auto* method = class_hir_execution.uvm_component_method(
+            if (const auto* method = class_method_lookup.uvm_component_method(
                     component, uvm_phase_method_role(phase_snapshot.kind))) {
                 if (method->kind != semantic::sv::ClassMethodKind::task
                     || method->static_method || method->formals.size() > 1U) {
@@ -670,26 +670,44 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_singleton(
     return found->second;
 }
 
+std::string_view Simulation::Impl::uvm_coreservice_property(
+    const std::string_view owner) const
+{
+    // The property and its class by their recorded roles.
+    const auto& specializations = run_lookup();
+    const auto found
+        = specializations.specializations_by_declaration.find(owner);
+    if (found == specializations.specializations_by_declaration.end()
+        || found->second.front()->uvm_role != support::UvmRole::coreservice) {
+        return { };
+    }
+    const auto& properties = found->second.front()->properties;
+    const auto inst = std::ranges::find_if(properties,
+        [](const semantic::sv::SpecializedClassProperty& property) {
+            return property.static_storage
+                && property.uvm_role == support::UvmRole::coreservice_inst;
+        });
+    return inst == properties.end() ? std::string_view { }
+                                    : std::string_view { inst->name };
+}
+
+runtime::PackedLogic4 Simulation::Impl::class_static_property_value(
+    const std::string_view owner, const std::string_view name)
+{
+    seed_uvm_coreservice(owner, name);
+    return packed_property_value(class_static_store.property(owner, name));
+}
+
 void Simulation::Impl::seed_uvm_coreservice(
     const std::string_view owner, const std::string_view name)
 {
     // The static `inst` of the library's core service class holds its
-    // default when nothing set one (IEEE 1800.2-2020 F.4.1, F.4.2): the
-    // property and the classes by their recorded roles.
-    const auto& specializations = run_lookup();
-    const auto owner_found
-        = specializations.specializations_by_declaration.find(owner);
-    if (owner_found == specializations.specializations_by_declaration.end()
-        || owner_found->second.front()->uvm_role != support::UvmRole::coreservice
-        || std::ranges::none_of(owner_found->second.front()->properties,
-            [&](const semantic::sv::SpecializedClassProperty& property) {
-                return property.name == name && property.static_storage
-                    && property.uvm_role == support::UvmRole::coreservice_inst;
-            })) {
+    // default when nothing set one (IEEE 1800.2-2020 F.4.1, F.4.2).
+    if (name.empty() || uvm_coreservice_property(owner) != name) {
         return;
     }
     const auto standard = uvm_role_class(
-        specializations, support::UvmRole::default_coreservice);
+        run_lookup(), support::UvmRole::default_coreservice);
     if (standard.empty()) {
         return;
     }

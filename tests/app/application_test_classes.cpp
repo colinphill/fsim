@@ -1007,10 +1007,6 @@ endmodule
         "class_visibility_top.observed");
     assert(observed);
     assert(simulation.read_signal(*observed).low_word().aval == 4);
-    // Constructors and functions called from processes are lowered to
-    // SimIR; none needs the frontend adapter.
-    const auto execution = simulation.class_execution_statistics();
-    assert(execution.frontend_adapter_fallbacks == 0U);
 
     // Package constructors deferred to the common startup action queue still
     // establish time-zero state. Hooks installed after Simulation construction
@@ -1754,16 +1750,6 @@ void ApplicationTestFixture::test_class_simulation_engines()
             assert(waited() == 1U);
             (void)wait_simulation.run(8);
             assert(waited() == 2U);
-            assert(wait_simulation.class_execution_statistics().hir_tasks == 0U);
-            // The phase-driven compiled run enters the host class executor
-            // never: the component's constructor chain, the phase methods and
-            // the design's own clone() and factory create run as generated
-            // code.
-            if (engine == fsim::app::SimulationEngine::compiled) {
-                assert(wait_simulation.class_execution_statistics()
-                           .invocations
-                    == 0U);
-            }
         }
         const auto virtual_slot = derived_method->virtual_slot;
         fsim::app::Simulation simulation(std::move(*built), config.run.max_deltas,
@@ -2802,17 +2788,6 @@ void ApplicationTestFixture::test_class_simulation_engines()
             simulation.clear_stop();
         }
         const auto result = simulation.run();
-        const auto class_execution = simulation.class_execution_statistics();
-        // The constructor chains of the design's objects run as generated
-        // code: the host class executor is never entered, on the compiled
-        // engine and by the same chains on the others.
-        assert(class_execution.hir_constructors == 0U);
-        if (engine == fsim::app::SimulationEngine::compiled) {
-            assert(simulation.class_execution_statistics().invocations == 0U);
-        }
-        // The phase callbacks of the API-driven components run as generated
-        // code in the design's UVM dispatch process, on every engine.
-        assert(class_execution.hir_tasks == 0U);
         assert(source_uvm_prints == 1 && source_uvm_records == 1);
         const auto source_uvm_ready = simulation.find_signal("class_top.source_uvm_constructed");
         const auto source_uvm_object = simulation.find_signal("class_top.source_uvm_object");
@@ -3217,7 +3192,7 @@ void ApplicationTestFixture::test_class_simulation_engines()
             api_virtual_probe.trace_signature() ^ trace_values.size());
         // Host calls after the end of simulation construct their objects as
         // generated code in a final activation at the end time (IEEE
-        // 1800-2023 9.2.3), never in the host class executor.
+        // 1800-2023 9.2.3).
         {
             const auto late_object = simulation.uvm_registry().create_object_by_type(
                 item_wrapper, "after_finish_object");
@@ -3226,9 +3201,6 @@ void ApplicationTestFixture::test_class_simulation_engines()
             const auto late_clone = simulation.uvm_objects().clone(late_object);
             assert(late_clone != late_object
                 && simulation.uvm_objects().compare(late_object, late_clone));
-            if (engine == fsim::app::SimulationEngine::compiled) {
-                assert(simulation.class_execution_statistics().invocations == 0U);
-            }
         }
         std::cerr << "application classes: engine " << static_cast<unsigned>(engine)
                   << " complete\n";

@@ -153,8 +153,7 @@ Cleanup is part of closing a batch; do not accumulate obsolete build trees.
   function method outside class methods. The lowerer's `container_method`
   case discards user, class and static method calls.
 - Inside class methods, `this.f()` statements keep the `@sv-task:` form,
-  which the runtime class executor (application_class_hir_execution.cpp)
-  runs directly.
+  which the lowerer turns into a call of the method's generated code.
 - Void functions and methods report a one-bit placeholder result
   (`hir_callable_type`, `hir_class_method_profile`).
 - Open issue: property writes in classes declared inside a module fail at
