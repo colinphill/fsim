@@ -26,6 +26,7 @@
 #include "hierarchy_sv_constant_strings.hpp"
 #include "hierarchy_sv_constant_program.hpp"
 #include "hierarchy_sv_constant_values.hpp"
+#include "sv_range_bound_table.hpp"
 #include "fsim/support/trace.hpp"
 
 
@@ -689,24 +690,17 @@ public:
                     return std::nullopt;
                 }
                 const auto [left, right] = bounds->front();
-                if (index < std::min(left, right)
-                    || index > std::max(left, right)) {
+                const auto ordinal
+                    = support::offset_from_right(left, right, index);
+                if (!ordinal) {
                     return std::nullopt;
                 }
-                const auto count = static_cast<std::uint64_t>(
-                    std::max(left, right) - std::min(left, right)) + 1U;
-                const auto position = static_cast<std::uint64_t>(
-                    left <= right ? index - left : left - index);
-                type.unpacked_dimensions.erase(
-                    type.unpacked_dimensions.begin());
-                if (type.unpacked_dimensions.empty()) {
-                    type.container_form.reset();
-                }
+                type = array_element_type(std::move(type));
                 const auto element = aggregate_width(type);
                 if (!element) {
                     return std::nullopt;
                 }
-                offset += (count - 1U - position) * *element;
+                offset += *ordinal * *element;
                 path.remove_prefix(close + 1U);
                 continue;
             }
@@ -812,8 +806,6 @@ private:
         std::vector<Value> elements;
     };
 
-    using BoundValues = std::unordered_map<std::uint32_t, std::int64_t>;
-
     struct Frame {
         semantic::DeclarationId callable;
         const semantic::sv::TypeReference* return_type { };
@@ -828,7 +820,10 @@ private:
         // declarations (IEEE 1800-2023 12.6).
         std::map<std::uint32_t, Value> pattern_values;
         std::optional<Value> result;
-        BoundValues bounds; // Of a class frame: read with its parameters.
+        // Of a class frame, once its parameters have their values: them, and
+        // the range bounds read with them.
+        SvRangeBoundTable::ClassValues class_values;
+        SvRangeBoundTable::Specialization* bounds { };
     };
     // Ends the innermost frame with its scope.
     struct FramePop {
@@ -865,17 +860,28 @@ private:
     [[nodiscard]] std::optional<std::int64_t> bound_value(
         const semantic::ExpressionId bound)
     {
-        const auto known = [&]() -> BoundValues& {
-            const auto class_frame = active_class_frame();
-            return class_frame == frames_.rend() ? bounds_ : class_frame->bounds;
-        };
-        if (const auto found = known().find(bound.value()); found != known().end()) {
-            if (const auto frame = active_class_frame(); frame != frames_.rend()) {
-                note_frame_read(frame);
+        const bool in_class = active_class_frame() != frames_.rend();
+        auto* const bounds
+            = in_class ? active_class_frame()->bounds : &outer_bounds_;
+        // Every use reads what the bound's value was computed from.
+        const auto use = [&](const SvRangeBoundTable::Bound& known) {
+            hierarchy_reads_ += known.hierarchy ? 1U : 0U;
+            frame_reads_ += known.enclosing ? 1U : 0U;
+            if (in_class) {
+                note_frame_read(active_class_frame());
             }
-            return found->second;
+            return known.value;
+        };
+        if (bounds != nullptr) {
+            if (const auto* const known = bounds->find_or_start(bound.value())) {
+                if (!known->value) {
+                    error_ = "recursive SystemVerilog constant expression";
+                }
+                return use(*known);
+            }
         }
-        const auto reads_before = hierarchy_reads_;
+        const auto hierarchy_before = hierarchy_reads_;
+        const auto frames_before = frame_reads_;
         auto hidden = std::exchange(frames_, { });
         for (auto& frame : hidden) {
             if (frame.class_owner != nullptr) {
@@ -884,7 +890,11 @@ private:
         }
         const auto hidden_count = hidden.size() - frames_.size();
         hidden_frames_ += hidden_count;
+        // Counts what the bound reads of the frames below its class's.
+        const auto floor = std::exchange(
+            frame_read_floor_, frames_.empty() ? 0U : frames_.size() - 1U);
         const auto value = evaluate(bound);
+        frame_read_floor_ = floor;
         hidden_frames_ -= hidden_count;
         auto kept = frames_.begin();
         for (auto& frame : hidden) {
@@ -894,11 +904,15 @@ private:
         }
         frames_ = std::move(hidden);
         const auto result = value ? value->integer_value() : std::nullopt;
-        // A value read from the hierarchy counts as one at every use.
-        if (result && hierarchy_reads_ == reads_before) {
-            known().emplace(bound.value(), *result);
+        const SvRangeBoundTable::Bound read { result,
+            std::exchange(hierarchy_reads_, hierarchy_before) != hierarchy_before,
+            std::exchange(frame_reads_, frames_before) != frames_before };
+        if (bounds != nullptr && result) {
+            bounds->finish(bound.value(), read);
+        } else if (bounds != nullptr) {
+            bounds->abandon(bound.value());
         }
-        return result;
+        return use(read);
     }
 
     /// The bounds of a declared range read here.
@@ -941,6 +955,17 @@ private:
         const auto width = type_width(type);
         return value_of_type(std::move(value), type, width,
             semantic::systemverilog_type_signed(specialization_, type));
+    }
+
+    /// The type of an element of an unpacked array (7.4.5).
+    [[nodiscard]] static semantic::sv::TypeReference array_element_type(
+        semantic::sv::TypeReference type)
+    {
+        type.unpacked_dimensions.erase(type.unpacked_dimensions.begin());
+        if (type.unpacked_dimensions.empty()) {
+            type.container_form.reset();
+        }
+        return type;
     }
 
     /// The bits a member path selects in a structure's value.
@@ -1493,13 +1518,7 @@ private:
             && (!type->container_form
                 || *type->container_form
                     == semantic::sv::TypeForm::static_array)) {
-            auto element = *type;
-            element.unpacked_dimensions.erase(
-                element.unpacked_dimensions.begin());
-            if (element.unpacked_dimensions.empty()) {
-                element.container_form.reset();
-            }
-            return declared(element);
+            return declared(array_element_type(*type));
         }
         if (const auto shape = packed_shape(record.operands.front())) {
             std::uint64_t width { 1U };
@@ -2652,24 +2671,14 @@ private:
     {
         if (base.packed_range && base.packed_range->left
             && base.packed_range->right) {
-            const auto left = *base.packed_range->left;
-            const auto right = *base.packed_range->right;
-            if (index < std::min(left, right)
-                || index > std::max(left, right)) {
+            // A range wider than the value selects no bit past its width
+            // (IEEE 1800-2017 11.5.1: x).
+            const auto offset = support::offset_from_right(
+                *base.packed_range->left, *base.packed_range->right, index);
+            if (!offset || *offset >= base.packed.width()) {
                 return std::nullopt;
             }
-            // The distance from the right bound, exact in unsigned
-            // arithmetic for any bounds; a range wider than the value
-            // selects no bit past its width (IEEE 1800-2017 11.5.1: x).
-            const auto offset = left >= right
-                ? static_cast<std::uint64_t>(index)
-                    - static_cast<std::uint64_t>(right)
-                : static_cast<std::uint64_t>(right)
-                    - static_cast<std::uint64_t>(index);
-            if (offset >= base.packed.width()) {
-                return std::nullopt;
-            }
-            return static_cast<std::uint32_t>(offset);
+            return static_cast<std::uint32_t>(*offset);
         }
         if (index < 0
             || static_cast<std::uint64_t>(index) >= base.width) {
@@ -2811,8 +2820,7 @@ private:
             return std::nullopt;
         }
         const auto integer = index->integer_value();
-        if (!integer || *integer < std::min(left, right)
-            || *integer > std::max(left, right)) {
+        if (!integer || !support::offset_from_right(left, right, *integer)) {
             // An out-of-range element reads the element type's default.
             return value_of_type(
                 make_value(PackedLogic4 { static_cast<std::uint32_t>(*width),
@@ -2823,7 +2831,7 @@ private:
                 element_type);
         }
         const auto ordinal = static_cast<std::size_t>(
-            *integer >= left ? *integer - left : left - *integer);
+            support::index_distance(left, *integer));
         if (actual) {
             auto element = array_element_value((*actual)[ordinal]);
             if (!element) {
@@ -2846,8 +2854,7 @@ private:
 
     /// The packed dimensions of a name or of an element of one, outermost
     /// first, when they are constant.
-    [[nodiscard]] std::optional<std::vector<std::pair<std::int64_t,
-        std::int64_t>>>
+    [[nodiscard]] std::optional<PackedShape>
     packed_shape(const semantic::ExpressionId expression)
     {
         const auto view = specialization_.find_expression(expression);
@@ -2960,32 +2967,22 @@ private:
                 if (!base || !index) {
                     return std::nullopt;
                 }
-                std::uint64_t element_width = 1U;
-                for (std::size_t level = 1U; level < shape->size(); ++level) {
-                    const auto& [left, right] = (*shape)[level];
-                    element_width *= static_cast<std::uint64_t>(
-                        std::max(left, right) - std::min(left, right) + 1);
-                }
+                const auto element_width = packed_element_width(*shape);
                 if (element_width > maximum_constant_width) {
                     return std::nullopt;
                 }
                 const auto width = static_cast<std::uint32_t>(element_width);
-                const auto integer = index->known()
-                    ? index->integer_value() : std::nullopt;
-                const auto [left, right] = shape->front();
-                if (!integer || *integer < std::min(left, right)
-                    || *integer > std::max(left, right)) {
+                const auto element = packed_element_offset(*shape, *index);
+                if (!element) {
                     return make_value(
                         PackedLogic4 { width,
                             base->domain == frontend::ValueDomain::Bit2
                                 ? Logic4::zero : Logic4::x },
                         false, false, base->domain);
                 }
-                const auto element = static_cast<std::uint64_t>(
-                    left >= right ? *integer - right : right - *integer);
                 auto packed = PackedLogic4 { width, Logic4::zero };
                 for (std::uint32_t bit = 0U; bit < width; ++bit) {
-                    const auto from = element * width + bit;
+                    const auto from = *element * width + bit;
                     if (from < base->packed.width()) {
                         packed.set(bit, runtime::to_logic4(
                             base->packed.get_logic9(from)));
@@ -4695,26 +4692,7 @@ private:
             if (found == values.end()) {
                 continue;
             }
-            key += found->second.canonical();
-            // The packed range is not part of the canonical identity; every
-            // field of it can reach the body (selects, their signedness).
-            if (const auto& range = found->second.packed_range) {
-                const auto bound = [&](const auto& value) {
-                    key += value ? ':' + std::to_string(*value) : std::string { ":-" };
-                };
-                const auto expression = [&](const auto& value) {
-                    key += value ? ':' + std::to_string(value->value())
-                                 : std::string { ":-" };
-                };
-                key += ":r";
-                bound(range->left);
-                bound(range->right);
-                expression(range->left_expression);
-                expression(range->right_expression);
-                key += ':' + std::to_string(range->source.value()) + ':'
-                    + (range->descending ? 'd' : 'a')
-                    + (range->element_signed ? 's' : 'u');
-            }
+            key += found->second.canonical_with_range();
         }
         return key;
     }
@@ -5133,8 +5111,7 @@ private:
             element.container_form.reset();
             auto width = support::with_stack([&] { return aggregate_width(element, depth + 1U); });
             for (const auto& [left, right] : *bounds) {
-                const auto count = static_cast<std::uint64_t>(
-                    std::max(left, right) - std::min(left, right)) + 1U;
+                const auto count = support::index_distance(left, right) + 1U;
                 if (!width || *width == 0U
                     || *width > maximum_constant_width / count) {
                     return std::nullopt;
@@ -5269,14 +5246,8 @@ private:
                 return std::nullopt;
             }
             const auto [left, right] = bounds->front();
-            const auto count = static_cast<std::uint64_t>(
-                std::max(left, right) - std::min(left, right)) + 1U;
-            auto element = type;
-            element.unpacked_dimensions.erase(
-                element.unpacked_dimensions.begin());
-            if (element.unpacked_dimensions.empty()) {
-                element.container_form.reset();
-            }
+            const auto count = support::index_distance(left, right) + 1U;
+            const auto element = array_element_type(type);
             const auto element_width = aggregate_width(element);
             if (!element_width) {
                 return std::nullopt;
@@ -6383,26 +6354,17 @@ private:
             if (shape && shape->size() > 1U) {
                 // An index of a multidimensional packed array writes one
                 // element of its outermost dimension (IEEE 1800-2017 7.4.5).
-                std::uint64_t element_width = 1U;
-                std::uint64_t total_width = 1U;
-                for (std::size_t level = 0U; level < shape->size(); ++level) {
-                    const auto& [left, right] = (*shape)[level];
-                    const auto extent = static_cast<std::uint64_t>(
-                        std::max(left, right) - std::min(left, right) + 1);
-                    if (level != 0U) {
-                        element_width *= extent;
-                    }
-                    total_width *= extent;
-                }
+                const auto element_width = packed_element_width(*shape);
+                const auto total_width = element_width
+                    * (support::index_distance(shape->front().first,
+                           shape->front().second) + 1U);
                 if (total_width > maximum_constant_width) {
                     return false;
                 }
                 const auto index = evaluate(record.operands.back());
-                const auto integer = index && index->known()
-                    ? index->integer_value() : std::nullopt;
-                const auto [left, right] = shape->front();
-                if (!integer || *integer < std::min(left, right)
-                    || *integer > std::max(left, right)) {
+                const auto element = index
+                    ? packed_element_offset(*shape, *index) : std::nullopt;
+                if (!element) {
                     return true;
                 }
                 if (base->packed.width() != total_width) {
@@ -6419,13 +6381,11 @@ private:
                     base->width = static_cast<std::uint32_t>(total_width);
                     base->unsized = false;
                 }
-                const auto element = static_cast<std::uint64_t>(
-                    left >= right ? *integer - right : right - *integer);
                 for (std::uint64_t bit = 0U; bit < element_width; ++bit) {
                     const auto state = bit < value.packed.width()
                         ? runtime::to_logic4(value.packed.get_logic9(bit))
                         : Logic4::zero;
-                    base->packed.set(element * element_width + bit,
+                    base->packed.set(*element * element_width + bit,
                         stored_state(state, four_state));
                 }
             } else if (record.kind == ExpressionKind::index
@@ -9383,6 +9343,13 @@ private:
                 if (!bound[index]) return false;
             }
         }
+        const auto without_value = [&](const semantic::sv::ClassParameter& parameter) {
+            if (error_.empty()) {
+                error_ = "class parameter '" + parameter.name + "' has no value";
+            }
+            frames_.pop_back();
+            return false;
+        };
         frames_.push_back(Frame { });
         frames_.back().class_owner = &owner;
         for (std::size_t index { }; index < bound.size(); ++index) {
@@ -9395,12 +9362,7 @@ private:
                     specialization_, specialization_.scope());
             }
             if (!value) {
-                if (error_.empty()) {
-                    error_ = "class parameter '" + parameter.name
-                        + "' has no value";
-                }
-                frames_.pop_back();
-                return false;
+                return without_value(parameter);
             }
             frames_.back().values.insert_or_assign(
                 parameter.declaration, std::move(*value));
@@ -9437,15 +9399,41 @@ private:
                 }
             }
             if (!assigned) {
-                if (error_.empty()) {
-                    error_ = "class parameter '" + parameter.name
-                        + "' has no value";
-                }
-                frames_.pop_back();
-                return false;
+                return without_value(parameter);
             }
         }
+        name_class_frame(owner);
         return true;
+    }
+
+    /// Finds the range bounds of the class frame just completed. A type
+    /// parameter's actual is not read here, so it is no part of the key.
+    void name_class_frame(const semantic::sv::ClassDeclaration& owner)
+    {
+        auto& frame = frames_.back();
+        frame.class_values.owner = &owner;
+        for (const auto& parameter : owner.parameters) {
+            auto& values = frame.class_values.values;
+            if (const auto value = frame.values.find(parameter.declaration);
+                value != frame.values.end()) {
+                values.push_back(value->second);
+            } else if (const auto array = frame.arrays.find(parameter.declaration);
+                array != frame.arrays.end()) {
+                values.insert(values.end(), array->second.elements.begin(),
+                    array->second.elements.end());
+            }
+        }
+        // A nested class reads its enclosing class's parameters too: those
+        // of the innermost frame of each other class.
+        SvRangeBoundTable::Key key { frame.class_values };
+        for (auto outer = std::next(frames_.rbegin()); outer != frames_.rend(); ++outer) {
+            if (outer->class_owner != nullptr
+                && std::ranges::find(key, outer->class_owner,
+                       &SvRangeBoundTable::ClassValues::owner) == key.end()) {
+                key.push_back(outer->class_values);
+            }
+        }
+        frame.bounds = &range_bounds_.specialization(key);
     }
 
     // True where `record` names a member of `owner` without a class or handle
@@ -9744,7 +9732,9 @@ private:
     bool type_of_value_read_ { };
     std::vector<Frame> frames_;
     std::size_t hidden_frames_ { }; // Taken out of frames_ by bound_value.
-    BoundValues bounds_; // The bounds read outside every class.
+    SvRangeBoundTable range_bounds_;
+    SvRangeBoundTable::Specialization& outer_bounds_
+        = range_bounds_.specialization({ });
     SeverityTaskRecord* effects_ { };
     std::uint64_t work_units_used_ { };
     support::ActiveSet<semantic::sv::TypeReference> aggregate_width_active_;

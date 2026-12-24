@@ -46,6 +46,9 @@ struct HirSystemVerilogConstant {
     integer_value() const noexcept;
     [[nodiscard]] std::string display() const;
     [[nodiscard]] std::string canonical() const;
+    /// canonical() and every field of the packed range: a select of the
+    /// value reads them.
+    [[nodiscard]] std::string canonical_with_range() const;
 };
 
 /// The states the bits of an integral type hold: `integer` (Integer) and the

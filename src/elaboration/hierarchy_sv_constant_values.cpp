@@ -1071,4 +1071,29 @@ std::string HirSystemVerilogConstant::canonical() const
         + nominal_type + ":v=" + bits;
 }
 
+std::string HirSystemVerilogConstant::canonical_with_range() const
+{
+    auto key = canonical();
+    if (!packed_range) {
+        return key;
+    }
+    const auto& range = *packed_range;
+    const auto bound = [&](const auto& value) {
+        key += value ? ':' + std::to_string(*value) : std::string { ":-" };
+    };
+    const auto expression = [&](const auto& value) {
+        key += value ? ':' + std::to_string(value->value())
+                     : std::string { ":-" };
+    };
+    key += ":r";
+    bound(range.left);
+    bound(range.right);
+    expression(range.left_expression);
+    expression(range.right_expression);
+    key += ':' + std::to_string(range.source.value()) + ':'
+        + (range.descending ? 'd' : 'a')
+        + (range.element_signed ? 's' : 'u');
+    return key;
+}
+
 } // namespace fsim::elaboration

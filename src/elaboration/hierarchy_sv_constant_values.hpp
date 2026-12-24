@@ -2,12 +2,16 @@
 #pragma once
 
 #include "hierarchy_sv_constant_evaluator.hpp"
+#include "fsim/support/index_distance.hpp"
 
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/runtime/logic.hpp"
 #include "fsim/runtime/packed_value.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 
+#include <vector>
+#include <utility>
+#include <ranges>
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <charconv>
@@ -205,5 +209,28 @@ void append_packed(Value& destination, const Value& operand);
 /// an integral value as a signed 64-bit integer (x and z bits as 0).
 [[nodiscard]] std::optional<Scalar> scalar_of(const Value& value,
     const ScalarKind kind, std::string& error);
+
+/// The bounds of a value's packed dimensions, outermost first.
+using PackedShape = std::vector<std::pair<std::int64_t, std::int64_t>>;
+
+/// The bits of an element of the outermost dimension (7.4.5).
+[[nodiscard]] inline std::uint64_t packed_element_width(const PackedShape& shape)
+{
+    std::uint64_t width = 1U;
+    for (const auto& [left, right] : shape | std::views::drop(1)) {
+        width *= support::index_distance(left, right) + 1U;
+    }
+    return width;
+}
+
+/// The elements to the right of the one `index` selects, if any.
+[[nodiscard]] inline std::optional<std::uint64_t> packed_element_offset(
+    const PackedShape& shape, const HirSystemVerilogConstant& index)
+{
+    const auto integer = index.known() ? index.integer_value() : std::nullopt;
+    return integer ? support::offset_from_right(
+                         shape.front().first, shape.front().second, *integer)
+                   : std::nullopt;
+}
 
 } // namespace fsim::elaboration::sv_constant_values

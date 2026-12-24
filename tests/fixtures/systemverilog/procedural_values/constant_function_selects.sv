@@ -559,6 +559,50 @@ initial begin
     `CK("run left",$left(K::V),4)
     `CK("run signed",K::SG < 0,1'b1) end endmodule
 
+// A range is computed once, not at every assignment: computed each time,
+// these functions exceed the work limit of a constant evaluation.
+package range_cost_package;
+  localparam int WIDTH = 5;
+  function automatic int steps(int w);
+    int r = 0;
+    for (int i = 0; i < 20000; i++) r = (r * 5 + i) % 8191;
+    return r * 0 + w;
+  endfunction
+endpackage
+
+class range_cost #(parameter int N = 3);
+  static function automatic int one(int i);
+    logic [range_cost_package::steps(N)-1:0] v;
+    v = i;
+    return v;
+  endfunction
+  static function automatic int many(int k);
+    logic [range_cost_package::steps(range_cost_package::WIDTH)-1:0] v;
+    many = 0;
+    for (int i = 0; i < k; i++) begin v = i; many += v; end
+  endfunction
+endclass
+
+module range_costs;
+  function automatic int module_many(int k);
+    logic [range_cost_package::steps(range_cost_package::WIDTH)-1:0] v;
+    module_many = 0;
+    for (int i = 0; i < k; i++) begin v = i; module_many += v; end
+  endfunction
+  function automatic int calls(int k);
+    calls = 0;
+    for (int i = 0; i < k; i++) calls += range_cost#(4)::one(i);
+  endfunction
+  localparam int IN_MODULE = module_many(4000);
+  localparam int IN_CLASS = range_cost#()::many(4000);
+  localparam int IN_CALLS = calls(4000);
+  initial begin
+    `CK("module range with a package constant", IN_MODULE, 62000)
+    `CK("class range with a package constant", IN_CLASS, 62000)
+    `CK("range of a class named at each call", IN_CALLS, 30000)
+  end
+endmodule
+
 // A range may call a function that is itself being evaluated (13.4.3).
 class range_recursion;
   static function automatic int first(int n);
@@ -614,6 +658,7 @@ module top;
   constant_values values();
   class_local_ranges locals();
   range_calls calls();
+  range_costs costs();
   class_type_widths widths();
   class_type_selects selects();
   class_value_ranges ranges();
