@@ -483,7 +483,8 @@ public:
         // cheaper than hashing.
         // A recursive function call re-evaluates an expression in a deeper
         // frame; only re-entry within one frame is a cycle.
-        const auto active = std::pair { frames_.size(), expression.value() };
+        const auto active = std::pair {
+            hidden_frames_ + frames_.size(), expression.value() };
         if (std::ranges::find(active_expressions_, active)
             != active_expressions_.end()) {
             error_ = "recursive SystemVerilog constant expression";
@@ -811,6 +812,8 @@ private:
         std::vector<Value> elements;
     };
 
+    using BoundValues = std::unordered_map<std::uint32_t, std::int64_t>;
+
     struct Frame {
         semantic::DeclarationId callable;
         const semantic::sv::TypeReference* return_type { };
@@ -825,6 +828,7 @@ private:
         // declarations (IEEE 1800-2023 12.6).
         std::map<std::uint32_t, Value> pattern_values;
         std::optional<Value> result;
+        BoundValues bounds; // Of a class frame: read with its parameters.
     };
     // Ends the innermost frame with its scope.
     struct FramePop {
@@ -861,13 +865,27 @@ private:
     [[nodiscard]] std::optional<std::int64_t> bound_value(
         const semantic::ExpressionId bound)
     {
+        const auto known = [&]() -> BoundValues& {
+            const auto class_frame = active_class_frame();
+            return class_frame == frames_.rend() ? bounds_ : class_frame->bounds;
+        };
+        if (const auto found = known().find(bound.value()); found != known().end()) {
+            if (const auto frame = active_class_frame(); frame != frames_.rend()) {
+                note_frame_read(frame);
+            }
+            return found->second;
+        }
+        const auto reads_before = hierarchy_reads_;
         auto hidden = std::exchange(frames_, { });
         for (auto& frame : hidden) {
             if (frame.class_owner != nullptr) {
                 frames_.push_back(std::move(frame));
             }
         }
+        const auto hidden_count = hidden.size() - frames_.size();
+        hidden_frames_ += hidden_count;
         const auto value = evaluate(bound);
+        hidden_frames_ -= hidden_count;
         auto kept = frames_.begin();
         for (auto& frame : hidden) {
             if (frame.class_owner != nullptr) {
@@ -875,7 +893,12 @@ private:
             }
         }
         frames_ = std::move(hidden);
-        return value ? value->integer_value() : std::nullopt;
+        const auto result = value ? value->integer_value() : std::nullopt;
+        // A value read from the hierarchy counts as one at every use.
+        if (result && hierarchy_reads_ == reads_before) {
+            known().emplace(bound.value(), *result);
+        }
+        return result;
     }
 
     /// The bounds of a declared range read here.
@@ -3484,46 +3507,17 @@ private:
         if (!operand) {
             return std::nullopt;
         }
-        if (record.operands.size() == 2U) {
-            const auto dimension = evaluate(record.operands.back());
-            const auto selected = dimension
-                ? nonnegative_count(*dimension, error_) : std::nullopt;
-            if (!selected || *selected != 1U) {
-                if (selected) {
-                    error_ = record.text
-                        + " supports only packed dimension 1";
-                }
-                return std::nullopt;
-            }
+        if (record.system_tf == support::SystemTf::bits) {
+            return make_known(operand->width, 32U, true, false,
+                frontend::ValueDomain::Integer);
         }
-        const auto left = operand->packed_range
-                && operand->packed_range->left
-            ? *operand->packed_range->left
-            : static_cast<std::int64_t>(operand->width - 1U);
-        const auto right = operand->packed_range
-                && operand->packed_range->right
-            ? *operand->packed_range->right : 0;
-        std::int64_t result { };
-        if (record.system_tf == support::SystemTf::bits || record.system_tf == support::SystemTf::size) {
-            result = operand->width;
-        } else if (record.system_tf == support::SystemTf::left) {
-            result = left;
-        } else if (record.system_tf == support::SystemTf::right) {
-            result = right;
-        } else if (record.system_tf == support::SystemTf::low) {
-            result = std::min(left, right);
-        } else if (record.system_tf == support::SystemTf::high) {
-            result = std::max(left, right);
-        } else if (record.system_tf == support::SystemTf::increment) {
-            result = left >= right ? 1 : -1;
-        } else if (record.system_tf == support::SystemTf::dimensions) {
-            result = 1;
-        } else if (record.system_tf == support::SystemTf::unpacked_dimensions) {
-            result = 0;
-        }
-        return make_known(
-            static_cast<std::uint64_t>(result), 32U, true, false,
-            frontend::ValueDomain::Integer);
+        // A packed value has one dimension.
+        const auto& range = operand->packed_range;
+        ArrayQueryDimensions dimensions;
+        dimensions.ranges.emplace_back(range && range->left ? *range->left
+                : static_cast<std::int64_t>(operand->width) - 1,
+            range && range->right ? *range->right : 0);
+        return evaluate_array_query(record, dimensions);
     }
 
     /// The effective type of a declaration in this specialization, kept per
@@ -9749,6 +9743,8 @@ private:
     // Whether expression_type read a value, whose type may differ by frame.
     bool type_of_value_read_ { };
     std::vector<Frame> frames_;
+    std::size_t hidden_frames_ { }; // Taken out of frames_ by bound_value.
+    BoundValues bounds_; // The bounds read outside every class.
     SeverityTaskRecord* effects_ { };
     std::uint64_t work_units_used_ { };
     support::ActiveSet<semantic::sv::TypeReference> aggregate_width_active_;

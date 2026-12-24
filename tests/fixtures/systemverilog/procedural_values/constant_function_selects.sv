@@ -559,6 +559,27 @@ initial begin
     `CK("run left",$left(K::V),4)
     `CK("run signed",K::SG < 0,1'b1) end endmodule
 
+// A range may call a function that is itself being evaluated (13.4.3).
+class range_recursion;
+  static function automatic int first(int n);
+    return n == 0 ? 3 : second(n);
+  endfunction
+  static function automatic int second(int n);
+    logic [first(0)-1:0] v;
+    v = n;
+    return v;
+  endfunction
+endclass
+
+module range_calls;
+  localparam int RECURSIVE = range_recursion::first(255);
+  if (range_recursion::first(255) != 7)
+    initial $display("range that calls its caller is wrong in a generate condition");
+  initial begin
+    `CK("range that calls its caller", RECURSIVE, 7)
+  end
+endmodule
+
 // A range is a constant expression: it never reads a local of the function,
 // also when the local has the name of the constant (7.4, 23.9).
 class ranged_locals #(parameter int w = 3); static function automatic int f(input logic [w-1:0] a); logic [w-1:0] w; int k; w = a; w = w + 1; k = w; return k * 100 + $bits(w); endfunction
@@ -592,6 +613,7 @@ endmodule
 module top;
   constant_values values();
   class_local_ranges locals();
+  range_calls calls();
   class_type_widths widths();
   class_type_selects selects();
   class_value_ranges ranges();
