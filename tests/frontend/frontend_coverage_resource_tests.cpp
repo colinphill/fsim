@@ -354,6 +354,38 @@ endclass
                     return diagnostic.code == "FSIM-SV-SEM-262";
                 }),
         "an extension without a parent covergroup rejects during resolution");
+
+    auto constructed = parse_verilog(
+        SourceText { "covergroup-inheritance-constructed.sv", R"(
+class root;
+  bit a;
+  covergroup samples;
+    coverpoint a;
+  endgroup
+  function new; samples = new; endfunction
+endclass
+class leaf extends root;
+  bit b;
+  covergroup extends samples;
+    coverpoint b;
+  endgroup
+  function new; super.new(); endfunction
+endclass
+)" },
+        StandardRevision::SystemVerilog2023);
+    std::vector<Diagnostic> constructed_diagnostics;
+    require(
+        constructed.ok()
+            && resolve_systemverilog_classes(
+                constructed.design, constructed_diagnostics)
+            && !resolve_systemverilog_covergroups(
+                constructed.design, constructed_diagnostics)
+            && std::ranges::any_of(
+                constructed_diagnostics,
+                [](const Diagnostic& diagnostic) {
+                    return diagnostic.code == "FSIM-SV-SEM-244";
+                }),
+        "an extension of a covergroup the base class constructs is refused");
 }
 
 void test_systemverilog_2023_real_coverpoints()

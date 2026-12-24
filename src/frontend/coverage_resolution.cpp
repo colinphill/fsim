@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_resolution.hpp"
+#include "coverage_class_objects.hpp"
 #include "coverage_instance_code.hpp"
 #include "parser_library.hpp"
 #include "fsim/frontend/coverage_cross_inventory.hpp"
@@ -608,6 +609,14 @@ namespace {
                 return false;
             }
             const auto& base = *entries[*base_index].declaration;
+            // The base class's `new` constructs the derived covergroup
+            // (19.4.1), not its own: fsim would sample the base's items.
+            if (base.constructed) {
+                report_class_covergroup_not_constructed(
+                    class_covergroup_extends, declaration.name_span, diagnostics);
+                states[index] = 2U;
+                return false;
+            }
             declaration.resolved_base_identity = base.canonical_identity;
             declaration.formals = base.formals;
             declaration.sampling = base.sampling;

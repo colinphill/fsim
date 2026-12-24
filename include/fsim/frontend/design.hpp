@@ -264,6 +264,8 @@ struct SystemVerilogCovergroupDeclaration {
     };
     std::string name;
     bool extends_parent { };
+    // Whether a method of the declaring class constructs it (`cg = new`).
+    bool constructed { };
     std::string resolved_base_identity;
     std::string owner_identity;
     std::string canonical_identity;

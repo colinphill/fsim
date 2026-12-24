@@ -25,6 +25,16 @@ void declare_class_covergroups(SystemVerilogClassDeclaration& declaration);
 void construct_class_covergroups(SystemVerilogClassDeclaration& declaration,
     std::vector<Diagnostic>& diagnostics);
 
+// What fsim does not construct of a covergroup that extends another's.
+inline constexpr std::string_view class_covergroup_extends {
+    "'extends' (IEEE 1800-2023 19.4.1)"
+};
+
+// Reports a covergroup of a class that fsim does not construct because of
+// `what`, where it would be constructed.
+void report_class_covergroup_not_constructed(std::string_view what,
+    const SourceSpan& span, std::vector<Diagnostic>& diagnostics);
+
 // The class method that is `method` of the class covergroup `covergroup`, or
 // of its coverpoint or cross `item`.
 [[nodiscard]] std::string class_covergroup_method(std::string_view covergroup,

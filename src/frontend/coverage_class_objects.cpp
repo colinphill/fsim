@@ -43,7 +43,7 @@ namespace {
         const SystemVerilogCovergroupDeclaration& covergroup)
     {
         if (covergroup.extends_parent)
-            return "'extends' (IEEE 1800-2023 19.4.1)";
+            return class_covergroup_extends;
         if (covergroup.sampling
             && covergroup.sampling->kind
                 == SystemVerilogCovergroupSamplingKind::Event)
@@ -135,11 +135,11 @@ namespace {
         }
     }
 
-    void construct_statements(const SystemVerilogClassDeclaration& declaration,
+    void construct_statements(SystemVerilogClassDeclaration& declaration,
         std::vector<Statement>& statements,
         std::vector<Diagnostic>& diagnostics);
 
-    void construct_statement(const SystemVerilogClassDeclaration& declaration,
+    void construct_statement(SystemVerilogClassDeclaration& declaration,
         Statement& statement, std::vector<Diagnostic>& diagnostics)
     {
         construct_statements(declaration, statement.statements, diagnostics);
@@ -170,14 +170,12 @@ namespace {
         if (covergroup == declaration.covergroups.end())
             return;
         if (const auto what = not_constructed(*covergroup); !what.empty()) {
-            diagnostics.push_back({ DiagnosticSeverity::Error,
-                "FSIM-SV-SEM-244",
-                "fsim does not construct a covergroup of a class with "
-                    + std::string { what },
-                statement.span, statement.span.expansion_stack });
+            report_class_covergroup_not_constructed(
+                what, statement.span, diagnostics);
             statement.kind = StatementKind::Null;
             return;
         }
+        covergroup->constructed = true;
         auto construction = coverage_construction(
             covergroup->name, *covergroup, &statement.value, statement.span);
         Statement block;
@@ -203,7 +201,7 @@ namespace {
         statement = std::move(block);
     }
 
-    void construct_statements(const SystemVerilogClassDeclaration& declaration,
+    void construct_statements(SystemVerilogClassDeclaration& declaration,
         std::vector<Statement>& statements,
         std::vector<Diagnostic>& diagnostics)
     {
@@ -217,6 +215,15 @@ namespace {
     }
 
 } // namespace
+
+void report_class_covergroup_not_constructed(const std::string_view what,
+    const SourceSpan& span, std::vector<Diagnostic>& diagnostics)
+{
+    diagnostics.push_back({ DiagnosticSeverity::Error, "FSIM-SV-SEM-244",
+        "fsim does not construct a covergroup of a class with "
+            + std::string { what },
+        span, span.expansion_stack });
+}
 
 std::string class_covergroup_method(const std::string_view covergroup,
     const std::string_view item, const CovergroupMethod method)
