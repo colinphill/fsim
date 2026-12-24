@@ -1,7 +1,8 @@
-// fsim-expect: FSIM-SV-SEM-481 once lines=7-21
-// fsim-expect: FSIM-SV-SEM-018 once lines=24-35
+// fsim-expect: FSIM-SV-SEM-481 once lines=8-22
+// fsim-expect: FSIM-SV-SEM-018 once lines=25-36
+// fsim-expect: FSIM-SV-SEM-411 once lines=39-47
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 2 analysis error cases, each checked on the reports within its lines= (run_analysis_error.cmake).
+// Topic file: 3 analysis error cases, each checked on the reports within its lines= (run_analysis_error.cmake).
 
 // ==== m45_sv_class_property_type_reference_without_var ====
 // IEEE 1800-2023 6.23: a type reference declaring a variable "shall be
@@ -33,3 +34,14 @@ module top_c1;
   Box #(.N(2), .N(3)) b;
 endmodule
 `resetall
+
+// ==== undeclared_name_in_a_sampling_event ====
+// A covergroup's sampling event names something declared (IEEE 1800-2023 19.3,
+// 23.9); it makes no implicit net (6.10).
+module undeclared_name_in_a_sampling_event;
+  int v;
+  covergroup g @(undeclared_sample);
+    coverpoint v;
+  endgroup
+  g c = new;
+endmodule

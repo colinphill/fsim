@@ -1010,6 +1010,8 @@ src/elaboration/hierarchy_sv_constant_enumerations.cpp
 src/elaboration/hierarchy_sv_constant_enumerations.hpp
 src/elaboration/hierarchy_sv_constant_evaluator.cpp
 src/elaboration/hierarchy_sv_constant_evaluator.hpp
+src/elaboration/hierarchy_sv_constant_expression.cpp
+src/elaboration/hierarchy_sv_constant_expression.hpp
 src/elaboration/hierarchy_sv_constant_operands.cpp
 src/elaboration/hierarchy_sv_constant_operands.hpp
 src/elaboration/hierarchy_sv_constant_program.cpp

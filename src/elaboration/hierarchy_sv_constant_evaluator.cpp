@@ -980,16 +980,55 @@ private:
             semantic::systemverilog_type_signed(specialization_, type));
     }
 
-    /// The type of an element of an unpacked array (7.4.5).
-    [[nodiscard]] static semantic::sv::TypeReference array_element_type(
-        semantic::sv::TypeReference type)
+    /// The type of an element of an unpacked array (7.4.5), with the states
+    /// and the range the type it names has.
+    [[nodiscard]] semantic::sv::TypeReference array_element_type(
+        semantic::sv::TypeReference type) const
     {
         type.unpacked_dimensions.erase(type.unpacked_dimensions.begin());
         if (type.unpacked_dimensions.empty()) {
             type.container_form.reset();
             type.container_element_types.clear();
+            if (type.target.target.valid()) {
+                const auto element = effective_aggregate_type(type);
+                type.four_state = element.four_state;
+                if (!type.packed_range) {
+                    type.packed_range = element.packed_range;
+                }
+            }
         }
         return type;
+    }
+
+    /// The type of `expression` when it is an unpacked array or an element
+    /// of one that its declaration gives a type (7.4.5); none otherwise.
+    [[nodiscard]] std::optional<semantic::sv::TypeReference>
+    unpacked_selection_type(const semantic::ExpressionId expression)
+    {
+        const auto view = specialization_.find_expression(expression);
+        if (!view || view->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& record = *view->systemverilog;
+        if (record.kind == ExpressionKind::index
+            && record.operands.size() == 2U
+            && !semantic::sv::index_selects_members(record)) {
+            const auto array = unpacked_selection_type(record.operands.front());
+            return array && !array->unpacked_dimensions.empty()
+                ? std::optional { array_element_type(*array) } : std::nullopt;
+        }
+        const auto declaration = named_declaration(expression);
+        if (!declaration || dotted_name(record)) {
+            return std::nullopt;
+        }
+        const auto& type = declaration_type(*declaration);
+        auto array = type ? std::optional { with_unpacked_dimensions(*type) }
+                          : std::nullopt;
+        const bool fixed = array && !array->unpacked_dimensions.empty()
+            && (!array->container_form
+                || *array->container_form
+                    == semantic::sv::TypeForm::static_array);
+        return fixed ? std::move(array) : std::nullopt;
     }
 
     /// The bits a member path selects in a structure's value.
@@ -998,6 +1037,8 @@ private:
         std::uint64_t width { };
         bool signed_value { };
         bool four_state { };
+        // The numbering of the bits, where it is declared.
+        std::optional<semantic::sv::PackedRange> range { };
     };
 
     enum class Flow : std::uint8_t { normal,
@@ -1085,29 +1126,8 @@ private:
     [[nodiscard]] bool unpacked_array_operand(
         const semantic::ExpressionId expression)
     {
-        std::size_t selected { };
-        for (auto view = specialization_.find_expression(expression);
-             view && view->systemverilog != nullptr; ++selected) {
-            const auto& record = *view->systemverilog;
-            if (record.kind == ExpressionKind::index
-                && record.operands.size() == 2U) {
-                view = specialization_.find_expression(
-                    record.operands.front());
-                continue;
-            }
-            if (record.kind != ExpressionKind::name || !record.referenced_name
-                || !record.referenced_name->selected || dotted_name(record)) {
-                return false;
-            }
-            const auto& type
-                = declaration_type(*record.referenced_name->selected);
-            if (!type) {
-                return false;
-            }
-            auto array = with_unpacked_dimensions(*type);
-            return array.unpacked_dimensions.size() > selected;
-        }
-        return false;
+        const auto type = unpacked_selection_type(expression);
+        return type && !type->unpacked_dimensions.empty();
     }
 
     [[nodiscard]] LocalUnpackedArray* find_local_array(
@@ -1494,7 +1514,7 @@ private:
         default:
             break;
         }
-        if (record.kind == ExpressionKind::call && record.text == "inside") {
+        if (is_membership(record)) {
             return bit;
         }
         if (const auto operand
@@ -1578,6 +1598,10 @@ private:
         const semantic::sv::Expression& record, const Declared& declared,
         const OfValue& of_value)
     {
+        if (const auto array = unpacked_selection_type(record.id);
+            array && array->unpacked_dimensions.empty()) {
+            return declared(*array);
+        }
         const auto base = specialization_.find_expression(
             record.operands.front());
         const auto selected = base && base->systemverilog != nullptr
@@ -1589,12 +1613,6 @@ private:
         const auto& type = selected ? declaration_type(*selected) : none;
         const bool member = selected
             && dotted_name(*base->systemverilog).has_value();
-        if (type && !member && !type->unpacked_dimensions.empty()
-            && (!type->container_form
-                || *type->container_form
-                    == semantic::sv::TypeForm::static_array)) {
-            return declared(array_element_type(*type));
-        }
         if (const auto shape = packed_shape(record.operands.front())) {
             std::uint64_t width { 1U };
             for (std::size_t level { 1U }; level < shape->size(); ++level) {
@@ -2943,6 +2961,73 @@ private:
                        : std::nullopt;
     }
 
+    /// An element of a local parameter of several unpacked dimensions whose
+    /// value is written as nested patterns (10.9.1).
+    [[nodiscard]] std::optional<std::pair<Value, semantic::sv::TypeReference>>
+    nested_pattern_element(const semantic::sv::Expression& record)
+    {
+        auto element_type = unpacked_selection_type(record.id);
+        if (!element_type || !element_type->unpacked_dimensions.empty()) {
+            return std::nullopt;
+        }
+        std::vector<semantic::ExpressionId> indices;
+        auto name = record.id;
+        for (auto view = specialization_.find_expression(name);
+             view && view->systemverilog != nullptr
+             && view->systemverilog->kind == ExpressionKind::index;
+             view = specialization_.find_expression(name)) {
+            indices.push_back(view->systemverilog->operands.back());
+            name = view->systemverilog->operands.front();
+        }
+        const auto declaration
+            = specialization_.find_declaration(*named_declaration(name));
+        const auto& source = *declaration->systemverilog;
+        if (!source.initializer
+            || (source.form != semantic::sv::DeclarationForm::local_parameter
+                && !source.array_local_parameter)) {
+            return std::nullopt;
+        }
+        const auto array = with_unpacked_dimensions(*source.type);
+        auto item = std::optional { *source.initializer };
+        std::reverse(indices.begin(), indices.end());
+        for (std::size_t level { }; level < indices.size(); ++level) {
+            const auto bounds
+                = range_bounds(array.unpacked_dimensions.at(level));
+            const auto index = bounds ? evaluate(indices[level]) : std::nullopt;
+            if (!index) {
+                return std::nullopt;
+            }
+            const auto integer = index->integer_value();
+            if (!integer || !support::offset_from_right(
+                    bounds->first, bounds->second, *integer)) {
+                item.reset();
+            }
+            if (!item) {
+                continue;
+            }
+            const auto pattern = specialization_.find_expression(*item);
+            const auto items = pattern && pattern->systemverilog != nullptr
+                    && pattern->systemverilog->kind
+                        == ExpressionKind::assignment_pattern
+                ? array_pattern_items(*pattern->systemverilog, bounds->first,
+                      bounds->second)
+                : std::nullopt;
+            if (!items) {
+                return std::nullopt;
+            }
+            item = items->at(static_cast<std::size_t>(
+                support::index_distance(bounds->first, *integer)));
+        }
+        auto element = item ? evaluate_typed(*item, *element_type)
+                            : variable_start_value(*element_type);
+        if (element && item) {
+            element = value_of_type(std::move(*element), *element_type);
+        }
+        return element ? std::optional { std::pair {
+                             std::move(*element), *element_type } }
+                       : std::nullopt;
+    }
+
     /// The type of what a name expression reads: its declaration's, or that
     /// of the member it selects (`s.m`, IEEE 1800-2017 7.2.1), which is
     /// stored in `member`.
@@ -4153,7 +4238,7 @@ private:
                 lhs.domain == rhs.domain ? lhs.domain
                                          : frontend::ValueDomain::Logic4);
         }
-        if (record.text == "inside" && record.operands.size() >= 2U) {
+        if (is_membership(record) && record.operands.size() >= 2U) {
             const auto left = evaluate(record.operands.front());
             if (!left) {
                 return std::nullopt;
@@ -5547,9 +5632,8 @@ private:
                                     const std::uint64_t offset,
                                     const std::uint64_t width,
                                     const semantic::sv::TypeReference& type) {
-            return selected_member(whole, { offset, width,
-                semantic::systemverilog_type_signed(specialization_, type),
-                effective_aggregate_type(type).four_state });
+            return selected_member(whole,
+                slice_of_type(offset, width, type));
         };
         if (record.kind == ExpressionKind::class_static_property
             || (record.kind == ExpressionKind::call
@@ -5645,6 +5729,8 @@ private:
                 || !packed_structure_array(type)) {
                 return std::nullopt;
             }
+        } else if (auto nested = nested_pattern_element(record)) {
+            return nested;
         }
         auto base = typed_constant(record.operands.front());
         const auto array = base ? packed_structure_array(base->second)
@@ -6134,6 +6220,15 @@ private:
         return std::pair { offset, *width };
     }
 
+    /// The bits of a member or element of type `type`.
+    [[nodiscard]] MemberSlice slice_of_type(const std::uint64_t offset,
+        const std::uint64_t width, const semantic::sv::TypeReference& type)
+    {
+        return { offset, width,
+            semantic::systemverilog_type_signed(specialization_, type),
+            effective_aggregate_type(type).four_state, vector_range(type) };
+    }
+
     /// The bit slice a member path selects in a packed aggregate, or in the
     /// bit stream of an unpacked structure (IEEE 1800-2017 7.2.1, 6.24.3).
     [[nodiscard]] std::optional<MemberSlice> member_slice(
@@ -6141,9 +6236,7 @@ private:
     {
         semantic::sv::TypeReference member;
         if (const auto slice = packed_member_slice(type, path, &member)) {
-            return MemberSlice { slice->first, slice->second,
-                semantic::systemverilog_type_signed(specialization_, member),
-                effective_aggregate_type(member).four_state };
+            return slice_of_type(slice->first, slice->second, member);
         }
         if (!unpacked_aggregate(type)) {
             return std::nullopt;
@@ -6232,6 +6325,7 @@ private:
         }
         auto result = make_value(std::move(bits), slice.signed_value, false,
             slice.four_state ? whole.domain : frontend::ValueDomain::Bit2);
+        result.packed_range = slice.range;
         if (!slice.four_state) {
             convert_to_two_state(result);
         }
@@ -9108,6 +9202,11 @@ private:
             return candidate.initializer
                 && real_valued(*candidate.initializer);
         }
+        case ExpressionKind::index: {
+            const auto element = unpacked_selection_type(expression);
+            return element && typedef_real_kind(*element, &specialization_)
+                != ScalarKind::None;
+        }
         case ExpressionKind::unary:
             return (record.text == "-" || record.text == "+") && operand(0U);
         case ExpressionKind::binary:
@@ -9724,141 +9823,6 @@ private:
 
 } // namespace
 
-bool hir_systemverilog_constant_expression(
-    const semantic::SpecializedHirUnit& specialization,
-    const semantic::ExpressionId expression)
-{
-    std::unordered_set<std::uint32_t> active;
-    const auto is_constant = [&](const auto& self,
-                                 const semantic::ExpressionId id,
-                                 const std::size_t depth) -> bool {
-        if (depth
-                > specialization.design().systemverilog_hir.expressions().size()
-            || !active.insert(id.value()).second) {
-            return false;
-        }
-        const auto view = specialization.find_expression(id);
-        bool result { };
-        if (view && view->systemverilog != nullptr) {
-            const auto& source = *view->systemverilog;
-            const auto operands_are_constant = [&] {
-                return std::ranges::all_of(source.operands,
-                    [&](const semantic::ExpressionId operand) {
-                        return support::with_stack([&] { return self(self, operand, depth + 1U); });
-                    });
-            };
-            const auto call_arguments_are_constant = [&] {
-                return std::ranges::all_of(source.call_arguments,
-                    [&](const semantic::sv::CallAssociation& argument) {
-                        return argument.actual
-                            && support::with_stack([&] { return self(self, *argument.actual, depth + 1U); });
-                    });
-            };
-            switch (source.kind) {
-            case ExpressionKind::integer_literal:
-                result = !source.decimal_literal
-                    || source.decimal_literal->kind
-                        != semantic::sv::DecimalLiteralKind::real;
-                break;
-            case ExpressionKind::boolean_literal:
-            case ExpressionKind::logic_literal:
-                result = true;
-                break;
-            case ExpressionKind::name:
-                // A genvar of an enclosing loop generate is a constant of
-                // the occurrence being elaborated (IEEE 1800-2017 27.4).
-                result = (source.referenced_name
-                             && source.referenced_name->selected
-                             && specialization.design()
-                                 .systemverilog_constant_declaration(
-                                     *source.referenced_name->selected))
-                    || std::ranges::any_of(
-                        specialization.specialization().hierarchy_identities,
-                        [&](const semantic::SpecializedHirNamedIdentity&
-                                identity) {
-                            return identity.name == source.text;
-                        });
-                break;
-            case ExpressionKind::unary:
-            case ExpressionKind::binary:
-            case ExpressionKind::index:
-            case ExpressionKind::slice:
-            case ExpressionKind::concatenation:
-            case ExpressionKind::replication:
-                result = !source.operands.empty()
-                    && operands_are_constant();
-                break;
-            // A class's parameter or local parameter (8.25.1).
-            case ExpressionKind::class_static_property: {
-                const auto identity = !source.class_member_identity.empty()
-                    ? std::string_view { source.class_member_identity }
-                    : source.marker
-                        == support::ExpressionMarker::sv_static_property
-                    ? std::string_view { source.marker_argument }
-                    : std::string_view { };
-                // The member's identifier and its class (gate BE R5).
-                const std::string_view member { source.marker_member };
-                const auto constant = specialization.design()
-                    .systemverilog_class_constant(identity, member);
-                const bool owner_holds = constant.formal != nullptr
-                    || (constant.property != nullptr
-                        && constant.property->parameter);
-                result = result || owner_holds;
-                break;
-            }
-            case ExpressionKind::call: {
-                const auto call_arguments_are_valid
-                    = operands_are_constant()
-                    && call_arguments_are_constant();
-                const bool sized_type_cast
-                    = source.marker == support::ExpressionMarker::sv_cast
-                    && source.operands.size() == 1U;
-                const bool expression_size_cast
-                    = semantic::sv::is_expression_size_cast(source);
-                const bool conditional = semantic::sv::is_conditional(source);
-                const bool constant_query
-                    = source.system_tf == support::SystemTf::bits
-                    || source.system_tf == support::SystemTf::left
-                    || source.system_tf == support::SystemTf::right
-                    || source.system_tf == support::SystemTf::low
-                    || source.system_tf == support::SystemTf::high
-                    || source.system_tf == support::SystemTf::size
-                    || source.system_tf == support::SystemTf::increment
-                    || source.system_tf == support::SystemTf::dimensions
-                    || source.system_tf == support::SystemTf::unpacked_dimensions;
-                const bool constant_function
-                    = source.referenced_name
-                    && source.referenced_name->selected
-                    && [&] {
-                           const auto declaration
-                               = specialization.find_declaration(
-                                   *source.referenced_name->selected);
-                           return declaration
-                               && declaration->systemverilog != nullptr
-                               && declaration->systemverilog->callable
-                               && declaration->systemverilog->callable
-                                      ->function;
-                       }();
-                result = constant_query
-                    || ((sized_type_cast || expression_size_cast
-                            || conditional || source.system_tf == support::SystemTf::clog2
-                            || source.system_tf == support::SystemTf::isunknown
-                            || source.system_tf == support::SystemTf::isunbounded
-                            || source.text == "inside"
-                            || constant_function)
-                        && call_arguments_are_valid);
-                break;
-            }
-            default:
-                break;
-            }
-        }
-        active.erase(id.value());
-        return result;
-    };
-    return is_constant(is_constant, expression, 0U);
-}
-
 frontend::ValueDomain hir_systemverilog_type_domain(
     const semantic::sv::TypeReference& type) noexcept
 {
@@ -10210,6 +10174,11 @@ convert_hir_systemverilog_constant(
             : type.signed_value);
 }
 
+bool is_membership(const semantic::sv::Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::call
+        && expression.text == "inside";
+}
 
 namespace {
 

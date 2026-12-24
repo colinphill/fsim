@@ -7351,9 +7351,7 @@ bool Lowerer::hir_expression_signed(
             return false;
         }
         if (expression->systemverilog != nullptr
-            && expression->systemverilog->kind
-                == semantic::sv::ExpressionKind::call
-            && expression->systemverilog->text == "inside") {
+            && is_membership(*expression->systemverilog)) {
             return false;
         }
         if (expression->systemverilog != nullptr
@@ -23581,8 +23579,7 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
                     ? frontend::ValueDomain::Bit2 : frontend::ValueDomain::Logic4;
             }
         }
-        if (source.kind == semantic::sv::ExpressionKind::call
-            && source.text == "inside") {
+        if (is_membership(source)) {
             return frontend::ValueDomain::Logic4;
         }
         if (source.kind == semantic::sv::ExpressionKind::call
@@ -28454,8 +28451,7 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                 return receiver->type->element_width;
             }
         }
-        if (source.kind == semantic::sv::ExpressionKind::call
-            && source.text == "inside") {
+        if (is_membership(source)) {
             return 1U;
         }
         if (source.kind == semantic::sv::ExpressionKind::call
@@ -37576,8 +37572,7 @@ bool Lowerer::can_lower_hir_expression(
             erase();
             return true;
         }
-        if (source.kind == semantic::sv::ExpressionKind::call
-            && source.text == "inside") {
+        if (is_membership(source)) {
             const auto item_supported = [&](
                                             const semantic::ExpressionId item) {
                 const auto record = specialized_hir_unit_->find_expression(

@@ -1158,6 +1158,7 @@ endif()
       src/elaboration/elaboration_constants.cpp
       src/elaboration/hierarchy_sv_array_pattern.cpp
       src/elaboration/hierarchy_sv_constant_evaluator.cpp
+      src/elaboration/hierarchy_sv_constant_expression.cpp
       src/elaboration/hierarchy_sv_constant_operands.cpp
       src/elaboration/hierarchy_sv_constant_strings.cpp
       src/elaboration/hierarchy_sv_constant_enumerations.cpp

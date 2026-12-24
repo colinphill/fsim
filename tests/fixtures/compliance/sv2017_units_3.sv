@@ -1524,6 +1524,7 @@ endmodule
 // (23.9, 26.3).
 package sv_array_size_names_pkg;
   localparam int P3 = 3;
+  localparam int L = 7;
   typedef byte key_t;
   typedef enum { A0, A1, A2, E3 } e_t;
   typedef logic [6:2] sized_t [P3];
@@ -1719,6 +1720,63 @@ module sv_array_size_names;
     int v [i];
     initial from_loop = $size(v);
   end
+  // What an element of a constant array of a named type is (6.12, 6.18,
+  // 7.2.1, 7.4.1): a real, a value with x and z, a member with its own range.
+  typedef real real_t;
+  typedef logic [3:0] nibble_t;
+  typedef nibble_t nibbles_t [2];
+  typedef struct packed { logic [4:3] a; logic [7:4] b; } ranged_t;
+  int real_product, unknown_kept, member_bit, member_part;
+  initial begin : element_types
+    localparam real_t R [2] = '{1.5, 2.25};
+    localparam int PRODUCT = R[1] * 4;
+    localparam nibbles_t X = '{4'b1x0z, 4'b0101};
+    localparam nibble_t FIRST = X[0];
+    localparam ranged_t S [2] = '{'{1, 10}, '{0, 5}};
+    localparam logic BIT = S[0].a[3];
+    localparam logic [1:0] PART = S[0].b[7:6];
+    real_product = PRODUCT;
+    unknown_kept = FIRST === 4'b1x0z;
+    member_bit = BIT;
+    member_part = PART;
+  end
+  // An x of an element is 0 in a two-state constant (6.3.1), also in a
+  // generate condition and a size.
+  localparam logic [3:0] UNKNOWN [2][2] = '{'{4'bxxx1, 5}, '{6, 7}};
+  localparam int TWO_STATE = UNKNOWN[0][0];
+  int two_state_size;
+  if (TWO_STATE == 1) begin : two_state
+    int list [TWO_STATE + 1];
+    initial two_state_size = $size(list);
+  end
+  // A class's own name, then an inherited one, then one around the class
+  // (8.13, 23.9), before a method declares a local of that name.
+  class OwnOverInherited extends Base;
+    typedef enum { N = 46 } own_t;
+    function int size();
+      int v [N];
+      int N = 2;
+      return $size(v) * 10 + N;
+    endfunction
+  endclass
+  class OuterOverImported extends Base;
+    function int size();
+      int v [L];
+      localparam int L = 3;
+      return $size(v) * 10 + L;
+    endfunction
+  endclass
+  class SizedBase #(int t = 1) extends Base;
+  endclass
+  class ByBaseParameter extends SizedBase #(24);
+    function int size();
+      int v [t];
+      return $size(v);
+    endfunction
+  endclass
+  OwnOverInherited own_over_inherited = new;
+  OuterOverImported outer_over_imported = new;
+  ByBaseParameter by_base_parameter = new;
   int failures;
   task automatic check(input string what, input int got, input int want);
     if (got != want) begin
@@ -1787,6 +1845,18 @@ module sv_array_size_names;
           element_member, 5);
     check("a member of a packed array constant's element",
           packed_member, 3);
+    check("a real element of a named type", real_product, 9);
+    check("x and z of an element of a named type", unknown_kept, 1);
+    check("a bit of a member with its own range", member_bit, 1);
+    check("a part of a member with its own range", member_part, 2);
+    check("an element with x in a two-state constant", TWO_STATE + 1, 2);
+    check("a two-state constant as a size", two_state_size, 2);
+    check("a class's enumeration value over an inherited constant",
+        own_over_inherited.size(), 462);
+    check("a module's constant over an imported one",
+        outer_over_imported.size(), 23);
+    check("a base class's parameter over its own base's type",
+        by_base_parameter.size(), 24);
     check("an element of a two-dimensional constant",
           two_dimensions, 3);
     check("a member of an element in a constant function",

@@ -3201,6 +3201,17 @@ private:
         const semantic::ScopeId inner,
         const std::optional<semantic::DeclarationId> found) const
     {
+        const auto path = sv::name_path(name);
+        // What the scope `scope` itself declares, never what it imports or
+        // what is around it.
+        const auto declared_in = [&](const semantic::ScopeId scope)
+            -> std::optional<semantic::DeclarationId> {
+            const auto declared
+                = design_.systemverilog_declarations_named_in_scope(
+                    scope, path.last());
+            return declared && !declared->empty()
+                ? std::optional { declared->front() } : std::nullopt;
+        };
         const auto declaration = found
             ? design_.find_declaration(*found) : std::nullopt;
         for (auto current = std::optional { inner }; current;) {
@@ -3209,19 +3220,17 @@ private:
                     && declaration->systemverilog->scope == *current))
                 break;
             const auto* base = design_.systemverilog_class_of_body_scope(*current);
+            if (base != nullptr) {
+                if (const auto own = declared_in(*current))
+                    return own;
+            }
             std::unordered_set<const sv::ClassDeclaration*> visited;
             while (base != nullptr && base->base && visited.insert(base).second) {
                 base = design_.systemverilog_class_with_declaration_identity(
                     base->base->declaration_identity);
-                const auto* const unit = base != nullptr
-                    ? scope_unit(base->scope) : nullptr;
-                if (unit == nullptr)
+                if (base == nullptr)
                     break;
-                const semantic::CompiledDesignResolver resolver {
-                    design_, unit->id };
-                if (const auto member = resolver.resolve_systemverilog(
-                        sv::name_path(name), base->scope, { }, base->scope)
-                        .unique())
+                if (const auto member = declared_in(base->scope))
                     return member;
             }
             current = scope->parent;

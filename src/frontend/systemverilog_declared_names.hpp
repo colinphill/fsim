@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,12 +65,19 @@ public:
   }
 
   /// Declares what class `identity` declares and inherits (8.13), as a
-  /// class derived from it does.
-  void inherit(const std::string_view identity) {
-    if (const auto found
-        = classes_.find(support::systemverilog_symbol(identity));
-        found != classes_.end()) {
-      for (const auto& [name, entry] : found->second) declare(name, entry);
+  /// class derived from it does. A name scope `derived` has declared, such as
+  /// a parameter of the derived class, hides the inherited one (8.14, 23.9).
+  void inherit(const std::string_view identity,
+      const Scope* const derived = nullptr) {
+    const auto found = classes_.find(support::systemverilog_symbol(identity));
+    if (found == classes_.end()) return;
+    std::unordered_set<support::SymbolId, support::SymbolHash> own;
+    for (auto index = derived != nullptr ? derived->first_ : declared_.size();
+         index < declared_.size(); ++index) {
+      own.insert(declared_[index].first);
+    }
+    for (const auto& [name, entry] : found->second) {
+      if (!own.contains(name)) declare(name, entry);
     }
   }
 

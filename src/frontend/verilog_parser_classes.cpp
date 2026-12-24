@@ -859,7 +859,8 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
   std::vector<Token> base_constructor_arguments;
   if (match_keyword("extends")) {
     declaration.base = parse_base();
-    declared_names_.inherit(named_class_identity(declaration.base->name_path));
+    declared_names_.inherit(
+        named_class_identity(declaration.base->name_path), &*body_names);
     if (!interface_class && at(TokenKind::LeftParen)) {
       std::size_t depth {};
       do {
@@ -925,7 +926,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
             "FSIM-SV-PARSE-369");
         declaration.extended_interfaces.push_back(parse_base());
         declared_names_.inherit(named_class_identity(
-            declaration.extended_interfaces.back().name_path));
+            declaration.extended_interfaces.back().name_path), &*body_names);
       }
     }
   }

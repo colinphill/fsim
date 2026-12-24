@@ -10900,9 +10900,7 @@ std::optional<RegisterId> Lowerer::lower_hir_membership_expression(
         ? specialized_hir_unit_->find_expression(expression_id)
         : std::nullopt;
     if (!expression || expression->systemverilog == nullptr
-        || expression->systemverilog->kind
-            != semantic::sv::ExpressionKind::call
-        || expression->systemverilog->text != "inside") {
+        || !is_membership(*expression->systemverilog)) {
         return std::nullopt;
     }
     const auto& source = *expression->systemverilog;
@@ -28451,8 +28449,7 @@ report(
         result = lower_hir_vhdl_file_call(expression_id);
         release_hir_vhdl_global_files(files);
     } else if (expression->systemverilog != nullptr
-        && expression->systemverilog->kind == semantic::sv::ExpressionKind::call
-        && expression->systemverilog->text == "inside") {
+        && is_membership(*expression->systemverilog)) {
         result = lower_hir_membership_expression(expression_id);
     } else if (source.call
         && source.marker == support::ExpressionMarker::sv_type) {
@@ -28692,34 +28689,32 @@ report(
             } else {
                 const auto initializer_expression
                     = specialized_hir_unit_->find_expression(*initializer);
-                const auto declaration_record
-                    = specialized_hir_unit_->find_declaration(*declaration);
+                const bool vhdl_subtype = declared && declared->vhdl != nullptr
+                    && declared->vhdl->subtype;
                 const auto contextual_aggregate
                     = initializer_expression
                     && initializer_expression->vhdl != nullptr
                     && initializer_expression->vhdl->kind
                         == semantic::vhdl::ExpressionKind::aggregate
-                    && declaration_record
-                    && declaration_record->vhdl != nullptr
-                    && declaration_record->vhdl->subtype;
+                    && vhdl_subtype;
                 const auto contextual_packed_pattern
                     = initializer_expression
                     && initializer_expression->systemverilog != nullptr
-                    && declaration_record
-                    && declaration_record->systemverilog != nullptr
-                    && declaration_record->systemverilog->type
+                    && declared
+                    && declared->systemverilog != nullptr
+                    && declared->systemverilog->type
                     ? hir_systemverilog_packed_pattern_operand(
                           *initializer,
-                          *declaration_record->systemverilog->type)
+                          *declared->systemverilog->type)
                     : std::nullopt;
                 if (contextual_aggregate) {
                     result = lower_hir_vhdl_aggregate(
                         *initializer, width,
-                        &*declaration_record->vhdl->subtype);
+                        &*declared->vhdl->subtype);
                 } else if (contextual_packed_pattern) {
                     result = lower_hir_systemverilog_packed_pattern(
                         *contextual_packed_pattern,
-                        *declaration_record->systemverilog->type,
+                        *declared->systemverilog->type,
                         width);
                 } else if (const auto initializer_kind
                     = hir_systemverilog_scalar_kind(*initializer);
@@ -28740,21 +28735,23 @@ report(
                             *real_initializer, initializer_kind,
                             width != 0U ? width : 64U);
                     }
-                } else if (initializer_expression
-                    && initializer_expression->vhdl != nullptr
-                    && initializer_expression->vhdl->kind
-                        == semantic::vhdl::ExpressionKind::conditional
-                    && declaration_record
-                    && declaration_record->vhdl != nullptr
-                    && declaration_record->vhdl->subtype) {
+                } else {
                     // Each alternative of a conditional initializer has the
                     // object's subtype (IEEE 1076-2019 9.2.10).
+                    const bool alternatives = initializer_expression
+                        && initializer_expression->vhdl != nullptr
+                        && initializer_expression->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::conditional
+                        && vhdl_subtype;
                     result = lower_hir_expression(*initializer, width,
                         frontend::SystemVerilogScalarKind::None,
-                        &*declaration_record->vhdl->subtype);
-                } else {
-                    result = lower_hir_expression(*initializer, width);
+                        alternatives ? &*declared->vhdl->subtype : nullptr);
                 }
+                // x and z are 0 in a two-state parameter (6.11.2).
+                if (result && declared && declared->systemverilog != nullptr
+                    && hir_expression_domain(expression_id, hir_process_scope_)
+                        == frontend::ValueDomain::Bit2)
+                    result = convert_to_two_state(*result);
             }
         }
     } else if (scalar_literal) {

@@ -5221,7 +5221,7 @@ Lowerer::hir_inline_constraints(
             if (source.text == "?:") {
                 return TemplateKind::Conditional;
             }
-            if (source.text == "inside") {
+            if (is_membership(source)) {
                 return TemplateKind::InsideSet;
             }
             if (source.text == "dist") {

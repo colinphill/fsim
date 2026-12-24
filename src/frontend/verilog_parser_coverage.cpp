@@ -1489,6 +1489,12 @@ VerilogParser::parse_covergroup_declaration(
         if (diagnostics_.size() == diagnostics_before) {
             const auto first_reference = implicit_net_references_.size();
             read_covergroup_expressions(declaration, start);
+            // The sampling event names something declared: a definition makes
+            // no implicit net (IEEE 1800-2023 6.10, 19.3).
+            for (auto index = first_reference;
+                 index < implicit_net_references_.size(); ++index) {
+                implicit_net_references_[index].declares = false;
+            }
             forget_formal_references(first_reference);
         }
     }
