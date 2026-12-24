@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "coverage_class_objects.hpp"
 #include "fsim/frontend/class_resolution.hpp"
 #include "parser_library.hpp"
 #include "fsim/frontend/class_specialization_selection.hpp"
@@ -1011,6 +1012,9 @@ bool parser_library::resolve_systemverilog_classes(
     }
   }
   for (auto& entry : entries) {
+    declare_class_covergroups(*entry.declaration);
+  }
+  for (auto& entry : entries) {
     // Whether a generate block is instantiated depends on parameter values
     // bound at elaboration, and an unselected block is not elaborated
     // (IEEE 1800-2017 27.5), so its classes still gain resolved names but
@@ -1225,6 +1229,9 @@ bool parser_library::resolve_systemverilog_classes(
     prototype->is_extern = false;
     prototype->out_of_block_definition = true;
     prototype->defined = true;
+  }
+  for (auto& entry : entries) {
+    construct_class_covergroups(*entry.declaration, diagnostics);
   }
   if (std::none_of(
           diagnostics.begin()

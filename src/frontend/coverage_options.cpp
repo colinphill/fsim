@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_options.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -282,6 +284,30 @@ bool systemverilog_coverage_option_allowed(
     return false;
 }
 
+bool systemverilog_coverage_option_is_item_default(
+    const SystemVerilogCoverageOption option) noexcept
+{
+    switch (option) {
+    case SystemVerilogCoverageOption::at_least:
+    case SystemVerilogCoverageOption::auto_bin_max:
+    case SystemVerilogCoverageOption::cross_num_print_missing:
+    case SystemVerilogCoverageOption::cross_retain_auto_bins:
+    case SystemVerilogCoverageOption::detect_overlap:
+        return true;
+    case SystemVerilogCoverageOption::name:
+    case SystemVerilogCoverageOption::weight:
+    case SystemVerilogCoverageOption::goal:
+    case SystemVerilogCoverageOption::comment:
+    case SystemVerilogCoverageOption::per_instance:
+    case SystemVerilogCoverageOption::get_inst_coverage:
+    case SystemVerilogCoverageOption::strobe:
+    case SystemVerilogCoverageOption::merge_instances:
+    case SystemVerilogCoverageOption::distribute_first:
+        return false;
+    }
+    return false;
+}
+
 bool systemverilog_coverage_option_procedural(
     const SystemVerilogCoverageOption option) noexcept
 {
@@ -354,17 +380,17 @@ SystemVerilogCovergroupInstanceOptions systemverilog_covergroup_initial_options(
         != 0U;
     apply_assignments(
         result.covergroup, declaration.option_assignments, Scope::Instance);
+    std::vector<SystemVerilogCovergroupOptionAssignment> defaults;
+    std::ranges::copy_if(declaration.option_assignments,
+        std::back_inserter(defaults), [](const auto& assignment) {
+            const auto option = systemverilog_coverage_option(assignment.name);
+            return option
+                && systemverilog_coverage_option_is_item_default(*option);
+        });
     result.items.reserve(declaration.coverage_declarations.size());
     for (const auto& item : declaration.coverage_declarations) {
-        // weight, goal and comment of the covergroup are its own; the other
-        // options are the defaults of its coverpoints and crosses.
         SystemVerilogCoverageOptionValues values;
-        values.at_least = result.covergroup.at_least;
-        values.auto_bin_max = result.covergroup.auto_bin_max;
-        values.cross_num_print_missing
-            = result.covergroup.cross_num_print_missing;
-        values.cross_retain_auto_bins = result.covergroup.cross_retain_auto_bins;
-        values.detect_overlap = result.covergroup.detect_overlap;
+        apply_assignments(values, defaults, Scope::Instance);
         apply_assignments(values, item.option_assignments, Scope::Instance);
         result.items.push_back(std::move(values));
     }

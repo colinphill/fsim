@@ -65,12 +65,16 @@ public:
         SimulationTick,
         std::uint64_t)>;
     using CoverageQueryHook = std::function<PackedLogic4(
-        const CoverageQuery&)>;
+        const CoverageQuery&,
+        // The handle in the query's `object` register (0 when its kind has
+        // none).
+        std::uint64_t object)>;
     /// Reads or assigns the option `CoverageOption` names: an assignment
     /// takes `value` (an integral option) or `text` (a string option), a
-    /// read sets the one the option has.
-    using CoverageOptionHook = std::function<void(
-        const CoverageOption&, PackedLogic4& value, std::string& text)>;
+    /// read sets the one the option has. `object` is the handle in the
+    /// operation's `object` register (0 when it is not of_object()).
+    using CoverageOptionHook = std::function<void(const CoverageOption&,
+        std::uint64_t object, PackedLogic4& value, std::string& text)>;
     using VhdlPslApiHook = std::function<bool(
         VhdlPslApiKind, std::optional<bool>)>;
     /// Runs the PSL monitors of a VhdlPslSample of `process` (gate BD2

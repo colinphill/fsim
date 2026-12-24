@@ -2,6 +2,7 @@
 #pragma once
 
 
+#include "fsim/frontend/coverage_options.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -639,6 +640,42 @@ class Resolver final {
       const Scope& scope,
       const Type& expected);
   void resolve_task_call(Statement& statement, const Scope& scope);
+  // A covergroup of an object's class (IEEE 1800-2023 19.4), or its coverage
+  // declaration item - 1: the selections that are its handle and the object.
+  struct ClassCovergroupItem {
+    Expression handle;
+    Expression object;
+    const SystemVerilogCovergroupDeclaration* covergroup{};
+    std::uint32_t item{};
+  };
+  struct ClassCovergroupOption {
+    Expression handle;
+    std::uint32_t item{};
+    SystemVerilogCoverageOption option{};
+  };
+  struct Selection {
+    Expression object;
+    std::string member;
+    // The member is named alone: the object is the one a method runs in.
+    bool implicit{};
+  };
+  [[nodiscard]] static std::optional<Selection> written_selection(
+      const Expression& expression);
+  [[nodiscard]] static std::optional<Selection> member_selection(
+      const Expression& expression, const Scope& scope);
+  [[nodiscard]] std::optional<ClassCovergroupItem> class_covergroup_item(
+      const Expression& receiver, const Scope& scope);
+  [[nodiscard]] std::optional<ClassCovergroupOption> class_covergroup_option(
+      const Expression& expression, const Scope& scope);
+  [[nodiscard]] std::optional<std::pair<Expression, std::string>>
+  class_covergroup_call(const Expression& receiver, std::string_view name,
+      const Scope& scope);
+  // Makes the call `.m(...)` of `o.cg` or `o.cg.c` the call of the method of
+  // the class that is it (class_covergroup_call); any other call is kept.
+  void name_class_covergroup_method(Expression& call, const Scope& scope);
+  // The same for a type's `C::cg::get_coverage()`.
+  void name_class_covergroup_type_method(
+      Expression& call, const Scope& scope);
   void resolve_member_sensitivity(
       Sensitivity& sensitivity, const Scope& scope);
   // As resolve_member_sensitivity, for a property of a class object or a

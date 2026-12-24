@@ -230,6 +230,9 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             }
         } else if constexpr (std::is_same_v<T, CoverageQuery>) {
             write = op.destination;
+            if (op.kind == CoverageQueryKind::covergroup_object) {
+                reads.push_back(op.object);
+            }
         } else if constexpr (std::is_same_v<T, CoverageOption>) {
             // An integral option's register; a string option's is a string
             // register.
@@ -239,6 +242,9 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
                 } else {
                     write = op.value;
                 }
+            }
+            if (op.of_object()) {
+                reads.push_back(op.object);
             }
         } else if constexpr (std::is_same_v<T, SvaOperation>) {
             // A concurrent assertion's monitor (IEEE 1800-2023 16.14): a tick

@@ -15,6 +15,12 @@ namespace fsim::runtime {
 /// structural frontend node.
 struct SystemVerilogCoverageDeclarationReference {
     std::string canonical_identity;
+    // The compiled covergroup's identity. A covergroup of a parameterized
+    // class is a type of its own in each specialization of the class (IEEE
+    // 1800-2023 8.25, 19.4), with its own canonical identity.
+    std::string definition;
+    // That class specialization; empty for any other covergroup.
+    std::string class_specialization;
 };
 
 /// Mutable, parser-independent functional-coverage state. Covergroup

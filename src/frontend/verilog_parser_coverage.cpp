@@ -1996,6 +1996,14 @@ void VerilogParser::structure_covergroup_options(
                     *option.name_token,
                     "FSIM-SV-SEM-217",
                     "fsim applies option.detect_overlap only with a constant value");
+            } else if (type_scope) {
+                // The options of the type hold before any instance does
+                // (19.7.1); the parser knows the value of a literal only.
+                error(
+                    *option.name_token,
+                    "FSIM-SV-SEM-217",
+                    "fsim applies type_option." + option.name
+                        + " only with a literal value");
             }
             continue;
         }

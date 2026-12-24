@@ -128,6 +128,12 @@ void assign_systemverilog_coverage_type_option_text(
     SystemVerilogCoverageOption option,
     SystemVerilogCoverageOptionLevel level) noexcept;
 
+/// Whether the option's value for a covergroup is the default of its
+/// coverpoints and crosses (IEEE 1800-2023 19.7): all but those that are the
+/// covergroup's own.
+[[nodiscard]] bool systemverilog_coverage_option_is_item_default(
+    SystemVerilogCoverageOption option) noexcept;
+
 /// Whether a procedural assignment may set `option` after the covergroup is
 /// instantiated (19.7): per_instance and get_inst_coverage are set only in
 /// the covergroup definition, and auto_bin_max, detect_overlap and

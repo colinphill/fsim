@@ -27,6 +27,22 @@ namespace fsim::frontend {
     return support::member_identity(scope, member);
 }
 
+// The scope of the members of a class's covergroups, and the covergroup
+// `covergroup` of the class `class_identity` of the library `library`.
+[[nodiscard]] inline std::string class_coverage_scope(
+    const std::string_view library, const std::string_view class_identity)
+{
+    return (library.empty() ? std::string { "work" } : std::string { library })
+        + "." + std::string { class_identity };
+}
+[[nodiscard]] inline std::string class_covergroup_identity(
+    const std::string_view library, const std::string_view class_identity,
+    const std::string_view covergroup)
+{
+    return coverage_member_identity(
+        class_coverage_scope(library, class_identity), covergroup);
+}
+
 // `member` of the nested scope `inner` of `scope` (a sample() formal of a
 // covergroup: `cg::sample::x`, 19.8.1).
 [[nodiscard]] inline std::string coverage_member_identity(

@@ -13,10 +13,10 @@ inline constexpr std::uint32_t kRuntimeStateSchema = 156;
 /// The specializations' VPI tables payload (Q-C4-7 s2a).
 inline constexpr std::uint32_t kVpiTablesStateSchema = 2;
 inline constexpr std::uint32_t kSemanticStateSchema = 10;
-inline constexpr std::uint32_t kDesignIrStateSchema = 31;
+inline constexpr std::uint32_t kDesignIrStateSchema = 32;
 inline constexpr std::uint32_t kCompiledHirBundleSchema = 16;
-inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 70;
-inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 12;
+inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 71;
+inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 13;
 inline constexpr std::uint32_t kSystemVerilogUvmStateSchema = 4;
 inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 13;
 inline constexpr std::uint32_t kVhdlHirStateSchema = 43;

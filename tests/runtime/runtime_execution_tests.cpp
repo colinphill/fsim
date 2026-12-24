@@ -1252,7 +1252,7 @@ void test_simir_postponed_process_ordering()
             ++coverage_samples;
         });
     coverage_runtime.set_coverage_query_hook([&](
-        const fsim::runtime::simir::CoverageQuery& query) {
+        const fsim::runtime::simir::CoverageQuery& query, std::uint64_t) {
         ++coverage_queries;
         require(query.item == 0U
                 && (query.kind == CoverageQueryKind::covergroup_instance

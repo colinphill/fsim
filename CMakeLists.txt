@@ -864,6 +864,8 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/class_inheritance.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/uvm_roles.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_database_systemverilog.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_class_objects.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_instance_code.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_resolution.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/parser.cpp"
@@ -1239,7 +1241,8 @@ add_library(
     src/elaboration/lowerer_hir_callable_memo.cpp
     src/elaboration/lowerer_hir_shared_subprogram.cpp
     src/elaboration/lowerer_hir_container.cpp
-    src/elaboration/lowerer_hir_coverage_fsm.cpp
+    src/elaboration/lowerer_hir_coverage.cpp
+  src/elaboration/lowerer_hir_coverage_fsm.cpp
     src/elaboration/lowerer_hir_value_path.cpp
     src/elaboration/lowerer_hir_vhdl_shape.cpp
     src/elaboration/lowerer_hir_expression.cpp

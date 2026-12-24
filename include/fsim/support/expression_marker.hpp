@@ -62,6 +62,11 @@ enum class ExpressionMarker : std::uint8_t {
     // A covergroup instance option read (IEEE 1800-2023 19.7); payload:
     // runtime identity, operands: the item and the option (coverage_options).
     sv_coverage_option,
+    // A new object of a class's covergroup (19.4), its handle; payload:
+    // declaration identity. A handle takes the place of the identity in
+    // sv_coverage_query_instance (its last operand) and in
+    // sv_coverage_sample_* (the first argument).
+    sv_coverage_new,
     new_array,
     stream_left,
     stream_right,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fsim/runtime/file_scanning.hpp"
+#include "simir_coverage_register_access.hpp"
 #include "fsim/runtime/foreign_call_process.hpp"
 #include "fsim/runtime/scope_randomize.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
@@ -1962,65 +1963,52 @@ void Interpreter::Impl::handle_boundary(
         process.pc = instruction;
         fail(process, "code coverage counter service is unavailable");
     }
-    if (const auto* query
-        = fsim::runtime::simir::operation_get_if<CoverageQuery>(&operation)) {
-        if (query->kind > CoverageQueryKind::covergroup_instance
-            || (query->kind >= CoverageQueryKind::covergroup_type
-                && query->identity.empty())) {
-            process.pc = instruction;
-            fail(process, "coverage query kind is invalid");
-        }
-        if (!coverage_query_hook) {
-            process.pc = instruction;
-            fail(process, "coverage query service is unavailable");
-        }
+    const auto* const coverage_query
+        = fsim::runtime::simir::operation_get_if<CoverageQuery>(&operation);
+    const auto* const coverage_option
+        = fsim::runtime::simir::operation_get_if<CoverageOption>(&operation);
+    if (coverage_query != nullptr || coverage_option != nullptr) {
         if (!process.executor) {
             process.pc = instruction;
-            fail(process, "coverage query boundary requires an executor");
+            fail(process, "coverage boundary requires an executor");
         }
-        auto value = coverage_query_hook(*query);
-        if (value.width() != 64U || value.is_logic9()) {
-            process.pc = instruction;
-            fail(process, "coverage query service returned an invalid real payload");
-        }
-        process.executor->write_register(query->destination, value);
-        return;
-    }
-    if (const auto* option
-        = fsim::runtime::simir::operation_get_if<CoverageOption>(&operation)) {
-        if (!coverage_option_hook || !process.executor) {
-            process.pc = instruction;
-            fail(process, "coverage option service is unavailable");
-        }
-        const bool text = support::coverage_option_string(option->option);
-        PackedLogic4 value;
-        std::string string;
-        if (option->write && text) {
-            string = process.executor->read_string_register(option->text);
-        } else if (option->write) {
-            value = process.executor->read_register(option->value, 32U);
-        }
-        if (option->write && option->nonblocking) {
-            // `v.option.m <= e` (IEEE 1800-2023 10.4.2): the value
-            // evaluated now, set in the time slot's NBA region (4.4.2.6).
-            const auto origin = capture_signal_change_origin(
-                process.id, SignalUpdateDomain::systemverilog_nba);
-            scheduler.schedule_systemverilog(origin.phase, process.id,
-                [this, deferred = *option, deferred_value = std::move(value),
-                    deferred_text = std::move(string)](Scheduler&) mutable {
-                    coverage_option_hook(deferred, deferred_value, deferred_text);
-                });
-            return;
-        }
-        coverage_option_hook(*option, value, string);
-        if (!option->write && text) {
-            process.executor->write_string_register(option->text, string);
-        } else if (!option->write) {
-            if (value.width() != 32U || value.is_logic9()) {
-                process.pc = instruction;
-                fail(process, "coverage option service returned an invalid value");
+        struct {
+            Impl& impl;
+            ProcessState& process;
+            InstructionIndex instruction;
+            PackedLogic4 read(const RegisterId id, const std::size_t width)
+            {
+                return process.executor->read_register(id, width);
             }
-            process.executor->write_register(option->value, value);
+            void write(const RegisterId id, const PackedLogic4& value)
+            {
+                process.executor->write_register(id, value);
+            }
+            std::string read_text(const StringRegisterId id)
+            {
+                return process.executor->read_string_register(id);
+            }
+            void write_text(const StringRegisterId id, const std::string& text)
+            {
+                process.executor->write_string_register(id, text);
+            }
+            void defer(Scheduler::Task update)
+            {
+                const auto origin = impl.capture_signal_change_origin(
+                    process.id, SignalUpdateDomain::systemverilog_nba);
+                impl.scheduler.schedule_systemverilog(
+                    origin.phase, process.id, std::move(update));
+            }
+            [[noreturn]] void fail(const char* message)
+            {
+                process.pc = instruction;
+                impl.fail(process, message);
+            }
+        } registers { *this, process, instruction };
+        if (coverage_query != nullptr) {
+            run_covergroup_operation(*coverage_query, coverage_query_hook, registers);
+        } else {
+            run_covergroup_operation(*coverage_option, coverage_option_hook, registers);
         }
         return;
     }

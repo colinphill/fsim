@@ -1940,6 +1940,29 @@ Simulation::Impl::Impl(
                         source.random_root_identity);
                     try {
                         class_heap.copy_properties(copy, handle);
+                        // The new object has no embedded covergroup: its
+                        // handle is null (8.12).
+                        const auto& embedded = run_lookup().covergroup_properties;
+                        for (const auto* type = embedded.empty()
+                                ? nullptr
+                                : &class_specialization(
+                                      source.specialization_identity);
+                            type != nullptr;
+                            type = type->base
+                                ? &class_specialization(
+                                      type->base->specialization_identity)
+                                : nullptr) {
+                            for (const auto& property : type->properties) {
+                                if (embedded.contains(
+                                        property.declaration.value())) {
+                                    auto& value = class_heap.property(copy,
+                                                          property.canonical_identity)
+                                                      .packed;
+                                    value = runtime::PackedLogic4(
+                                        value.width(), runtime::Logic4::zero);
+                                }
+                            }
+                        }
                         const auto owner = class_owner_parameter_values.find(handle);
                         if (owner != class_owner_parameter_values.end()) {
                             const bool inserted = class_owner_parameter_values
@@ -3188,7 +3211,10 @@ void Simulation::Impl::run_host_request(
     } else if (const auto* const coverage_control
         = std::get_if<CoverageControlRequest>(&request)) {
         if (!functional_coverage.control(
-                coverage_control->identity, coverage_control->start)) {
+                coverage_control->identity,
+                static_cast<std::uint32_t>(
+                    event.arguments.at(0U).value_or(0)),
+                coverage_control->start)) {
             throw std::runtime_error {
                 "covergroup control references unavailable instance '"
                 + coverage_control->identity + "'"

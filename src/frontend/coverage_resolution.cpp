@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_resolution.hpp"
+#include "coverage_instance_code.hpp"
 #include "parser_library.hpp"
 #include "fsim/frontend/coverage_cross_inventory.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
@@ -182,7 +183,8 @@ namespace {
         for (const auto& method : class_declaration.methods) {
             objects.insert(method.name);
         }
-        const auto owner = library + "." + class_declaration.canonical_identity;
+        const auto owner = class_coverage_scope(
+            library, class_declaration.canonical_identity);
         const auto class_identity = class_declaration.canonical_identity;
         const auto base_class_identity = class_declaration.base
             ? class_declaration.base->declaration_identity
@@ -719,14 +721,6 @@ namespace {
         }
     }
 
-    [[nodiscard]] bool is_new_expression(const Expression& expression)
-    {
-        return expression.kind == ExpressionKind::Call
-            && (expression.marker == support::ExpressionMarker::sv_new
-                || expression.marker
-                    == support::ExpressionMarker::sv_new_constructor);
-    }
-
     // The variable a covergroup handle expression names: the last component
     // of a simple or hierarchical identifier, as for `x.sample()`.
     [[nodiscard]] std::string_view covergroup_handle_name(
@@ -881,162 +875,6 @@ namespace {
         const std::vector<CovergroupEntry>& entries,
         std::vector<Diagnostic>& diagnostics);
 
-    // The name of what a covergroup instance's constructor or sample formals
-    // became in its unit. No identifier of the source spells it (`<`), and it
-    // starts as a declaration's name does, not as a system name or literal.
-    [[nodiscard]] std::string coverage_generated_name(
-        const SystemVerilogCovergroupInstance& instance,
-        const std::string_view role)
-    {
-        return "covergroup<" + instance.name + ":" + std::string { role } + ">";
-    }
-
-    // The generated name of a formal of an instance's sample method: its own
-    // name could hide what a `ref` formal of the constructor denotes.
-    [[nodiscard]] std::string coverage_sample_formal_name(
-        const SystemVerilogCovergroupInstance& instance,
-        const std::string_view formal)
-    {
-        return coverage_generated_name(
-            instance, "sample:" + std::string { formal });
-    }
-
-    using CoverageFormalBindings
-        = std::map<std::string, Expression, std::less<>>;
-
-    // What each constructor formal of `instance`, constructed by
-    // `construction` (none without actuals), denotes in the definition: the
-    // actual for a `ref` formal, for a value formal the variable that holds
-    // the value the construction gave it (19.3).
-    struct CoverageConstruction {
-        CoverageFormalBindings formals;
-        // The variables' assignments.
-        std::vector<Statement> assignments;
-        std::vector<VariableDeclaration> variables;
-    };
-
-    [[nodiscard]] CoverageConstruction coverage_construction(
-        const SystemVerilogCovergroupInstance& instance,
-        const SystemVerilogCovergroupDeclaration& declaration,
-        const Expression* const construction,
-        const SourceSpan& span)
-    {
-        CoverageConstruction result;
-        if (!declaration.constructor_function)
-            return result;
-        const auto& formals = declaration.constructor_function->arguments;
-        std::vector<const Expression*> actuals(formals.size());
-        for (std::size_t index = 0U; index < formals.size(); ++index) {
-            if (formals[index].default_value)
-                actuals[index] = &*formals[index].default_value;
-        }
-        if (construction != nullptr) {
-            const auto& operands = construction->operands;
-            for (std::size_t index = 0U; index < operands.size(); ++index) {
-                auto formal = index;
-                if (index < construction->call_argument_names.size()
-                    && !construction->call_argument_names[index].empty()) {
-                    formal = static_cast<std::size_t>(std::distance(
-                        formals.begin(),
-                        std::ranges::find(formals,
-                            construction->call_argument_names[index],
-                            &FunctionArgument::name)));
-                }
-                if (formal < formals.size() && operands[index].valid())
-                    actuals[formal] = &operands[index];
-            }
-        }
-        for (std::size_t index = 0U; index < formals.size(); ++index) {
-            const auto& formal = formals[index];
-            if (actuals[index] == nullptr)
-                continue;
-            if (formal.reference) {
-                result.formals.emplace(formal.name, *actuals[index]);
-                continue;
-            }
-            const auto name = coverage_generated_name(instance, formal.name);
-            const Expression variable {
-                ExpressionKind::Identifier, name, { }, span
-            };
-            result.formals.emplace(formal.name, variable);
-            result.variables.emplace_back(
-                name, formal.type, std::nullopt, formal.span);
-            Statement assignment;
-            assignment.kind = StatementKind::Assignment;
-            assignment.assignment_kind = AssignmentKind::Blocking;
-            assignment.target = variable;
-            assignment.value = *actuals[index];
-            assignment.span = span;
-            result.assignments.push_back(std::move(assignment));
-        }
-        return result;
-    }
-
-    // Replaces each identifier of `expression` that names a constructor
-    // formal by what the formal denotes.
-    void bind_constructor_formals(
-        Expression& expression, const CoverageFormalBindings& formals)
-    {
-        if (expression.kind == ExpressionKind::Identifier) {
-            if (const auto found = formals.find(expression.text);
-                found != formals.end()) {
-                expression = found->second;
-                return;
-            }
-            // A selected member of a formal.
-            if (expression.name_components.size() > 1U) {
-                auto& root = expression.name_components.front();
-                const auto found = formals.find(root.name);
-                if (found != formals.end()
-                    && found->second.kind == ExpressionKind::Identifier
-                    && found->second.name_components.empty()) {
-                    expression.text.replace(
-                        0U, root.name.size(), found->second.text);
-                    root.name = found->second.text;
-                }
-            }
-        }
-        for (auto& operand : expression.operands)
-            bind_constructor_formals(operand, formals);
-    }
-
-    // The statement that samples `instance`: its actuals are the values of
-    // the coverpoints in declaration order, then the values of the guards of
-    // each coverpoint and cross in declaration order, in the order of
-    // systemverilog_coverage_guards (IEEE 1800-2023 19.5, 19.6, 19.8).
-    [[nodiscard]] Statement coverage_sample_statement(
-        const SystemVerilogCovergroupInstance& instance,
-        const SystemVerilogCovergroupDeclaration& declaration,
-        const CoverageFormalBindings& formals,
-        const support::ExpressionMarker trigger,
-        const SourceSpan& span)
-    {
-        Statement sample;
-        sample.kind = StatementKind::TaskCall;
-        sample.task_marker = trigger;
-        sample.task_marker_argument = instance.runtime_identity;
-        sample.span = span;
-        const auto add = [&](Expression value) {
-            bind_constructor_formals(value, formals);
-            sample.task_arguments.push_back(std::move(value));
-        };
-        for (const auto& item : declaration.coverage_declarations) {
-            if (item.expression)
-                add(*item.expression);
-        }
-        for (const auto& item : declaration.coverage_declarations) {
-            for (const auto& guard : item.guards) {
-                // The truth of the guard as a condition (12.4).
-                auto negated = Expression {
-                    ExpressionKind::Unary, "!", { guard }, guard.span
-                };
-                add(Expression { ExpressionKind::Unary, "!",
-                    { std::move(negated) }, guard.span });
-            }
-        }
-        return sample;
-    }
-
     // Whether the actuals of a sample call are those of the covergroup's
     // sample method: each formal once, in order or by name, or its default
     // (19.8.1, 13.5.4).
@@ -1078,7 +916,8 @@ namespace {
         const SystemVerilogCovergroupDeclaration& declaration,
         CoverageConstruction construction)
     {
-        const auto name = coverage_generated_name(instance, "sample");
+        const auto name = coverage_generated_name(instance.name,
+            covergroup_method_name(CovergroupMethod::sample));
         if (!declaration.sample_function
             || std::ranges::find(unit.functions, name,
                    &FunctionDeclaration::name)
@@ -1088,17 +927,19 @@ namespace {
         auto function = *declaration.sample_function;
         function.name = name;
         auto formals = construction.formals;
-        for (auto& argument : function.arguments) {
+        for (std::size_t index = 0U; index < function.arguments.size(); ++index) {
+            auto& argument = function.arguments[index];
             if (argument.default_value)
                 bind_constructor_formals(
                     *argument.default_value, construction.formals);
-            auto generated
-                = coverage_sample_formal_name(instance, argument.name);
-            formals.insert_or_assign(std::exchange(argument.name, generated),
-                Expression { ExpressionKind::Identifier, generated, { },
+            const auto& written = declaration.sample_function->arguments[index];
+            argument.name
+                = coverage_sample_formal_name(instance.name, written.name);
+            formals.insert_or_assign(written.name,
+                Expression { ExpressionKind::Identifier, argument.name, { },
                     argument.span });
         }
-        function.statements.push_back(coverage_sample_statement(instance,
+        function.statements.push_back(coverage_sample_statement(instance.runtime_identity,
             declaration, formals,
             declaration.sampling
                     && declaration.sampling->kind
@@ -1191,7 +1032,7 @@ namespace {
                 event.expression = std::move(named);
             }
         }
-        process.statements.push_back(coverage_sample_statement(instance,
+        process.statements.push_back(coverage_sample_statement(instance.runtime_identity,
             declaration, formals,
             support::ExpressionMarker::sv_coverage_sample_event,
             sampling.span));
@@ -1214,7 +1055,8 @@ namespace {
         std::vector<CovergroupEntry>& entries,
         std::vector<Diagnostic>& diagnostics)
     {
-        const auto owner = library + "." + declaration.canonical_identity;
+        const auto owner = class_coverage_scope(
+            library, declaration.canonical_identity);
         for (auto& covergroup : declaration.covergroups) {
             SystemVerilogCovergroupInstance instance;
             SystemVerilogCovergroupInstanceSyntax syntax;
@@ -1414,14 +1256,6 @@ namespace {
         return CoverageTypeItemReference { found, *item };
     }
 
-    [[nodiscard]] Expression coverage_option_literal(
-        const std::uint64_t value, const SourceSpan& span)
-    {
-        return Expression {
-            ExpressionKind::IntegerLiteral, std::to_string(value), { }, span
-        };
-    }
-
     // A coverage query (19.8, 19.9) of `identity` (a runtime identity for
     // get_inst_coverage, a declaration identity for get_coverage) and item
     // `item`, a real percentage like `$get_coverage`.
@@ -1458,12 +1292,17 @@ namespace {
     {
         for (auto& operand : expression.operands)
             bind_coverage_methods(design, owner, entries, operand);
-        const auto instance_query = expression.text == ".get_inst_coverage";
         if (expression.kind != ExpressionKind::Call
-            || (!instance_query && expression.text != ".get_coverage")
-            || expression.operands.size() != 1U) {
+            || expression.operands.size() != 1U || expression.text.empty()
+            || expression.text.front() != '.') {
             return;
         }
+        const auto method = covergroup_method_named(
+            std::string_view { expression.text }.substr(1U));
+        if (!method || !covergroup_query(*method))
+            return;
+        const bool instance_query
+            = *method == CovergroupMethod::get_inst_coverage;
         const auto parts = selected_names(expression.operands.front());
         if (!parts)
             return;
@@ -1631,21 +1470,10 @@ namespace {
         result.instance = item->instance;
         result.declaration = item->declaration;
         result.item = item->item;
-        const auto option = systemverilog_coverage_option(member);
-        const auto level
-            = systemverilog_coverage_option_level(*result.declaration, result.item);
-        if (!option || !level
-            || !systemverilog_coverage_option_allowed(*option, *level)) {
-            diagnose(
-                diagnostics,
-                "FSIM-SV-SEM-269",
-                "'" + std::string { member } + "' is not an instance option of "
-                    + (result.item == 0U ? std::string { "covergroup" }
-                                         : std::string { "coverage item" })
-                    + " '" + std::string { parts[count - 3U] } + "'",
-                expression.span);
+        const auto option = coverage_instance_option(*result.declaration,
+            result.item, member, parts[count - 3U], expression.span, diagnostics);
+        if (!option)
             return std::nullopt;
-        }
         result.option = *option;
         return result;
     }
@@ -1657,63 +1485,6 @@ namespace {
     {
         return reference.type_option ? reference.declaration->canonical_identity
                                      : reference.instance->runtime_identity;
-    }
-
-    // The read of an option: a call marked sv_coverage_option (an instance
-    // option) or sv_coverage_type_option (a type option) whose operands are
-    // the item and the option, of the option's type (19.10: `int`, `bit` or
-    // `string`).
-    [[nodiscard]] Expression coverage_option_read(
-        const CoverageOptionReference& reference, const SourceSpan& span)
-    {
-        auto read = marked_expression(
-            reference.type_option
-                ? support::ExpressionMarker::sv_coverage_type_option
-                : support::ExpressionMarker::sv_coverage_option,
-            coverage_option_identity(reference),
-            { coverage_option_literal(reference.item, span),
-                coverage_option_literal(
-                    static_cast<std::uint64_t>(reference.option), span) },
-            span);
-        if (systemverilog_coverage_option_string(reference.option)) {
-            read.call_result_domain = ValueDomain::String;
-            return read;
-        }
-        const bool bit = support::coverage_option_bit(reference.option);
-        read.call_result_width = bit ? 1U : 32U;
-        read.call_result_domain = bit ? ValueDomain::Bit2 : ValueDomain::Integer;
-        read.call_result_signed = !bit;
-        return read;
-    }
-
-    // The assignment of `value` to an option: a task call marked
-    // sv_coverage_option_assign (sv_coverage_type_option_assign for a type
-    // option) whose payload is `identity` and whose arguments are the item,
-    // the option and the value; a nonblocking assignment (10.4.2) when
-    // `nonblocking`.
-    [[nodiscard]] Statement coverage_option_assignment(
-        const std::string& identity,
-        const bool type_scope,
-        const std::uint32_t item,
-        const SystemVerilogCoverageOption option,
-        Expression value,
-        const bool nonblocking,
-        const SourceSpan& span)
-    {
-        Statement assignment;
-        assignment.kind = StatementKind::TaskCall;
-        assignment.assignment_kind = nonblocking ? AssignmentKind::NonBlocking
-                                                 : AssignmentKind::Blocking;
-        assignment.task_marker = type_scope
-            ? support::ExpressionMarker::sv_coverage_type_option_assign
-            : support::ExpressionMarker::sv_coverage_option_assign;
-        assignment.task_marker_argument = identity;
-        assignment.task_arguments.push_back(coverage_option_literal(item, span));
-        assignment.task_arguments.push_back(coverage_option_literal(
-            static_cast<std::uint64_t>(option), span));
-        assignment.task_arguments.push_back(std::move(value));
-        assignment.span = span;
-        return assignment;
     }
 
     // The assignments of the value formals' variables, and those that make, at
@@ -1730,45 +1501,11 @@ namespace {
         std::vector<Diagnostic>& diagnostics)
     {
         auto [formals, result, variables]
-            = coverage_construction(instance, declaration, construction, span);
-        const auto assign = [&](
-                                const std::uint32_t item,
-                                const SystemVerilogCovergroupOptionAssignment&
-                                    assignment) {
-            if (assignment.scope != SystemVerilogCovergroupOptionScope::Instance
-                || assignment.evaluated_value || assignment.evaluated_text
-                || assignment.evaluated_real_bits) {
-                return;
-            }
-            const auto option = systemverilog_coverage_option(assignment.name);
-            if (!option)
-                return;
-            // The value is the expression the definition wrote (19.7), as
-            // the parser read it.
-            if (!assignment.value_expression.valid()) {
-                diagnose(
-                    diagnostics,
-                    "FSIM-SV-SEM-269",
-                    "covergroup option '" + assignment.name
-                        + "' has no value expression",
-                    assignment.span);
-                return;
-            }
-            auto value = assignment.value_expression;
-            bind_constructor_formals(value, formals);
-            result.push_back(coverage_option_assignment(
-                instance.runtime_identity, false, item, *option,
-                std::move(value), false, span));
-        };
-        for (const auto& assignment : declaration.option_assignments)
-            assign(0U, assignment);
-        for (std::size_t index = 0U;
-            index < declaration.coverage_declarations.size(); ++index) {
-            for (const auto& assignment :
-                declaration.coverage_declarations[index].option_assignments) {
-                assign(static_cast<std::uint32_t>(index + 1U), assignment);
-            }
-        }
+            = coverage_construction(instance.name, declaration, construction, span);
+        std::ranges::move(coverage_definition_option_assignments(declaration,
+                              formals, instance.runtime_identity, nullptr,
+                              span, diagnostics),
+            std::back_inserter(result));
         return result;
     }
 
@@ -1790,7 +1527,9 @@ namespace {
         }
         if (const auto reference = coverage_option_reference(
                 design, owner, entries, expression, diagnostics)) {
-            expression = coverage_option_read(*reference, expression.span);
+            expression = coverage_option_read(reference->type_option.has_value(),
+                coverage_option_identity(*reference), reference->item,
+                reference->option, nullptr, expression.span);
             return;
         }
         // `cg::get_coverage()` is the coverage of covergroup type `cg`
@@ -1801,7 +1540,8 @@ namespace {
             && expression.marker == support::ExpressionMarker::none
             && expression.operands.empty() && components.size() >= 2U
             && components[components.size() - 1U].scoped
-            && components[components.size() - 1U].name == "get_coverage") {
+            && covergroup_method_named(components[components.size() - 1U].name)
+                == CovergroupMethod::get_coverage) {
             const std::span<const NameComponent> scope {
                 components.data(), components.size() - 1U
             };
@@ -1844,39 +1584,9 @@ namespace {
                           *reference->type_option)
                     : systemverilog_coverage_option_procedural(
                           reference->option);
-                if (!procedural) {
-                    diagnose(
-                        diagnostics,
-                        "FSIM-SV-SEM-269",
-                        std::string { reference->type_option
-                                ? "covergroup type option '"
-                                : "covergroup option '" }
-                            + std::string { systemverilog_coverage_option_name(
-                                reference->option) }
-                            + "' can only be set in the covergroup "
-                              "definition",
-                        statement.span);
-                    return;
-                }
-                if (statement.assignment_kind != AssignmentKind::Blocking
-                    && statement.assignment_kind
-                        != AssignmentKind::NonBlocking) {
-                    diagnose(
-                        diagnostics,
-                        "FSIM-SV-SEM-269",
-                        "a covergroup option is set by a blocking or "
-                        "nonblocking procedural assignment",
-                        statement.span);
-                    return;
-                }
-                if (statement.procedural_assignment_control
-                    != ProceduralAssignmentControl::None) {
-                    diagnose(
-                        diagnostics,
-                        "FSIM-SV-SEM-269",
-                        "fsim does not apply an intra-assignment timing "
-                        "control to a covergroup option assignment",
-                        statement.span);
+                if (!check_coverage_option_assignment(statement,
+                        reference->type_option.has_value(), reference->option,
+                        procedural, diagnostics)) {
                     return;
                 }
                 auto value = std::move(statement.value);
@@ -1884,7 +1594,7 @@ namespace {
                 statement = coverage_option_assignment(
                     coverage_option_identity(*reference),
                     reference->type_option.has_value(), reference->item,
-                    reference->option, std::move(value),
+                    reference->option, std::move(value), nullptr,
                     statement.assignment_kind == AssignmentKind::NonBlocking,
                     statement.span);
                 return;
@@ -1965,17 +1675,13 @@ namespace {
             }
             bind_coverage_options(design, owner, entries, statement, diagnostics);
             bind_coverage_methods(design, owner, entries, statement);
-            const auto sample_call = statement.task_name.ends_with(".sample");
-            const auto start_call = statement.task_name.ends_with(".start");
-            const auto stop_call = statement.task_name.ends_with(".stop");
-            if (sample_call || start_call || stop_call) {
-                const auto suffix_size = sample_call ? 7U : start_call ? 6U
-                                                                       : 5U;
-                auto receiver = statement.task_name.substr(
-                    0U, statement.task_name.size() - suffix_size);
-                const auto dot = receiver.rfind('.');
-                if (dot != std::string::npos)
-                    receiver = receiver.substr(dot + 1U);
+            // `cg.sample()`, `cg.start()`, `cg.stop()` (19.8).
+            const auto& called = statement.task_name_components;
+            const auto method = called.size() >= 2U
+                ? covergroup_method_named(called[called.size() - 1U].name)
+                : std::nullopt;
+            if (method && !covergroup_query(*method)) {
+                const auto receiver = called[called.size() - 2U].name;
                 const auto instance = std::ranges::find_if(
                     design.systemverilog_covergroup_instances,
                     [&](const SystemVerilogCovergroupInstance& candidate) {
@@ -1984,7 +1690,7 @@ namespace {
                     });
                 if (instance
                     != design.systemverilog_covergroup_instances.end()) {
-                    if (!sample_call) {
+                    if (*method != CovergroupMethod::sample) {
                         if (!statement.task_arguments.empty()) {
                             diagnose(
                                 diagnostics,
@@ -1993,7 +1699,7 @@ namespace {
                                 statement.span);
                         }
                         statement.task_name.clear();
-                        statement.task_marker = start_call
+                        statement.task_marker = *method == CovergroupMethod::start
                             ? support::ExpressionMarker::
                                 sv_coverage_control_start
                             : support::ExpressionMarker::
@@ -2044,15 +1750,16 @@ namespace {
                     syntax->sample_calls.push_back(std::move(call));
                     if (syntax->sample_function) {
                         statement.task_name
-                            = coverage_generated_name(*instance, "sample");
+                            = coverage_generated_name(instance->name,
+                                covergroup_method_name(CovergroupMethod::sample));
                         statement.task_name_components.clear();
                         for (auto& named : statement.task_argument_names) {
                             if (!named.empty())
                                 named = coverage_sample_formal_name(
-                                    *instance, named);
+                                    instance->name, named);
                         }
                     } else if (entry != entries.end()) {
-                        statement = coverage_sample_statement(*instance,
+                        statement = coverage_sample_statement(instance->runtime_identity,
                             *entry->declaration, { },
                             procedural_sample
                                 ? support::ExpressionMarker::
@@ -2104,7 +1811,7 @@ bool parser_library::resolve_systemverilog_covergroups(
     }
     for (auto& declaration : design.systemverilog_classes) {
         collect_class_entries(
-            declaration, "work", { }, entries, classes);
+            declaration, declaration.library, { }, entries, classes);
     }
     std::vector<unsigned char> resolution_states(entries.size(), 0U);
     for (std::size_t index = 0U; index < entries.size(); ++index) {
@@ -2164,7 +1871,7 @@ bool parser_library::resolve_systemverilog_covergroups(
                         && is_new_expression(*variable->initializer)
                     ? &*variable->initializer
                     : find_procedural_construction(unit, instance.name);
-                auto construction = coverage_construction(instance,
+                auto construction = coverage_construction(instance.name,
                     *entry->declaration, written, instance.span);
                 add_event_sample_process(unit, instance, *entry->declaration,
                     construction.formals, diagnostics);
@@ -2226,7 +1933,7 @@ bool parser_library::resolve_systemverilog_covergroups(
     }
     for (auto& declaration : design.systemverilog_classes) {
         collect_class_instances(
-            design, declaration, "work", entries, diagnostics);
+            design, declaration, declaration.library, entries, diagnostics);
     }
     return diagnostics.size() == initial_diagnostic_count;
 }

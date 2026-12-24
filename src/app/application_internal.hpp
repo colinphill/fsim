@@ -486,6 +486,40 @@ project_systemverilog_coverage_state(
     const semantic::sv::Hir& hir,
     const semantic::Model& semantics);
 
+/// The identity of the type a covergroup of a class is in one specialization
+/// of the class (IEEE 1800-2023 8.25); the covergroup's own outside a
+/// parameterized class.
+[[nodiscard]] std::string systemverilog_covergroup_type_identity(
+    const std::string& definition, const std::string& class_specialization);
+
+/// Adds that type, with its definition's type options, to `state`; false when
+/// the design has no covergroup `definition`.
+[[nodiscard]] bool add_systemverilog_covergroup_type(
+    runtime::SystemVerilogCoverageState& state,
+    const std::string& definition, const std::string& class_specialization,
+    const SystemVerilogCoverageHirInventory& inventory,
+    const semantic::Model& semantics);
+
+/// What `new` of a class's covergroup (IEEE 1800-2023 19.4) makes an object
+/// from: the compiled instance and the options its definition gives.
+struct SystemVerilogCovergroupObjectTemplate {
+    const semantic::sv::CovergroupInstance* instance { };
+    frontend::SystemVerilogCovergroupInstanceOptions options;
+};
+/// The templates of a design, by the covergroup's declaration.
+using SystemVerilogCovergroupObjectTemplates
+    = std::unordered_map<const semantic::sv::CovergroupDeclaration*,
+        SystemVerilogCovergroupObjectTemplate>;
+[[nodiscard]] SystemVerilogCovergroupObjectTemplates
+systemverilog_covergroup_object_templates(
+    const SystemVerilogCoverageHirInventory& inventory,
+    const semantic::Model& semantics);
+/// Adds the next object of `made_from` to `state`, as its last instance.
+void add_systemverilog_covergroup_object(
+    runtime::SystemVerilogCoverageState& state,
+    const SystemVerilogCovergroupObjectTemplate& made_from,
+    const std::string& type);
+
 [[nodiscard]] bool restore_systemverilog_coverage_state(
     runtime::SystemVerilogCoverageState& destination,
     const runtime::SystemVerilogCoverageState& source,

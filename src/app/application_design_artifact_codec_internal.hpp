@@ -980,7 +980,7 @@ namespace codec_detail {
                 && value <= fsim::support::last_coverage_option;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::CoverageQueryKind>) {
             return value >= fsim::runtime::simir::CoverageQueryKind::overall_type
-                && value <= fsim::runtime::simir::CoverageQueryKind::covergroup_instance;
+                && value <= fsim::runtime::simir::CoverageQueryKind::covergroup_object;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::DebugLocalStorage>) {
             return value >= fsim::runtime::simir::DebugLocalStorage::packed
                 && value <= fsim::runtime::simir::DebugLocalStorage::container;

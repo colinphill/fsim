@@ -10602,297 +10602,6 @@ Lowerer::lower_hir_systemverilog_packed_array_pattern(
     return destination;
 }
 
-std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option(
-    const std::string& identity,
-    const std::optional<semantic::DeclarationId> variable,
-    const std::span<const semantic::ExpressionId> operands) const
-{
-    if (operands.size() < 2U || identity.empty()) {
-        return std::nullopt;
-    }
-    const auto item = hir_constant_integer(operands[0]);
-    const auto option = hir_constant_integer(operands[1]);
-    if (!item || !option || *item < 0
-        || *item > std::numeric_limits<std::uint32_t>::max() || *option < 0
-        || *option > static_cast<std::int64_t>(support::last_coverage_option)) {
-        return std::nullopt;
-    }
-    return HirCoverageOption { hir_covergroup_instance_identity(identity, variable),
-        static_cast<std::uint32_t>(*item),
-        static_cast<support::CoverageOption>(*option) };
-}
-
-std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option_read(
-    const semantic::ExpressionId expression_id) const
-{
-    const auto expression = specialized_hir_unit_ != nullptr
-        ? specialized_hir_unit_->find_expression(expression_id)
-        : std::nullopt;
-    // An instance option (19.7) or a type option (19.7.1) read.
-    if (!expression || expression->systemverilog == nullptr
-        || expression->systemverilog->kind != semantic::sv::ExpressionKind::call
-        || (expression->systemverilog->marker
-                != support::ExpressionMarker::sv_coverage_option
-            && expression->systemverilog->marker
-                != support::ExpressionMarker::sv_coverage_type_option)
-        || expression->systemverilog->operands.size() != 2U) {
-        return std::nullopt;
-    }
-    return hir_coverage_option(expression->systemverilog->marker_argument,
-        expression->systemverilog->marker_covergroup_variable,
-        expression->systemverilog->operands);
-}
-
-bool Lowerer::is_hir_systemverilog_coverage_call(
-    const semantic::ExpressionId expression_id) const
-{
-    const auto expression = specialized_hir_unit_ != nullptr
-        ? specialized_hir_unit_->find_expression(expression_id)
-        : std::nullopt;
-    if (!expression || expression->systemverilog == nullptr
-        || expression->systemverilog->kind
-            != semantic::sv::ExpressionKind::call) {
-        return false;
-    }
-    using Routine = support::SystemTf;
-    const auto routine = expression->systemverilog->system_tf;
-    if (expression->systemverilog->marker
-            == support::ExpressionMarker::sv_coverage_option
-        || expression->systemverilog->marker
-            == support::ExpressionMarker::sv_coverage_type_option) {
-        const auto read = hir_coverage_option_read(expression_id);
-        return read && !support::coverage_option_string(read->option);
-    }
-    return routine == Routine::get_coverage
-        || frontend::is_coverage_query(expression->systemverilog->marker)
-        || routine == Routine::coverage_control
-        || routine == Routine::coverage_get
-        || routine == Routine::coverage_get_max
-        || routine == Routine::coverage_merge
-        || routine == Routine::coverage_save;
-}
-
-std::optional<RegisterId> Lowerer::lower_hir_systemverilog_coverage_call(
-    const semantic::ExpressionId expression_id,
-    const std::size_t expected_width)
-{
-    const auto expression = specialized_hir_unit_ != nullptr
-        ? specialized_hir_unit_->find_expression(expression_id)
-        : std::nullopt;
-    if (!expression || expression->systemverilog == nullptr) {
-        return std::nullopt;
-    }
-    const auto& source = *expression->systemverilog;
-    const auto span = hir_source_span(source.source);
-    const auto result = [&](const RegisterId destination) {
-        return expected_width != 0U && expected_width != 32U
-            ? resize_register(destination, expected_width, true)
-            : destination;
-    };
-    const auto invalid = [&](const std::string_view code,
-                             const std::string& message) {
-        report(std::string { code }, message, span);
-        const auto destination = load_constant(
-            unsigned_value(0U, 32U), frontend::ValueDomain::Integer);
-        return result(destination);
-    };
-    // An integral covergroup instance or type option (IEEE 1800-2023 19.7,
-    // 19.7.1, 19.10): an `int`, or a `bit` as the low bit of the int the
-    // host returns.
-    if (source.marker == support::ExpressionMarker::sv_coverage_option
-        || source.marker == support::ExpressionMarker::sv_coverage_type_option) {
-        const auto read = hir_coverage_option_read(expression_id);
-        if (!read || support::coverage_option_string(read->option)) {
-            return std::nullopt;
-        }
-        const auto value = allocate_register(32U, frontend::ValueDomain::Integer);
-        process_.operations.emplace_back(CoverageOption {
-            false, read->option, read->item, read->identity, value, { }, false,
-            source.marker == support::ExpressionMarker::sv_coverage_type_option });
-        const bool bit = support::coverage_option_bit(read->option);
-        const auto typed = bit ? resize_register(value, 1U, false) : value;
-        return expected_width != 0U && expected_width != register_width(typed)
-            ? resize_register(typed, expected_width, !bit)
-            : typed;
-    }
-    const auto named = std::ranges::any_of(
-        source.argument_names,
-        [](const std::string& name) { return !name.empty(); });
-    // `v.get_inst_coverage()` and `v.get_coverage()` of a covergroup
-    // variable or of one of its coverpoints or crosses (IEEE 1800-2023
-    // 19.8, 19.9), bound to their instance or type, and item, by the
-    // frontend: the one operand is the item.
-    if (frontend::is_coverage_query(source.marker)) {
-        const auto item = source.operands.size() == 1U
-            ? hir_constant_integer(source.operands.front())
-            : std::nullopt;
-        if (language_ != frontend::Language::SystemVerilog2017
-            || named || !item || *item < 0
-            || *item > std::numeric_limits<std::uint32_t>::max()) {
-            return invalid(
-                "FSIM-ELAB-SVCOV-001",
-                "a covergroup coverage method requires SystemVerilog and "
-                "no arguments");
-        }
-        const bool instance = source.marker
-            == support::ExpressionMarker::sv_coverage_query_instance;
-        const auto destination = allocate_register(
-            64U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(CoverageQuery {
-            destination,
-            instance ? CoverageQueryKind::covergroup_instance
-                     : CoverageQueryKind::covergroup_type,
-            instance ? hir_covergroup_instance_identity(source.marker_argument,
-                           source.marker_covergroup_variable)
-                     : source.marker_argument,
-            static_cast<std::uint32_t>(*item),
-        });
-        return expected_width != 0U && expected_width != 64U
-            ? resize_register(destination, expected_width, false)
-            : destination;
-    }
-    if (source.system_tf == support::SystemTf::get_coverage) {
-        if (language_ != frontend::Language::SystemVerilog2017
-            || named || !source.operands.empty()) {
-            return invalid(
-                "FSIM-ELAB-SVCOV-001",
-                source.text + " requires SystemVerilog and no arguments");
-        }
-        const auto destination = allocate_register(
-            64U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(CoverageQuery {
-            destination, CoverageQueryKind::overall_type });
-        return expected_width != 0U && expected_width != 64U
-            ? resize_register(destination, expected_width, false)
-            : destination;
-    }
-    const auto lower_integer = [&](const semantic::ExpressionId operand)
-        -> std::optional<RegisterId> {
-        auto lowered = lower_hir_expression(operand, 32U);
-        if (lowered && register_width(*lowered) != 32U) {
-            lowered = resize_register(
-                *lowered, 32U, hir_expression_signed(operand));
-        }
-        return lowered;
-    };
-    const auto lower_selector = [&](const semantic::ExpressionId operand)
-        -> std::pair<std::optional<StringRegisterId>, bool> {
-        if (hir_expression_is_string(operand, hir_process_scope_)) {
-            return { lower_hir_string_expression(operand), false };
-        }
-        const auto selector = specialized_hir_unit_->find_expression(
-            operand);
-        if (!selector || selector->systemverilog == nullptr
-            || selector->systemverilog->kind
-                != semantic::sv::ExpressionKind::name
-            || selector->systemverilog->text.empty()) {
-            return { std::nullopt, true };
-        }
-        const auto destination = allocate_string_register();
-        process_.operations.emplace_back(LoadStringConstant {
-            destination, selector->systemverilog->text });
-        return { destination, true };
-    };
-    if (source.system_tf == support::SystemTf::coverage_control) {
-        if (language_ != frontend::Language::SystemVerilog2017
-            || named || source.operands.size() != 4U) {
-            return invalid(
-                "FSIM-COV-038",
-                "$coverage_control requires SystemVerilog and positional "
-                "control, coverage type, scope, and module or instance "
-                "selector arguments");
-        }
-        const auto command = lower_integer(source.operands[0]);
-        const auto coverage_type = lower_integer(source.operands[1]);
-        const auto scope = lower_integer(source.operands[2]);
-        const auto [selector, selector_is_instance]
-            = lower_selector(source.operands[3]);
-        if (!command || !coverage_type || !scope || !selector) {
-            return invalid(
-                "FSIM-COV-038",
-                "$coverage_control selector must be a string-valued module "
-                "name or hierarchical instance name");
-        }
-        const auto destination = allocate_register(
-            32U, frontend::ValueDomain::Integer);
-        process_.operations.emplace_back(CoverageControl {
-            destination,
-            *command,
-            *coverage_type,
-            *scope,
-            *selector,
-            hierarchy_,
-            selector_is_instance,
-        });
-        return result(destination);
-    }
-
-    const auto file_call = source.system_tf == support::SystemTf::coverage_merge
-        || source.system_tf == support::SystemTf::coverage_save;
-    if (language_ != frontend::Language::SystemVerilog2017
-        || named
-        || source.operands.size() != (file_call ? 2U : 3U)
-        || (file_call
-            && !hir_expression_is_string(
-                source.operands[1], hir_process_scope_))) {
-        return invalid(
-            "FSIM-COV-039",
-            source.text
-                + (file_call
-                        ? " requires SystemVerilog, a positional integer "
-                          "coverage type, and a positional string filename"
-                        : " requires SystemVerilog and positional coverage "
-                          "type, scope, and module or instance selector "
-                          "arguments"));
-    }
-    const auto coverage_type = lower_integer(source.operands[0]);
-    if (!coverage_type) {
-        return std::nullopt;
-    }
-    std::optional<RegisterId> scope;
-    std::optional<StringRegisterId> selector;
-    std::optional<StringRegisterId> filename;
-    bool selector_is_instance { };
-    if (file_call) {
-        filename = lower_hir_string_expression(source.operands[1]);
-        if (!filename) {
-            return std::nullopt;
-        }
-    } else {
-        scope = lower_integer(source.operands[1]);
-        auto selected = lower_selector(source.operands[2]);
-        selector = selected.first;
-        selector_is_instance = selected.second;
-        if (!scope || !selector) {
-            return invalid(
-                "FSIM-COV-039",
-                source.text
-                    + " selector must be a string-valued module name or "
-                      "hierarchical instance name");
-        }
-    }
-    const auto kind = source.system_tf == support::SystemTf::coverage_get
-        ? SystemVerilogCoverageAccessKind::get
-        : source.system_tf == support::SystemTf::coverage_get_max
-        ? SystemVerilogCoverageAccessKind::get_max
-        : source.system_tf == support::SystemTf::coverage_merge
-        ? SystemVerilogCoverageAccessKind::merge
-        : SystemVerilogCoverageAccessKind::save;
-    const auto destination = allocate_register(
-        32U, frontend::ValueDomain::Integer);
-    process_.operations.emplace_back(CoverageAccess {
-        destination,
-        kind,
-        *coverage_type,
-        scope,
-        selector,
-        file_call ? std::string { } : hierarchy_,
-        selector_is_instance,
-        filename,
-    });
-    return result(destination);
-}
-
 std::optional<RegisterId> Lowerer::lower_hir_membership_expression(
     const semantic::ExpressionId expression_id)
 {
@@ -29813,6 +29522,58 @@ report(
         if (!condition || !value_width) {
             return std::nullopt;
         }
+        // The condition as one bit (12.4), and whether it is the value given.
+        const auto condition_bit = [&](const RegisterId value) {
+            const auto inverted = allocate_register(1U, register_domain(value));
+            process_.operations.emplace_back(LogicalNot { inverted, value });
+            const auto bit = allocate_register(1U, register_domain(value));
+            process_.operations.emplace_back(LogicalNot { bit, inverted });
+            return bit;
+        };
+        const auto condition_is = [&](const RegisterId bit, const Logic4 value) {
+            const auto result = allocate_register(1U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::case_equal, result, bit,
+                load_constant(PackedLogic4(1U, value), register_domain(bit)) });
+            return result;
+        };
+        // The values of the two alternatives, each lowered once: one that the
+        // condition excludes (`is_true`, `is_false`) is not evaluated
+        // (11.4.11), and an unknown condition evaluates both.
+        const auto evaluated_alternatives = [&](const RegisterId is_true,
+                                                const RegisterId is_false,
+                                                const std::size_t width,
+                                                const frontend::ValueDomain
+                                                    value_domain,
+                                                const auto& lower_alternative)
+            -> std::optional<std::pair<RegisterId, RegisterId>> {
+            std::array<RegisterId, 2U> values;
+            for (auto& value : values) {
+                value = allocate_register(width, value_domain);
+                process_.operations.emplace_back(LoadConstant {
+                    value, PackedLogic4(width, Logic4::zero) });
+            }
+            for (std::size_t index = 0U; index < 2U; ++index) {
+                const auto excluded = index == 0U ? is_false : is_true;
+                const auto skip = static_cast<InstructionIndex>(
+                    process_.operations.size());
+                process_.operations.emplace_back(Branch {
+                    excluded, 0U, 0U, UnknownBranchPolicy::when_false });
+                const auto start = static_cast<InstructionIndex>(
+                    process_.operations.size());
+                const auto value
+                    = lower_alternative(source.operands[index + 1U]);
+                if (!value) {
+                    return std::nullopt;
+                }
+                process_.operations.emplace_back(CopyRegister {
+                    values[index], *value });
+                process_.operations[skip] = Branch { excluded,
+                    static_cast<InstructionIndex>(process_.operations.size()),
+                    start, UnknownBranchPolicy::when_false };
+            }
+            return std::pair { values[0], values[1] };
+        };
         // With a real alternative the conditional is real; an integral
         // alternative is converted (IEEE 1800-2017 11.4.11).
         if (expression->systemverilog != nullptr) {
@@ -29833,54 +29594,47 @@ report(
                 const auto alternative_width = real_kind
                         == frontend::SystemVerilogScalarKind::ShortReal
                     ? 32U : 64U;
-                auto when_true = lower_hir_scalar_converted_value(
-                    source.operands[1], alternative_width, real_kind);
-                auto when_false = lower_hir_scalar_converted_value(
-                    source.operands[2], alternative_width, real_kind);
-                if (!when_true || !when_false) {
-                    return std::nullopt;
-                }
                 auto selector = *condition;
                 const bool four_state
                     = !is_two_state_domain(register_domain(selector));
                 if (register_width(selector) != 1U || four_state) {
-                    const auto inverted = allocate_register(
-                        1U, register_domain(selector));
-                    process_.operations.emplace_back(
-                        LogicalNot { inverted, selector });
-                    selector = allocate_register(1U, register_domain(selector));
-                    process_.operations.emplace_back(
-                        LogicalNot { selector, inverted });
+                    selector = condition_bit(selector);
                 }
-                const auto real_width = register_width(*when_true);
+                const auto alternatives = evaluated_alternatives(
+                    condition_is(selector, Logic4::one),
+                    condition_is(selector, Logic4::zero), alternative_width, frontend::ValueDomain::Bit2,
+                    [&](const semantic::ExpressionId alternative) {
+                        return lower_hir_scalar_converted_value(
+                            alternative, alternative_width, real_kind);
+                    });
+                if (!alternatives) {
+                    return std::nullopt;
+                }
+                const auto [when_true, when_false] = *alternatives;
+                const auto real_width = register_width(when_true);
                 const auto destination = allocate_register(
-                    real_width, register_domain(*when_true));
+                    real_width, register_domain(when_true));
                 process_.operations.emplace_back(ConditionalSelect {
-                    destination, selector, *when_true, *when_false });
+                    destination, selector, when_true, when_false });
                 if (!four_state) {
                     return destination;
                 }
                 // An unknown condition gives the alternatives' common value,
                 // or 0.0 when they differ (11.4.11).
-                const auto unknown = load_constant(
-                    PackedLogic4(1U, Logic4::x), frontend::ValueDomain::Logic4);
-                const auto ambiguous = allocate_register(
-                    1U, frontend::ValueDomain::Bit2);
-                process_.operations.emplace_back(Binary {
-                    BinaryOperator::case_equal, ambiguous, selector, unknown });
+                const auto ambiguous = condition_is(selector, Logic4::x);
                 const auto same = allocate_register(
                     1U, frontend::ValueDomain::Bit2);
                 process_.operations.emplace_back(Binary {
-                    BinaryOperator::case_equal, same, *when_true, *when_false });
+                    BinaryOperator::case_equal, same, when_true, when_false });
                 const auto zero
                     = load_constant(PackedLogic4(real_width, Logic4::zero),
-                        register_domain(*when_true));
+                        register_domain(when_true));
                 const auto common = allocate_register(
-                    real_width, register_domain(*when_true));
+                    real_width, register_domain(when_true));
                 process_.operations.emplace_back(ConditionalSelect {
-                    common, same, *when_true, zero });
+                    common, same, when_true, zero });
                 const auto resolved = allocate_register(
-                    real_width, register_domain(*when_true));
+                    real_width, register_domain(when_true));
                 process_.operations.emplace_back(ConditionalSelect {
                     resolved, ambiguous, common, destination });
                 return resolved;
@@ -29921,15 +29675,7 @@ report(
             condition = lower_hir_vhdl_condition_operator(*condition);
         }
         if (register_width(*condition) != 1U) {
-            const auto inverted = allocate_register(
-                1U, register_domain(*condition));
-            process_.operations.emplace_back(
-                LogicalNot { inverted, *condition });
-            const auto normalized = allocate_register(
-                1U, register_domain(*condition));
-            process_.operations.emplace_back(
-                LogicalNot { normalized, inverted });
-            condition = normalized;
+            condition = condition_bit(*condition);
         }
         if (expression->vhdl != nullptr) {
             const auto when_true_domain = hir_expression_domain(
@@ -30098,24 +29844,8 @@ report(
                 value = convert_register_domain(*value, *domain);
                 return value;
             };
-            const auto lowered_condition_domain
-                = register_domain(*condition);
-            const auto one = allocate_register(
-                1U, lowered_condition_domain);
-            const auto zero = allocate_register(
-                1U, lowered_condition_domain);
-            process_.operations.emplace_back(LoadConstant {
-                one, PackedLogic4(1U, Logic4::one) });
-            process_.operations.emplace_back(LoadConstant {
-                zero, PackedLogic4(1U, Logic4::zero) });
-            const auto is_true = allocate_register(
-                1U, frontend::ValueDomain::Bit2);
-            const auto is_false = allocate_register(
-                1U, frontend::ValueDomain::Bit2);
-            process_.operations.emplace_back(Binary {
-                BinaryOperator::case_equal, is_true, *condition, one });
-            process_.operations.emplace_back(Binary {
-                BinaryOperator::case_equal, is_false, *condition, zero });
+            const auto is_true = condition_is(*condition, Logic4::one);
+            const auto is_false = condition_is(*condition, Logic4::zero);
 
             // A nested conditional would be lowered twice per level by the
             // known/unknown split below. Lower each alternative once,
@@ -30130,51 +29860,14 @@ report(
             };
             if (nested_conditional(source.operands[1])
                 || nested_conditional(source.operands[2])) {
-                const auto true_value = allocate_register(
-                    *value_width, *domain);
-                const auto false_value = allocate_register(
-                    *value_width, *domain);
-                process_.operations.emplace_back(LoadConstant {
-                    true_value, PackedLogic4(*value_width, Logic4::x) });
-                process_.operations.emplace_back(LoadConstant {
-                    false_value, PackedLogic4(*value_width, Logic4::x) });
-                const auto skip_true = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                process_.operations.emplace_back(Branch {
-                    is_false, 0U, 0U, UnknownBranchPolicy::when_false });
-                const auto true_start = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                const auto when_true = lower_alternative(source.operands[1]);
-                if (!when_true) {
+                const auto alternatives = evaluated_alternatives(is_true,
+                    is_false, *value_width, *domain, lower_alternative);
+                if (!alternatives) {
                     return std::nullopt;
                 }
-                process_.operations.emplace_back(CopyRegister {
-                    true_value, *when_true });
-                const auto skip_false = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                process_.operations.emplace_back(Branch {
-                    is_true, 0U, 0U, UnknownBranchPolicy::when_false });
-                const auto false_start = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                const auto when_false = lower_alternative(source.operands[2]);
-                if (!when_false) {
-                    return std::nullopt;
-                }
-                process_.operations.emplace_back(CopyRegister {
-                    false_value, *when_false });
-                const auto merge = static_cast<InstructionIndex>(
-                    process_.operations.size());
                 process_.operations.emplace_back(ConditionalSelect {
-                    destination, *condition, true_value, false_value,
-                });
-                process_.operations[skip_true] = Branch {
-                    is_false, skip_false, true_start,
-                    UnknownBranchPolicy::when_false,
-                };
-                process_.operations[skip_false] = Branch {
-                    is_true, merge, false_start,
-                    UnknownBranchPolicy::when_false,
-                };
+                    destination, *condition, alternatives->first,
+                    alternatives->second });
                 result = destination;
             } else {
             const auto select_true = static_cast<InstructionIndex>(
@@ -37747,13 +37440,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
     if (const auto read = hir_coverage_option_read(expression_id);
         read && support::coverage_option_string(read->option)) {
         const auto call = specialized_hir_unit_->find_expression(expression_id);
-        const bool type_scope = call && call->systemverilog != nullptr
-            && call->systemverilog->marker
-                == support::ExpressionMarker::sv_coverage_type_option;
-        const auto destination = allocate_string_register();
-        process_.operations.emplace_back(CoverageOption {
-            false, read->option, read->item, read->identity, { }, destination,
-            false, type_scope });
+        const auto object = read->of_object()
+            ? lower_hir_expression(call->systemverilog->operands[2], 64U)
+            : std::optional { RegisterId { } };
+        if (!object) {
+            return std::nullopt;
+        }
+        auto operation = *read;
+        operation.object = *object;
+        operation.text = allocate_string_register();
+        const auto destination = operation.text;
+        process_.operations.emplace_back(std::move(operation));
         return destination;
     }
     // `p.get_randstate()` of a process (IEEE 1800-2017 9.7, 18.13.4).

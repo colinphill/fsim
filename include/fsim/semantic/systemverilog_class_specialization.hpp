@@ -510,6 +510,14 @@ public:
     /// 1800-2023 8.25, 8.13): its members run in a class unit whose actual
     /// identities bind them (unit_actual_identities).
     [[nodiscard]] bool parameterized(ClassSpecializationId id) const;
+    /// The specialization_identity of `id` when parameterized(id); empty
+    /// for another class or none.
+    [[nodiscard]] std::string parameterized_identity(
+        const std::optional<ClassSpecializationId> id) const
+    {
+        return id && parameterized(*id) ? at(*id).specialization_identity
+                                        : std::string { };
+    }
     /// The actual identity a class unit gives value parameter `parameter`,
     /// the one a module parameter of that value gets (svconst-v3, which
     /// elaboration encodes); none keeps the parameter's canonical identity,

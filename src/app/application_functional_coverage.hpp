@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "application_internal.hpp"
 #include "fsim/frontend/coverage_execution.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -13,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,13 +48,16 @@ public:
     /// A read or procedural assignment of an instance option (19.7) or a type
     /// option (19.7.1).
     void access_option(const runtime::simir::CoverageOption& operation,
+        std::uint64_t object,
         runtime::PackedLogic4& value, std::string& text);
     /// The percentage a coverage method or $get_coverage gives (19.8, 19.9),
     /// as a real.
     [[nodiscard]] runtime::PackedLogic4 query(
-        const runtime::simir::CoverageQuery& query);
+        const runtime::simir::CoverageQuery& query, std::uint64_t object);
     /// start() and stop() of an instance (19.8); false when there is none.
-    [[nodiscard]] bool control(const std::string& identity, bool start);
+    /// An empty identity: the object `object` is the handle of.
+    [[nodiscard]] bool control(
+        const std::string& identity, std::uint64_t object, bool start);
 
     /// `state` was replaced or merged into.
     void state_replaced() { prepared_ = false; }
@@ -73,9 +78,27 @@ private:
     class Loan;
 
     void prepare();
+    // Adds a covergroup type of the run state to `declarations_`.
+    void keep_declaration(
+        const runtime::SystemVerilogCoverageDeclarationReference& reference);
+    // The position of the type a `new`, a type option or a type query names,
+    // made when it is the first use of the covergroup in its class
+    // specialization.
+    [[nodiscard]] std::size_t type_of(const std::string& covergroup,
+        const std::string& class_specialization);
+    // Adds an instance of the run state to `instances_`.
+    void keep_instance(const semantic::sv::CovergroupInstance& instance);
+    // `new` of a class's covergroup (19.4): the object's handle, which is its
+    // position in `state_.instances` plus one.
+    [[nodiscard]] std::uint64_t create(
+        const runtime::simir::CoverageQuery& query);
+    // The position of the object with this handle; an error for null.
+    [[nodiscard]] std::size_t object_index(std::uint64_t handle);
     [[nodiscard]] std::size_t instance_index(std::string_view identity);
-    [[nodiscard]] std::size_t declaration_index(
-        const std::string& identity, std::uint32_t item) const;
+    // The covergroup of the declaration at `index`, which has the coverage
+    // item `item` (0 for the covergroup itself).
+    [[nodiscard]] const frontend::SystemVerilogCovergroupDeclaration&
+    declaration_with_item(std::size_t index, std::uint32_t item) const;
 
     runtime::SystemVerilogCoverageState& state_;
     const semantic::sv::Hir& hir_;
@@ -84,8 +107,16 @@ private:
     // does not change of each instance.
     std::vector<frontend::SystemVerilogCovergroupDeclaration> declarations_;
     std::vector<frontend::SystemVerilogCovergroupInstance> instances_;
+    // The position in `declarations_` of each instance's type.
+    std::vector<std::size_t> instance_types_;
+    // What the operations name: a type, and an instance the design declares (a
+    // class's objects have handles). The names are those of `names_`, which
+    // stay in place as types are added.
     std::unordered_map<std::string_view, std::size_t> declaration_indices_;
     std::unordered_map<std::string_view, std::size_t> instance_indices_;
+    std::deque<std::string> names_;
+    SystemVerilogCoverageHirInventory inventory_;
+    SystemVerilogCovergroupObjectTemplates templates_;
     std::vector<frontend::Diagnostic> diagnostics_;
     bool prepared_ { };
     bool reports_stale_ { };

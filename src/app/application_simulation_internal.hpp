@@ -1127,6 +1127,9 @@ struct Simulation::Impl {
         // The value of the library's UVM_IMPLEMENTATION (IEEE 1800.2-2020
         // F.2.3); none when the design has no uvm_port_base.
         std::optional<std::uint64_t> uvm_port_implementation;
+        // The class properties that hold an embedded covergroup's object
+        // (IEEE 1800-2023 19.4), by declaration.
+        std::unordered_set<std::uint32_t> covergroup_properties;
         // The tables the verify layer compares (every map the run reads; the
         // UVM and VPI helper views are made by their own builders).
         [[nodiscard]] friend bool operator==(
@@ -1155,7 +1158,8 @@ struct Simulation::Impl {
                     == right.default_specialization_by_declaration
                 && left.specialization_by_role == right.specialization_by_role
                 && left.uvm_port_implementation
-                    == right.uvm_port_implementation;
+                    == right.uvm_port_implementation
+                && left.covergroup_properties == right.covergroup_properties;
         }
     };
     [[nodiscard]] const RunLookupMaps& run_lookup() const;

@@ -684,6 +684,14 @@ Simulation::Impl::build_run_lookup() const
         maps->specialization_by_role.try_emplace(
             specialization.uvm_role, &specialization);
     }
+    for (const auto& declared : built.systemverilog_hir.classes()) {
+        for (const auto& covergroup : declared.covergroups) {
+            const auto property = std::ranges::find(declared.properties,
+                covergroup.name, &semantic::sv::ClassProperty::name);
+            if (property != declared.properties.end())
+                maps->covergroup_properties.insert(property->declaration.value());
+        }
+    }
     // UVM_IMPLEMENTATION is the last literal of the library's
     // uvm_port_type_e (IEEE 1800.2-2020 F.2.3), the type uvm_port_base
     // declares its port type with: the type's recorded role finds it, and

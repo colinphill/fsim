@@ -28490,7 +28490,7 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         // 19.8, 20.14).
         if (source.kind == semantic::sv::ExpressionKind::call
             && (source.system_tf == support::SystemTf::get_coverage
-                || frontend::is_coverage_query(source.marker))) {
+                || frontend::is_coverage_call(source.marker))) {
             return 64U;
         }
         if (const auto function = hir_systemverilog_math_function(

@@ -6,6 +6,7 @@
 // join, a halt or $finish; waits on kernel-owned slots and on host inputs, and
 // delays on a kernel timer queue, make it ready again.
 #include "fsim/runtime/scheduler_events.hpp"
+#include "simir_coverage_register_access.hpp"
 #include "fsim/runtime/file_scanning.hpp"
 #include "fsim/runtime/foreign_call_process.hpp"
 #include "simir_container_ops.hpp"
@@ -9406,53 +9407,43 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             impl_.coverage_sample_hook(op.instance_identity, actuals,
                 op.signed_actuals, op.scalar_kinds, op.enum_values, op.trigger, kernel_now(),
                 kernel_delta());
-        } else if constexpr (std::is_same_v<T, CoverageQuery>) {
-            if (op.kind > CoverageQueryKind::covergroup_instance
-                || (op.kind >= CoverageQueryKind::covergroup_type
-                    && op.identity.empty())) {
-                fail(member_index, pc, "coverage query kind is invalid");
-            }
-            if (!impl_.coverage_query_hook) {
-                fail(member_index, pc, "coverage query service is unavailable");
-            }
-            auto value = impl_.coverage_query_hook(op);
-            if (value.width() != 64U || value.is_logic9()) {
-                fail(member_index, pc,
-                    "coverage query service returned an invalid real payload");
-            }
-            packed_register(op.destination) = std::move(value);
-        } else if constexpr (std::is_same_v<T, CoverageOption>) {
-            if (!impl_.coverage_option_hook) {
-                fail(member_index, pc, "coverage option service is unavailable");
-            }
-            const bool text = support::coverage_option_string(op.option);
-            PackedLogic4 value;
-            std::string string;
-            if (op.write && text) {
-                string = string_register(op.text).str();
-            } else if (op.write) {
-                value = packed_register(op.value);
-            }
-            if (op.write && op.nonblocking) {
-                // `v.option.m <= e` (IEEE 1800-2023 10.4.2): the value
-                // evaluated now, set in the time slot's NBA region (4.4.2.6).
-                host_object_sink(member_index)(
-                    [this, deferred = op, deferred_value = std::move(value),
-                        deferred_text = std::move(string)](Scheduler&) mutable {
-                        impl_.coverage_option_hook(
-                            deferred, deferred_value, deferred_text);
-                    });
-            } else {
-                impl_.coverage_option_hook(op, value, string);
-            }
-            if (!op.write && text) {
-                string_register(op.text) = string;
-            } else if (!op.write) {
-                if (value.width() != 32U || value.is_logic9()) {
-                    fail(member_index, pc,
-                        "coverage option service returned an invalid value");
+        } else if constexpr (std::is_same_v<T, CoverageQuery>
+            || std::is_same_v<T, CoverageOption>) {
+            struct {
+                StaticKernel& kernel;
+                std::uint32_t member;
+                InstructionIndex pc;
+                const decltype(packed_register)& packed;
+                const decltype(string_register)& strings;
+                const PackedLogic4& read(const RegisterId id, std::size_t)
+                {
+                    return packed(id);
                 }
-                packed_register(op.value) = std::move(value);
+                void write(const RegisterId id, PackedLogic4&& value)
+                {
+                    packed(id) = std::move(value);
+                }
+                std::string read_text(const StringRegisterId id)
+                {
+                    return strings(id).str();
+                }
+                void write_text(const StringRegisterId id, const std::string& text)
+                {
+                    strings(id) = text;
+                }
+                void defer(Scheduler::Task update)
+                {
+                    kernel.host_object_sink(member)(std::move(update));
+                }
+                [[noreturn]] void fail(const char* message)
+                {
+                    kernel.fail(member, pc, message);
+                }
+            } registers { *this, member_index, pc, packed_register, string_register };
+            if constexpr (std::is_same_v<T, CoverageQuery>) {
+                run_covergroup_operation(op, impl_.coverage_query_hook, registers);
+            } else {
+                run_covergroup_operation(op, impl_.coverage_option_hook, registers);
             }
         } else if constexpr (std::is_same_v<T, CoverageControl>
             || std::is_same_v<T, CoverageAccess>) {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "class_expression_resolution_internal.hpp"
+#include "coverage_class_objects.hpp"
+#include "coverage_instance_code.hpp"
 #include "fsim/frontend/class_resolution.hpp"
+#include "fsim/frontend/coverage_options.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include <array>
@@ -146,7 +149,7 @@ void mark_task(Statement& statement, const support::ExpressionMarker marker,
     const support::ExpressionMarker marker) noexcept
 {
   return (marker >= support::ExpressionMarker::sv_select
-          && marker <= support::ExpressionMarker::sv_coverage_option)
+          && marker <= support::ExpressionMarker::sv_coverage_new)
       || (marker >= support::ExpressionMarker::builtin_randomize
           && marker <= support::ExpressionMarker::builtin_get_randstate)
       || support::sv_dependent_member(marker);
@@ -913,6 +916,7 @@ void Resolver::retain_task_profile(
   }
 
   if (expression.text.starts_with('.') && !expression.operands.empty()) {
+    name_class_covergroup_method(expression, scope);
     const auto built_in_mode = expression.text == ".rand_mode"
         || expression.text == ".constraint_mode";
     const bool implicit_member = built_in_mode
@@ -929,17 +933,14 @@ void Resolver::retain_task_profile(
     // A dotted receiver is an object only when its last member is a class
     // handle property; otherwise it names a property or constraint below.
     const auto object_receiver = [&](const Expression& receiver_name) {
-      const auto& text = receiver_name.text;
-      const auto member_dot = text.rfind('.');
-      if (member_dot == std::string::npos) return true;
-      Expression prefix{ExpressionKind::Identifier,
-          text.substr(0, member_dot), {}, receiver_name.span};
-      const auto prefix_type = resolve_expression(prefix, scope);
+      auto selection = written_selection(receiver_name);
+      if (!selection) return true;
+      const auto prefix_type = resolve_expression(selection->object, scope);
       const auto prefix_identity = prefix_type
           ? class_identity(*prefix_type) : std::nullopt;
       if (!prefix_identity) return false;
       const auto property = find_property(
-          *prefix_identity, text.substr(member_dot + 1U));
+          *prefix_identity, selection->member);
       return property.property
           && class_identity(property.property->declaration.type)
           && !property.property->declaration.type.systemverilog_container;
@@ -1021,28 +1022,10 @@ void Resolver::retain_task_profile(
         return mode_call(std::move(receiver), std::string { });
       }
     }
-    if (built_in_mode
-        && expression.operands.front().kind == ExpressionKind::Identifier) {
-      const auto selected = expression.operands.front().text.rfind('.');
-      if (selected != std::string::npos) {
-        Expression receiver{
-            ExpressionKind::Identifier,
-            expression.operands.front().text.substr(0, selected),
-            {}, expression.operands.front().span};
-        const auto receiver_type = resolve_expression(receiver, scope);
-        const auto identity = receiver_type
-            ? class_identity(*receiver_type) : std::nullopt;
-        const auto canonical = mode_target(identity,
-            std::string_view{expression.operands.front().text}.substr(
-                selected + 1U));
-        if (!canonical) return std::nullopt;
-        return mode_call(std::move(receiver), *canonical);
-      }
-    }
-    // `a[i].rand_mode(b)` and `a[i].m.rand_mode(b)`: an element of an
-    // array of handles, or a member below one: an index node whose text
-    // carries the member path, or its member selection once resolved
-    // (IEEE 1800-2017 8.22, 18.8).
+    // `o.m.rand_mode(b)`, `a[i].rand_mode(b)` and `a[i].m.rand_mode(b)`: a
+    // member of a named object, an element of an array of handles, or a
+    // member below one: an index node whose text carries the member path, or
+    // its member selection once resolved (IEEE 1800-2017 8.22, 18.8).
     const auto& mode_receiver = expression.operands.front();
     const bool indexed = mode_receiver.kind == ExpressionKind::Index
         && mode_receiver.operands.size() == 2U
@@ -1051,33 +1034,27 @@ void Resolver::retain_task_profile(
     const bool selected_member = mode_receiver.kind == ExpressionKind::Call
         && mode_receiver.marker == support::ExpressionMarker::sv_select
         && mode_receiver.operands.size() == 1U;
-    if (built_in_mode && !implicit_member && (indexed || selected_member)) {
-      auto whole = mode_receiver;
-      const auto whole_type = resolve_expression(whole, scope);
-      if (whole_type && class_identity(*whole_type)
-          && !whole_type->systemverilog_container
-          && expression.operands.size() == 2U) {
-        return mode_call(std::move(whole), std::string { });
+    const bool named = mode_receiver.kind == ExpressionKind::Identifier;
+    if (built_in_mode
+        && (named || (!implicit_member && (indexed || selected_member)))) {
+      if (!named) {
+        auto whole = mode_receiver;
+        const auto whole_type = resolve_expression(whole, scope);
+        if (whole_type && class_identity(*whole_type)
+            && !whole_type->systemverilog_container
+            && expression.operands.size() == 2U) {
+          return mode_call(std::move(whole), std::string { });
+        }
       }
-      std::optional<Expression> receiver;
-      std::string member;
-      if (selected_member) {
-        receiver = mode_receiver.operands.front();
-        member = mode_receiver.marker_argument;
-      } else if (const auto dot = mode_receiver.text.rfind('.');
-                 dot != std::string::npos) {
-        receiver = mode_receiver;
-        receiver->text = mode_receiver.text.substr(0, dot);
-        member = mode_receiver.text.substr(dot + 1U);
-      }
-      if (receiver) {
-        const auto receiver_type = resolve_expression(*receiver, scope);
+      if (auto selection = written_selection(mode_receiver)) {
+        const auto receiver_type
+            = resolve_expression(selection->object, scope);
         const auto identity = receiver_type
             ? class_identity(*receiver_type) : std::nullopt;
-        if (identity && !receiver_type->systemverilog_container) {
-          const auto canonical = mode_target(identity, member);
+        if (named || (identity && !receiver_type->systemverilog_container)) {
+          const auto canonical = mode_target(identity, selection->member);
           if (!canonical) return std::nullopt;
-          return mode_call(std::move(*receiver), *canonical);
+          return mode_call(std::move(selection->object), *canonical);
         }
       }
     }
@@ -1600,6 +1577,7 @@ void Resolver::retain_task_profile(
     return return_type;
   }
 
+  name_class_covergroup_type_method(expression, scope);
   if (const auto written = expression_scope_path(expression);
       written.scoped()) {
     const auto owner = resolve_class_selection(
@@ -2000,6 +1978,11 @@ std::optional<Type> Resolver::resolve_expression(
           support::SystemVerilogBuiltinType::int_type,
           PackedRange{31, 0, true}, true);
     }
+  }
+  if (const auto option = class_covergroup_option(expression, scope)) {
+    expression = coverage_option_read(false, {}, option->item, option->option,
+        &option->handle, expression.span);
+    return std::nullopt;
   }
   release_hidden_process_member(expression, scope);
   if (expression.kind == ExpressionKind::Identifier) {
@@ -2480,6 +2463,192 @@ Expression task_name_receiver(const Statement& statement, std::size_t dot) {
 } // namespace
 
 
+// A call `o.cg.m(...)` or `o.cg.c.m(...)`, `o` an object and `cg` a covergroup
+// of its class (IEEE 1800-2023 19.4, 19.8), calls the method of the class that
+// is `m` of the covergroup or of its item `c` (class_covergroup_method). The
+// object and the method, or nothing for another call; a receiver without a
+// selection is a member of the object a method runs in.
+std::optional<std::pair<Expression, std::string>>
+Resolver::class_covergroup_call(const Expression& receiver,
+    const std::string_view name, const Scope& scope) {
+  const auto method = covergroup_method_named(name);
+  if (!method) return std::nullopt;
+  auto called = class_covergroup_item(receiver, scope);
+  if (!called || (called->item != 0U && !covergroup_query(*method))) {
+    return std::nullopt;
+  }
+  const auto& covergroup = *called->covergroup;
+  return std::pair{std::move(called->object),
+      class_covergroup_method(covergroup.name,
+          called->item == 0U
+              ? std::string_view{}
+              : std::string_view{covergroup.coverage_declarations
+                                     [called->item - 1U].name},
+          *method)};
+}
+
+// The object and the member a selection written `o.m` names.
+std::optional<Resolver::Selection>
+Resolver::written_selection(const Expression& expression) {
+  // A member selected after an index or a call.
+  if (expression.marker == support::ExpressionMarker::sv_select
+      && expression.operands.size() == 1U) {
+    return Selection{expression.operands.front(), expression.marker_argument};
+  }
+  const auto dot = expression.text.rfind('.');
+  if (dot == std::string::npos
+      || (expression.kind != ExpressionKind::Identifier
+          && expression.kind != ExpressionKind::Index)) {
+    return std::nullopt;
+  }
+  Selection result{expression, expression.text.substr(dot + 1U)};
+  result.object.text.resize(dot);
+  // (An index's components are the members after it.)
+  auto& components = result.object.name_components;
+  if (!components.empty()) components.pop_back();
+  if (expression.kind == ExpressionKind::Identifier
+      && components.size() == 1U) {
+    components.clear();
+  }
+  return result;
+}
+
+// written_selection, or a member the object a method runs in may have, named
+// alone.
+std::optional<Resolver::Selection>
+Resolver::member_selection(const Expression& expression, const Scope& scope) {
+  if (auto written = written_selection(expression)) return written;
+  if (expression.kind != ExpressionKind::Identifier
+      || scope.class_owner == nullptr || !scope.method_body
+      || scope.objects.contains(expression.text)
+      || expression_scoped(expression)) {
+    return std::nullopt;
+  }
+  return Selection{
+      Expression{ExpressionKind::Identifier, "this", {}, expression.span},
+      expression.text, true};
+}
+
+// The covergroup `o.cg` of an object's class or its item `o.cg.c`; nothing
+// for another selection.
+std::optional<Resolver::ClassCovergroupItem>
+Resolver::class_covergroup_item(
+    const Expression& receiver, const Scope& scope) {
+  const auto covergroup_of = [&](const Expression& object,
+                                 const std::string_view member)
+      -> const SystemVerilogCovergroupDeclaration* {
+    auto resolved = object;
+    const auto type = resolve_expression(resolved, scope);
+    const auto identity = type && !type->systemverilog_container
+        ? class_identity(*type) : std::nullopt;
+    const auto property = identity
+        ? find_property(*identity, member) : PropertyMatch{};
+    if (property.property == nullptr) return nullptr;
+    const auto found = std::ranges::find(property.owner->covergroups, member,
+        &SystemVerilogCovergroupDeclaration::name);
+    return found == property.owner->covergroups.end() ? nullptr : &*found;
+  };
+  const auto last = member_selection(receiver, scope);
+  if (!last) return std::nullopt;
+  if (const auto* covergroup = covergroup_of(last->object, last->member)) {
+    return ClassCovergroupItem{receiver, last->object, covergroup, 0U};
+  }
+  const auto item = last->implicit
+      ? std::nullopt : member_selection(last->object, scope);
+  const auto* const covergroup = item
+      ? covergroup_of(item->object, item->member) : nullptr;
+  if (covergroup == nullptr) return std::nullopt;
+  const auto& items = covergroup->coverage_declarations;
+  const auto found = std::ranges::find(items, last->member,
+      &SystemVerilogCoverageDeclaration::name);
+  if (found == items.end()) return std::nullopt;
+  return ClassCovergroupItem{last->object, item->object, covergroup,
+      static_cast<std::uint32_t>(found - items.begin()) + 1U};
+}
+
+// The option `o.cg.option.m` or `o.cg.c.option.m` names (IEEE 1800-2023
+// 19.7), its object's handle resolved; nothing for another expression.
+std::optional<Resolver::ClassCovergroupOption>
+Resolver::class_covergroup_option(
+    const Expression& expression, const Scope& scope) {
+  if (expression.marker != support::ExpressionMarker::sv_select
+      && (expression.kind == ExpressionKind::Call
+          || expression.name_components.size() < 2U)) {
+    return std::nullopt;
+  }
+  const auto member = member_selection(expression, scope);
+  if (!member) return std::nullopt;
+  const auto structure = member_selection(member->object, scope);
+  if (!structure || structure->member != "option") return std::nullopt;
+  auto item = class_covergroup_item(structure->object, scope);
+  if (!item) return std::nullopt;
+  const auto& items = item->covergroup->coverage_declarations;
+  const auto option = coverage_instance_option(*item->covergroup, item->item,
+      member->member,
+      item->item == 0U ? item->covergroup->name : items[item->item - 1U].name,
+      expression.span, diagnostics_);
+  if (!option) return std::nullopt;
+  resolve_expression(item->handle, scope);
+  return ClassCovergroupOption{
+      std::move(item->handle), item->item, *option};
+}
+
+// `C::cg::get_coverage()` and `C::cg::c::get_coverage()` (IEEE 1800-2023
+// 19.8: the method is static) call the static method of the class C that is
+// it; the class keeps its spelling and its parameter values.
+void Resolver::name_class_covergroup_type_method(
+    Expression& call, const Scope& scope) {
+  auto& components = call.name_components;
+  const auto count = components.size();
+  if (count < 3U || !components.back().scoped
+      || covergroup_method_named(components.back().name)
+          != CovergroupMethod::get_coverage
+      || !call.operands.empty()) {
+    return;
+  }
+  for (std::size_t covergroup = count - 2U;
+       covergroup >= 1U && covergroup + 3U >= count; --covergroup) {
+    support::ScopedName qualifier;
+    std::string selected;
+    for (std::size_t index = 0U; index < count; ++index) {
+      if (index < covergroup) {
+        qualifier.components.push_back(components[index].name);
+      } else {
+        selected += "::" + components[index].name;
+      }
+    }
+    const auto owners = resolve_class_name(qualifier, scope);
+    if (owners.size() != 1U
+        || std::ranges::find(owners.front()->covergroups,
+               components[covergroup].name,
+               &SystemVerilogCovergroupDeclaration::name)
+            == owners.front()->covergroups.end()) {
+      continue;
+    }
+    const auto method = class_covergroup_method(components[covergroup].name,
+        covergroup + 2U == count ? std::string_view{}
+                                 : std::string_view{components[covergroup + 1U].name},
+        CovergroupMethod::get_coverage);
+    call.text.resize(call.text.size() - selected.size());
+    call.text += "::" + method;
+    components.resize(covergroup);
+    components.push_back({method, true});
+    return;
+  }
+}
+
+void Resolver::name_class_covergroup_method(
+    Expression& call, const Scope& scope) {
+  auto called = class_covergroup_call(call.operands.front(),
+      std::string_view{call.text}.substr(1U), scope);
+  if (!called) return;
+  call.operands.front() = std::move(called->first);
+  call.text = "." + called->second;
+  if (!call.name_components.empty()) {
+    call.name_components.back().name = called->second;
+  }
+}
+
 void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
   // In a method, `c.constraint_mode(0);` and `v.rand_mode(0);` select a
   // member of the object itself (IEEE 1800-2017 18.8, 18.9); the call
@@ -2507,7 +2676,21 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           .empty()) {
     statement.task_name = "this." + statement.task_name;
   }
-  const auto dot = statement.task_name.rfind('.');
+  auto dot = statement.task_name.rfind('.');
+  if (dot != std::string::npos) {
+    if (auto called = class_covergroup_call(
+            task_name_receiver(statement, dot),
+            std::string_view{statement.task_name}.substr(dot + 1U), scope)) {
+      dot = called->first.text.size();
+      statement.task_name = called->first.text + "." + called->second;
+      statement.task_name_components
+          = std::move(called->first.name_components);
+      if (statement.task_name_components.empty()) {
+        statement.task_name_components.push_back({called->first.text, false});
+      }
+      statement.task_name_components.push_back({called->second, false});
+    }
+  }
   // `obj.c.constraint_mode(0);` or `obj.v.rand_mode(0);` selects a
   // constraint block or random property, not an object (18.8, 18.9).
   if (dot != std::string::npos
@@ -3139,6 +3322,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
       && !statement.value.operands.empty()
       && statement.value.operands.front().kind
           != ExpressionKind::Identifier) {
+    name_class_covergroup_method(statement.value, scope);
     auto receiver = statement.value.operands.front();
     const auto receiver_type = resolve_expression(receiver, scope);
     const auto identity = receiver_type
@@ -3231,6 +3415,19 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           resolve_expression(statement.task_arguments[index], scope);
         }
       }
+      return false;
+    }
+  }
+  if (statement.kind == StatementKind::Assignment) {
+    if (const auto option = class_covergroup_option(statement.target, scope);
+        option && check_coverage_option_assignment(statement, false, option->option,
+                      systemverilog_coverage_option_procedural(option->option),
+                      diagnostics_)) {
+      resolve_expression(statement.value, scope);
+      statement = coverage_option_assignment({}, false, option->item,
+          option->option, std::move(statement.value), &option->handle,
+          statement.assignment_kind == AssignmentKind::NonBlocking,
+          statement.span);
       return false;
     }
   }

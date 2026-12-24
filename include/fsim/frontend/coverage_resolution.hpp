@@ -23,6 +23,30 @@ namespace fsim::frontend {
         || marker == support::ExpressionMarker::sv_coverage_query_type;
 }
 
+/// A coverage query or the `new` of a class's covergroup (19.4): the calls
+/// the coverage service answers.
+[[nodiscard]] constexpr bool is_coverage_call(
+    const support::ExpressionMarker marker) noexcept
+{
+    return is_coverage_query(marker)
+        || marker == support::ExpressionMarker::sv_coverage_new;
+}
+
+/// The marked task calls of functional coverage: a sample (19.8), start()
+/// and stop(), and the assignment of an option (19.7, 19.7.1).
+[[nodiscard]] constexpr bool is_coverage_task(
+    const support::ExpressionMarker marker) noexcept
+{
+    using Marker = support::ExpressionMarker;
+    return marker == Marker::sv_coverage_sample_procedural
+        || marker == Marker::sv_coverage_sample_explicit
+        || marker == Marker::sv_coverage_sample_event
+        || marker == Marker::sv_coverage_control_start
+        || marker == Marker::sv_coverage_control_stop
+        || marker == Marker::sv_coverage_option_assign
+        || marker == Marker::sv_coverage_type_option_assign;
+}
+
 /// Resolve SystemVerilog covergroup types, coverage references, constructor
 /// and sample profiles, and deterministic instance identities in one merged
 /// project snapshot. Source-owned tokens remain unchanged.

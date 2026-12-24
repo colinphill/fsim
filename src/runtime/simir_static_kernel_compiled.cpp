@@ -61,6 +61,42 @@ namespace kw = kernel_word;
 
 namespace {
 
+    // The checked integer operations, in VHDL and SystemVerilog members:
+    // `width` is a register's width, `narrow` its narrow slot.
+    template <typename Operation, typename Width, typename Narrow,
+        typename Reject>
+    void encode_integer_operation(KInst& inst, const Operation& op,
+        const Width& width, const Narrow& narrow, const Reject& reject)
+    {
+        if constexpr (std::is_same_v<Operation, IntegerBinary>) {
+            if (width(op.lhs) != width(op.rhs)) {
+                throw reject("integer_widths");
+            }
+            inst.op = KOp::integer_binary;
+            inst.sub = static_cast<std::uint8_t>(op.operation);
+            inst.d = narrow(op.destination);
+            inst.x = narrow(op.lhs);
+            inst.y = narrow(op.rhs);
+            inst.width = width(op.lhs);
+        } else if constexpr (std::is_same_v<Operation, IntegerUnary>) {
+            inst.op = KOp::integer_unary;
+            inst.sub = static_cast<std::uint8_t>(op.operation);
+            inst.d = narrow(op.destination);
+            inst.x = narrow(op.source);
+            inst.width = width(op.source);
+        } else {
+            inst.op = KOp::integer_check;
+            inst.x = narrow(op.source);
+            inst.width = width(op.source);
+            inst.imm_a = static_cast<std::uint64_t>(op.lower);
+            inst.imm_b = static_cast<std::uint64_t>(op.upper);
+        }
+    }
+
+} // namespace
+
+namespace {
+
 /// The state mask a count reduce selects (count_bits_value): `1` for
 /// $countones, the call's mask for $countbits.
 [[nodiscard]] std::uint8_t count_states(const CountOnes&) noexcept
@@ -5325,13 +5361,18 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // A status ordinal (9.7) of a 64-bit handle.
                     define(op.destination, 32U);
                     define(op.source, 64U);
-                } else if constexpr (std::is_same_v<T, CoverageQuery>) {
-                    // A coverage percentage is a real (19.8).
-                    define(op.destination, 64U);
-                } else if constexpr (std::is_same_v<T, CoverageOption>) {
-                    // An integral covergroup option is an int (19.10).
-                    if (!support::coverage_option_string(op.option)) {
+                } else if constexpr (std::is_same_v<T, CoverageQuery>
+                    || std::is_same_v<T, CoverageOption>) {
+                    // A coverage percentage is a real (19.8), an integral
+                    // covergroup option an int (19.10), a covergroup
+                    // object's handle 64 bits.
+                    if constexpr (std::is_same_v<T, CoverageQuery>) {
+                        define(op.destination, 64U);
+                    } else if (!support::coverage_option_string(op.option)) {
                         define(op.value, 32U);
+                    }
+                    if (op.of_object()) {
+                        define(op.object, 64U);
                     }
                 } else if constexpr (std::is_same_v<T, ProcessGetRandState>
                     || std::is_same_v<T, ProcessSetRandState>) {
@@ -7722,6 +7763,21 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             + (slots_[slot].resolved ? 2U : 0U));
         inst.imm_a = slots_[slot].words;
         net_store(inst, slot);
+    };
+    // store_slot_dynamic's and store_slot_part_dynamic's slot: its words per
+    // plane and width, for native stores (Logic4 slots only); sub 2 a
+    // resolved slot, whose member source takes the field's codes in generated
+    // code (net_store: imm_b the source count and the member's source),
+    // offset its width.
+    const auto encode_field_slot = [&](KInst& inst, const std::uint32_t slot) {
+        const auto& stored = slots_[slot];
+        inst.imm_a = stored.words;
+        inst.imm_b = stored.planes == 2U && !stored.resolved ? stored.width : 0U;
+        if (stored.resolved) {
+            inst.sub = 2U;
+            inst.offset = stored.width;
+            net_store(inst, slot);
+        }
     };
     const auto family_leaf = [&](const std::uint32_t family,
                                  const std::uint32_t offset,
@@ -10494,28 +10550,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     body.indices.push_back(op.selection);
                     inst.flags = std::is_same_v<T, WriteBlockingDynamicSlice>
                         ? flag_blocking : 0U;
-                } else if constexpr (std::is_same_v<T, IntegerBinary>) {
-                    if (w(op.lhs) != w(op.rhs)) {
-                        throw reject("integer_widths");
-                    }
-                    inst.op = KOp::integer_binary;
-                    inst.sub = static_cast<std::uint8_t>(op.operation);
-                    inst.d = narrow(op.destination);
-                    inst.x = narrow(op.lhs);
-                    inst.y = narrow(op.rhs);
-                    inst.width = w(op.lhs);
-                } else if constexpr (std::is_same_v<T, IntegerUnary>) {
-                    inst.op = KOp::integer_unary;
-                    inst.sub = static_cast<std::uint8_t>(op.operation);
-                    inst.d = narrow(op.destination);
-                    inst.x = narrow(op.source);
-                    inst.width = w(op.source);
-                } else if constexpr (std::is_same_v<T, IntegerCheck>) {
-                    inst.op = KOp::integer_check;
-                    inst.x = narrow(op.source);
-                    inst.width = w(op.source);
-                    inst.imm_a = static_cast<std::uint64_t>(op.lower);
-                    inst.imm_b = static_cast<std::uint64_t>(op.upper);
+                } else if constexpr (std::is_same_v<T, IntegerBinary>
+                    || std::is_same_v<T, IntegerUnary>
+                    || std::is_same_v<T, IntegerCheck>) {
+                    encode_integer_operation(inst, op, w, narrow, reject);
                 } else if constexpr (std::is_same_v<T, Call>) {
                     inst.op = KOp::call;
                     inst.d = map_target(op.target);
@@ -10594,32 +10632,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 }
                 inst.op = KOp::assert_check;
                 inst.x = narrow(op.condition);
-            } else if constexpr (std::is_same_v<T, IntegerBinary>) {
+            } else if constexpr (std::is_same_v<T, IntegerBinary>
+                || std::is_same_v<T, IntegerUnary>
+                || std::is_same_v<T, IntegerCheck>) {
                 // The checked integer arithmetic SystemVerilog lowering uses
                 // for index and ordinal computations (an element copy's
                 // ordinals, a stream target's bits): the reference's one
                 // form, as for VHDL members.
-                if (w(op.lhs) != w(op.rhs)) {
-                    throw reject("integer_widths");
-                }
-                inst.op = KOp::integer_binary;
-                inst.sub = static_cast<std::uint8_t>(op.operation);
-                inst.d = narrow(op.destination);
-                inst.x = narrow(op.lhs);
-                inst.y = narrow(op.rhs);
-                inst.width = w(op.lhs);
-            } else if constexpr (std::is_same_v<T, IntegerUnary>) {
-                inst.op = KOp::integer_unary;
-                inst.sub = static_cast<std::uint8_t>(op.operation);
-                inst.d = narrow(op.destination);
-                inst.x = narrow(op.source);
-                inst.width = w(op.source);
-            } else if constexpr (std::is_same_v<T, IntegerCheck>) {
-                inst.op = KOp::integer_check;
-                inst.x = narrow(op.source);
-                inst.width = w(op.source);
-                inst.imm_a = static_cast<std::uint64_t>(op.lower);
-                inst.imm_b = static_cast<std::uint64_t>(op.upper);
+                encode_integer_operation(inst, op, w, narrow, reject);
             } else if constexpr (std::is_same_v<T, CopyRegister>) {
                 inst.op = KOp::copy;
                 inst.d = narrow(op.destination);
@@ -11103,19 +11123,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.x = op.source;
                 inst.y = op.selection.index;
                 inst.width = w(op.source);
-                // The slot's words per plane and width, for native stores
-                // (Logic4 slots only).
-                inst.imm_a = slots_[*slot].words;
-                inst.imm_b = slots_[*slot].planes == 2U && !slots_[*slot].resolved
-                    ? slots_[*slot].width : 0U;
-                if (slots_[*slot].resolved) {
-                    // sub 2: a resolved slot, whose member source takes the
-                    // field's codes in generated code (net_store: imm_b the
-                    // source count and the member's source); offset its width.
-                    inst.sub = 2U;
-                    inst.offset = slots_[*slot].width;
-                    net_store(inst, *slot);
-                } else if (slots_[*slot].planes == 4U) {
+                encode_field_slot(inst, *slot);
+                if (!slots_[*slot].resolved
+                    && slots_[*slot].planes == 4U) {
                     // A nine-value slot: a write that takes effect at once
                     // stores the codes of the four planes (sub 3, with the
                     // source's 'U' and weak masks), a nonblocking one queues
@@ -11169,19 +11179,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.x = op.source;
                 inst.y = op.selection.base;
                 inst.width = w(op.source);
-                // As for store_slot_dynamic: the slot's words per plane and
-                // width, for native stores (Logic4 slots only).
-                inst.imm_a = slots_[*slot].words;
-                inst.imm_b = slots_[*slot].planes == 2U && !slots_[*slot].resolved
-                    ? slots_[*slot].width : 0U;
-                if (slots_[*slot].resolved) {
-                    // sub 2: a resolved slot, whose member source takes the
-                    // field's codes in generated code (net_store: imm_b the
-                    // source count and the member's source); offset its width.
-                    inst.sub = 2U;
-                    inst.offset = slots_[*slot].width;
-                    net_store(inst, *slot);
-                } else if (slots_[*slot].planes == 4U) {
+                encode_field_slot(inst, *slot);
+                if (!slots_[*slot].resolved
+                    && slots_[*slot].planes == 4U) {
                     // A nine-value slot. A VHDL assignment is applied in the
                     // update phase, as is a nonblocking SystemVerilog one:
                     // the field's width is all the queue form needs. A

@@ -1057,6 +1057,7 @@ src/elaboration/lowerer_hir_callable.cpp
 src/elaboration/lowerer_hir_callable_memo.cpp
 src/elaboration/lowerer_hir_capability.cpp
 src/elaboration/lowerer_hir_container.cpp
+src/elaboration/lowerer_hir_coverage.cpp
 src/elaboration/lowerer_hir_coverage_fsm.cpp
 src/elaboration/lowerer_hir_expression.cpp
 src/elaboration/lowerer_hir_file.cpp
@@ -1127,9 +1128,13 @@ src/frontend/class_inheritance.cpp
 src/frontend/class_resolution.cpp
 src/frontend/class_selection_support.cpp
 src/frontend/common.cpp
+src/frontend/coverage_class_objects.cpp
+src/frontend/coverage_class_objects.hpp
 src/frontend/coverage_cross_inventory.cpp
 src/frontend/coverage_database_systemverilog.cpp
 src/frontend/coverage_execution.cpp
+src/frontend/coverage_instance_code.cpp
+src/frontend/coverage_instance_code.hpp
 src/frontend/coverage_limits.cpp
 src/frontend/coverage_observation.cpp
 src/frontend/coverage_options.cpp
@@ -1301,6 +1306,7 @@ src/runtime/simir_containers.cpp
 src/runtime/simir_containers_part2.cpp
 src/runtime/simir_containers_shaped.cpp
 src/runtime/simir_coverage.cpp
+src/runtime/simir_coverage_register_access.hpp
 src/runtime/simir_driver_table.hpp
 src/runtime/simir_events.cpp
 src/runtime/simir_events.hpp

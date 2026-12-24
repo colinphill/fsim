@@ -42,10 +42,10 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     const ScopedCurrentDirectory source_root { directory / "work" };
     static_assert(app::kRuntimeStateSchema == 156);
     static_assert(app::kSemanticStateSchema == 10);
-    static_assert(app::kDesignIrStateSchema == 31);
+    static_assert(app::kDesignIrStateSchema == 32);
     static_assert(app::kCompiledHirBundleSchema == 16);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 70);
-    static_assert(app::kSystemVerilogCoverageStateSchema == 12);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 71);
+    static_assert(app::kSystemVerilogCoverageStateSchema == 13);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
     static_assert(app::kVhdlHirStateSchema == 43);
     static_assert(app::kSystemVerilogClassSpecializationStateSchema == 13);
@@ -184,19 +184,18 @@ module scalar_artifact;
   logic [5:0] checks;
   integer distribution_seed;
   integer distribution_value;
-  class ArtifactCoverageOwner;
-    covergroup artifact_coverage with function sample(
-      input logic [7:0] sample_value
-    );
-      option.goal = 75;
-      type_option.merge_instances = 1;
-      value_point: coverpoint sample_value {
-        bins low[] = {[0:3]} with (item <= 3);
-        bins path = (1 => 2);
-        illegal_bins rejected = {8};
-      }
-    endgroup : artifact_coverage
-  endclass : ArtifactCoverageOwner
+  covergroup artifact_coverage with function sample(
+    input logic [7:0] sample_value
+  );
+    option.goal = 75;
+    type_option.merge_instances = 1;
+    value_point: coverpoint sample_value {
+      bins low[] = {[0:3]} with (item <= 3);
+      bins path = (1 => 2);
+      illegal_bins rejected = {8};
+    }
+  endgroup : artifact_coverage
+  artifact_coverage artifact_coverage_instance = new;
   assign bit2_copy_value = BIT2_COPY_SEED;
   assign wide_value = WIDE_SEED;
   initial begin
@@ -594,7 +593,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 30; required schema 31")
+                       "found schema 31; required schema 32")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -609,7 +608,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 31")
+                       "found schema 3; required schema 32")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;

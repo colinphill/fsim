@@ -783,7 +783,8 @@ struct AssertionControlRequest {
     SourceLocation call;
 };
 
-/// A covergroup instance's start() or stop() (IEEE 1800-2023 19.8).
+/// A covergroup instance's start() or stop() (IEEE 1800-2023 19.8). An
+/// object of a class's covergroup has no identity: argument 0 is its handle.
 struct CoverageControlRequest {
     bool start { };
     std::string identity;
@@ -1168,6 +1169,13 @@ enum class CoverageQueryKind : std::uint8_t {
     // `get_inst_coverage()` of a covergroup variable: the coverage of the
     // instance whose runtime identity is `identity` (IEEE 1800-2023 19.8).
     covergroup_instance,
+    // `new` of a class's covergroup (IEEE 1800-2023 19.4): constructs an
+    // object of the covergroup whose declaration identity is `identity`; the
+    // destination receives its 64-bit handle, never 0 (null).
+    covergroup_new,
+    // `get_inst_coverage()` of the covergroup object whose handle the
+    // `object` register holds.
+    covergroup_object,
 };
 
 /// Query the simulation-owned functional coverage. The destination
@@ -1182,6 +1190,32 @@ struct CoverageQuery {
     CoverageQueryKind kind { CoverageQueryKind::overall_type };
     std::string identity { };
     std::uint32_t item { };
+    RegisterId object { };
+    /// For covergroup_type and covergroup_new of a covergroup of a
+    /// parameterized class: the specialization of the class (8.25).
+    std::string class_specialization { };
+
+    /// Whether the kind reads `object`.
+    [[nodiscard]] bool of_object() const noexcept
+    {
+        return kind == CoverageQueryKind::covergroup_object;
+    }
+
+    /// Whether the kind names its subject as it must.
+    [[nodiscard]] bool valid() const noexcept
+    {
+        switch (kind) {
+        case CoverageQueryKind::covergroup_type:
+        case CoverageQueryKind::covergroup_instance:
+        case CoverageQueryKind::covergroup_new:
+            return !identity.empty();
+        case CoverageQueryKind::overall_type:
+        case CoverageQueryKind::covergroup_object:
+            return true;
+        default:
+            return kind < CoverageQueryKind::covergroup_type;
+        }
+    }
 };
 
 /// A read (`write` false) or procedural assignment of one instance option
@@ -1203,6 +1237,15 @@ struct CoverageOption {
     StringRegisterId text { };
     bool nonblocking { };
     bool type_scope { };
+    /// The handle of the covergroup object, when of_object().
+    RegisterId object { };
+    /// For a type option of a covergroup of a parameterized class: the
+    /// specialization of the class (8.25).
+    std::string class_specialization { };
+
+    /// Whether the option is one of an object of a class's covergroup, which
+    /// has no identity.
+    [[nodiscard]] bool of_object() const noexcept { return identity.empty(); }
 };
 
 /// One VHDL-2019 STD.ENV PSL query or control request. Queries own a

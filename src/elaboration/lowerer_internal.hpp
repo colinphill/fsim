@@ -5474,25 +5474,18 @@ private:
         std::size_t expected_width);
     [[nodiscard]] bool is_hir_systemverilog_coverage_call(
         semantic::ExpressionId expression) const;
-    // A covergroup instance option read or assignment (IEEE 1800-2023
-    // 19.7): the instance's runtime identity (the marker payload), the item
-    // and the option (its two literal operands).
-    struct HirCoverageOption {
-        std::string identity;
-        std::uint32_t item { };
-        support::CoverageOption option { support::CoverageOption::weight };
-    };
-    [[nodiscard]] std::optional<HirCoverageOption> hir_coverage_option(
-        const std::string& identity,
-        std::optional<semantic::DeclarationId> variable,
-        std::span<const semantic::ExpressionId> operands) const;
-    // The option an sv_coverage_option read `expression` is of.
-    [[nodiscard]] std::optional<HirCoverageOption> hir_coverage_option_read(
+    // The access the read `expression` of a covergroup option makes (IEEE
+    // 1800-2023 19.7, 19.7.1), its registers unset; none for another
+    // expression. An object's handle is the read's third operand.
+    [[nodiscard]] std::optional<CoverageOption> hir_coverage_option_read(
         semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_systemverilog_coverage_call(
         semantic::ExpressionId expression,
         std::size_t expected_width);
+    // A statement is_coverage_task() marks.
+    [[nodiscard]] bool lower_hir_coverage_task(
+        const semantic::sv::Statement& input);
     [[nodiscard]] bool hir_systemverilog_own_element_member(
         semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<bool> hir_systemverilog_packed_element_signed(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fsim/runtime/foreign_call_process.hpp"
+#include "simir_coverage_register_access.hpp"
 #include "fsim/runtime/file_scanning.hpp"
 #include "fsim/runtime/simir_coverage.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
@@ -2228,54 +2229,43 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 op.scalar_kinds, op.enum_values,
                 op.trigger, scheduler.now(), scheduler.delta());
             ++process.pc;
-        } else if constexpr (std::is_same_v<OperationType, CoverageQuery>) {
-            if (op.kind > CoverageQueryKind::covergroup_instance
-                || (op.kind >= CoverageQueryKind::covergroup_type
-                    && op.identity.empty())) {
-                fail(process, "coverage query kind is invalid");
-            }
-            if (!coverage_query_hook) {
-                fail(process, "coverage query service is unavailable");
-            }
-            auto value = coverage_query_hook(op);
-            if (value.width() != 64U || value.is_logic9()) {
-                fail(process, "coverage query service returned an invalid real payload");
-            }
-            get_register(process, op.destination) = std::move(value);
-            ++process.pc;
-        } else if constexpr (std::is_same_v<OperationType, CoverageOption>) {
-            if (!coverage_option_hook) {
-                fail(process, "coverage option service is unavailable");
-            }
-            const bool text = support::coverage_option_string(op.option);
-            PackedLogic4 value;
-            std::string string;
-            if (op.write && text) {
-                string = get_string_register(process, op.text);
-            } else if (op.write) {
-                value = get_register(process, op.value);
-            }
-            if (op.write && op.nonblocking) {
-                // `v.option.m <= e` (IEEE 1800-2023 10.4.2): the value
-                // evaluated now, set in the time slot's NBA region (4.4.2.6).
-                const auto origin = capture_signal_change_origin(
-                    process.id, SignalUpdateDomain::systemverilog_nba);
-                scheduler.schedule_systemverilog(origin.phase, process.id,
-                    [this, deferred = op, deferred_value = std::move(value),
-                        deferred_text = std::move(string)](Scheduler&) mutable {
-                        coverage_option_hook(deferred, deferred_value, deferred_text);
-                    });
-                ++process.pc;
-                return;
-            }
-            coverage_option_hook(op, value, string);
-            if (!op.write && text) {
-                get_string_register(process, op.text) = std::move(string);
-            } else if (!op.write) {
-                if (value.width() != 32U || value.is_logic9()) {
-                    fail(process, "coverage option service returned an invalid value");
+        } else if constexpr (std::is_same_v<OperationType, CoverageQuery>
+            || std::is_same_v<OperationType, CoverageOption>) {
+            struct {
+                Impl& impl;
+                ProcessState& process;
+                const PackedLogic4& read(const RegisterId id, std::size_t)
+                {
+                    return impl.get_register(process, id);
                 }
-                get_register(process, op.value) = std::move(value);
+                void write(const RegisterId id, PackedLogic4&& value)
+                {
+                    impl.get_register(process, id) = std::move(value);
+                }
+                const std::string& read_text(const StringRegisterId id)
+                {
+                    return impl.get_string_register(process, id);
+                }
+                void write_text(const StringRegisterId id, std::string&& text)
+                {
+                    impl.get_string_register(process, id) = std::move(text);
+                }
+                void defer(Scheduler::Task update)
+                {
+                    const auto origin = impl.capture_signal_change_origin(
+                        process.id, SignalUpdateDomain::systemverilog_nba);
+                    impl.scheduler.schedule_systemverilog(
+                        origin.phase, process.id, std::move(update));
+                }
+                [[noreturn]] void fail(const char* message)
+                {
+                    impl.fail(process, message);
+                }
+            } registers { *this, process };
+            if constexpr (std::is_same_v<OperationType, CoverageQuery>) {
+                run_covergroup_operation(op, coverage_query_hook, registers);
+            } else {
+                run_covergroup_operation(op, coverage_option_hook, registers);
             }
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, VhdlPslApi>) {

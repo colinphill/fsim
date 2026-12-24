@@ -1,4 +1,4 @@
-// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking top=sv_covergroup_sample_times
+// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_class_objects top=sv_covergroup_construction_options top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking top=sv_covergroup_sample_times
 // SPDX-License-Identifier: Apache-2.0
 // Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -1332,6 +1332,145 @@ module sv_covergroup_sample_times;
     check("a call samples at no other time", on_call.late.get_inst_coverage(), 0.0);
     check("a call samples the value of its time", on_call.value.get_inst_coverage(), 100.0);
     check("a call samples no other value", on_call.next.get_inst_coverage(), 0.0);
+    if (failures == 0) $display("PASS");
+  end
+endmodule
+
+// ==== sv_covergroup_class_objects ====
+// A covergroup of a class (IEEE 1800-2023 19.4): `new` in the constructor
+// makes one covergroup object for each class object, and each specialization
+// of a parameterized class has a covergroup type of its own (8.25).
+module sv_covergroup_class_objects;
+  class packet #(int W = 2);
+    bit [W-1:0] value;
+    covergroup cg(int weight_c);
+      option.per_instance = 1;
+      c: coverpoint value { option.weight = weight_c; }
+      zero: coverpoint value { bins z = {0}; }
+    endgroup
+    function new(int weight_c = 1); cg = new(weight_c); endfunction
+    function void put(int v); value = v; cg.sample(); endfunction
+    function void hold(bit on); if (on) cg.stop(); else cg.start(); endfunction
+    function int goal_of(); return cg.option.goal; endfunction
+  endclass
+  class later; bit v; covergroup cg; c: coverpoint v; endgroup
+    function new(bit made); if (made) cg = new; endfunction
+  endclass
+  typedef packet #(2) two_t;
+  two_t a, b, same, q[$];
+  packet #(3) wide;
+  later none, some;
+  int failures;
+  task automatic check(string what, real got, real want);
+    if (got != want) begin
+      failures++;
+      $display("FAIL %s: %f, not %f", what, got, want);
+    end
+  endtask
+  initial begin
+    a = new(3);
+    b = new;
+    wide = new;
+    a.put(1);                                       // c 1/4, zero 0
+    check("a constructor formal weights the object's item", a.cg.get_inst_coverage(), 18.75);
+    check("an object starts without samples", b.cg.get_inst_coverage(), 0.0);
+    b.put(0);                                       // c 1/4, zero 1/1
+    check("each object keeps its own samples", a.cg.get_inst_coverage(), 18.75);
+    check("another object's weights are its own", b.cg.get_inst_coverage(), 62.5);
+    same = a;
+    same.value = 2;
+    same.cg.sample();                               // a: c 2/4
+    check("a handle samples the object it names", a.cg.c.get_inst_coverage(), 50.0);
+    q.push_back(b);
+    q.push_back(a);
+    check("a queue element's covergroup", q[1].cg.c.get_inst_coverage(), 50.0);
+    // Weighted by option.weight in each object (19.11.3): (3 * 50 + 25) / 4.
+    check("an item of the type is the average of the objects", two_t::cg::c::get_coverage(), 43.75);
+    wide.put(5);
+    check("a specialization has its own bins", wide.cg.c.get_inst_coverage(), 12.5);
+    check("a specialization has its own type", wide.cg.c.get_coverage(), 12.5);
+    check("another specialization's type is unchanged", a.cg.c.get_coverage(), 43.75);
+    a.hold(1);
+    a.put(3);
+    check("stop() ends the object's samples", a.cg.c.get_inst_coverage(), 50.0);
+    b.put(3);
+    check("stop() of one object leaves the others", b.cg.c.get_inst_coverage(), 50.0);
+    a.hold(0);
+    a.put(3);
+    check("start() resumes them", a.cg.c.get_inst_coverage(), 75.0);
+    a.cg.option.goal = 70;
+    q[0].cg.c.option.weight = 3;                    // (3 * 50 + 100) / 4
+    check("an option is read in a method", a.goal_of(), 70.0);
+    same = new a;
+    check("a shallow copy has no covergroup (8.12)", same.cg == null, 1.0);
+    check("a shallow copy leaves the original's covergroup", a.cg.c.get_inst_coverage(), 75.0);
+    none = new(0);
+    check("a query of the alternative not chosen is not made (11.4.11)",
+      none.cg != null ? none.cg.get_inst_coverage() : -1.0, -1.0);
+    check("an option is the object's own", b.goal_of(), 100.0);
+    check("an item option assigned to an object", b.cg.get_inst_coverage(), 62.5);
+    a.cg.option.name = "first";
+    b.cg.option.name = {"sec", "ond"};
+    if (a.cg.option.name != "first" || b.cg.option.name != "second") begin
+      failures++;
+      $display("FAIL an object's name: %s %s", a.cg.option.name, b.cg.option.name);
+    end
+    none = new(0);
+    some = new(1);
+    check("a covergroup not constructed is null", none.cg == null, 1.0);
+    check("a constructed one is not", some.cg != null, 1.0);
+    if (failures == 0) $display("PASS");
+  end
+endmodule
+
+// ==== sv_covergroup_construction_options ====
+// An option of a covergroup's definition may depend on a constructor formal
+// or a parameter: it is evaluated at construction, and for all options but
+// weight, goal, comment and per_instance the covergroup's value is the
+// default of its items (IEEE 1800-2023 19.7).
+module sv_covergroup_construction_options_unit #(int BINS = 64)(output real got);
+  bit [3:0] v = 1;
+  covergroup cg;
+    option.auto_bin_max = BINS;
+    c: coverpoint v;
+  endgroup
+  cg g = new;
+  initial begin
+    g.sample();
+    got = g.get_inst_coverage();
+  end
+endmodule
+module sv_covergroup_construction_options;
+  bit [3:0] v;
+  covergroup cg(int hits, int bins_of);
+    option.at_least = hits;
+    option.auto_bin_max = bins_of;
+    c: coverpoint v;
+    own: coverpoint v { option.at_least = 1; option.auto_bin_max = 4; }
+  endgroup
+  cg one = new(1, 2);
+  cg two = new(2, 8);
+  real by_parameter;
+  sv_covergroup_construction_options_unit #(2) unit(by_parameter);
+  int failures;
+  task automatic check(string what, real got, real want);
+    if (got != want) begin
+      failures++;
+      $display("FAIL %s: %f, not %f", what, got, want);
+    end
+  endtask
+  initial begin
+    v = 1;
+    one.sample();
+    two.sample();
+    check("auto_bin_max of a constructor formal", one.c.get_inst_coverage(), 50.0);
+    check("at_least of a constructor formal, one hit", two.c.get_inst_coverage(), 0.0);
+    check("an item's own options", two.own.get_inst_coverage(), 25.0);
+    two.sample();
+    check("at_least of a constructor formal, two hits", two.c.get_inst_coverage(), 12.5);
+    check("the item reads the covergroup's at_least", two.c.option.at_least, 2.0);
+    check("the item reads its own at_least", two.own.option.at_least, 1.0);
+    #1 check("auto_bin_max of a parameter", by_parameter, 50.0);
     if (failures == 0) $display("PASS");
   end
 endmodule

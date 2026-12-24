@@ -64,18 +64,17 @@ void FunctionalCoverage::prepare()
         return;
     }
     declarations_.clear();
+    declaration_indices_.clear();
     instances_.clear();
-    const auto inventory = systemverilog_coverage_hir_inventory(hir_);
-    for (const auto* const declaration : inventory.declarations) {
-        declarations_.push_back(project_systemverilog_covergroup_declaration(
-            *declaration, semantics_));
+    instance_types_.clear();
+    instance_indices_.clear();
+    names_.clear();
+    inventory_ = systemverilog_coverage_hir_inventory(hir_);
+    for (const auto& reference : state_.declarations) {
+        keep_declaration(reference);
     }
     for (const auto& instance : state_.instances) {
-        auto kept = project_systemverilog_covergroup_instance(
-            instance, semantics_);
-        support::copy_covergroup_run_state(
-            kept, frontend::SystemVerilogCovergroupInstance { });
-        instances_.push_back(std::move(kept));
+        keep_instance(instance);
     }
     if (state_.options.size() != instances_.size()
         || state_.type_options.size() != declarations_.size()) {
@@ -83,23 +82,111 @@ void FunctionalCoverage::prepare()
             "SystemVerilog coverage options do not match the covergroups"
         };
     }
-    declaration_indices_.clear();
-    for (std::size_t index { }; index < declarations_.size(); ++index) {
-        declaration_indices_.try_emplace(
-            declarations_[index].canonical_identity, index);
+    std::vector<std::pair<std::string_view, std::size_t>> named;
+    for (std::size_t index { }; index < instances_.size(); ++index) {
+        if (!instances_[index].class_member_template) {
+            named.emplace_back(
+                names_.emplace_back(instances_[index].runtime_identity), index);
+        }
     }
     const auto build = [&] {
-        std::unordered_map<std::string_view, std::size_t> indices;
-        for (std::size_t index { }; index < instances_.size(); ++index) {
-            indices.try_emplace(instances_[index].runtime_identity, index);
-        }
-        return indices;
+        return decltype(instance_indices_) { named.begin(), named.end() };
     };
     instance_indices_ = build();
     semantic::verify_index("application_simulation_impl_core.cpp: coverage maps",
         "sim-coverage-maps", instance_indices_, build,
         [](auto& indices) { indices.try_emplace("\x01corrupt", 0U); });
+    templates_ = systemverilog_covergroup_object_templates(
+        inventory_, semantics_);
     prepared_ = true;
+}
+
+void FunctionalCoverage::keep_instance(
+    const semantic::sv::CovergroupInstance& instance)
+{
+    auto kept = project_systemverilog_covergroup_instance(instance, semantics_);
+    support::copy_covergroup_run_state(
+        kept, frontend::SystemVerilogCovergroupInstance { });
+    const auto type = declaration_indices_.find(instance.declaration_identity);
+    if (type == declaration_indices_.end()) {
+        throw std::logic_error {
+            "SystemVerilog covergroup instance '" + instance.runtime_identity
+            + "' names no covergroup"
+        };
+    }
+    instance_types_.push_back(type->second);
+    instances_.push_back(std::move(kept));
+}
+
+void FunctionalCoverage::keep_declaration(
+    const runtime::SystemVerilogCoverageDeclarationReference& reference)
+{
+    const auto* const definition = find_systemverilog_covergroup_declaration(
+        inventory_, reference.definition);
+    if (definition == nullptr) {
+        throw std::logic_error {
+            "SystemVerilog coverage state names no covergroup '"
+            + reference.definition + "'"
+        };
+    }
+    auto kept = project_systemverilog_covergroup_declaration(
+        *definition, semantics_);
+    kept.canonical_identity = reference.canonical_identity;
+    declaration_indices_.try_emplace(
+        names_.emplace_back(kept.canonical_identity), declarations_.size());
+    declarations_.push_back(std::move(kept));
+}
+
+std::size_t FunctionalCoverage::type_of(const std::string& covergroup,
+    const std::string& class_specialization)
+{
+    prepare();
+    const auto found = declaration_indices_.find(
+        systemverilog_covergroup_type_identity(
+            covergroup, class_specialization));
+    if (found != declaration_indices_.end()) {
+        return found->second;
+    }
+    if (!add_systemverilog_covergroup_type(state_, covergroup,
+            class_specialization, inventory_, semantics_)) {
+        throw std::runtime_error {
+            "SystemVerilog coverage query names no covergroup '" + covergroup
+            + "'"
+        };
+    }
+    keep_declaration(state_.declarations.back());
+    reports_stale_ = true;
+    return declarations_.size() - 1U;
+}
+
+std::uint64_t FunctionalCoverage::create(
+    const runtime::simir::CoverageQuery& query)
+{
+    const auto type = type_of(query.identity, query.class_specialization);
+    const auto made_from = templates_.find(
+        find_systemverilog_covergroup_declaration(inventory_, query.identity));
+    if (made_from == templates_.end()) {
+        throw std::runtime_error {
+            "SystemVerilog covergroup '" + query.identity + "' is unavailable"
+        };
+    }
+    add_systemverilog_covergroup_object(state_, made_from->second,
+        state_.declarations[type].canonical_identity);
+    keep_instance(state_.instances.back());
+    reports_stale_ = true;
+    return state_.instances.size();
+}
+
+std::size_t FunctionalCoverage::object_index(const std::uint64_t handle)
+{
+    prepare();
+    if (handle == 0U || handle > instances_.size()) {
+        throw std::runtime_error {
+            "a method is called on a covergroup that 'new' has not "
+            "constructed (IEEE 1800-2023 19.4)"
+        };
+    }
+    return static_cast<std::size_t>(handle - 1U);
 }
 
 // The position of the instance with this runtime identity; the number of
@@ -111,37 +198,42 @@ std::size_t FunctionalCoverage::instance_index(const std::string_view identity)
     return found == instance_indices_.end() ? instances_.size() : found->second;
 }
 
-// The covergroup with this identity, which has the coverage item `item` (0 for
-// the covergroup itself).
-std::size_t FunctionalCoverage::declaration_index(
-    const std::string& identity, const std::uint32_t item) const
+const frontend::SystemVerilogCovergroupDeclaration&
+FunctionalCoverage::declaration_with_item(
+    const std::size_t index, const std::uint32_t item) const
 {
-    const auto found = declaration_indices_.find(identity);
-    if (found == declaration_indices_.end()) {
-        throw std::runtime_error {
-            "SystemVerilog coverage query names no covergroup '" + identity + "'"
-        };
-    }
-    if (item > declarations_[found->second].coverage_declarations.size()) {
+    const auto& declaration = declarations_[index];
+    if (item > declaration.coverage_declarations.size()) {
         throw std::runtime_error {
             "SystemVerilog coverage query names no coverage item "
-            + std::to_string(item) + " of covergroup '" + identity + "'"
+            + std::to_string(item) + " of covergroup '"
+            + declaration.canonical_identity + "'"
         };
     }
-    return found->second;
+    return declaration;
 }
 
 void FunctionalCoverage::sample(const std::string_view identity,
-    const std::span<const runtime::PackedLogic4> actuals,
-    const std::span<const std::uint8_t> signed_actuals,
-    const std::span<const frontend::SystemVerilogScalarKind> scalar_kinds,
-    const std::span<const std::vector<std::uint64_t>> enum_values,
+    std::span<const runtime::PackedLogic4> actuals,
+    std::span<const std::uint8_t> signed_actuals,
+    std::span<const frontend::SystemVerilogScalarKind> scalar_kinds,
+    std::span<const std::vector<std::uint64_t>> enum_values,
     const runtime::simir::CoverageSampleTrigger trigger,
     runtime::SimulationTick, std::uint64_t)
 {
     // One instance per occurrence of a module's covergroup variable (19.4),
-    // which the compiled design lists once.
-    const auto index = instance_index(identity);
+    // which the compiled design lists once. A class's covergroup object has
+    // no identity: its handle is the first actual.
+    std::size_t index { };
+    if (identity.empty() && !actuals.empty()) {
+        index = object_index(actuals.front().low_word().aval);
+        actuals = actuals.subspan(1U);
+        signed_actuals = signed_actuals.subspan(1U);
+        scalar_kinds = scalar_kinds.subspan(1U);
+        enum_values = enum_values.subspan(enum_values.empty() ? 0U : 1U);
+    } else {
+        index = instance_index(identity);
+    }
     if (index == instances_.size()) {
         throw std::out_of_range {
             "SystemVerilog covergroup instance '"
@@ -151,8 +243,7 @@ void FunctionalCoverage::sample(const std::string_view identity,
     if (stopped.contains(index)) {
         return;
     }
-    const auto& declaration = declarations_[declaration_index(
-        instances_[index].declaration_identity, 0U)];
+    const auto& declaration = declarations_[instance_types_[index]];
     const auto procedural = trigger
         == runtime::simir::CoverageSampleTrigger::procedural;
     if (procedural
@@ -292,7 +383,7 @@ void FunctionalCoverage::sample(const std::string_view identity,
 }
 
 void FunctionalCoverage::access_option(
-    const runtime::simir::CoverageOption& operation,
+    const runtime::simir::CoverageOption& operation, const std::uint64_t object,
     runtime::PackedLogic4& value, std::string& text)
 {
     prepare();
@@ -318,18 +409,14 @@ void FunctionalCoverage::access_option(
             static_cast<std::uint32_t>(option_value), 0U);
     };
     if (operation.type_scope) {
-        const auto found = std::ranges::find(state_.type_options,
-            operation.identity,
-            &runtime::SystemVerilogCovergroupTypeOptionState::
-                declaration_identity);
-        if (found == state_.type_options.end()
-            || operation.item > found->options.items.size()) {
+        auto& options = state_.type_options.at(
+            type_of(operation.identity, operation.class_specialization)).options;
+        if (operation.item > options.items.size()) {
             throw std::runtime_error {
                 "covergroup type option references unavailable "
                 "covergroup '" + operation.identity + "'"
             };
         }
-        auto& options = found->options;
         if (!operation.write) {
             if (string) {
                 text = frontend::systemverilog_coverage_type_option_text(
@@ -353,7 +440,8 @@ void FunctionalCoverage::access_option(
         reports_stale_ = true;
         return;
     }
-    const auto index = instance_index(operation.identity);
+    const auto index = operation.of_object() ? object_index(object)
+                                             : instance_index(operation.identity);
     if (index == instances_.size()
         || operation.item > state_.options.at(index).options.items.size()) {
         throw std::runtime_error {
@@ -383,16 +471,19 @@ void FunctionalCoverage::access_option(
     if (operation.option == support::CoverageOption::at_least) {
         const Loan loan { *this, index, index + 1U };
         frontend::apply_systemverilog_coverage_at_least(instances_[index],
-            declarations_[declaration_index(
-                instances_[index].declaration_identity, 0U)]);
+            declarations_[instance_types_[index]]);
     }
     reports_stale_ = true;
 }
 
 runtime::PackedLogic4 FunctionalCoverage::query(
-    const runtime::simir::CoverageQuery& query)
+    const runtime::simir::CoverageQuery& query, const std::uint64_t object)
 {
     using runtime::simir::CoverageQueryKind;
+    if (query.kind == CoverageQueryKind::covergroup_new) {
+        return runtime::PackedLogic4::from_aval_bval(
+            64U, create(query), 0U);
+    }
     prepare();
     // IEEE 1800-2023 19.8, 19.9: get_inst_coverage() is the coverage of
     // one instance, or of one of its coverpoints or crosses, and
@@ -400,8 +491,11 @@ runtime::PackedLogic4 FunctionalCoverage::query(
     // coverpoint or cross; both, like the overall queries, are
     // unrounded reals (19.11).
     frontend::SystemVerilogCoveragePercentage percentage;
-    if (query.kind == CoverageQueryKind::covergroup_instance) {
-        const auto index = instance_index(query.identity);
+    if (query.kind == CoverageQueryKind::covergroup_instance
+        || query.kind == CoverageQueryKind::covergroup_object) {
+        const auto index = query.kind == CoverageQueryKind::covergroup_object
+            ? object_index(object)
+            : instance_index(query.identity);
         if (index == instances_.size()) {
             throw std::runtime_error {
                 "SystemVerilog coverage query names no covergroup "
@@ -411,22 +505,22 @@ runtime::PackedLogic4 FunctionalCoverage::query(
         const Loan loan { *this, index, index + 1U };
         const auto result = frontend::
             calculate_systemverilog_covergroup_instance_percentage(
-                declarations_[declaration_index(
-                    instances_[index].declaration_identity, query.item)],
+                declaration_with_item(instance_types_[index], query.item),
                 instances_[index]);
         percentage = query.item == 0U
             ? result.coverage
             : result.declarations.at(query.item - 1U).coverage;
     } else if (query.kind == CoverageQueryKind::covergroup_type) {
-        const auto index = declaration_index(query.identity, query.item);
+        const auto index = type_of(query.identity, query.class_specialization);
+        const auto& declaration = declaration_with_item(index, query.item);
         const auto* const type_options = &state_.type_options.at(index).options;
         const Loan loan { *this, 0U, instances_.size() };
         percentage = query.item == 0U
             ? frontend::calculate_systemverilog_covergroup_type_percentage(
-                  declarations_[index], instances_, type_options)
+                  declaration, instances_, type_options)
                   .coverage
             : frontend::calculate_systemverilog_coverage_item_type_percentage(
-                  declarations_[index], instances_, query.item - 1U,
+                  declaration, instances_, query.item - 1U,
                   type_options);
     } else {
         std::vector<frontend::SystemVerilogCovergroupTypeOptions> type_options;
@@ -448,9 +542,11 @@ runtime::PackedLogic4 FunctionalCoverage::query(
     return encoded.value;
 }
 
-bool FunctionalCoverage::control(const std::string& identity, const bool start)
+bool FunctionalCoverage::control(const std::string& identity,
+    const std::uint64_t object, const bool start)
 {
-    const auto index = instance_index(identity);
+    const auto index = identity.empty() ? object_index(object)
+                                        : instance_index(identity);
     if (index == instances_.size()) {
         return false;
     }

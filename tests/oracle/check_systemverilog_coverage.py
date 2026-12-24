@@ -7,6 +7,9 @@ bins, constructor and sample formals and sampling events (IEEE 1800-2023
 19.3, 19.5, 19.6, 19.8). The generator evaluates every expression itself, with
 the widths and signs of 11.6 and 11.8, keeps its own set of the bins each
 sample hits, and compares the coverage the design prints.
+
+With --classes the covergroup is one of a class (19.4): each object has its own
+variables and its own coverage.
 """
 import argparse
 import concurrent.futures
@@ -96,7 +99,8 @@ def bit(width):
 
 
 class Design:
-    def __init__(self, seed):
+    def __init__(self, seed, classes=False):
+        self.classes = classes
         self.random = random.Random(seed)
         self.expected = []
 
@@ -148,13 +152,15 @@ class Design:
         # Constructor formals: `k` a value, `x` a reference to `i`.
         constructor = rng.random() < 0.5
         procedural = rng.random() < 0.45
-        event = not procedural and rng.random() < 0.5
+        event = not procedural and not self.classes and rng.random() < 0.5
         instances = ["g0"]
         scope = dict(names)
         header = "covergroup cg"
         if constructor:
-            header += "(input byte k, ref int x)"
-            scope["k"], scope["x"] = (8, True), (32, True)
+            header += "(input byte k)" if self.classes else "(input byte k, ref int x)"
+            scope["k"] = (8, True)
+            if not self.classes:
+                scope["x"] = (32, True)
             if not event and rng.random() < 0.5:
                 instances.append("g1")
         if procedural:
@@ -193,30 +199,53 @@ class Design:
             has_cross = True
         else:
             has_cross = False
-        state = {key: 0 for key in names}
-        state["r"] = 0
+        # Each object of a class has its own variables; a module's are shared.
+        states = {instance: dict.fromkeys([*names, "r"], 0) for instance in instances}
+        if not self.classes:
+            states = dict.fromkeys(instances, states["g0"])
         latched, hits = {}, {}
-        lines = ["module top;", "  bit clk;", "  struct packed { bit [3:0] h, l; } r;"]
+        lines = ["module top;", "  bit clk;"]
+        if self.classes:
+            base = rng.random() < 0.4
+            lines.append("  class col;")
+        lines.append("  struct packed { bit [3:0] h, l; } r;")
         lines += [f"  {kind} {key} = 0;" for key, (kind, _, _) in VARIABLES.items()]
         lines += [f"  {header};", "    option.per_instance = 1;"] + ["    " + t for t in body] + ["  endgroup"]
-        lines += [f"  cg {', '.join(instances)};"]
+        if self.classes:
+            formal, actual = ("byte v", "v") if constructor else ("", "")
+            lines += [f"  function new({formal}); cg = new({actual}); endfunction"]
+            if not procedural:
+                lines += ["  function void take(); cg.sample(); endfunction"]
+            lines += ["  endclass"]
+            if base:
+                lines += [f"  class der extends col; function new({formal}); super.new({actual}); endfunction endclass"]
+            lines += [f"  {'der' if base else 'col'} {', '.join(instances)};"]
+        else:
+            lines += [f"  cg {', '.join(instances)};"]
         statements = []
 
-        def assign():
+        def assign(instance):
+            state = states[instance]
+            owner = f"{instance}." if self.classes else ""
             for key in rng.sample(sorted(state), rng.randint(2, 4)):
                 if key == "r":
                     state[key] = rng.randint(0, 255)
-                    statements.append(f"r = {state[key]};")
+                    statements.append(f"{owner}r = {state[key]};")
                     continue
                 _, width, signed = VARIABLES[key]
                 low, high = (-6, 9) if signed else (0, min(15, (1 << width) - 1))
                 state[key] = rng.randint(low, high)
-                statements.append(f"{key} = {state[key]};")
+                statements.append(f"{owner}{key} = {state[key]};")
 
-        assign()
+        if not self.classes:
+            assign("g0")
         for instance in instances:
+            state = states[instance]
             hits[instance] = ([set() for _ in points], set())
-            if constructor:
+            if constructor and self.classes:
+                latched[instance] = rng.randint(-3, 9)
+                statements.append(f"{instance} = new({latched[instance]});")
+            elif constructor:
                 latched[instance] = rng.randint(-3, 9)
                 statements.append(f"u = {latched[instance] & 15};")
                 state["u"] = latched[instance] & 15
@@ -226,9 +255,9 @@ class Design:
                 statements.append(f"{instance} = new;")
 
         def sample(instance, formals):
-            values = dict(state)
+            values = dict(states[instance])
             if constructor:
-                values["k"], values["x"] = latched[instance], state["i"]
+                values["k"], values["x"] = latched[instance], values["i"]
             if event_guard is not None and not event_guard.own(values):
                 return
             values.update(formals)
@@ -248,8 +277,9 @@ class Design:
 
         shadow = False
         for _ in range(rng.randint(6, 14)):
-            assign()
             instance = rng.choice(instances)
+            assign(instance)
+            group = f"{instance}.cg" if self.classes else instance
             if event:
                 statements.append("#1 clk = 1;")
                 if edge != "negedge":
@@ -262,28 +292,30 @@ class Design:
                 given = rng.randint(0, 40)
                 style = rng.random()
                 if style < 0.3:
-                    statements.append(f"{instance}.sample({given});")
+                    statements.append(f"{group}.sample({given});")
                     sample(instance, {"f": given & 15, "i": 5})
                 else:
                     other = rng.randint(-4, 9)
                     call = f"{given}, {other}" if style < 0.6 else f".i({other}), .f({given})"
-                    statements.append(f"{instance}.sample({call});")
+                    statements.append(f"{group}.sample({call});")
                     sample(instance, {"f": given & 15, "i": other})
-            elif rng.random() < 0.4 and instance == "g0":
+            elif not self.classes and rng.random() < 0.4 and instance == "g0":
                 shadow = True
                 statements.append(f"hidden({rng.randint(0, 9)}, 0);")
                 sample(instance, {})
             else:
-                statements.append(f"{instance}.sample();")
+                method = "take" if self.classes and rng.random() < 0.5 else "sample"
+                statements.append(f"{instance if method == 'take' else group}.{method}();")
                 sample(instance, {})
         if shadow:
             # The caller's names hide the module's, not the covergroup's.
             lines.append("  function automatic void hidden(int i, bit e); g0.sample(); endfunction")
         for instance in instances:
+            item = f"{instance}.cg" if self.classes else instance
             for index, (_, _, bins) in enumerate(points):
-                self.show(statements, f"{instance}.c{index}", len(hits[instance][0][index]), len(bins))
+                self.show(statements, f"{item}.c{index}", len(hits[instance][0][index]), len(bins))
             if has_cross:
-                self.show(statements, f"{instance}.x0", len(hits[instance][1]),
+                self.show(statements, f"{item}.x0", len(hits[instance][1]),
                           len(points[0][2]) * len(points[1][2]))
         lines += ["  initial begin"] + ["    " + t for t in statements] + ["  end", "endmodule"]
         return "\n".join(lines) + "\n"
@@ -293,8 +325,8 @@ class Design:
         statements.append(f'$display("r {item} %0.2f", {item}.get_inst_coverage());')
 
 
-def run(fsim, work, seed, engine):
-    design = Design(seed)
+def run(fsim, work, seed, engine, classes):
+    design = Design(seed, classes)
     text = design.text()
     folder = pathlib.Path(tempfile.mkdtemp(dir=work))
     source = folder / "d.sv"
@@ -318,10 +350,12 @@ def main():
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--classes", action="store_true")
     options = parser.parse_args()
     totals = {"right": 0, "wrong": 0, "refused": 0}
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        jobs = [pool.submit(run, options.fsim, options.work, options.seed + index, ("v4", "interpreter")[index % 2])
+        jobs = [pool.submit(run, options.fsim, options.work, options.seed + index, ("v4", "interpreter")[index % 2],
+                            options.classes)
                 for index in range(options.count)]
         for job in jobs:
             seed, verdict, source, notes = job.result()

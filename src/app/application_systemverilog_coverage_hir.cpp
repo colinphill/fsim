@@ -79,13 +79,20 @@ public:
     {
         frontend::SystemVerilogCoverageState state;
         const auto inventory = systemverilog_coverage_hir_inventory(*hir_);
-        state.declarations.reserve(inventory.declarations.size());
-        for (const auto* declaration : inventory.declarations) {
-            state.declarations.push_back(
-                project_declaration(*declaration));
+        state.declarations.reserve(runtime_state.declarations.size());
+        for (const auto& reference : runtime_state.declarations) {
+            const auto* const definition
+                = find_systemverilog_covergroup_declaration(
+                    inventory, reference.definition);
+            if (definition == nullptr) {
+                continue;
+            }
+            state.declarations.push_back(project_declaration(*definition));
+            state.declarations.back().canonical_identity
+                = reference.canonical_identity;
             // The live type options (IEEE 1800-2023 19.7.1).
             const auto found = std::ranges::find(runtime_state.type_options,
-                declaration->canonical_identity,
+                reference.canonical_identity,
                 &runtime::SystemVerilogCovergroupTypeOptionState::
                     declaration_identity);
             state.type_options.push_back(
@@ -475,7 +482,8 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
     const auto inventory = systemverilog_coverage_hir_inventory(hir);
     state.declarations.reserve(inventory.declarations.size());
     for (const auto* declaration : inventory.declarations) {
-        state.declarations.push_back({ declaration->canonical_identity });
+        state.declarations.push_back({ declaration->canonical_identity,
+            declaration->canonical_identity, { } });
         // Each covergroup type starts with its definition's type options
         // (IEEE 1800-2023 19.7.1).
         state.type_options.push_back({ declaration->canonical_identity,
@@ -489,10 +497,13 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
         named;
     named.reserve(inventory.instances.size() + occurrences.size());
     for (const auto& instance : inventory.instances) {
+        // A class's covergroup has the objects `new` makes (19.4).
+        if (instance.class_member_template) {
+            continue;
+        }
         bool copied = false;
         for (const auto& occurrence : occurrences) {
-            if (instance.class_member_template
-                || occurrence.template_identity != instance.runtime_identity) {
+            if (occurrence.template_identity != instance.runtime_identity) {
                 continue;
             }
             copied = true;
@@ -533,6 +544,164 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
     refresh_systemverilog_coverage_reports(state, hir, semantics);
     return state;
 }
+
+SystemVerilogCovergroupObjectTemplates
+systemverilog_covergroup_object_templates(
+    const SystemVerilogCoverageHirInventory& inventory,
+    const semantic::Model& semantics)
+{
+    SystemVerilogCovergroupObjectTemplates result;
+    for (const auto& instance : inventory.instances) {
+        const auto* const declaration = instance.class_member_template
+            ? find_systemverilog_covergroup_declaration(
+                  inventory, instance.declaration_identity)
+            : nullptr;
+        if (declaration != nullptr) {
+            result.try_emplace(declaration,
+                SystemVerilogCovergroupObjectTemplate { &instance,
+                    frontend::systemverilog_covergroup_initial_options(
+                        project_systemverilog_covergroup_declaration(
+                            *declaration, semantics),
+                        instance.owner_identity + "." + instance.name) });
+        }
+    }
+    return result;
+}
+
+std::string systemverilog_covergroup_type_identity(
+    const std::string& definition, const std::string& class_specialization)
+{
+    return class_specialization.empty()
+        ? definition
+        : definition + "@" + class_specialization;
+}
+
+bool add_systemverilog_covergroup_type(
+    runtime::SystemVerilogCoverageState& state,
+    const std::string& definition, const std::string& class_specialization,
+    const SystemVerilogCoverageHirInventory& inventory,
+    const semantic::Model& semantics)
+{
+    const auto* const declaration
+        = find_systemverilog_covergroup_declaration(inventory, definition);
+    if (declaration == nullptr) {
+        return false;
+    }
+    const auto identity = systemverilog_covergroup_type_identity(
+        definition, class_specialization);
+    state.declarations.push_back(
+        { identity, definition, class_specialization });
+    state.type_options.push_back({ identity,
+        frontend::systemverilog_covergroup_initial_type_options(
+            project_systemverilog_covergroup_declaration(
+                *declaration, semantics)) });
+    return true;
+}
+
+void add_systemverilog_covergroup_object(
+    runtime::SystemVerilogCoverageState& state,
+    const SystemVerilogCovergroupObjectTemplate& made_from,
+    const std::string& type)
+{
+    // Its position tells an object of the type from the others.
+    auto object = *made_from.instance;
+    object.runtime_identity += "#" + std::to_string(state.instances.size());
+    object.declaration_identity = type;
+    state.options.push_back({ object.runtime_identity, made_from.options });
+    state.instances.push_back(std::move(object));
+}
+
+namespace {
+
+    // The covergroup types of a run state, by the identity that names them in
+    // it.
+    using CovergroupTypes = std::unordered_map<std::string_view,
+        const runtime::SystemVerilogCoverageDeclarationReference*>;
+
+    // Nothing when a type has no identity or two have the same.
+    std::optional<CovergroupTypes> covergroup_types(
+        const runtime::SystemVerilogCoverageState& state)
+    {
+        CovergroupTypes result;
+        for (const auto& declaration : state.declarations) {
+            if (declaration.canonical_identity.empty()
+                || !result.try_emplace(declaration.canonical_identity,
+                              &declaration).second) {
+                return std::nullopt;
+            }
+        }
+        return result;
+    }
+
+    bool same_covergroup_types(
+        const CovergroupTypes& left, const CovergroupTypes& right)
+    {
+        return left.size() == right.size()
+            && std::ranges::all_of(left, [&](const auto& type) {
+                   return right.contains(type.first);
+               });
+    }
+
+    // Adds to `state` the types of class specializations `source` has beyond
+    // those of the design; false when either state has no valid types.
+    bool add_saved_covergroup_types(
+        runtime::SystemVerilogCoverageState& state,
+        const runtime::SystemVerilogCoverageState& source,
+        const SystemVerilogCoverageHirInventory& inventory,
+        const semantic::Model& semantics)
+    {
+        std::vector<const runtime::SystemVerilogCoverageDeclarationReference*>
+            missing;
+        const auto known = covergroup_types(state);
+        if (!known) {
+            return false;
+        }
+        for (const auto& declaration : source.declarations) {
+            if (!declaration.class_specialization.empty()
+                && !known->contains(declaration.canonical_identity)) {
+                missing.push_back(&declaration);
+            }
+        }
+        return std::ranges::all_of(missing, [&](const auto* const declaration) {
+            return add_systemverilog_covergroup_type(state,
+                declaration->definition, declaration->class_specialization,
+                inventory, semantics);
+        });
+    }
+
+    // Adds to `state` the objects `source`, whose types are `types`, has
+    // beyond the instances of its design, which come first and in the same
+    // order in both.
+    bool add_saved_covergroup_objects(
+        runtime::SystemVerilogCoverageState& state,
+        const runtime::SystemVerilogCoverageState& source,
+        const CovergroupTypes& types,
+        const SystemVerilogCoverageHirInventory& inventory,
+        const semantic::Model& semantics)
+    {
+        if (source.instances.size() <= state.instances.size()) {
+            return true;
+        }
+        const auto templates
+            = systemverilog_covergroup_object_templates(inventory, semantics);
+        while (state.instances.size() < source.instances.size()) {
+            const auto& identity
+                = source.instances[state.instances.size()].declaration_identity;
+            const auto type = types.find(identity);
+            const auto made_from = type == types.end()
+                ? templates.end()
+                : templates.find(find_systemverilog_covergroup_declaration(
+                      inventory, type->second->definition));
+            if (made_from == templates.end()) {
+                return false;
+            }
+            add_systemverilog_covergroup_object(
+                state, made_from->second, identity);
+        }
+        return true;
+    }
+
+} // namespace
 
 frontend::SystemVerilogCovergroupInstanceOptions*
 systemverilog_covergroup_option_state(
@@ -626,24 +795,23 @@ bool restore_systemverilog_coverage_state(
     }
     auto restored = make_systemverilog_coverage_state(
         hir, semantics, occurrences);
-    std::set<std::string, std::less<>> source_declarations;
-    for (const auto& declaration : source.declarations) {
-        if (declaration.canonical_identity.empty()
-            || !source_declarations.insert(
-                declaration.canonical_identity).second) {
-            error = "coverage state has duplicate declaration identities";
-            return false;
-        }
+    const auto source_types = covergroup_types(source);
+    if (!source_types) {
+        error = "coverage state has duplicate declaration identities";
+        return false;
     }
-    std::set<std::string, std::less<>> expected_declarations;
-    for (const auto& declaration : restored.declarations) {
-        expected_declarations.insert(declaration.canonical_identity);
-    }
-    if (source_declarations != expected_declarations) {
+    const auto inventory = systemverilog_coverage_hir_inventory(hir);
+    const bool added = add_saved_covergroup_types(
+        restored, source, inventory, semantics);
+    const auto restored_types = covergroup_types(restored);
+    if (!added || !restored_types
+        || !same_covergroup_types(*source_types, *restored_types)) {
         error = "coverage state describes a different declaration model";
         return false;
     }
-    if (source.instances.size() != restored.instances.size()) {
+    if (!add_saved_covergroup_objects(
+            restored, source, *source_types, inventory, semantics)
+        || source.instances.size() != restored.instances.size()) {
         error = "coverage state describes a different instance model";
         return false;
     }
@@ -721,31 +889,34 @@ bool merge_systemverilog_coverage_state(
     semantic::Model& semantics,
     std::string& error)
 {
-    const auto declaration_identities = [](const auto& state) {
-        std::set<std::string, std::less<>> result;
-        for (const auto& declaration : state.declarations) {
-            if (declaration.canonical_identity.empty()
-                || !result.insert(declaration.canonical_identity).second) {
-                return std::optional<decltype(result)> { };
-            }
-        }
-        return std::optional { std::move(result) };
-    };
-    const auto destination_declarations
-        = declaration_identities(destination);
-    const auto source_declarations = declaration_identities(source);
-    if (!destination_declarations || !source_declarations) {
+    // Two runs may have constructed covergroups of different class
+    // specializations: each side takes the other's types.
+    if (!covergroup_types(destination) || !covergroup_types(source)) {
         error = "coverage state has duplicate declaration identities";
         return false;
     }
-    if (*destination_declarations != *source_declarations) {
+    const auto inventory = systemverilog_coverage_hir_inventory(hir);
+    auto complete_source = source;
+    const bool added = add_saved_covergroup_types(
+                           destination, source, inventory, semantics)
+        && add_saved_covergroup_types(
+            complete_source, destination, inventory, semantics);
+    const auto destination_types = covergroup_types(destination);
+    const auto source_types = covergroup_types(complete_source);
+    if (!added || !destination_types || !source_types
+        || !same_covergroup_types(*destination_types, *source_types)) {
         error = "coverage database describes a different declaration model";
+        return false;
+    }
+    if (!add_saved_covergroup_objects(
+            destination, source, *source_types, inventory, semantics)) {
+        error = "coverage database describes a different instance model";
         return false;
     }
     auto destination_adapter = project_systemverilog_coverage_state(
         destination, hir, semantics);
     const auto source_adapter = project_systemverilog_coverage_state(
-        source, hir, semantics);
+        complete_source, hir, semantics);
     if (!frontend::merge_systemverilog_coverage_state(
             destination_adapter, source_adapter, error)) {
         return false;
