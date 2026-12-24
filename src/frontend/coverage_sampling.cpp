@@ -1080,10 +1080,15 @@ namespace {
             const auto amount_tokens = tokens.subspan(*operation + 1U);
             const auto left = guard_operand(
                 tokens.first(*operation), sample, named_samples, context);
-            const auto right = guard_operand(amount_tokens, sample,
-                named_samples,
-                shift ? guard_context(amount_tokens, sample, named_samples)
-                      : context);
+            // A shift amount is an unsigned number of its own width (11.4.10).
+            auto right_context = context;
+            if (shift) {
+                right_context
+                    = guard_context(amount_tokens, sample, named_samples);
+                right_context.is_signed = false;
+            }
+            const auto right = guard_operand(
+                amount_tokens, sample, named_samples, right_context);
             if (!left.known || !right.known) {
                 return { };
             }
@@ -1136,9 +1141,8 @@ namespace {
                 return integer(left.value / right.value);
             if (kind == TokenKind::Percent)
                 return integer(left.value % right.value);
-            // A shift amount is an unsigned number (11.4.10), and one past the
-            // width shifts every bit out.
-            const auto amount = right.value < 0 || right.value > context.width
+            // An amount past the width shifts every bit out.
+            const auto amount = right.value > context.width
                 ? static_cast<std::size_t>(context.width)
                 : right.value.convert_to<std::size_t>();
             if (kind == TokenKind::ShiftLeft
@@ -1553,12 +1557,38 @@ namespace {
         return result;
     }
 
+    /// A bin's value in the type of its coverpoint, which `sampled` has: a
+    /// `with` expression sees it so (IEEE 1800-2023 19.5.1.1, 19.6.1.2).
+    [[nodiscard]] SystemVerilogCoverageSampleValue in_coverpoint_type(
+        const SystemVerilogCoverageSampleValue& value,
+        const SystemVerilogCoverageSampleValue& sampled)
+    {
+        if (value.real_value() || sampled.real_value()
+            || sample_has_unknown(value)) {
+            return value;
+        }
+        const auto held = sample_guard_operand(value);
+        if (!held.known)
+            return value;
+        auto bits = coverage_integer_plane(held.value, sampled.width);
+        std::uint64_t scalar { };
+        if (sampled.width <= 64U) {
+            for (const auto bit : bits)
+                scalar = (scalar << 1U) | (bit == '1' ? 1U : 0U);
+            bits.clear();
+        }
+        return { std::bit_cast<std::int64_t>(scalar), 0U, sampled.width,
+            std::move(bits), { }, sampled.signed_value };
+    }
+
     [[nodiscard]] bool append_cross_candidate(
         std::vector<SystemVerilogCoverageSampleValue>& result,
         std::unordered_set<std::string>& identities,
-        SystemVerilogCoverageSampleValue candidate,
+        const SystemVerilogCoverageSampleValue& bin_value,
+        const SystemVerilogCoverageSampleValue& sampled,
         const SystemVerilogCoverageBin& bin)
     {
+        auto candidate = in_coverpoint_type(bin_value, sampled);
         if (!guard_allows(bin.with_tokens, candidate))
             return true;
         const auto identity = sample_identity(candidate);
@@ -1607,7 +1637,7 @@ namespace {
                     });
                 if (!claimed
                     && !append_cross_candidate(
-                        result, identities, std::move(candidate), bin)) {
+                        result, identities, candidate, current, bin)) {
                     return std::nullopt;
                 }
             }
@@ -1666,7 +1696,7 @@ namespace {
                         candidate.value = static_cast<std::int64_t>(scalar);
                     }
                     if (!append_cross_candidate(
-                            result, identities, std::move(candidate), bin)) {
+                            result, identities, candidate, current, bin)) {
                         return std::nullopt;
                     }
                 }
@@ -1675,7 +1705,7 @@ namespace {
             if (value.exact_value || !value.exact_bits.empty()
                 || !value.exact_unknown_bits.empty()) {
                 if (!append_cross_candidate(
-                        result, identities, bin_exact_sample(value), bin)) {
+                        result, identities, bin_exact_sample(value), current, bin)) {
                     return std::nullopt;
                 }
                 continue;
@@ -1716,7 +1746,7 @@ namespace {
                     candidate.value = static_cast<std::int64_t>(scalar);
                 }
                 if (!append_cross_candidate(
-                        result, identities, std::move(candidate), bin))
+                        result, identities, candidate, current, bin))
                     return std::nullopt;
                 if (candidate_value == right_value.value)
                     break;
@@ -1988,8 +2018,18 @@ bool systemverilog_coverage_with_allows(
     const std::span<const Token> tokens,
     const SystemVerilogCoverageSampleValue& value)
 {
-    return tokens.empty()
-        || evaluate_guard(tokens, value) == GuardTruth::True;
+    if (tokens.empty())
+        return true;
+    // The bins are read before the coverpoint's type is known. The literal's
+    // own type is not it (19.5.1.1), so the value is taken wide enough that
+    // the expression's products and sums do not wrap.
+    const auto held = sample_guard_operand(value);
+    if (!held.known || held.real)
+        return evaluate_guard(tokens, value) == GuardTruth::True;
+    const auto width = 2U * std::max<std::uint32_t>(64U, value.width);
+    const SystemVerilogCoverageSampleValue wide { 0, 0U, width,
+        coverage_integer_plane(held.value, width), { }, true };
+    return evaluate_guard(tokens, wide) == GuardTruth::True;
 }
 
 SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(

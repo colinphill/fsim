@@ -652,6 +652,11 @@ module sv_constraint_operand_types;
     unfilled: coverpoint guarded iff (guarded != '1) { bins b = {255}; }
     signed_literal: coverpoint guarded iff (guarded == 8'shFF) { bins b = {255}; }
     wrapped: coverpoint guarded iff (guarded + 8'd2 == 8'd1) { bins b = {255}; }
+    shifted: coverpoint guarded iff (guarded >> 2'sb11 == 8'd31) { bins b = {255}; }
+    squares: coverpoint guarded { bins b[] = {2000000000, 255} with (item * item > 100); }
+    alone: coverpoint guarded { bins b = {255}; }
+    product: cross alone, alone_too { ignore_bins i = product with (alone == '1 && alone_too == '1); }
+    alone_too: coverpoint guarded { bins b = {255}; }
     halves: coverpoint guarded { bins low = {[0:9]}; bins high = {[10:255]}; }
     whole: coverpoint guarded { bins all = {[0:255]}; }
     sized: cross halves, whole { ignore_bins low = binsof(halves) intersect {8'd5}; }
@@ -787,6 +792,9 @@ module sv_constraint_operand_types;
     `CT("a guard not equal to '1", literal_guards.unfilled.get_inst_coverage() == 0.0)
     `CT("a guard with a signed literal", literal_guards.signed_literal.get_inst_coverage() == 100.0)
     `CT("a guard whose sum wraps", literal_guards.wrapped.get_inst_coverage() == 100.0)
+    `CT("a guard shifting by a signed literal", literal_guards.shifted.get_inst_coverage() == 100.0)
+    `CT("a bin array's values under a product", literal_guards.squares.get_inst_coverage() == 50.0)
+    `CT("a cross filter with '1", literal_guards.product.get_inst_coverage() == 0.0)
     `CT("an intersect with a sized literal", literal_guards.sized.get_inst_coverage() == 100.0)
     if (failures == 0) $display("PASS");
   end
