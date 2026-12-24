@@ -672,6 +672,7 @@ add_library(
   src/support/stack_growth.cpp
   src/support/interned_text.cpp
   src/support/symbol.cpp
+  src/support/systemverilog_literal.cpp
   src/support/systemverilog_real_math.cpp
   src/support/teardown.cpp
   src/support/trace.cpp

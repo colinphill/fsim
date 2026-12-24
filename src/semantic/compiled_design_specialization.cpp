@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -1476,8 +1477,7 @@ std::optional<std::int64_t> parse_systemverilog_canonical(
 std::optional<std::int64_t> parse_based_literal(
     const std::string_view normalized)
 {
-    const auto quote = normalized.find('\'');
-    if (quote == std::string_view::npos) {
+    if (normalized.find('\'') == std::string_view::npos) {
         const auto first_hash = normalized.find('#');
         const auto second_hash = normalized.rfind('#');
         if (first_hash == std::string_view::npos
@@ -1524,57 +1524,12 @@ std::optional<std::int64_t> parse_based_literal(
         return static_cast<std::int64_t>(*value);
     }
 
-    const auto width = quote == 0U
-        ? std::optional<std::uint64_t> { }
-        : parse_unsigned(normalized.substr(0U, quote), 10U);
-    auto cursor = quote + 1U;
-    bool is_signed { };
-    if (cursor < normalized.size() && normalized[cursor] == 's') {
-        is_signed = true;
-        ++cursor;
+    // VHDL's '0' and '1' (IEEE 1076-2008 15.6).
+    if (normalized == "'0'" || normalized == "'1'") {
+        return normalized[1] - '0';
     }
-    if (cursor >= normalized.size()) {
-        return std::nullopt;
-    }
-    if (normalized[cursor] == '0' || normalized[cursor] == '1') {
-        return normalized[cursor] == '0' ? 0 : 1;
-    }
-    unsigned base { };
-    switch (normalized[cursor++]) {
-    case 'b':
-        base = 2U;
-        break;
-    case 'o':
-        base = 8U;
-        break;
-    case 'd':
-        base = 10U;
-        break;
-    case 'h':
-        base = 16U;
-        break;
-    default:
-        return std::nullopt;
-    }
-    const auto digits = normalized.substr(cursor);
-    if (digits.empty()
-        || std::ranges::any_of(digits, [](const char digit) {
-               return digit == 'x' || digit == 'z' || digit == '?';
-           })) {
-        return std::nullopt;
-    }
-    const auto value = parse_unsigned(digits, base);
-    if (!value) {
-        return std::nullopt;
-    }
-    const auto effective_width = width.value_or(
-        std::max<std::uint64_t>(1U,
-            base == 2U ? digits.size()
-                      : base == 8U ? digits.size() * 3U
-                                   : base == 16U ? digits.size() * 4U
-                                                 : 64U));
-    return signed_bits(*value,
-        static_cast<std::size_t>(effective_width), is_signed);
+    const auto literal = support::systemverilog_literal(normalized);
+    return literal ? literal->integer() : std::nullopt;
 }
 
 std::optional<std::int64_t> parse_integral_identity(std::string_view);
@@ -1663,11 +1618,8 @@ std::optional<std::uint64_t> systemverilog_explicit_width(
         return parse_unsigned(
             identity.substr(width_begin, width_end - width_begin), 10U);
     }
-    const auto quote = identity.find('\'');
-    if (quote == std::string_view::npos || quote == 0U) {
-        return std::nullopt;
-    }
-    return parse_unsigned(identity.substr(0U, quote), 10U);
+    const auto literal = support::systemverilog_literal(identity);
+    return literal ? literal->size : std::nullopt;
 }
 
 std::optional<std::uint64_t> systemverilog_expression_width(
@@ -11667,13 +11619,6 @@ private:
                 && denotes_character(*subtype, expression.scope);
         }();
         const auto bound = [&](const ExpressionId id)
-        // A predefined type's range is ascending (16.3).
-        const auto predefined_range = [&](const vhdl::RangeKind kind,
-                                          const std::int64_t first,
-                                          const std::int64_t last) {
-            return vhdl::RangeConstraint { kind, first, last, std::nullopt,
-                std::nullopt, false, false, prefix->vhdl->source };
-        };
             -> std::optional<std::int64_t> {
             if (const auto literal = vhdl_intrinsic_literal(id)) {
                 return literal->second;
@@ -11722,6 +11667,13 @@ private:
                 : std::nullopt;
         };
 
+        // A predefined type's range is ascending (16.3).
+        const auto predefined_range = [&](const vhdl::RangeKind kind,
+                                          const std::int64_t first,
+                                          const std::int64_t last) {
+            return vhdl::RangeConstraint { kind, first, last, std::nullopt,
+                std::nullopt, false, false, prefix->vhdl->source };
+        };
         std::optional<vhdl::RangeConstraint> range;
         // STANDARD's BIT_VECTOR (the indication's provided type, 12.3, 16.3)
         // or a native logic vector type has no retained definition.
@@ -11730,8 +11682,6 @@ private:
         // mark's analysis stored (12.3), never by its spelling.
         const auto predefined_array = subtype != nullptr
             && (subtype->provided_type == vhdl::ProvidedType::bit_vector
-                        && declaration->vhdl->form == vhdl::DeclarationForm::constant
-                        && declaration->vhdl->initializer
                 || subtype->builtin_type
                     == vhdl::BuiltinTypeIdentity::std_standard_bit_vector
                 || vhdl_native_logic_vector(*subtype)
@@ -11780,6 +11730,8 @@ private:
                 const auto bounds = vhdl_constant_index_range(*declaration->vhdl, *subtype);
                 const auto value = bounds ? vhdl_range_attribute(*bounds, attribute)
                     : attribute == Attribute::length
+                        && declaration->vhdl->form == vhdl::DeclarationForm::constant
+                        && declaration->vhdl->initializer
                     ? vhdl_value_shape_length(*declaration->vhdl->initializer, 0U)
                     : std::nullopt;
                 if (value) {

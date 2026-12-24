@@ -578,31 +578,23 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
             result.bits = 64U;
             return result;
         }
-        const auto quote = record.text.find('\'');
-        if (quote == std::string::npos || quote == 0U) {
-            // An unsized literal is a signed 32-bit integer (5.7.1); an
-            // unsized based one is unsigned unless `s` is given.
+        // 5.7.1: an unsized decimal is an int, a based literal a vector of
+        // its size, unsigned unless `s` is given.
+        const auto literal = support::systemverilog_literal(record.text);
+        if (!literal) {
+            return std::nullopt;
+        }
+        if (literal->form == support::SystemVerilogLiteral::Form::decimal
+            && literal->width() == 32U) {
             SystemVerilogTypeDescriptor result;
             result.kind = Kind::integer_atom;
             result.builtin = support::SystemVerilogBuiltinType::int_type;
-            result.is_signed = quote == std::string::npos
-                || support::systemverilog_based_literal_signed(record.text);
+            result.is_signed = true;
             result.bits = 32U;
-            if (quote != std::string::npos) {
-                return vector_type(32U, result.is_signed, true);
-            }
             return result;
         }
-        std::uint64_t width { };
-        for (const char digit : record.text.substr(0U, quote)) {
-            if (digit >= '0' && digit <= '9') {
-                width = width * 10U + static_cast<std::uint64_t>(digit - '0');
-            }
-        }
-        const bool is_signed = record.text.size() > quote + 1U
-            && (record.text[quote + 1U] == 's'
-                || record.text[quote + 1U] == 'S');
-        return vector_type(width == 0U ? 32U : width, is_signed, true);
+        return vector_type(literal->width(), literal->is_signed,
+            literal->form != support::SystemVerilogLiteral::Form::decimal);
     }
     case sv::ExpressionKind::boolean_literal:
         return vector_type(1U, false, false);

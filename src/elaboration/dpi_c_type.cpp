@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/elaboration/dpi_c_type.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/active_set.hpp"
 #include "fsim/support/trace.hpp"
@@ -184,60 +185,11 @@ private:
         return primary();
     }
 
-    // `[size]'[s]<base><digits>` or a decimal literal; underscores are
-    // separators.
     [[nodiscard]] static std::optional<std::int64_t> literal(
         const std::string_view text)
     {
-        const auto quote = text.find('\'');
-        auto digits = quote == std::string_view::npos
-            ? text
-            : text.substr(quote + 1U);
-        int base = 10;
-        if (quote != std::string_view::npos) {
-            if (!digits.empty() && (digits.front() == 's'
-                    || digits.front() == 'S')) {
-                digits.remove_prefix(1U);
-            }
-            if (digits.empty()) {
-                return std::nullopt;
-            }
-            switch (digits.front()) {
-            case 'b': case 'B': base = 2; break;
-            case 'o': case 'O': base = 8; break;
-            case 'd': case 'D': base = 10; break;
-            case 'h': case 'H': base = 16; break;
-            default: return std::nullopt;
-            }
-            digits.remove_prefix(1U);
-        }
-        if (digits.empty()) {
-            return std::nullopt;
-        }
-        std::uint64_t value { };
-        for (const auto character : digits) {
-            if (character == '_') {
-                continue;
-            }
-            int digit = -1;
-            if (character >= '0' && character <= '9') {
-                digit = character - '0';
-            } else if (character >= 'a' && character <= 'f') {
-                digit = character - 'a' + 10;
-            } else if (character >= 'A' && character <= 'F') {
-                digit = character - 'A' + 10;
-            }
-            constexpr auto limit = static_cast<std::uint64_t>(
-                std::numeric_limits<std::int64_t>::max());
-            if (digit < 0 || digit >= base
-                || value > (limit - static_cast<std::uint64_t>(digit))
-                        / static_cast<std::uint64_t>(base)) {
-                return std::nullopt;
-            }
-            value = value * static_cast<std::uint64_t>(base)
-                + static_cast<std::uint64_t>(digit);
-        }
-        return static_cast<std::int64_t>(value);
+        const auto number = support::systemverilog_literal(text);
+        return number ? number->integer() : std::nullopt;
     }
 
     [[nodiscard]] std::optional<std::int64_t> primary()
@@ -277,7 +229,8 @@ private:
             // `8 'hFF` may arrive as a size and a based token.
             if (text.find('\'') == std::string_view::npos
                 && peek(1U).starts_with('\'')) {
-                const auto based = literal(peek(1U));
+                const auto based
+                    = literal(std::string { text } + std::string { peek(1U) });
                 position_ += 2U;
                 return based;
             }

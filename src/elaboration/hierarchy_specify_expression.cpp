@@ -11,122 +11,41 @@
 namespace fsim::elaboration {
 namespace {
 
-std::optional<std::size_t> compiled_literal_width(
-    const std::string_view text,
-    const std::size_t fallback)
+// A literal of a module path expression, up to the width such an expression
+// may have.
+std::optional<support::SystemVerilogLiteral> compiled_literal(
+    const std::string_view text)
 {
-    const auto quote = text.find('\'');
-    if (quote == std::string_view::npos) {
-        return fallback;
-    }
-    if (quote == 0U) {
-        return std::size_t { 1U };
-    }
-    std::size_t width { };
-    const auto parsed = std::from_chars(
-        text.data(), text.data() + quote, width);
-    if (parsed.ec != std::errc { }
-        || parsed.ptr != text.data() + quote || width == 0U
-        || width > runtime::simir::maximum_module_path_expression_storage_bytes) {
+    auto literal = support::systemverilog_literal(text);
+    if (!literal || literal->form == support::SystemVerilogLiteral::Form::real
+        || literal->width()
+            > runtime::simir::maximum_module_path_expression_storage_bytes) {
         return std::nullopt;
     }
-    return width;
+    return literal;
+}
+
+std::optional<std::size_t> compiled_literal_width(const std::string_view text)
+{
+    const auto literal = compiled_literal(text);
+    return literal ? std::optional { static_cast<std::size_t>(literal->width()) }
+                   : std::nullopt;
 }
 
 bool compiled_literal_signed(const std::string_view text)
 {
-    return text.find('\'') == std::string_view::npos
-        || support::systemverilog_based_literal_signed(text);
+    const auto literal = compiled_literal(text);
+    return literal && literal->is_signed;
 }
 
 std::optional<runtime::PackedLogic4> compiled_logic_literal(
-    const std::string_view spelling)
+    const std::string_view text)
 {
-    std::string text;
-    text.reserve(spelling.size());
-    for (const auto byte : spelling) {
-        if (byte != '_' && !std::isspace(
-                static_cast<unsigned char>(byte))) {
-            text.push_back(byte);
-        }
-    }
-    const auto quote = text.find('\'');
-    if (quote == std::string::npos) {
-        return std::nullopt;
-    }
-    const auto width = compiled_literal_width(text, 1U);
-    if (!width) {
-        return std::nullopt;
-    }
-    auto cursor = quote + 1U;
-    if (cursor < text.size()
-        && (text[cursor] == 's' || text[cursor] == 'S')) {
-        ++cursor;
-    }
-    if (cursor >= text.size()) {
-        return std::nullopt;
-    }
-    if (quote == 0U && cursor + 1U == text.size()) {
-        auto digit = static_cast<char>(std::tolower(
-            static_cast<unsigned char>(text[cursor])));
-        if (digit == '?') {
-            digit = 'z';
-        }
-        if (digit != '0' && digit != '1' && digit != 'x'
-            && digit != 'z') {
-            return std::nullopt;
-        }
-        return runtime::PackedLogic4 {
-            *width,
-            digit == '0' ? runtime::Logic4::zero
-                : digit == '1' ? runtime::Logic4::one
-                : digit == 'z' ? runtime::Logic4::z
-                               : runtime::Logic4::x
-        };
-    }
-    const auto base = static_cast<char>(std::tolower(
-        static_cast<unsigned char>(text[cursor++])));
-    const auto digit_width = base == 'b' ? 1U
-        : base == 'o'                   ? 3U
-        : base == 'h'                   ? 4U
-                                        : 0U;
-    if (digit_width == 0U || cursor >= text.size()) {
-        return std::nullopt;
-    }
-    std::string bits;
-    bits.reserve((text.size() - cursor) * digit_width);
-    for (; cursor < text.size(); ++cursor) {
-        const auto digit = static_cast<char>(std::tolower(
-            static_cast<unsigned char>(text[cursor])));
-        if (digit == 'x' || digit == 'z' || digit == '?') {
-            bits.append(digit_width, digit == '?' ? 'z' : digit);
-            continue;
-        }
-        unsigned value { };
-        if (digit >= '0' && digit <= '9') {
-            value = static_cast<unsigned>(digit - '0');
-        } else if (digit >= 'a' && digit <= 'f') {
-            value = static_cast<unsigned>(digit - 'a' + 10);
-        } else {
-            return std::nullopt;
-        }
-        if (value >= (1U << digit_width)) {
-            return std::nullopt;
-        }
-        for (auto bit = digit_width; bit > 0U; --bit) {
-            bits.push_back(
-                (value & (1U << (bit - 1U))) != 0U ? '1' : '0');
-        }
-    }
-    if (bits.size() < *width) {
-        bits.insert(bits.begin(), *width - bits.size(),
-            bits.empty() ? '0' : bits.front() == 'x' ? 'x'
-                : bits.front() == 'z'                ? 'z'
-                                                     : '0');
-    } else if (bits.size() > *width) {
-        bits.erase(0U, bits.size() - *width);
-    }
-    return runtime::PackedLogic4::from_msb_string(bits);
+    const auto literal = compiled_literal(text);
+    return literal && literal->form != support::SystemVerilogLiteral::Form::decimal
+        ? std::optional { runtime::PackedLogic4::from_msb_string(
+              literal->bits(literal->width())) }
+        : std::nullopt;
 }
 
 runtime::PackedLogic4 compiled_integral_constant(
@@ -196,10 +115,10 @@ HierarchyBuilder::compile_verilog_specify_expression(
             return 1U;
         }
         if (source.kind == Kind::integer_literal) {
-            return compiled_literal_width(source.text, 32U);
+            return compiled_literal_width(source.text);
         }
         if (source.kind == Kind::logic_literal) {
-            return compiled_literal_width(source.text, 1U);
+            return compiled_literal_width(source.text);
         }
         if (source.kind == Kind::name) {
             // By the declaration the name is bound to (gate BE H6).

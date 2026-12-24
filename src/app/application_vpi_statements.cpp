@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_vpi_statements.hpp"
 
+#include "application_vpi_class_model.hpp"
 #include "application_vpi_operator_type.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <algorithm>
@@ -462,145 +464,31 @@ declared_type_of_tokens(const std::vector<sv::SourceToken>& tokens,
     }
 }
 
-[[nodiscard]] Logic4 digit_logic(const char digit) noexcept
-{
-    switch (digit) {
-    case 'x':
-    case 'X':
-        return Logic4::x;
-    case 'z':
-    case 'Z':
-    case '?':
-        return Logic4::z;
-    default:
-        return digit == '1' ? Logic4::one : Logic4::zero;
-    }
-}
-
 // An integer literal's value (IEEE 1800-2023 5.7.1): sized and unsized,
 // based and decimal, with x and z digits; an unsized one is 32 bits.
 [[nodiscard]] std::optional<VpiStatementValue> integer_value(
-    std::string_view text)
+    const std::string_view text)
 {
-    std::string digits;
-    for (const auto character : text) {
-        if (character != '_' && character != ' ') {
-            digits.push_back(character);
-        }
-    }
-    VpiStatementValue result;
-    const auto quote = digits.find('\'');
-    if (quote == std::string::npos) {
-        // A folded negation of a constant keeps its sign in the text.
-        const bool negative = digits.starts_with('-');
-        const auto* const begin = digits.data() + (negative ? 1 : 0);
-        std::uint64_t value { };
-        const auto parsed
-            = std::from_chars(begin, digits.data() + digits.size(), value);
-        if (parsed.ec != std::errc { } || parsed.ptr != digits.data() + digits.size()) {
-            return std::nullopt;
-        }
-        result.is_signed = true;
-        const auto width
-            = value > (negative ? 0x8000'0000U : 0xFFFF'FFFFU) ? 64U : 32U;
-        if (negative) {
-            value = ~value + 1U;
-        }
-        result.bits = PackedLogic4(width, Logic4::zero);
-        for (std::size_t bit = 0U; bit < width; ++bit) {
-            result.bits.set(bit, ((value >> bit) & 1U) != 0U ? Logic4::one
-                                                             : Logic4::zero);
-        }
-        return result;
-    }
-    std::size_t width = 32U;
-    bool sized = false;
-    if (quote != 0U) {
-        std::uint64_t size { };
-        const auto parsed = std::from_chars(digits.data(),
-            digits.data() + quote, size);
-        if (parsed.ec != std::errc { } || size == 0U || size > 65536U) {
-            return std::nullopt;
-        }
-        width = static_cast<std::size_t>(size);
-        sized = true;
-    }
-    auto rest = std::string_view { digits }.substr(quote + 1U);
-    if (!rest.empty() && (rest.front() == 's' || rest.front() == 'S')) {
-        result.is_signed = true;
-        rest.remove_prefix(1U);
-    }
-    if (rest.empty()) {
+    const auto literal = support::systemverilog_literal(text);
+    if (!literal || literal->form == support::SystemVerilogLiteral::Form::real
+        || literal->width() > support::maximum_systemverilog_literal_width) {
         return std::nullopt;
     }
-    const auto base = static_cast<char>(
-        std::tolower(static_cast<unsigned char>(rest.front())));
-    // An unbased unsized literal fills its context (5.7.1); alone it is
-    // one bit.
-    if (base == '0' || base == '1' || base == 'x' || base == 'z') {
-        result.bits = PackedLogic4(1U, digit_logic(base));
-        return result;
-    }
-    rest.remove_prefix(1U);
-    std::vector<Logic4> bits; // least significant first
-    if (base == 'd') {
-        if (rest.size() == 1U && digit_logic(rest.front()) != Logic4::zero
-            && rest.front() != '0' && rest.front() != '1'
-            && !std::isdigit(static_cast<unsigned char>(rest.front()))) {
-            bits.assign(width, digit_logic(rest.front()));
-        } else {
-            std::uint64_t value { };
-            const auto parsed = std::from_chars(
-                rest.data(), rest.data() + rest.size(), value);
-            if (parsed.ec != std::errc { }) {
-                return std::nullopt;
-            }
-            for (std::size_t bit = 0U; bit < 64U; ++bit) {
-                bits.push_back(((value >> bit) & 1U) != 0U ? Logic4::one
-                                                           : Logic4::zero);
-            }
-        }
-    } else {
-        const auto per_digit = base == 'b' ? 1U
-            : base == 'o'                 ? 3U
-            : base == 'h'                 ? 4U
-                                          : 0U;
-        if (per_digit == 0U) {
+    VpiStatementValue result;
+    result.is_signed = literal->is_signed;
+    // A folded negation of a constant keeps its sign in the text; its width
+    // holds the magnitude and the sign.
+    result.bits = PackedLogic4::from_msb_string(literal->bits(literal->width()));
+    if (literal->negative) {
+        const auto value = literal->integer();
+        if (!value) {
             return std::nullopt;
         }
-        for (auto digit = rest.rbegin(); digit != rest.rend(); ++digit) {
-            const auto logic = digit_logic(*digit);
-            if (logic == Logic4::x || logic == Logic4::z) {
-                bits.insert(bits.end(), per_digit, logic);
-                continue;
-            }
-            unsigned value { };
-            const auto lower = static_cast<char>(
-                std::tolower(static_cast<unsigned char>(*digit)));
-            if (lower >= '0' && lower <= '9') {
-                value = static_cast<unsigned>(lower - '0');
-            } else if (lower >= 'a' && lower <= 'f') {
-                value = static_cast<unsigned>(lower - 'a' + 10);
-            } else {
-                return std::nullopt;
-            }
-            for (unsigned bit = 0U; bit < per_digit; ++bit) {
-                bits.push_back(((value >> bit) & 1U) != 0U ? Logic4::one
-                                                           : Logic4::zero);
-            }
+        for (std::size_t bit { }; bit < result.bits.width(); ++bit) {
+            result.bits.set(bit,
+                ((*value >> std::min<std::size_t>(bit, 63U)) & 1) != 0 ? Logic4::one
+                                                                      : Logic4::zero);
         }
-    }
-    if (!sized && bits.size() > width) {
-        width = bits.size();
-    }
-    // A leftmost x or z digit extends; other values zero-extend.
-    const auto fill = !bits.empty()
-            && (bits.back() == Logic4::x || bits.back() == Logic4::z)
-        ? bits.back()
-        : Logic4::zero;
-    result.bits = PackedLogic4(width, fill);
-    for (std::size_t bit = 0U; bit < width && bit < bits.size(); ++bit) {
-        result.bits.set(bit, bits[bit]);
     }
     return result;
 }
@@ -4726,23 +4614,7 @@ std::optional<std::int64_t> VpiStatementModel::property(
                     ? vpiTimeConst
                     : vpiRealConst;
             }
-            const auto quote = record->text.find('\'');
-            if (quote == std::string::npos) {
-                return vpiIntConst;
-            }
-            auto rest = std::string_view { record->text }.substr(quote + 1U);
-            if (!rest.empty() && (rest.front() == 's' || rest.front() == 'S')) {
-                rest.remove_prefix(1U);
-            }
-            const auto base = rest.empty() ? 'd'
-                                           : static_cast<char>(std::tolower(
-                                               static_cast<unsigned char>(
-                                                   rest.front())));
-            return base == 'b' ? vpiBinaryConst
-                : base == 'o'  ? vpiOctConst
-                : base == 'h'  ? vpiHexConst
-                : base == 'd'  ? vpiDecConst
-                               : vpiBinaryConst;
+            return literal_constant_type(record->text);
         }
         if (property == vpiSize && type == vpiConstant) {
             if (const auto constant = value(serial);

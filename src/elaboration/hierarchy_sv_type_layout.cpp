@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_sv_type_layout_internal.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include "elaborator_internal.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
@@ -106,11 +107,10 @@ std::optional<std::int64_t> sized_range_bound(
             return false;
         }
         const auto& source = *view->systemverilog;
-        const auto quote = source.text.find('\'');
-        if ((source.kind == semantic::sv::ExpressionKind::integer_literal
-                || source.kind == semantic::sv::ExpressionKind::logic_literal)
-            && quote != std::string::npos && quote != 0U) {
-            return true;
+        if (source.kind == semantic::sv::ExpressionKind::integer_literal
+            || source.kind == semantic::sv::ExpressionKind::logic_literal) {
+            const auto literal = support::systemverilog_literal(source.text);
+            return literal && literal->size;
         }
         return std::ranges::any_of(source.operands,
             [&](const semantic::ExpressionId operand) {

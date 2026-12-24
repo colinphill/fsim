@@ -21,18 +21,6 @@ namespace {
         : value;
 }
 
-[[nodiscard]] std::string cleaned_digits(const std::string_view text)
-{
-    std::string result;
-    result.reserve(text.size());
-    for (const auto character : text) {
-        if (character != '_') {
-            result.push_back(character);
-        }
-    }
-    return result;
-}
-
 [[nodiscard]] bool known(const PackedLogic4& value) noexcept
 {
     if (!value.is_logic9()) {
@@ -295,198 +283,34 @@ std::optional<Value> parse_literal(
     if (const auto canonical = parse_canonical(spelling)) {
         return canonical;
     }
-    const auto quote = spelling.find('\'');
-    if (quote == std::string_view::npos) {
-        if (!integer_literal) {
-            return std::nullopt;
-        }
-        auto digits = cleaned_digits(spelling);
-        auto negative = false;
-        if (!digits.empty()
-            && (digits.front() == '-' || digits.front() == '+')) {
-            negative = digits.front() == '-';
-            digits.erase(digits.begin());
-        }
-        if (digits.empty()
-            || !std::ranges::all_of(digits, [](const char digit) {
-                   return digit >= '0' && digit <= '9';
-               })) {
-            error = "SystemVerilog decimal literal contains an invalid digit";
-            return std::nullopt;
-        }
-        if (digits.size() > maximum_constant_work_units) {
-            error = "SystemVerilog decimal literal exceeds the constant-"
-                    "evaluation work limit";
-            return std::nullopt;
-        }
-        cpp_int value { };
-        for (const auto digit : digits) {
-            value *= 10U;
-            value += static_cast<unsigned>(digit - '0');
-        }
-        if (negative) {
-            value = -value;
-        }
-        const auto magnitude_value = value < 0 ? -value : value;
-        const auto magnitude = magnitude_value == 0
-            ? 1U
-            : static_cast<unsigned>(
-                boost::multiprecision::msb(magnitude_value) + 1U);
-        const auto width = std::max(32U, magnitude + 1U);
-        if (width > maximum_constant_width) {
-            error = "SystemVerilog decimal literal exceeds the constant-width "
-                    "resource limit";
-            return std::nullopt;
-        }
-        return make_value(
-            packed_integer(value, width), true, true);
-    }
-
-    auto width_text = spelling.substr(0U, quote);
-    auto suffix = spelling.substr(quote + 1U);
-    const bool signed_value
-        = support::systemverilog_based_literal_signed(spelling);
-    if (signed_value) {
-        suffix.remove_prefix(1U);
-    }
-    if (width_text.empty() && suffix.size() == 1U) {
-        const auto digit = ascii_lower(suffix.front());
-        if (digit == '0' || digit == '1'
-            || digit == 'x' || digit == 'z' || digit == '?') {
-            const auto state = digit == '0' ? Logic4::zero
-                : digit == '1' ? Logic4::one
-                : digit == 'x' ? Logic4::x
-                               : Logic4::z;
-            return make_value(
-                PackedLogic4 { 1U, state }, false, true);
-        }
-    }
-    if (suffix.size() < 2U) {
-        error = "SystemVerilog based literal is missing a base or digits";
+    using Form = support::SystemVerilogLiteral::Form;
+    const auto literal = support::systemverilog_literal(spelling);
+    if (!integer_literal && (!literal || literal->form == Form::decimal)) {
         return std::nullopt;
     }
-    const auto base = ascii_lower(suffix.front());
-    suffix.remove_prefix(1U);
-    const auto digits = cleaned_digits(suffix);
-    if (digits.empty()) {
-        error = "SystemVerilog based literal has no digits";
+    if (!literal || literal->form == Form::real) {
+        error = "'" + std::string { spelling }
+            + "' is not a SystemVerilog integer literal; a decimal based "
+              "literal may use only one x, z, or ? digit";
         return std::nullopt;
     }
-    std::optional<std::uint32_t> explicit_width;
-    if (!width_text.empty()) {
-        const auto cleaned_width = cleaned_digits(width_text);
-        explicit_width = parse_integer<std::uint32_t>(cleaned_width);
-        if (!explicit_width || *explicit_width == 0U
-            || *explicit_width > maximum_constant_width) {
-            error = "SystemVerilog constant width exceeds the constant-width "
-                    "resource limit";
-            return std::nullopt;
-        }
-    }
-    if (base == 'd') {
-        const auto unknown = std::ranges::find_if(
-            digits, [](const char digit) {
-                const auto folded = ascii_lower(digit);
-                return folded == 'x' || folded == 'z' || folded == '?';
-            });
-        if (unknown != digits.end()) {
-            if (digits.size() != 1U) {
-                error = "a decimal SystemVerilog based literal may use only "
-                        "one x, z, or ? digit";
-                return std::nullopt;
-            }
-            const auto width = explicit_width.value_or(32U);
-            return make_value(
-                PackedLogic4 { width,
-                    ascii_lower(*unknown) == 'x' ? Logic4::x : Logic4::z },
-                signed_value, !explicit_width);
-        }
-        cpp_int value { };
-        for (const auto digit : digits) {
-            if (digit < '0' || digit > '9') {
-                error = "SystemVerilog decimal literal contains an invalid "
-                        "digit";
-                return std::nullopt;
-            }
-            value *= 10U;
-            value += static_cast<unsigned>(digit - '0');
-        }
-        const auto magnitude = value == 0
-            ? 1U
-            : static_cast<unsigned>(boost::multiprecision::msb(value) + 1U);
-        const auto width = explicit_width.value_or(std::max(
-            32U, magnitude + (signed_value ? 1U : 0U)));
-        return make_value(
-            packed_integer(value, width), signed_value, !explicit_width);
-    }
-
-    const auto digit_width = base == 'b' ? 1U
-        : base == 'o' ? 3U
-        : base == 'h' ? 4U
-                      : 0U;
-    const auto numeric_base = base == 'b' ? 2U
-        : base == 'o' ? 8U
-        : base == 'h' ? 16U
-                      : 0U;
-    if (digit_width == 0U) {
-        error = "SystemVerilog based literal uses an unsupported base";
+    if (literal->digits.size() > maximum_constant_work_units) {
+        error = "SystemVerilog literal exceeds the constant-evaluation work "
+                "limit";
         return std::nullopt;
     }
-    if (digits.size() > maximum_constant_width / digit_width) {
-        error = "SystemVerilog based literal exceeds the constant-width "
+    const auto width = literal->width();
+    if (width > maximum_constant_width) {
+        error = "SystemVerilog constant width exceeds the constant-width "
                 "resource limit";
         return std::nullopt;
     }
-    const auto width = explicit_width.value_or(std::max<std::uint32_t>(
-        32U, static_cast<std::uint32_t>(digits.size() * digit_width)));
-    auto packed = PackedLogic4 { width, Logic4::zero };
-    std::uint32_t output_bit { };
-    for (auto digit = digits.rbegin();
-        digit != digits.rend() && output_bit < width; ++digit) {
-        const auto folded = ascii_lower(*digit);
-        if (folded == 'x' || folded == 'z' || folded == '?') {
-            const auto state = folded == 'x' ? Logic4::x : Logic4::z;
-            for (std::uint32_t bit = 0U;
-                bit < digit_width && output_bit < width;
-                ++bit, ++output_bit) {
-                packed.set(output_bit, state);
-            }
-            continue;
-        }
-        unsigned digit_value { };
-        if (folded >= '0' && folded <= '9') {
-            digit_value = static_cast<unsigned>(folded - '0');
-        } else if (folded >= 'a' && folded <= 'f') {
-            digit_value = 10U + static_cast<unsigned>(folded - 'a');
-        } else {
-            error = "SystemVerilog based literal contains an invalid digit";
-            return std::nullopt;
-        }
-        if (digit_value >= numeric_base) {
-            error = "SystemVerilog based literal digit is outside its base";
-            return std::nullopt;
-        }
-        for (std::uint32_t bit = 0U;
-            bit < digit_width && output_bit < width;
-            ++bit, ++output_bit) {
-            if (((digit_value >> bit) & 1U) != 0U) {
-                packed.set(output_bit, Logic4::one);
-            }
-        }
+    auto value = make_value(PackedLogic4::from_msb_string(literal->bits(width)),
+        literal->is_signed, !literal->size);
+    if (literal->negative) {
+        value.packed = packed_integer(-unsigned_integer(value), value.width);
     }
-    // A leftmost x or z digit extends through the remaining bits
-    // (IEEE 1800-2017 5.7.1).
-    if (!digits.empty()) {
-        const auto leading = ascii_lower(digits.front());
-        if (leading == 'x' || leading == 'z' || leading == '?') {
-            for (; output_bit < width; ++output_bit) {
-                packed.set(output_bit,
-                    leading == 'x' ? Logic4::x : Logic4::z);
-            }
-        }
-    }
-    return make_value(
-        std::move(packed), signed_value, !explicit_width);
+    return value;
 }
 
 Truth truth(const Value& value) noexcept

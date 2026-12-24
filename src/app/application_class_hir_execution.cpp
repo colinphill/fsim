@@ -7,6 +7,7 @@
 #include "fsim/semantic/systemverilog_type_state.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "../elaboration/hir_output_conversion.hpp"
 
 #include "fsim/frontend/output_format.hpp"
@@ -67,8 +68,6 @@ struct ClassHirSpecializationMaps {
 
 namespace {
 
-constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
-
 [[nodiscard]] std::optional<std::uint64_t> decimal(
     const std::string_view text)
 {
@@ -82,94 +81,15 @@ constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
 }
 
 [[nodiscard]] std::optional<runtime::PackedLogic4> logic_literal(
-    std::string spelling)
+    const std::string_view spelling)
 {
-    spelling.erase(
-        std::remove(spelling.begin(), spelling.end(), '_'), spelling.end());
-    const auto apostrophe = spelling.find('\'');
-    if (apostrophe == std::string::npos)
-        return std::nullopt;
-    auto suffix = std::string_view { spelling }.substr(apostrophe + 1U);
-    if (apostrophe == 0U && suffix.size() == 1U) {
-        const auto digit = static_cast<char>(std::tolower(
-            static_cast<unsigned char>(suffix.front())));
-        const auto value = digit == '0' ? runtime::Logic4::zero
-            : digit == '1'             ? runtime::Logic4::one
-            : digit == 'x'             ? runtime::Logic4::x
-            : digit == 'z' || digit == '?' ? runtime::Logic4::z
-                                           : runtime::Logic4::x;
-        if (digit != '0' && digit != '1' && digit != 'x'
-            && digit != 'z' && digit != '?') {
-            return std::nullopt;
-        }
-        return runtime::PackedLogic4(1U, value);
-    }
-    // An unsized based literal (`'b0101`) has at least 32 bits (IEEE
-    // 1800-2017 5.7.1), more when its digits need them.
-    const auto width = apostrophe == 0U
-        ? std::optional<std::uint64_t> { std::max<std::uint64_t>(32U,
-              static_cast<std::uint64_t>(suffix.size()) * 4U) }
-        : decimal(std::string_view { spelling }.substr(0U, apostrophe));
-    if (!width || *width == 0U || *width > maximum_literal_width)
-        return std::nullopt;
-    if (!suffix.empty()
-        && (suffix.front() == 's' || suffix.front() == 'S')) {
-        suffix.remove_prefix(1U);
-    }
-    if (suffix.size() < 2U)
-        return std::nullopt;
-    const auto base = static_cast<char>(std::tolower(
-        static_cast<unsigned char>(suffix.front())));
-    suffix.remove_prefix(1U);
-    if (base == 'd') {
-        const auto value = decimal(suffix);
-        if (!value)
-            return std::nullopt;
-        auto result = runtime::PackedLogic4(
-            static_cast<std::size_t>(*width), runtime::Logic4::zero);
-        for (std::size_t bit = 0U;
-             bit < std::min<std::size_t>(64U, result.width()); ++bit) {
-            if ((*value & (UINT64_C(1) << bit)) != 0U)
-                result.set(bit, runtime::Logic4::one);
-        }
-        return result;
-    }
-    const auto digit_width = base == 'b' ? 1U : base == 'o' ? 3U
-        : base == 'h' ? 4U : 0U;
-    if (digit_width == 0U)
-        return std::nullopt;
-    constexpr std::string_view binary_digits {
-        "0000000100100011010001010110011110001001101010111100110111101111"
-    };
-    std::string bits;
-    bits.reserve(suffix.size() * digit_width);
-    for (const auto source_digit : suffix) {
-        const auto digit = static_cast<char>(std::toupper(
-            static_cast<unsigned char>(source_digit)));
-        if (digit == 'X' || digit == 'Z' || digit == '?') {
-            bits.append(digit_width, digit == '?' ? 'Z' : digit);
-            continue;
-        }
-        const auto numeric = digit >= '0' && digit <= '9'
-            ? static_cast<unsigned>(digit - '0')
-            : digit >= 'A' && digit <= 'F'
-            ? static_cast<unsigned>(digit - 'A' + 10)
-            : 16U;
-        if (numeric >= (1U << digit_width))
-            return std::nullopt;
-        bits.append(binary_digits.substr(
-            numeric * 4U + 4U - digit_width, digit_width));
-    }
-    const auto result_width = static_cast<std::size_t>(*width);
-    if (bits.size() > result_width)
-        bits.erase(0U, bits.size() - result_width);
-    else if (bits.size() < result_width)
-        bits.insert(0U, result_width - bits.size(), '0');
-    try {
-        return runtime::PackedLogic4::from_msb_string(bits);
-    } catch (const std::invalid_argument&) {
+    using Form = support::SystemVerilogLiteral::Form;
+    const auto literal = support::systemverilog_literal(spelling);
+    if (!literal || literal->negative || (literal->form != Form::based && literal->form != Form::fill)
+        || literal->width() > support::maximum_systemverilog_literal_width) {
         return std::nullopt;
     }
+    return runtime::PackedLogic4::from_msb_string(literal->bits(literal->width()));
 }
 
 [[nodiscard]] std::string_view marker_payload(

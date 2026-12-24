@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_vpi_class_model.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include "application_vpi_operator_type.hpp"
 
@@ -274,6 +275,22 @@ PLI_INT32 VpiClassModel::leaf_type(const sv::ConstraintExpression& expression) c
     }
 }
 
+PLI_INT32 literal_constant_type(const std::string_view text)
+{
+    using Form = support::SystemVerilogLiteral::Form;
+    const auto literal = support::systemverilog_literal(text);
+    if (!literal || literal->form == Form::decimal) {
+        return vpiIntConst;
+    }
+    if (literal->form == Form::real) {
+        return vpiRealConst;
+    }
+    return literal->base == 'o' ? vpiOctConst
+        : literal->base == 'h'  ? vpiHexConst
+        : literal->base == 'd'  ? vpiDecConst
+                                : vpiBinaryConst;
+}
+
 namespace {
 
 // vpiConstType of a literal leaf (37.59).
@@ -289,21 +306,7 @@ namespace {
     default:
         break;
     }
-    const auto quote = expression.text.find('\'');
-    if (quote == std::string::npos) {
-        return vpiIntConst;
-    }
-    auto rest = std::string_view { expression.text }.substr(quote + 1U);
-    if (!rest.empty() && (rest.front() == 's' || rest.front() == 'S')) {
-        rest.remove_prefix(1U);
-    }
-    const auto base = rest.empty() ? 'd'
-                                   : static_cast<char>(std::tolower(
-                                       static_cast<unsigned char>(rest.front())));
-    return base == 'o' ? vpiOctConst
-        : base == 'h'  ? vpiHexConst
-        : base == 'd'  ? vpiDecConst
-                       : vpiBinaryConst;
+    return literal_constant_type(expression.text);
 }
 
 // A source-like spelling of an expression; the tree keeps operators and
@@ -354,34 +357,13 @@ namespace {
 [[nodiscard]] std::optional<std::int64_t> literal_size(
     const sv::ConstraintExpression& expression)
 {
-    const auto quote = expression.text.find('\'');
     if (expression.kind == sv::ConstraintExpressionKind::boolean_literal) {
         return 1;
     }
-    if (expression.kind == sv::ConstraintExpressionKind::integer_literal) {
-        return expression.text.find_first_of(".eE") == std::string::npos
-            ? std::optional<std::int64_t> { 32 }
-            : std::nullopt;
-    }
-    if (quote == std::string::npos) {
-        return std::nullopt;
-    }
-    std::int64_t size { };
-    bool digits = false;
-    for (const auto character : expression.text.substr(0U, quote)) {
-        if (character >= '0' && character <= '9') {
-            size = size * 10 + (character - '0');
-            digits = true;
-        }
-    }
-    if (digits) {
-        return size;
-    }
-    const auto rest = expression.text.substr(quote + 1U);
-    const bool based = !rest.empty()
-        && std::string_view { "sSbBoOdDhH" }.find(rest.front())
-            != std::string_view::npos;
-    return based ? 32 : 1;
+    const auto literal = support::systemverilog_literal(expression.text);
+    return literal && literal->form != support::SystemVerilogLiteral::Form::real
+        ? std::optional { static_cast<std::int64_t>(literal->width()) }
+        : std::nullopt;
 }
 
 // Whether a select index is a constant expression (37.19 vpiConstantSelect):

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "verilog_parser_internal.hpp"
 #include "fsim/frontend/design_core.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/frontend/token.hpp"
 #include "parser_support.hpp"
 
@@ -171,50 +172,7 @@ namespace detail {
         std::vector<std::uint32_t> words_;
     };
 
-    struct OutputLiteralWidth {
-        std::size_t bits { };
-        bool exceeds_host_size { };
-    };
-
-    [[nodiscard]] std::optional<OutputLiteralWidth>
-    output_literal_width(const std::string_view spelling)
-    {
-        OutputLiteralWidth result;
-        bool saw_digit = false;
-        bool nonzero = false;
-        for (const char character : spelling) {
-            if (character == '_') {
-                continue;
-            }
-            if (character < '0' || character > '9') {
-                return std::nullopt;
-            }
-            saw_digit = true;
-            const auto digit = static_cast<std::size_t>(character - '0');
-            nonzero = nonzero || digit != 0U;
-            if (!result.exceeds_host_size) {
-                if (result.bits
-                    > (std::numeric_limits<std::size_t>::max() - digit) / 10U) {
-                    result.exceeds_host_size = true;
-                } else {
-                    result.bits = result.bits * 10U + digit;
-                }
-            }
-        }
-        return saw_digit && nonzero
-            ? std::optional { result }
-            : std::nullopt;
-    }
 } // namespace detail
-
-std::optional<std::size_t> output_unsigned_integer_bit_width(
-    const std::string_view spelling, const unsigned base)
-{
-    const auto value = detail::OutputUnsignedInteger::parse(spelling, base);
-    return value
-        ? std::optional<std::size_t> { value->bit_width() }
-        : std::nullopt;
-}
 
 namespace {
 
@@ -229,96 +187,30 @@ struct ConstantOutputText {
 [[nodiscard]] std::optional<ConstantOutputText>
 constant_output_text(const std::string_view spelling)
 {
-    const auto quote = spelling.find('\'');
-    if (quote == std::string_view::npos) {
-        const auto value = detail::OutputUnsignedInteger::parse(spelling, 10U);
-        if (!value) {
-            return std::nullopt;
-        }
-        // An unsized decimal number is a signed integer of at least 32 bits.
-        return ConstantOutputText {
-            value->decimal_string(),
-            std::max(std::size_t { 32 }, value->bit_width() + 1U),
-            true,
-        };
-    }
-    std::optional<detail::OutputLiteralWidth> explicit_width;
-    const auto width_text = spelling.substr(0, quote);
-    if (!width_text.empty()) {
-        explicit_width = detail::output_literal_width(width_text);
-        if (!explicit_width) {
-            return std::nullopt;
-        }
-    }
-    auto digits = spelling.substr(quote + 1);
-    bool is_signed = false;
-    if (!digits.empty()
-        && (digits.front() == 's' || digits.front() == 'S')) {
-        is_signed = true;
-        digits.remove_prefix(1);
-    }
-    if (digits.size() < 2) {
+    const auto literal = support::systemverilog_literal(spelling);
+    if (!literal || literal->form == support::SystemVerilogLiteral::Form::real
+        || literal->form == support::SystemVerilogLiteral::Form::fill
+        || literal->unknown()) {
         return std::nullopt;
     }
-    const char radix = detail::ascii_lower(digits.substr(0, 1)).front();
-    digits.remove_prefix(1);
-    unsigned base { };
-    std::size_t digit_width { };
-    switch (radix) {
-    case 'b':
-        base = 2U;
-        digit_width = 1U;
-        break;
-    case 'o':
-        base = 8U;
-        digit_width = 3U;
-        break;
-    case 'd':
-        base = 10U;
-        break;
-    case 'h':
-        base = 16U;
-        digit_width = 4U;
-        break;
-    default:
-        return std::nullopt;
-    }
-    auto value = detail::OutputUnsignedInteger::parse(digits, base);
+    // The declared size may be beyond any memory: the digits alone give the
+    // value.
+    const auto width = static_cast<std::size_t>(literal->significant_width());
+    auto value = detail::OutputUnsignedInteger::parse(literal->bits(width), 2U);
     if (!value) {
         return std::nullopt;
     }
-    if (explicit_width && !explicit_width->exceeds_host_size) {
-        value->truncate(explicit_width->bits);
-    }
-    std::size_t selected_width { };
-    bool selected_width_exceeds_host = false;
-    if (explicit_width) {
-        selected_width = explicit_width->bits;
-        selected_width_exceeds_host = explicit_width->exceeds_host_size;
-    } else if (base == 10U) {
-        selected_width = std::max(
-            std::size_t { 32 },
-            value->bit_width() + (is_signed ? 1U : 0U));
-    } else {
-        const auto digit_count = static_cast<std::size_t>(std::ranges::count_if(
-            digits,
-            [](const char character) { return character != '_'; }));
-        if (digit_count > std::numeric_limits<std::size_t>::max() / digit_width) {
-            selected_width_exceeds_host = true;
-        } else {
-            selected_width = std::max(std::size_t { 32 }, digit_count * digit_width);
-        }
-    }
-    const bool negative = is_signed
-        && !selected_width_exceeds_host
-        && value->test_bit(selected_width - 1U);
+    const bool negative = literal->is_signed && width == literal->width()
+        && value->test_bit(width - 1U);
     if (negative) {
-        value->twos_complement_magnitude(selected_width);
+        value->twos_complement_magnitude(width);
     }
     return ConstantOutputText {
-        (negative ? "-" : "") + value->decimal_string(),
-        selected_width_exceeds_host ? std::size_t { } : selected_width,
-        is_signed,
+        (negative != literal->negative ? "-" : "") + value->decimal_string(),
+        literal->width() > support::maximum_systemverilog_literal_width
+            ? 0U
+            : static_cast<std::size_t>(literal->width()),
+        literal->is_signed,
     };
 }
 

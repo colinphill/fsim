@@ -8,6 +8,7 @@
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 
 #include <algorithm>
@@ -859,88 +860,23 @@ namespace {
     }
 
     [[nodiscard]] GuardOperand number_guard_operand(
-        std::string spelling)
+        const std::string_view spelling)
     {
-        spelling.erase(
-            std::remove(spelling.begin(), spelling.end(), '_'), spelling.end());
-        if (spelling.empty())
+        const auto literal = support::systemverilog_literal(spelling);
+        if (!literal || literal->unknown())
             return { };
-        if (spelling.find_first_of(".eE") != std::string::npos) {
-            double value { };
-            const auto parsed = std::from_chars(
-                spelling.data(), spelling.data() + spelling.size(), value,
-                std::chars_format::general);
-            return parsed.ec == std::errc { }
-                    && parsed.ptr == spelling.data() + spelling.size()
-                    && std::isfinite(value)
-                ? GuardOperand { { }, value, true }
-                : GuardOperand { };
+        if (literal->form == support::SystemVerilogLiteral::Form::real) {
+            const auto value = literal->real();
+            return value ? GuardOperand { { }, *value, true } : GuardOperand { };
         }
-        unsigned base { 10U };
-        bool signed_value { };
-        std::optional<std::size_t> width;
-        auto digits = std::string_view { spelling };
-        if (const auto apostrophe = spelling.find('\'');
-            apostrophe != std::string::npos) {
-            if (apostrophe != 0U) {
-                std::size_t parsed_width { };
-                const auto width_text = std::string_view { spelling }.substr(
-                    0U, apostrophe);
-                for (const auto character : width_text) {
-                    if (!std::isdigit(static_cast<unsigned char>(character)))
-                        return { };
-                    if (parsed_width
-                        > (std::numeric_limits<std::size_t>::max()
-                              - static_cast<std::size_t>(character - '0'))
-                            / 10U) {
-                        return { };
-                    }
-                    parsed_width = parsed_width * 10U
-                        + static_cast<std::size_t>(character - '0');
-                }
-                width = parsed_width;
-            }
-            auto position = apostrophe + 1U;
-            if (position < spelling.size()
-                && (spelling[position] == 's' || spelling[position] == 'S')) {
-                signed_value = true;
-                ++position;
-            }
-            if (position >= spelling.size())
-                return { };
-            const auto base_character = static_cast<char>(
-                std::tolower(static_cast<unsigned char>(spelling[position])));
-            base = base_character == 'b' ? 2U
-                : base_character == 'o'  ? 8U
-                : base_character == 'd'  ? 10U
-                : base_character == 'h'  ? 16U
-                                         : 0U;
-            if (base == 0U)
-                return { };
-            digits = std::string_view { spelling }.substr(position + 1U);
-        }
-        if (digits.empty())
+        if (literal->width() > support::maximum_systemverilog_literal_width)
             return { };
+        const auto bits = literal->bits(literal->width());
         boost::multiprecision::cpp_int value { };
-        for (const auto character : digits) {
-            unsigned digit { };
-            if (character >= '0' && character <= '9')
-                digit = static_cast<unsigned>(character - '0');
-            else if (character >= 'a' && character <= 'f')
-                digit = static_cast<unsigned>(character - 'a') + 10U;
-            else if (character >= 'A' && character <= 'F')
-                digit = static_cast<unsigned>(character - 'A') + 10U;
-            else
-                return { };
-            if (digit >= base)
-                return { };
-            value *= base;
-            value += digit;
-        }
-        if (signed_value && width && *width != 0U
-            && ((value >> (*width - 1U)) & 1U) != 0U) {
-            value -= boost::multiprecision::cpp_int { 1 } << *width;
-        }
+        for (const auto bit : bits)
+            value = value * 2 + (bit == '1' ? 1 : 0);
+        if (literal->is_signed && bits.front() == '1')
+            value -= boost::multiprecision::cpp_int { 1 } << bits.size();
         return { std::move(value), std::nullopt, true };
     }
 

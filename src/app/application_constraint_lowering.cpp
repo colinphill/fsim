@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/runtime/output_format.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <bit>
 #include <charconv>
@@ -61,122 +63,31 @@ literal(const sv::ConstraintExpression& expression) {
             runtime::SystemVerilogConstraintDomainKind::BitVector,
             1, false, "", false, support::SystemVerilogBuiltinType::bit}};
   }
-  if (expression.kind == sv::ConstraintExpressionKind::integer_literal) {
-    const auto value = decimal(expression.text);
-    if (!value) return std::nullopt;
-    const auto width = std::max<std::size_t>(
-        32U, static_cast<std::size_t>(std::bit_width(*value)) + 1U);
+  if (expression.kind != sv::ConstraintExpressionKind::integer_literal
+      && expression.kind != sv::ConstraintExpressionKind::logic_literal) {
+    return std::nullopt;
+  }
+  using Form = support::SystemVerilogLiteral::Form;
+  const auto parsed = support::systemverilog_literal(expression.text);
+  if (!parsed || parsed->negative || parsed->form == Form::real
+      || parsed->width() > support::maximum_systemverilog_literal_width) {
+    return std::nullopt;
+  }
+  const auto width = static_cast<std::size_t>(parsed->width());
+  auto value = runtime::PackedLogic4::from_msb_string(parsed->bits(width));
+  if (parsed->form == Form::decimal) {
     return std::pair{
-        low_value(width, *value),
+        std::move(value),
         runtime::SystemVerilogConstraintVariableProfile{
             runtime::SystemVerilogConstraintDomainKind::Integer,
             width, true, "", true, support::SystemVerilogBuiltinType::integer}};
   }
-  if (expression.kind != sv::ConstraintExpressionKind::logic_literal) {
-    return std::nullopt;
-  }
-  auto spelling = expression.text;
-  spelling.erase(std::remove(spelling.begin(), spelling.end(), '_'),
-                 spelling.end());
-  const auto apostrophe = spelling.find('\'');
-  if (apostrophe == std::string::npos) return std::nullopt;
-  auto suffix = std::string_view{spelling}.substr(apostrophe + 1U);
-  if (apostrophe == 0U && suffix.size() == 1U) {
-    auto digit = static_cast<char>(
-        std::toupper(static_cast<unsigned char>(suffix.front())));
-    if (digit != '0' && digit != '1' && digit != 'X' && digit != 'Z') {
-      return std::nullopt;
-    }
-    return std::pair{
-        runtime::PackedLogic4::from_msb_string(std::string{digit}),
-        runtime::SystemVerilogConstraintVariableProfile{
-            runtime::SystemVerilogConstraintDomainKind::BitVector,
-            1, false, "", true, support::SystemVerilogBuiltinType::logic}};
-  }
-  // An unsized based literal (`'hDEADBEEF`) is at least 32 bits wide
-  // (IEEE 1800-2017 5.7.1).
-  auto width_value = apostrophe == 0U
-      ? std::optional<std::uint64_t>{32U}
-      : decimal(std::string_view{spelling}.substr(0, apostrophe));
-  if (apostrophe == 0U && suffix.size() >= 2U) {
-    const auto base_index = suffix.front() == 's' || suffix.front() == 'S'
-        ? 1U : 0U;
-    if (base_index < suffix.size()) {
-      const auto base = static_cast<char>(std::tolower(
-          static_cast<unsigned char>(suffix[base_index])));
-      const auto digits = suffix.size() - base_index - 1U;
-      const std::uint64_t bits = base == 'b' ? digits
-          : base == 'o' ? digits * 3U : base == 'h' ? digits * 4U : 0U;
-      if (bits > 32U) width_value = bits;
-    }
-  }
-  if (!width_value || *width_value == 0
-      || *width_value > std::numeric_limits<std::size_t>::max()) {
-    return std::nullopt;
-  }
-  bool signed_literal = false;
-  if (!suffix.empty() && (suffix.front() == 's' || suffix.front() == 'S')) {
-    signed_literal = true;
-    suffix.remove_prefix(1U);
-  }
-  if (suffix.size() < 2U) return std::nullopt;
-  const auto base = static_cast<char>(
-      std::tolower(static_cast<unsigned char>(suffix.front())));
-  suffix.remove_prefix(1U);
-  if (base == 'd') {
-    const auto value = decimal(suffix);
-    if (!value) return std::nullopt;
-    return std::pair{
-        low_value(static_cast<std::size_t>(*width_value), *value),
-        runtime::SystemVerilogConstraintVariableProfile{
-            runtime::SystemVerilogConstraintDomainKind::BitVector,
-            static_cast<std::size_t>(*width_value),
-            signed_literal,
-            "",
-            true,
-            support::SystemVerilogBuiltinType::logic}};
-  }
-  const auto digit_width = base == 'b' ? 1U : base == 'o' ? 3U
-      : base == 'h' ? 4U : 0U;
-  if (digit_width == 0U) return std::nullopt;
-  std::string bits;
-  bits.reserve(suffix.size() * digit_width);
-  constexpr std::string_view binary_digits{
-      "0000000100100011010001010110011110001001101010111100110111101111"};
-  for (const auto source_digit : suffix) {
-    const auto digit = static_cast<char>(
-        std::toupper(static_cast<unsigned char>(source_digit)));
-    if (digit == 'X' || digit == 'Z') {
-      bits.append(digit_width, digit);
-      continue;
-    }
-    const auto numeric = digit >= '0' && digit <= '9'
-        ? static_cast<unsigned>(digit - '0')
-        : digit >= 'A' && digit <= 'F'
-            ? static_cast<unsigned>(digit - 'A' + 10) : 16U;
-    const auto limit = 1U << digit_width;
-    if (numeric >= limit) return std::nullopt;
-    bits.append(binary_digits.substr(numeric * 4U + 4U - digit_width,
-                                     digit_width));
-  }
-  if (bits.size() > *width_value) {
-    bits.erase(0, bits.size() - static_cast<std::size_t>(*width_value));
-  } else if (bits.size() < *width_value) {
-    bits.insert(0, static_cast<std::size_t>(*width_value) - bits.size(), '0');
-  }
-  try {
-    return std::pair{
-        runtime::PackedLogic4::from_msb_string(bits),
-        runtime::SystemVerilogConstraintVariableProfile{
-            runtime::SystemVerilogConstraintDomainKind::BitVector,
-            static_cast<std::size_t>(*width_value),
-            signed_literal,
-            "",
-            true,
-            support::SystemVerilogBuiltinType::logic}};
-  } catch (const std::invalid_argument&) {
-    return std::nullopt;
-  }
+  return std::pair{
+      std::move(value),
+      runtime::SystemVerilogConstraintVariableProfile{
+          runtime::SystemVerilogConstraintDomainKind::BitVector,
+          width, parsed->is_signed, "", true,
+          support::SystemVerilogBuiltinType::logic}};
 }
 
 // The value of `'0`, `'1`, `'x` or `'z`, which sets every bit of its context
@@ -226,8 +137,46 @@ class Lowerer final {
         dependencies_(dependencies), error_(error),
         solver_variables_(solver_variables) {}
 
+  // Whether an expression reads a variable of the randomized object.
+  [[nodiscard]] bool reads_variable(
+      const sv::ConstraintExpression& expression) const {
+    if (expression.kind == sv::ConstraintExpressionKind::name
+        && iterator(expression.text) == nullptr) {
+      const auto* binding = exact_binding(expression);
+      return binding == nullptr || binding->constant_value.empty();
+    }
+    return std::ranges::any_of(expression.operands,
+        [&](const auto& operand) { return reads_variable(operand); });
+  }
+
+  // Whether an operator applies a variable's value to an x or z digit.
+  // Constraints support only 2-state values (IEEE 1800-2023 18.3); in a
+  // constant expression such a digit folds away.
+  [[nodiscard]] bool compares_unknown_digits(
+      const sv::ConstraintExpression& expression) const {
+    if (expression.kind != sv::ConstraintExpressionKind::binary
+        && expression.kind != sv::ConstraintExpressionKind::inside_set) {
+      return false;
+    }
+    const auto unknown = [](const sv::ConstraintExpression& operand) {
+      const auto retained = literal(operand);
+      return retained && runtime::simir::has_unknown_bits(retained->first);
+    };
+    return std::ranges::any_of(expression.operands,
+               [&](const auto& operand) {
+                 return unknown(operand)
+                     || (operand.kind == sv::ConstraintExpressionKind::inside_range
+                         && std::ranges::any_of(operand.operands, unknown));
+               })
+        && reads_variable(expression);
+  }
+
   [[nodiscard]] std::optional<ExpressionId> lower(
       const sv::ConstraintExpression& expression) {
+    if (compares_unknown_digits(expression)) {
+      error_ = "an x or z value is illegal in a constraint";
+      return std::nullopt;
+    }
     if (const auto bit = fill_literal(expression)) return builder_.fill(*bit);
     if (const auto retained_literal = literal(expression)) {
       return builder_.constant(

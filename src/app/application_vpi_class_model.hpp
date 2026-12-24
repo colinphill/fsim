@@ -347,4 +347,7 @@ private:
         index_;
 };
 
+/// The vpiConstType of a SystemVerilog literal (IEEE 1800-2023 37.59).
+[[nodiscard]] PLI_INT32 literal_constant_type(std::string_view text);
+
 } // namespace fsim::app::application_detail

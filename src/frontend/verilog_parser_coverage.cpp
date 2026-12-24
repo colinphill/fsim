@@ -7,6 +7,7 @@
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "verilog_parser_assertion_support.hpp"
 #include "verilog_parser_internal.hpp"
 
@@ -222,19 +223,6 @@ namespace coverage_parser_detail {
         return result;
     }
 
-    [[nodiscard]] std::string normalize_coverage_plane(
-        std::string bits,
-        const std::uint32_t width,
-        const char extension)
-    {
-        if (bits.size() > width) {
-            bits.erase(0U, bits.size() - width);
-        } else if (bits.size() < width) {
-            bits.insert(0U, width - bits.size(), extension);
-        }
-        return bits;
-    }
-
     [[nodiscard]] std::uint64_t coverage_low_word(
         const std::string_view bits)
     {
@@ -255,26 +243,6 @@ namespace coverage_parser_detail {
             carry = inverted && carry;
             *iterator = result ? '1' : '0';
         }
-    }
-
-    [[nodiscard]] std::optional<std::string> decimal_coverage_bits(
-        const std::string_view digits,
-        const std::uint32_t width)
-    {
-        std::string bits(width, '0');
-        for (const auto character : digits) {
-            if (character < '0' || character > '9') {
-                return std::nullopt;
-            }
-            unsigned carry = static_cast<unsigned>(character - '0');
-            for (auto iterator = bits.rbegin(); iterator != bits.rend(); ++iterator) {
-                const auto product = static_cast<unsigned>(*iterator - '0') * 10U
-                    + carry;
-                *iterator = (product & 1U) != 0U ? '1' : '0';
-                carry = product >> 1U;
-            }
-        }
-        return bits;
     }
 
     [[nodiscard]] std::optional<std::int64_t> coverage_scalar_exact(
@@ -337,224 +305,50 @@ namespace coverage_parser_detail {
         if (tokens.size() != 1U || tokens.front().kind != TokenKind::Number) {
             return std::nullopt;
         }
-        std::string spelling = tokens.front().text;
-        spelling.erase(
-            std::remove(spelling.begin(), spelling.end(), '_'), spelling.end());
-        const auto apostrophe = spelling.find('\'');
-        if (apostrophe == std::string::npos) {
-            if (spelling.find_first_of(".eE") != std::string::npos) {
-                if (negative)
-                    spelling.insert(spelling.begin(), '-');
-                double value { };
-                const auto converted = std::from_chars(
-                    spelling.data(), spelling.data() + spelling.size(), value,
-                    std::chars_format::general);
-                if (converted.ec != std::errc { }
-                    || converted.ptr != spelling.data() + spelling.size()
-                    || !std::isfinite(value)) {
-                    return std::nullopt;
-                }
-                CoverageLiteral result;
-                result.width = 64U;
-                result.real_bits = std::bit_cast<std::uint64_t>(value);
-                return result;
-            }
-            const auto magnitude_width
-                = output_unsigned_integer_bit_width(spelling, 10U);
-            if (!magnitude_width
-                || *magnitude_width
-                    >= std::numeric_limits<std::uint32_t>::max()) {
-                return std::nullopt;
-            }
-            const auto width = static_cast<std::uint32_t>(std::max(
-                std::size_t { 32U }, *magnitude_width + 1U));
-            auto bits = decimal_coverage_bits(spelling, width);
-            if (!bits) {
-                return std::nullopt;
-            }
-            if (negative) {
-                twos_complement_coverage_bits(*bits);
-            }
-            CoverageLiteral result;
-            result.exact = coverage_scalar_exact(*bits, true);
-            result.value = coverage_low_word(*bits);
-            result.mask = width >= 64U
-                ? std::numeric_limits<std::uint64_t>::max()
-                : (std::uint64_t { 1U } << width) - 1U;
-            result.width = width;
-            result.signed_value = true;
-            result.value_bits = std::move(*bits);
-            result.unknown_bits.assign(width, '0');
-            result.mask_bits.assign(width, '1');
-            return result;
-        }
-
-        std::uint32_t declared_width { };
-        if (apostrophe != 0U) {
-            const auto width_text = std::string_view { spelling }.substr(0U, apostrophe);
-            const auto parsed = std::from_chars(
-                width_text.data(), width_text.data() + width_text.size(),
-                declared_width);
-            if (parsed.ec != std::errc { }
-                || parsed.ptr != width_text.data() + width_text.size()
-                || declared_width == 0U) {
-                return std::nullopt;
-            }
-        }
-        auto suffix = std::string_view { spelling }.substr(apostrophe + 1U);
-        bool signed_value { };
-        if (!suffix.empty() && (suffix.front() == 's' || suffix.front() == 'S')) {
-            signed_value = true;
-            suffix.remove_prefix(1U);
-        }
-        if (suffix.size() < 2U) {
+        const auto literal
+            = support::systemverilog_literal(tokens.front().text);
+        if (!literal) {
             return std::nullopt;
         }
-        const auto base_character = suffix.front();
-        suffix.remove_prefix(1U);
-
-        if (base_character == 'd' || base_character == 'D') {
-            const auto width = declared_width == 0U ? 64U : declared_width;
-            if (suffix.size() == 1U
-                && (suffix.front() == 'x' || suffix.front() == 'X'
-                    || suffix.front() == 'z' || suffix.front() == 'Z'
-                    || suffix.front() == '?')) {
-                if (negative) {
-                    return std::nullopt;
-                }
-                CoverageLiteral result;
-                result.value_bits.assign(
-                    width,
-                    suffix.front() == 'x' || suffix.front() == 'X' ? '1' : '0');
-                result.unknown_bits.assign(width, '1');
-                result.mask_bits.assign(width, '0');
-                result.value = coverage_low_word(result.value_bits);
-                result.width = width;
-                result.wildcard = true;
-                result.signed_value = signed_value;
-                return result;
-            }
-            auto bits = decimal_coverage_bits(suffix, width);
-            if (!bits) {
-                return std::nullopt;
-            }
-            auto exact = coverage_scalar_exact(*bits, signed_value);
-            if (negative) {
-                if (exact) {
-                    *exact = -*exact;
-                }
-                twos_complement_coverage_bits(*bits);
-            }
-            CoverageLiteral result;
-            result.exact = exact;
-            result.value = coverage_low_word(*bits);
-            result.mask = width >= 64U
-                ? std::numeric_limits<std::uint64_t>::max()
-                : (std::uint64_t { 1 } << width) - 1U;
-            result.width = width;
-            result.signed_value = signed_value;
-            result.value_bits = std::move(*bits);
-            result.unknown_bits.assign(width, '0');
-            result.mask_bits.assign(width, '1');
-            return result;
-        }
-
-        unsigned base { };
-        std::uint32_t digit_width { };
-        if (base_character == 'b' || base_character == 'B') {
-            base = 2U;
-            digit_width = 1U;
-        } else if (base_character == 'o' || base_character == 'O') {
-            base = 8U;
-            digit_width = 3U;
-        } else if (base_character == 'h' || base_character == 'H') {
-            base = 16U;
-            digit_width = 4U;
-        } else {
-            return std::nullopt;
-        }
-        if (suffix.size()
-            > std::numeric_limits<std::uint32_t>::max() / digit_width) {
-            return std::nullopt;
-        }
-        const auto natural_width = static_cast<std::uint32_t>(suffix.size())
-            * digit_width;
-        const auto width = declared_width == 0U ? natural_width : declared_width;
-        if (width == 0U) {
-            return std::nullopt;
-        }
-
-        std::string bits;
-        std::string unknown_bits;
-        std::string mask_bits;
-        bits.reserve(natural_width);
-        unknown_bits.reserve(natural_width);
-        mask_bits.reserve(natural_width);
-        bool wildcard { };
-        for (const auto character : suffix) {
-            if (character == '?' || character == 'x' || character == 'X'
-                || character == 'z' || character == 'Z') {
-                wildcard = true;
-                bits.append(
-                    digit_width,
-                    character == 'x' || character == 'X' ? '1' : '0');
-                unknown_bits.append(digit_width, '1');
-                mask_bits.append(digit_width, '0');
-                continue;
-            }
-            unsigned digit { };
-            if (character >= '0' && character <= '9') {
-                digit = static_cast<unsigned>(character - '0');
-            } else if (character >= 'a' && character <= 'f') {
-                digit = 10U + static_cast<unsigned>(character - 'a');
-            } else if (character >= 'A' && character <= 'F') {
-                digit = 10U + static_cast<unsigned>(character - 'A');
-            } else {
-                return std::nullopt;
-            }
-            if (digit >= base) {
-                return std::nullopt;
-            }
-            for (auto bit = digit_width; bit > 0U; --bit) {
-                bits.push_back((digit & (1U << (bit - 1U))) != 0U ? '1' : '0');
-                unknown_bits.push_back('0');
-                mask_bits.push_back('1');
-            }
-        }
-        const bool unknown_most_significant
-            = !unknown_bits.empty() && unknown_bits.front() == '1';
-        const auto value_extension
-            = (signed_value || unknown_most_significant) && !bits.empty()
-            ? bits.front()
-            : '0';
-        const auto mask_extension = unknown_most_significant
-            ? '0'
-            : '1';
-        const auto unknown_extension = unknown_most_significant ? '1' : '0';
-        bits = normalize_coverage_plane(std::move(bits), width, value_extension);
-        unknown_bits = normalize_coverage_plane(
-            std::move(unknown_bits), width, unknown_extension);
-        mask_bits = normalize_coverage_plane(
-            std::move(mask_bits), width, mask_extension);
-        if (negative) {
-            if (wildcard) {
-                return std::nullopt;
-            }
-            twos_complement_coverage_bits(bits);
-        }
-        auto exact = wildcard
-            ? std::optional<std::int64_t> { }
-            : coverage_scalar_exact(bits, signed_value);
         CoverageLiteral result;
-        result.exact = exact;
-        result.value = coverage_low_word(bits);
-        result.mask = coverage_low_word(mask_bits);
-        result.width = width;
-        result.wildcard = wildcard;
-        result.signed_value = signed_value;
-        result.value_bits = std::move(bits);
-        result.unknown_bits = std::move(unknown_bits);
-        result.mask_bits = std::move(mask_bits);
+        if (literal->form == support::SystemVerilogLiteral::Form::real) {
+            const auto value = literal->real();
+            if (!value) {
+                return std::nullopt;
+            }
+            result.width = 64U;
+            result.real_bits = std::bit_cast<std::uint64_t>(negative ? -*value : *value);
+            return result;
+        }
+        result.wildcard = literal->unknown();
+        if (literal->width() > support::maximum_systemverilog_literal_width
+            || (negative && result.wildcard)) {
+            return std::nullopt;
+        }
+        result.width = static_cast<std::uint32_t>(literal->width());
+        result.signed_value = literal->is_signed;
+        const auto digits = literal->bits(result.width);
+        // The planes of a wildcard bin (19.5.4): an x has its value bit set.
+        const auto plane = [&](const std::string_view ones) {
+            std::string bits(digits.size(), '0');
+            for (std::size_t bit { }; bit < digits.size(); ++bit) {
+                if (ones.find(digits[bit]) != std::string_view::npos) {
+                    bits[bit] = '1';
+                }
+            }
+            return bits;
+        };
+        result.value_bits = plane("1x");
+        result.unknown_bits = plane("xz");
+        result.mask_bits = plane("01");
+        if (negative) {
+            twos_complement_coverage_bits(result.value_bits);
+        }
+        if (!result.wildcard) {
+            result.exact = coverage_scalar_exact(result.value_bits, result.signed_value);
+        }
+        result.value = coverage_low_word(result.value_bits);
+        result.mask = coverage_low_word(result.mask_bits);
         return result;
     }
 

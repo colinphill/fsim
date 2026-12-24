@@ -1552,6 +1552,7 @@ src/support/sha256.cpp
 src/support/sqlite_database.cpp
 src/support/stack_growth.cpp
 src/support/symbol.cpp
+src/support/systemverilog_literal.cpp
 src/support/systemverilog_real_math.cpp
 src/support/teardown.cpp
 src/support/trace.cpp

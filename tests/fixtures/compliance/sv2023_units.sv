@@ -578,6 +578,13 @@ class sv_constraint_closed;
   constraint is_state { v == 5; v == t; }
   constraint not_member { e == state; }
 endclass
+// 5.7.1: spaces around the base, capital bases and digits and a signed base
+// denote the same number for every reader: constraint, bin and expression.
+class sv_constraint_literal_forms;
+  rand bit [69:0] d;
+  rand bit [32:0] h;
+  constraint c { d == 70'SD 8058745145738320874178; h inside {33 'Sh dACAda_c}; }
+endclass
 class sv_constraint_set;
   rand int x;
   constraint c { x inside {4, 6, 9}; }
@@ -630,6 +637,12 @@ module sv_constraint_operand_types;
   sv_constraint_dist #() q;
   sv_constraint_closed z;
   sv_constraint_set y;
+  sv_constraint_literal_forms literal_forms;
+  logic [32:0] literal_value;
+  covergroup sv_literal_bins;
+    coverpoint literal_value { bins spaced = {33 'Sh dACAda_c}; bins octal = {'so17}; }
+  endgroup
+  sv_literal_bins literal_bins;
   int ok, seen4, seen6, seen9, weight = 1;
   bit [15:0] a, c, d;
   bit [7:0] f, g, h, k, m, ub = 255, x = 8'hff;
@@ -739,6 +752,18 @@ module sv_constraint_operand_types;
       `CT("a complement and a product of 16-bit values", ok == 1
           && (~32'(offset.b)) + 32'd3946 * offset.a == ~32'd77 + 32'd3946 * 32'd1234)
     end
+    literal_forms = new;
+    ok = literal_forms.randomize();
+    `CT("a wide signed decimal literal", ok == 1
+        && literal_forms.d === 70'h34dd8e1cfcc02b0ac2)
+    `CT("a spaced hexadecimal literal", literal_forms.h === 33'h0dacadac)
+    literal_bins = new;
+    literal_value = 33'h0dacadac;
+    literal_bins.sample();
+    `CT("a bin of a spaced hexadecimal literal", literal_bins.get_inst_coverage() == 50.0)
+    literal_value = 33'd15;
+    literal_bins.sample();
+    `CT("a bin of an unsized signed octal literal", literal_bins.get_inst_coverage() == 100.0)
     if (failures == 0) $display("PASS");
   end
 `undef CT

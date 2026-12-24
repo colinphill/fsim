@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "delay_ticks.hpp"
 #include "lowerer_internal.hpp"
@@ -7040,12 +7041,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             != semantic::sv::ExpressionKind::integer_literal)) {
                     continue;
                 }
-                const auto& text = literal->systemverilog->text;
-                const auto base = text.find('\'');
-                unknown_bound = unknown_bound
-                    || (base != std::string::npos
-                        && text.find_first_of("xXzZ?", base + 2U)
-                            != std::string::npos);
+                const auto number = support::systemverilog_literal(
+                    literal->systemverilog->text);
+                unknown_bound = unknown_bound || (number && number->unknown());
             }
             if (unknown_bound) {
                 return true;

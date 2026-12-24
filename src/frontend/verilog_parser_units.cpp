@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "verilog_parser_internal.hpp"
 #include "fsim/support/index_distance.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/parser.hpp"
@@ -1570,8 +1571,7 @@ Expression VerilogParser::signed_parameter_value(Expression value,
   const auto real_valued = [](const auto& self,
                                const Expression& expression) -> bool {
     if (expression.kind == ExpressionKind::IntegerLiteral
-        && expression.text.find('\'') == std::string::npos
-        && expression.text.find_first_of(".eE") != std::string::npos) {
+        && expression.systemverilog_decimal_literal) {
       return true;
     }
     if (expression.kind == ExpressionKind::Call

@@ -89,8 +89,6 @@ struct VerilogTypeSpec {
 // field width.
 [[nodiscard]] std::optional<std::string> constant_display_number(
     std::string_view spelling);
-[[nodiscard]] std::optional<std::size_t> output_unsigned_integer_bit_width(
-    std::string_view spelling, unsigned base);
 [[nodiscard]] std::optional<std::int64_t> simple_verilog_integer_constant(
     const Expression& expression);
 // A packed array of `element` with `dimensions` (outermost first) declared

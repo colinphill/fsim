@@ -3,6 +3,7 @@
 #include "hierarchy_builder_internal.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/support/active_set.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/frontend/systemverilog_scalar_folding.hpp"
@@ -94,76 +95,17 @@ namespace {
             if (spelling.starts_with("svconst-v3:")) {
                 return std::string { spelling };
             }
-            std::string normalized;
-            normalized.reserve(spelling.size());
-            std::ranges::copy_if(
-                spelling, std::back_inserter(normalized),
-                [](const char value) { return value != '_'; });
-            const auto quote = normalized.find('\'');
-            if (quote == std::string::npos || quote == 0U) {
+            const auto literal = support::systemverilog_literal(spelling);
+            if (!literal || !literal->size || literal->negative
+                || *literal->size > support::maximum_systemverilog_literal_width) {
                 return std::nullopt;
             }
-            std::size_t width { };
-            const auto parsed = std::from_chars(
-                normalized.data(), normalized.data() + quote, width);
-            if (parsed.ec != std::errc { }
-                || parsed.ptr != normalized.data() + quote
-                || width == 0U || width > 1'048'576U) {
-                return std::nullopt;
-            }
-            auto cursor = quote + 1U;
-            bool signed_value { };
-            if (cursor < normalized.size()
-                && (normalized[cursor] == 's'
-                    || normalized[cursor] == 'S')) {
-                signed_value = true;
-                ++cursor;
-            }
-            if (cursor >= normalized.size()) {
-                return std::nullopt;
-            }
-            const auto base = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(normalized[cursor++])));
-            const auto digit_width = base == 'b' ? 1U
-                : base == 'o'                 ? 3U
-                : base == 'h'                 ? 4U
-                                              : 0U;
-            if (digit_width == 0U || cursor == normalized.size()) {
-                return std::nullopt;
-            }
-            std::string bits;
-            for (; cursor < normalized.size(); ++cursor) {
-                const auto digit = static_cast<char>(std::tolower(
-                    static_cast<unsigned char>(normalized[cursor])));
-                if (digit == 'x' || digit == 'z' || digit == '?') {
-                    bits.append(digit_width, digit == '?' ? 'x' : digit);
-                    continue;
-                }
-                const auto value = digit >= '0' && digit <= '9'
-                    ? static_cast<unsigned>(digit - '0')
-                    : digit >= 'a' && digit <= 'f'
-                    ? static_cast<unsigned>(digit - 'a' + 10)
-                    : 16U;
-                const auto limit = 1U << digit_width;
-                if (value >= limit) {
-                    return std::nullopt;
-                }
-                for (auto bit = digit_width; bit != 0U; --bit) {
-                    bits.push_back(
-                        (value & (1U << (bit - 1U))) != 0U ? '1' : '0');
-                }
-            }
-            if (bits.size() < width) {
-                bits.insert(bits.begin(), width - bits.size(), '0');
-            } else if (bits.size() > width) {
-                bits.erase(0U, bits.size() - width);
-            }
-            return "svconst-v3:b=0:w=" + std::to_string(width)
-                + ":s=" + (signed_value ? "1" : "0")
+            return "svconst-v3:b=0:w=" + std::to_string(*literal->size)
+                + ":s=" + (literal->is_signed ? "1" : "0")
                 + ":u=0:d="
                 + std::to_string(static_cast<unsigned>(
                     frontend::ValueDomain::Logic4))
-                + ":n=0::v=" + bits;
+                + ":n=0::v=" + literal->bits(*literal->size);
         };
         std::function<std::optional<std::string>(
             semantic::ExpressionId, std::size_t)> resolve;

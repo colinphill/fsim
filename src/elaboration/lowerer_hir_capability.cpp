@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "lowerer_hir_shared.hpp"
 #include "lowerer_internal.hpp"
 #include "hierarchy_sv_type_layout_internal.hpp"
@@ -299,42 +300,6 @@ std::optional<HirVhdlInterfaceOperation> hir_vhdl_interface_call_operation(
 }
 
 } // namespace
-
-std::optional<std::size_t> wide_unsized_decimal_width(
-    const std::string_view text)
-{
-    std::string decimal;
-    for (const char digit : text) {
-        if (digit == '_') {
-            continue;
-        }
-        if (digit < '0' || digit > '9') {
-            return std::nullopt;
-        }
-        decimal.push_back(digit);
-    }
-    const auto first_nonzero = decimal.find_first_not_of('0');
-    if (first_nonzero == std::string::npos) {
-        return std::nullopt;
-    }
-    decimal.erase(0U, first_nonzero);
-    std::size_t bits { };
-    while (!decimal.empty()) {
-        unsigned carry = 0U;
-        for (char& digit : decimal) {
-            const auto value = carry * 10U
-                + static_cast<unsigned>(digit - '0');
-            digit = static_cast<char>('0' + value / 2U);
-            carry = value % 2U;
-        }
-        ++bits;
-        const auto next_nonzero = decimal.find_first_not_of('0');
-        decimal.erase(0U,
-            next_nonzero == std::string::npos ? decimal.size()
-                                              : next_nonzero);
-    }
-    return bits > 64U ? std::optional { bits + 1U } : std::nullopt;
-}
 
 // The STD.STANDARD element type of a predefined array type (16.3).
 static support::StandardDeclaration vhdl_builtin_vector_element_row(
@@ -1052,74 +1017,25 @@ first_class_with_declaration_identity(
         std::unordered_set<std::uint32_t> visited_declarations_;
     };
 
-    std::optional<std::uint64_t> unsigned_digits(
-        const std::string_view text,
-        const unsigned radix)
-    {
-        if (text.empty() || radix < 2U || radix > 16U) {
-            return std::nullopt;
-        }
-        std::uint64_t result { };
-        bool found_digit = false;
-        for (const char raw : text) {
-            if (raw == '_') {
-                continue;
-            }
-            const auto digit = support::ascii_lower(raw);
-            const auto value = digit >= '0' && digit <= '9'
-                ? static_cast<unsigned>(digit - '0')
-                : digit >= 'a' && digit <= 'f'
-                ? static_cast<unsigned>(digit - 'a' + 10)
-                : 16U;
-            if (value >= radix
-                || result > (std::numeric_limits<std::uint64_t>::max() - value)
-                        / radix) {
-                return std::nullopt;
-            }
-            found_digit = true;
-            result = result * radix + value;
-        }
-        return found_digit ? std::optional { result } : std::nullopt;
-    }
-
     std::optional<std::int64_t> constant_integer_text(
         const std::string_view text)
     {
         auto normalized = std::string { text };
         lowercase_ascii(normalized);
-        if (normalized == "true" || normalized == "'1'"
-            || normalized == "1'b1" || normalized == "'1") {
+        if (normalized == "true" || normalized == "'1'") {
             return 1;
         }
-        if (normalized == "false" || normalized == "'0'"
-            || normalized == "1'b0" || normalized == "'0") {
+        if (normalized == "false" || normalized == "'0'") {
             return 0;
         }
         auto digits = std::string_view { normalized };
         bool negative = false;
-        auto radix = 10U;
-        const auto quote = digits.find('\'');
-        if (quote != std::string_view::npos) {
-            digits.remove_prefix(quote + 1U);
-            if (digits.empty() || digits.front() == 's'
-                || digits.front() == 'S') {
-                return std::nullopt;
-            }
-            const auto base = support::ascii_lower(digits.front());
-            radix = base == 'b' ? 2U : base == 'o' ? 8U
-                : base == 'd'                      ? 10U
-                : base == 'h'                      ? 16U
-                                                   : 0U;
-            if (radix == 0U) {
-                return std::nullopt;
-            }
-            digits.remove_prefix(1U);
-        } else if (!digits.empty()
+        if (!digits.empty()
             && (digits.front() == '+' || digits.front() == '-')) {
             negative = digits.front() == '-';
             digits.remove_prefix(1U);
         }
-        const auto value = unsigned_digits(digits, radix);
+        const auto value = unsigned_decimal(digits);
         const auto maximum = static_cast<std::uint64_t>(
             std::numeric_limits<std::int64_t>::max());
         if (!value || *value > maximum + (negative ? 1U : 0U)) {
@@ -1131,22 +1047,6 @@ first_class_with_declaration_identity(
                 : -static_cast<std::int64_t>(*value);
         }
         return static_cast<std::int64_t>(*value);
-    }
-
-    std::optional<std::size_t> literal_width(
-        const std::string_view text,
-        const std::size_t fallback)
-    {
-        const auto quote = text.find('\'');
-        if (quote == std::string_view::npos || quote == 0U) {
-            return fallback;
-        }
-        const auto width = unsigned_decimal(text.substr(0, quote));
-        if (!width || *width == 0U
-            || *width > std::numeric_limits<std::size_t>::max()) {
-            return std::nullopt;
-        }
-        return static_cast<std::size_t>(*width);
     }
 
     // A VHDL unary operator the lowerer has an operation for, by the
@@ -1514,28 +1414,7 @@ first_class_with_declaration_identity(
 
     bool supported_systemverilog_integer_literal(const std::string_view text)
     {
-        if (systemverilog_real_literal(text)) {
-            return true;
-        }
-        const auto quote = text.find('\'');
-        if (quote == std::string_view::npos) {
-            return constant_integer_text(text).has_value()
-                || wide_unsized_decimal_width(text).has_value();
-        }
-        if (quote == 0U) {
-            return false;
-        }
-        const auto width = unsigned_decimal(text.substr(0U, quote));
-        if (!width || *width == 0U
-            || *width > std::numeric_limits<std::size_t>::max()) {
-            return false;
-        }
-        auto digits = text.substr(quote + 1U);
-        if (digits.empty() || digits.front() == 's' || digits.front() == 'S') {
-            return false;
-        }
-        const auto base = support::ascii_lower(digits.front());
-        return base == 'b' || base == 'o' || base == 'd' || base == 'h';
+        return support::systemverilog_literal(text).has_value();
     }
 
     bool has_runtime_systemverilog_call(
@@ -28759,32 +28638,16 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         if (source.kind == semantic::sv::ExpressionKind::boolean_literal) {
             return 1U;
         }
-        if (source.kind == semantic::sv::ExpressionKind::logic_literal) {
-            // An unsized based literal ('b1, 'hff) is 32 bits; an unbased
-            // unsized one ('1, 'x) is self-determined as one bit (IEEE
-            // 1800-2017 5.7.1).
-            const auto based = source.text.size() >= 3U
-                && source.text.front() == '\''
-                && std::string_view { "bodhBODHsS" }.find(source.text[1])
-                    != std::string_view::npos;
-            if (based && source.text.find('\'') == 0U) {
-                std::string error;
-                const auto value = evaluate_hir_systemverilog_constant(
-                    *specialized_hir_unit_, expression_id, error);
-                return value && value->width != 0U
-                    ? std::optional<std::size_t> { value->width }
-                    : std::nullopt;
+        if (source.kind == semantic::sv::ExpressionKind::logic_literal
+            || source.kind == semantic::sv::ExpressionKind::integer_literal) {
+            // Its own width (5.7.1); of a real literal that of its bits.
+            const auto literal = support::systemverilog_literal(source.text);
+            if (!literal) {
+                return std::nullopt;
             }
-            return literal_width(source.text, based ? 32U : 1U);
-        }
-        if (source.kind == semantic::sv::ExpressionKind::integer_literal) {
-            if (systemverilog_real_literal(source.text)) {
-                return 64U;
-            }
-            if (const auto wide = wide_unsized_decimal_width(source.text)) {
-                return wide;
-            }
-            return literal_width(source.text, 32U);
+            return literal->form == support::SystemVerilogLiteral::Form::real
+                ? std::size_t { 64U }
+                : static_cast<std::size_t>(literal->width());
         }
         // A string literal in an integral context is eight bits per
         // character (IEEE 1800-2017 5.9); "" is one NUL byte.

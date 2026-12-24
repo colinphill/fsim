@@ -350,13 +350,6 @@ sv_container_method_call(const support::ExpressionMarker marker,
     }
 }
 
-// The width of an unsized decimal literal whose value needs more than 64
-// bits: its significant bits plus a sign bit, as an unsized decimal number
-// is signed and at least 32 bits (IEEE 1800-2017 5.7.1). Empty for other
-// text.
-[[nodiscard]] std::optional<std::size_t> wide_unsized_decimal_width(
-    std::string_view text);
-
 // HIR kind names for lowering diagnostics.
 [[nodiscard]] std::string_view hir_statement_kind_name(
     semantic::sv::StatementKind kind) noexcept;

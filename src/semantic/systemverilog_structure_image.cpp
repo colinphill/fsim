@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/systemverilog_structure_image.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include "fsim/support/index_distance.hpp"
 
@@ -127,54 +128,12 @@ std::optional<std::int64_t> enumeration_binary(
 } // namespace
 
 std::optional<std::uint64_t> systemverilog_based_literal_bits(
-    std::string_view text)
+    const std::string_view text)
 {
-    const auto tick = text.find('\'');
-    if (tick == std::string_view::npos || tick + 2U > text.size()) {
-        return std::nullopt;
-    }
-    auto position = tick + 1U;
-    if (text[position] == 's' || text[position] == 'S') {
-        ++position;
-    }
-    if (position >= text.size()) {
-        return std::nullopt;
-    }
-    unsigned radix { };
-    switch (text[position]) {
-    case 'b': case 'B': radix = 2U; break;
-    case 'o': case 'O': radix = 8U; break;
-    case 'd': case 'D': radix = 10U; break;
-    case 'h': case 'H': radix = 16U; break;
-    default: return std::nullopt;
-    }
-    ++position;
-    std::uint64_t value { };
-    bool digits { };
-    for (; position < text.size(); ++position) {
-        const auto character = text[position];
-        if (character == '_') {
-            continue;
-        }
-        unsigned digit { };
-        if (character >= '0' && character <= '9') {
-            digit = static_cast<unsigned>(character - '0');
-        } else if (character >= 'a' && character <= 'f') {
-            digit = static_cast<unsigned>(character - 'a') + 10U;
-        } else if (character >= 'A' && character <= 'F') {
-            digit = static_cast<unsigned>(character - 'A') + 10U;
-        } else {
-            return std::nullopt;
-        }
-        if (digit >= radix
-            || value > (std::numeric_limits<std::uint64_t>::max() - digit)
-                    / radix) {
-            return std::nullopt;
-        }
-        value = value * radix + digit;
-        digits = true;
-    }
-    return digits ? std::optional { value } : std::nullopt;
+    const auto literal = support::systemverilog_literal(text);
+    return literal && literal->form == support::SystemVerilogLiteral::Form::based
+        ? literal->word()
+        : std::nullopt;
 }
 
 std::vector<std::uint64_t> systemverilog_enumeration_values(

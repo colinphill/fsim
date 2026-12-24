@@ -251,26 +251,12 @@ struct HirVhdlStoredMark {
 std::optional<double> systemverilog_real_literal(
     const std::string_view spelling) noexcept
 {
+    // Most texts have none of these and are not worth reading.
     if (spelling.find_first_of(".eE") == std::string_view::npos) {
         return std::nullopt;
     }
-    std::string normalized;
-    normalized.reserve(spelling.size());
-    std::ranges::copy_if(
-        spelling, std::back_inserter(normalized), [](const char value) {
-            return value != '_';
-        });
-    double value { };
-    const auto [end, error] = std::from_chars(
-        normalized.data(),
-        normalized.data() + normalized.size(),
-        value,
-        std::chars_format::general);
-    if (error != std::errc { }
-        || end != normalized.data() + normalized.size()) {
-        return std::nullopt;
-    }
-    return value;
+    const auto literal = support::systemverilog_literal(spelling);
+    return literal ? literal->real() : std::nullopt;
 }
 
 std::optional<runtime::simir::RandomDistributionKind>
@@ -1053,125 +1039,41 @@ PackedLogic4 character_string_value(const std::string_view text)
         }
     }
 
-    std::optional<std::string> expand_based_digits(
-        const std::string_view digits,
-        const char base)
+    // A SystemVerilog literal's value in an expression of `width` bits; a
+    // sized one, or a decimal that needs more, has its own width (5.7.1).
+    std::optional<LoweredLiteral> systemverilog_literal_value(
+        const std::string_view text, const std::size_t width)
     {
-        const auto bits_per_digit = base == 'b' ? 1U
-            : base == 'o'                       ? 3U
-            : base == 'h'                       ? 4U
-                                                : 0U;
-        if (bits_per_digit == 0U) {
+        using Form = support::SystemVerilogLiteral::Form;
+        const auto literal = support::systemverilog_literal(text);
+        if (!literal || literal->form == Form::real) {
             return std::nullopt;
         }
-        std::string expanded;
-        expanded.reserve(digits.size() * bits_per_digit);
-        for (const char raw : digits) {
-            if (raw == '_') {
-                continue;
-            }
-            const auto digit = support::ascii_lower(raw);
-            if (digit == 'x' || digit == 'z' || digit == '?') {
-                expanded.append(
-                    bits_per_digit, digit == '?' ? 'z' : digit);
-                continue;
-            }
-            const auto value = digit >= '0' && digit <= '9'
-                ? static_cast<unsigned>(digit - '0')
-                : digit >= 'a' && digit <= 'f'
-                ? static_cast<unsigned>(digit - 'a' + 10)
-                : 16U;
-            const auto radix = base == 'b' ? 2U : base == 'o' ? 8U
-                                                              : 16U;
-            if (value >= radix) {
-                return std::nullopt;
-            }
-            for (auto bit = bits_per_digit; bit != 0U; --bit) {
-                expanded.push_back(
-                    ((value >> (bit - 1U)) & 1U) != 0U ? '1' : '0');
-            }
-        }
-        return expanded.empty() ? std::nullopt
-                                : std::optional { std::move(expanded) };
-    }
-
-    std::optional<std::string> expand_decimal_digits(
-        const std::string_view digits,
-        const std::size_t width)
-    {
-        std::string decimal;
-        decimal.reserve(digits.size());
-        for (const char raw : digits) {
-            if (raw != '_') {
-                decimal.push_back(support::ascii_lower(raw));
-            }
-        }
-        if (decimal.empty()) {
+        const auto own = static_cast<std::size_t>(literal->width());
+        const auto result = literal->size ? own
+            : literal->form == Form::decimal && own > 64U
+            ? std::max(width, own)
+            : width;
+        if (std::max(own, result) > support::maximum_systemverilog_literal_width) {
             return std::nullopt;
         }
-        if (decimal == "x" || decimal == "z" || decimal == "?") {
-            return std::string(
-                width, decimal == "?" ? 'z' : decimal.front());
+        if (literal->negative) {
+            const auto value = literal->integer();
+            return value ? std::optional { LoweredLiteral {
+                               integer_value(*value, result),
+                               frontend::ValueDomain::Bit2 } }
+                         : std::nullopt;
         }
-        if (!std::ranges::all_of(decimal, [](const char digit) {
-                return digit >= '0' && digit <= '9';
-            })) {
-            return std::nullopt;
+        auto bits = literal->bits(result);
+        if (literal->is_signed && result > own
+            && literal->bits(own).front() == '1') {
+            std::fill_n(bits.begin(), result - own, '1');
         }
-        const auto first_nonzero = decimal.find_first_not_of('0');
-        decimal = first_nonzero == std::string::npos
-            ? "0"
-            : decimal.substr(first_nonzero);
-        std::string expanded(width, '0');
-        for (std::size_t bit = 0; bit < width && decimal != "0"; ++bit) {
-            unsigned carry = 0U;
-            for (char& digit : decimal) {
-                const auto value = carry * 10U
-                    + static_cast<unsigned>(digit - '0');
-                digit = static_cast<char>('0' + value / 2U);
-                carry = value % 2U;
-            }
-            expanded[width - 1U - bit] = carry != 0U ? '1' : '0';
-            const auto next_nonzero = decimal.find_first_not_of('0');
-            decimal = next_nonzero == std::string::npos
-                ? "0"
-                : decimal.substr(next_nonzero);
-        }
-        return expanded;
-    }
-
-    std::optional<LoweredLiteral> based_literal(
-        const std::string_view digits,
-        const char base,
-        const std::size_t width)
-    {
-        auto expanded = base == 'd'
-            ? expand_decimal_digits(digits, width)
-            : expand_based_digits(digits, base);
-        if (!expanded) {
-            return std::nullopt;
-        }
-        const auto fill = expanded->front() == 'x' ? 'x'
-            : expanded->front() == 'z'             ? 'z'
-                                                   : '0';
-        if (expanded->size() < width) {
-            expanded->insert(expanded->begin(), width - expanded->size(), fill);
-        } else if (expanded->size() > width) {
-            expanded->erase(0, expanded->size() - width);
-        }
-        try {
-            auto value = PackedLogic4::from_msb_string(*expanded);
-            const auto four_state = std::ranges::any_of(
-                *expanded,
-                [](const char bit) { return bit != '0' && bit != '1'; });
-            return LoweredLiteral {
-                std::move(value),
-                four_state ? frontend::ValueDomain::Logic4
-                           : frontend::ValueDomain::Bit2,
-            };
-        } catch (const std::invalid_argument&) {
-            return std::nullopt;
-        }
+        return LoweredLiteral {
+            PackedLogic4::from_msb_string(bits),
+            literal->unknown() ? frontend::ValueDomain::Logic4
+                               : frontend::ValueDomain::Bit2,
+        };
     }
 
     // A VHDL integer abstract literal with underscores, a base
@@ -1302,42 +1204,8 @@ PackedLogic4 character_string_value(const std::string_view text)
                     : frontend::ValueDomain::Logic4,
             };
         }
-        const auto quote = text.find('\'');
-        if (quote != std::string_view::npos) {
-            auto literal_width = width;
-            const auto width_text = text.substr(0U, quote);
-            if (!width_text.empty()) {
-                const auto parsed = unsigned_decimal(width_text);
-                if (!parsed || *parsed == 0U
-                    || *parsed > std::numeric_limits<std::size_t>::max()) {
-                    return std::nullopt;
-                }
-                literal_width = static_cast<std::size_t>(*parsed);
-            }
-            auto digits = text.substr(quote + 1U);
-            if (support::systemverilog_based_literal_signed(text)) {
-                digits.remove_prefix(1U);
-            }
-            if (digits.empty()) {
-                return std::nullopt;
-            }
-            if (language == frontend::Language::SystemVerilog2017
-                && width_text.empty() && digits.size() == 1U) {
-                const auto value = runtime::parse_logic4(
-                    digits.front() == '?' ? 'z' : digits.front());
-                if (!value) {
-                    return std::nullopt;
-                }
-                return LoweredLiteral {
-                    PackedLogic4(literal_width, *value),
-                    *value == Logic4::zero || *value == Logic4::one
-                        ? frontend::ValueDomain::Bit2
-                        : frontend::ValueDomain::Logic4,
-                };
-            }
-            const auto base = support::ascii_lower(digits.front());
-            digits.remove_prefix(1U);
-            return based_literal(digits, base, literal_width);
+        if (language != frontend::Language::Vhdl2008) {
+            return systemverilog_literal_value(text, width);
         }
         bool negative = false;
         if (!text.empty() && (text.front() == '+' || text.front() == '-')) {
@@ -1345,19 +1213,8 @@ PackedLogic4 character_string_value(const std::string_view text)
             text.remove_prefix(1U);
         }
         auto value = unsigned_decimal(text);
-        if (!value && language == frontend::Language::Vhdl2008
-            && expression.integer) {
+        if (!value && expression.integer) {
             value = vhdl_integer_literal(text);
-        }
-        if (!value && language != frontend::Language::Vhdl2008) {
-            if (const auto wide = wide_unsized_decimal_width(text)) {
-                auto literal = based_literal(
-                    text, 'd', std::max(width, *wide));
-                if (literal && negative) {
-                    return std::nullopt;
-                }
-                return literal;
-            }
         }
         if (value && negative) {
             const auto maximum = static_cast<std::uint64_t>(
@@ -1370,8 +1227,7 @@ PackedLogic4 character_string_value(const std::string_view text)
                 : -static_cast<std::int64_t>(*value);
             return LoweredLiteral {
                 integer_value(signed_value, width),
-                language == frontend::Language::Vhdl2008
-                        && expression.integer
+                expression.integer
                     ? frontend::ValueDomain::Integer
                     : frontend::ValueDomain::Bit2,
             };
@@ -1379,8 +1235,7 @@ PackedLogic4 character_string_value(const std::string_view text)
         return value
             ? std::optional { LoweredLiteral {
                   unsigned_value(*value, width),
-                  language == frontend::Language::Vhdl2008
-                          && expression.integer
+                  expression.integer
                       ? frontend::ValueDomain::Integer
                       : frontend::ValueDomain::Bit2,
               } }

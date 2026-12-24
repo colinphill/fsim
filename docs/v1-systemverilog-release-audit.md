@@ -86,7 +86,7 @@ allowlist, or suppression route.
 The exact SHA-256 identities are:
 
 - clause/integration inventory: `63c3ee3cf3fff9b89bb479588f14cf2aac09ebff8efe04e813cec4b0c537f02a`;
-- literal-width inventory: `0cba65502d88d7c5f5191f25f23b946f1c45a5fe832093417925fbfee4da6988`;
+- literal-width inventory: `fd2fb70c37b3b0328291840354551c64f3362667e8ea6bb696d82693a529362a`;
 - release closure: `67a4e112656231c72d0504f261738f3968a113d83fdc951497d91da729660cef`.
 
 The synchronized static baseline is 2,461 production diagnostics, 1,020 bounded

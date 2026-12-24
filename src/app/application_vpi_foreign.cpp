@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_vpi_foreign.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/runtime/vpi_control.hpp"
 
 #include "fsim/frontend/systemverilog_scalars.hpp"
@@ -1008,59 +1009,17 @@ struct Value {
             literal.text == "0" ? Logic4::zero : Logic4::one };
         return value;
     }
-    std::string text;
-    for (const auto character : literal.text) {
-        if (character != '_') {
-            text.push_back(character);
-        }
-    }
-    const auto quote = text.find('\'');
-    if (quote == std::string::npos) {
-        if (literal.kind != Kind::integer_literal || text.empty()) {
-            return std::nullopt;
-        }
-        if (text.find_first_of(".eE") != std::string::npos) {
-            value.kind = Value::Kind::real;
-            value.real = std::strtod(text.c_str(), nullptr);
-            return value;
-        }
-        value.bits = parse_decimal(text, 32U);
-        value.is_signed = true;
-        return value;
-    }
-    std::size_t width { };
-    for (const auto character : std::string_view { text }.substr(0U, quote)) {
-        if (character >= '0' && character <= '9') {
-            width = width * 10U + static_cast<std::size_t>(character - '0');
-        }
-    }
-    auto rest = std::string_view { text }.substr(quote + 1U);
-    if (!rest.empty() && (rest.front() == 's' || rest.front() == 'S')) {
-        value.is_signed = true;
-        rest.remove_prefix(1U);
-    }
-    if (rest.empty()) {
+    const auto number = support::systemverilog_literal(literal.text);
+    if (!number || number->width() > support::maximum_systemverilog_literal_width) {
         return std::nullopt;
     }
-    const auto base = static_cast<char>(
-        std::tolower(static_cast<unsigned char>(rest.front())));
-    if (base != 'b' && base != 'o' && base != 'd' && base != 'h') {
-        // `'0`, `'1`, `'x`, `'z`: every bit takes the value.
-        const auto state = rest.front() == '0' ? std::optional { Logic4::zero }
-            : rest.front() == '1'              ? std::optional { Logic4::one }
-                                               : digit_state(rest.front());
-        if (!state || rest.size() != 1U) {
-            return std::nullopt;
-        }
-        value.bits = PackedLogic4 { width == 0U ? 1U : width, *state };
+    if (const auto real = number->real()) {
+        value.kind = Value::Kind::real;
+        value.real = *real;
         return value;
     }
-    rest.remove_prefix(1U);
-    if (width == 0U) {
-        width = 32U;
-    }
-    value.bits = base == 'd' ? parse_decimal(rest, width)
-        : parse_radix(rest, base == 'b' ? 1U : base == 'o' ? 3U : 4U, width);
+    value.bits = PackedLogic4::from_msb_string(number->bits(number->width()));
+    value.is_signed = number->is_signed;
     return value;
 }
 

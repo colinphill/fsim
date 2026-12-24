@@ -13,6 +13,7 @@
 #include "verilog_parser_assertion_support.hpp"
 
 #include "fsim/semantic/sva_plan.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/support/environment.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
@@ -845,30 +846,11 @@ private:
             return result;
         }
         if (tokens.size() == 1U && tokens.front().kind == TokenKind::Number) {
-            auto text = std::string_view { tokens.front().text };
-            if (const auto quote = text.find('\'');
-                quote != std::string_view::npos) {
-                text.remove_prefix(quote + 1U);
-                if (!text.empty() && (text.front() == 's' || text.front() == 'S')) {
-                    text.remove_prefix(1U);
-                }
-                if (text.empty() || (text.front() != 'd' && text.front() != 'D')) {
-                    text = { };
-                } else {
-                    text.remove_prefix(1U);
-                }
-            }
-            std::string digits;
-            for (const auto character : text) {
-                if (character != '_') {
-                    digits.push_back(character);
-                }
-            }
-            if (!digits.empty() && digits.size() <= 15U
-                && std::ranges::all_of(digits, [](const char character) {
-                       return character >= '0' && character <= '9';
-                   })) {
-                result.value = std::stoll(digits);
+            const auto literal
+                = support::systemverilog_literal(tokens.front().text);
+            if (const auto value = literal ? literal->integer() : std::nullopt;
+                value && *value >= 0) {
+                result.value = *value;
                 return result;
             }
         }

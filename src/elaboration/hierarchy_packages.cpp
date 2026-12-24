@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "specialization_cache.hpp"
 #include "elaboration_vhdl_configuration_hir.hpp"
 #include "fsim/support/sort_unique.hpp"
@@ -978,123 +979,12 @@ provided_type_of_stored_identity(
             return bits;
         }
 
-        std::string normalized;
-        normalized.reserve(spelling.size());
-        for (const auto byte : spelling) {
-            if (byte != '_' && !std::isspace(static_cast<unsigned char>(byte))) {
-                normalized.push_back(byte);
-            }
-        }
-        const auto quote = normalized.find('\'');
-        if (quote == std::string::npos || quote == 0U) {
+        const auto literal = support::systemverilog_literal(spelling);
+        if (!literal || !literal->size || literal->negative
+            || *literal->size > support::maximum_systemverilog_literal_width) {
             return std::nullopt;
         }
-        std::size_t width { };
-        const auto parsed_width = std::from_chars(
-            normalized.data(), normalized.data() + quote, width);
-        if (parsed_width.ec != std::errc { }
-            || parsed_width.ptr != normalized.data() + quote
-            || width == 0U || width > 1'048'576U) {
-            return std::nullopt;
-        }
-        auto cursor = quote + 1U;
-        if (cursor < normalized.size()
-            && (normalized[cursor] == 's'
-                || normalized[cursor] == 'S')) {
-            ++cursor;
-        }
-        if (cursor >= normalized.size()) {
-            return std::nullopt;
-        }
-        const auto base = static_cast<char>(std::tolower(
-            static_cast<unsigned char>(normalized[cursor++])));
-        if (cursor >= normalized.size()) {
-            return std::nullopt;
-        }
-
-        std::string bits;
-        const auto append_digit = [&](const char digit,
-                                      const unsigned digit_width) {
-            const auto normalized_digit = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(digit)));
-            if (normalized_digit == 'x' || normalized_digit == 'z') {
-                bits.append(digit_width, normalized_digit);
-                return true;
-            }
-            unsigned value { };
-            if (digit >= '0' && digit <= '9') {
-                value = static_cast<unsigned>(digit - '0');
-            } else if (digit >= 'a' && digit <= 'f') {
-                value = static_cast<unsigned>(digit - 'a' + 10);
-            } else if (digit >= 'A' && digit <= 'F') {
-                value = static_cast<unsigned>(digit - 'A' + 10);
-            } else {
-                return false;
-            }
-            if (value >= (1U << digit_width)) {
-                return false;
-            }
-            for (auto bit = digit_width; bit > 0U; --bit) {
-                bits.push_back(
-                    (value & (1U << (bit - 1U))) != 0U ? '1' : '0');
-            }
-            return true;
-        };
-        if (base == 'b' || base == 'o' || base == 'h') {
-            const auto digit_width = base == 'b' ? 1U : base == 'o' ? 3U
-                                                                    : 4U;
-            for (; cursor < normalized.size(); ++cursor) {
-                if (!append_digit(normalized[cursor], digit_width)) {
-                    return std::nullopt;
-                }
-            }
-        } else if (base == 'd') {
-            std::string decimal { normalized.substr(cursor) };
-            if (decimal.size() == 1U
-                && (decimal.front() == 'x' || decimal.front() == 'X'
-                    || decimal.front() == 'z' || decimal.front() == 'Z')) {
-                bits.assign(width, support::ascii_lower(decimal.front()));
-                return bits;
-            }
-            if (decimal.empty()
-                || std::ranges::any_of(decimal, [](const char digit) {
-                       return digit < '0' || digit > '9';
-                   })) {
-                return std::nullopt;
-            }
-            std::string reversed;
-            while (decimal != "0") {
-                std::string quotient;
-                unsigned carry { };
-                for (const auto digit : decimal) {
-                    const auto value = carry * 10U
-                        + static_cast<unsigned>(digit - '0');
-                    const auto next = value / 2U;
-                    carry = value % 2U;
-                    if (!quotient.empty() || next != 0U) {
-                        quotient.push_back(
-                            static_cast<char>('0' + next));
-                    }
-                }
-                reversed.push_back(carry != 0U ? '1' : '0');
-                decimal = quotient.empty() ? "0" : std::move(quotient);
-                if (reversed.size() > width) {
-                    break;
-                }
-            }
-            bits.assign(reversed.rbegin(), reversed.rend());
-            if (bits.empty()) {
-                bits = "0";
-            }
-        } else {
-            return std::nullopt;
-        }
-        if (bits.size() < width) {
-            bits.insert(bits.begin(), width - bits.size(), '0');
-        } else if (bits.size() > width) {
-            bits.erase(0U, bits.size() - width);
-        }
-        return bits;
+        return literal->bits(*literal->size);
     }
 
     std::optional<std::string> compiled_systemverilog_identity_display(
@@ -12383,15 +12273,9 @@ provided_type_of_stored_identity(
                                   != semantic::sv::ExpressionKind::logic_literal) {
                               return false;
                           }
-                          const auto quote = expression.text.find('\'');
-                          if (quote == std::string::npos) {
-                              return false;
-                          }
-                          const auto digits = std::string_view {
-                              expression.text
-                          }.substr(quote + 1U);
-                          return digits.find_first_of("xXzZ?")
-                              != std::string_view::npos;
+                          const auto number
+                              = support::systemverilog_literal(expression.text);
+                          return number && number->unknown();
                       };
                 const auto runtime_call
                     = [](const semantic::sv::Expression& expression) {
@@ -12466,28 +12350,16 @@ provided_type_of_stored_identity(
                             || source.text == "~")) {
                         return self(self, source.operands.front());
                     }
-                    const auto quote = source.text.find('\'');
-                    if ((source.kind
-                                != semantic::sv::ExpressionKind::integer_literal
-                            && source.kind
-                                != semantic::sv::ExpressionKind::logic_literal)
-                        || quote == std::string::npos || quote == 0U) {
+                    if (source.kind
+                            != semantic::sv::ExpressionKind::integer_literal
+                        && source.kind
+                            != semantic::sv::ExpressionKind::logic_literal) {
                         return std::nullopt;
                     }
-                    std::size_t width { };
-                    for (const auto digit :
-                        std::string_view { source.text }.substr(0U, quote)) {
-                        if (digit == '_' || digit == ' ') {
-                            continue;
-                        }
-                        if (digit < '0' || digit > '9') {
-                            return std::nullopt;
-                        }
-                        width = width * 10U
-                            + static_cast<std::size_t>(digit - '0');
-                    }
-                    return width == 0U ? std::nullopt
-                                       : std::optional { width };
+                    const auto number = support::systemverilog_literal(source.text);
+                    return number && number->size
+                        ? std::optional { static_cast<std::size_t>(*number->size) }
+                        : std::nullopt;
                 };
                 const auto literal_width = literal.value
                     ? sized_width(sized_width, *literal.value)
@@ -12503,41 +12375,20 @@ provided_type_of_stored_identity(
                     if (!view || view->systemverilog == nullptr) {
                         return std::nullopt;
                     }
-                    const std::string_view text { view->systemverilog->text };
-                    if (!text.starts_with('\'')) {
+                    const auto number = support::systemverilog_literal(
+                        view->systemverilog->text);
+                    if (!number || number->size || number->base == 'd'
+                        || number->form
+                            != support::SystemVerilogLiteral::Form::based) {
                         return std::nullopt;
                     }
-                    auto digits = text.substr(1U);
-                    if (!digits.empty()
-                        && (digits.front() == 's' || digits.front() == 'S')) {
-                        digits.remove_prefix(1U);
-                    }
-                    if (digits.empty()) {
-                        return std::nullopt;
-                    }
-                    const auto base = static_cast<char>(
-                        std::tolower(static_cast<unsigned char>(digits.front())));
-                    const std::size_t bits_per_digit = base == 'b' ? 1U
-                        : base == 'o' ? 3U
-                        : base == 'h' ? 4U
-                                      : 0U;
-                    if (bits_per_digit == 0U) {
-                        return std::nullopt;
-                    }
-                    digits.remove_prefix(1U);
-                    std::size_t significant { };
-                    bool leading = true;
-                    for (const auto digit : digits) {
-                        if (digit == '_') {
-                            continue;
-                        }
-                        if (leading && digit == '0') {
-                            continue;
-                        }
-                        leading = false;
-                        ++significant;
-                    }
-                    return significant * bits_per_digit;
+                    const auto first = number->digits.find_first_not_of('0');
+                    return first == std::string::npos
+                        ? 0U
+                        : (number->digits.size() - first)
+                            * (number->base == 'b' ? 1U
+                                    : number->base == 'o' ? 3U
+                                                          : 4U);
                 };
                 if (!value) {
                     const auto unsized_width = unknown && !literal_width
@@ -15672,14 +15523,11 @@ provided_type_of_stored_identity(
                 // A literal with X or Z digits is a constant too; a
                 // two-state parameter type converts those bits to 0
                 // (IEEE 1800-2017 6.20.2, 6.11.1).
-                const bool unknown_digits = literal_initializer
-                    && initializer->systemverilog->text.find('\'')
-                        != std::string::npos
-                    && initializer->systemverilog->text
-                               .find_first_of("xXzZ?",
-                                   initializer->systemverilog->text.find(
-                                       '\''))
-                        != std::string::npos;
+                const auto number = literal_initializer
+                    ? support::systemverilog_literal(
+                          initializer->systemverilog->text)
+                    : std::nullopt;
+                const bool unknown_digits = number && number->unknown();
                 if (literal_initializer
                     && ((width && *width >= 64U) || unknown_digits)) {
                     continue;
@@ -15917,22 +15765,16 @@ provided_type_of_stored_identity(
                 }
             }
             if ((source.kind == ExpressionKind::integer_literal
-                    || source.kind == ExpressionKind::logic_literal
-                    || source.kind == ExpressionKind::boolean_literal)
-                && source.text.find('\'') != std::string::npos) {
-                std::uint64_t width { };
-                const auto quote = source.text.find('\'');
-                const auto [end, error] = std::from_chars(
-                    source.text.data(), source.text.data() + quote, width);
-                if (error == std::errc { }
-                    && end == source.text.data() + quote && width != 0U) {
-                    if (width
+                    || source.kind == ExpressionKind::logic_literal)) {
+                const auto number = support::systemverilog_literal(source.text);
+                if (number && number->size) {
+                    if (*number->size
                         > static_cast<std::uint64_t>(
                             std::numeric_limits<std::int64_t>::max())) {
                         return std::nullopt;
                     }
                     return std::pair {
-                        static_cast<std::int64_t>(width - 1U),
+                        static_cast<std::int64_t>(*number->size - 1U),
                         std::int64_t { 0 }
                     };
                 }

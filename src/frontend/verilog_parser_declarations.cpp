@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "verilog_parser_internal.hpp"
 #include "fsim/support/index_distance.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include "fsim/frontend/systemverilog_standard_package.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
@@ -3472,11 +3473,8 @@ void VerilogParser::parse_gate_primitive(
             // which must be 1 or the instance count (IEEE 1364-2005 7.1.6).
             std::optional<std::uint64_t> width;
             if (terminal.kind == ExpressionKind::LogicLiteral) {
-              if (const auto quote = terminal.text.find('\'');
-                  quote != std::string::npos && quote != 0U) {
-                if (const auto size = detail::decimal_i64(terminal.text.substr(0U, quote))) {
-                  width = static_cast<std::uint64_t>(*size);
-                }
+              if (const auto literal = support::systemverilog_literal(terminal.text)) {
+                width = literal->size;
               }
             } else if (terminal.kind == ExpressionKind::Slice
                 && terminal.operands.size() == 3U
