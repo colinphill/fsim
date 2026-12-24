@@ -643,6 +643,20 @@ module sv_constraint_operand_types;
     coverpoint literal_value { bins spaced = {33 'Sh dACAda_c}; bins octal = {'so17}; }
   endgroup
   sv_literal_bins literal_bins;
+  // A guard's operands take their common width and sign (11.6.1, 11.8.1).
+  logic [7:0] guarded = 255;
+  covergroup sv_literal_guards;
+    option.per_instance = 1;
+    below: coverpoint guarded iff (guarded < 'sh8000_0000) { bins b = {255}; }
+    filled: coverpoint guarded iff (guarded == '1) { bins b = {255}; }
+    unfilled: coverpoint guarded iff (guarded != '1) { bins b = {255}; }
+    signed_literal: coverpoint guarded iff (guarded == 8'shFF) { bins b = {255}; }
+    wrapped: coverpoint guarded iff (guarded + 8'd2 == 8'd1) { bins b = {255}; }
+    halves: coverpoint guarded { bins low = {[0:9]}; bins high = {[10:255]}; }
+    whole: coverpoint guarded { bins all = {[0:255]}; }
+    sized: cross halves, whole { ignore_bins low = binsof(halves) intersect {8'd5}; }
+  endgroup
+  sv_literal_guards literal_guards;
   int ok, seen4, seen6, seen9, weight = 1;
   bit [15:0] a, c, d;
   bit [7:0] f, g, h, k, m, ub = 255, x = 8'hff;
@@ -764,6 +778,16 @@ module sv_constraint_operand_types;
     literal_value = 33'd15;
     literal_bins.sample();
     `CT("a bin of an unsized signed octal literal", literal_bins.get_inst_coverage() == 100.0)
+    `CT("an underscore after the base", 32'h_dead_beef === 32'hdeadbeef
+        && 8'b_1010_0101 === 8'ha5 && 16'd_1_00 === 16'd100)
+    literal_guards = new;
+    literal_guards.sample();
+    `CT("a guard with a signed literal of 32 bits", literal_guards.below.get_inst_coverage() == 100.0)
+    `CT("a guard equal to '1", literal_guards.filled.get_inst_coverage() == 100.0)
+    `CT("a guard not equal to '1", literal_guards.unfilled.get_inst_coverage() == 0.0)
+    `CT("a guard with a signed literal", literal_guards.signed_literal.get_inst_coverage() == 100.0)
+    `CT("a guard whose sum wraps", literal_guards.wrapped.get_inst_coverage() == 100.0)
+    `CT("an intersect with a sized literal", literal_guards.sized.get_inst_coverage() == 100.0)
     if (failures == 0) $display("PASS");
   end
 `undef CT

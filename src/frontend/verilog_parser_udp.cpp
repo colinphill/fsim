@@ -4,6 +4,7 @@
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/token.hpp"
 #include "parser_support.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -32,18 +33,18 @@ namespace {
 
 [[nodiscard]] std::optional<VerilogUdpOutputSymbol> udp_initial(
     const std::string_view spelling) {
-  auto symbol = detail::ascii_lower(spelling);
-  const auto quote = symbol.find('\'');
-  if (quote != std::string::npos) {
-    if (symbol.substr(0, quote) != "1") return std::nullopt;
-    symbol = symbol.substr(quote + 1);
-    if (!symbol.empty() && symbol.front() == 's') symbol.erase(0, 1);
-    if (symbol.size() != 2 || symbol.front() != 'b') return std::nullopt;
-    symbol.erase(0, 1);
+  // `0`, `1` or a one-bit binary literal (IEEE 1800-2023 A.5.3).
+  const auto literal = support::systemverilog_literal(spelling);
+  using Form = support::SystemVerilogLiteral::Form;
+  if (!literal || literal->digits.size() != 1U
+      || !(literal->form == Form::decimal
+           || (literal->form == Form::based && literal->base == 'b'
+               && literal->size == 1U))) {
+    return std::nullopt;
   }
-  if (symbol == "0") return VerilogUdpOutputSymbol::Zero;
-  if (symbol == "1") return VerilogUdpOutputSymbol::One;
-  if (symbol == "x") return VerilogUdpOutputSymbol::Unknown;
+  if (literal->digits == "0") return VerilogUdpOutputSymbol::Zero;
+  if (literal->digits == "1") return VerilogUdpOutputSymbol::One;
+  if (literal->digits == "x") return VerilogUdpOutputSymbol::Unknown;
   return std::nullopt;
 }
 

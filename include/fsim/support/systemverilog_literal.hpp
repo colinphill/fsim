@@ -68,6 +68,11 @@ struct SystemVerilogLiteral {
     [[nodiscard]] std::optional<double> real() const;
 };
 
+/// The size constant before the apostrophe of a based literal, which 5.7.1
+/// requires to be nonzero; none when it has none or no decimal number.
+[[nodiscard]] std::optional<std::uint64_t> systemverilog_literal_size(
+    std::string_view text);
+
 /// The literal `text` spells, none when 5.7 does not allow it.
 [[nodiscard]] std::optional<SystemVerilogLiteral> systemverilog_literal(
     std::string_view text);

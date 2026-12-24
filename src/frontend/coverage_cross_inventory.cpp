@@ -3,13 +3,14 @@
 
 #include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
+#include "fsim/support/systemverilog_literal.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -28,17 +29,12 @@ struct FactorBin {
     std::optional<std::int64_t> automatic_next;
 };
 
-std::optional<std::int64_t> scalar_number(std::string spelling)
+std::optional<std::int64_t> scalar_number(const std::string_view spelling)
 {
-    spelling.erase(
-        std::remove(spelling.begin(), spelling.end(), '_'), spelling.end());
-    if (spelling.find('\'') != std::string::npos) return std::nullopt;
-    std::int64_t value { };
-    const auto parsed = std::from_chars(
-        spelling.data(), spelling.data() + spelling.size(), value);
-    return parsed.ec == std::errc { }
-            && parsed.ptr == spelling.data() + spelling.size()
-        ? std::optional<std::int64_t> { value }
+    const auto literal = support::systemverilog_literal(spelling);
+    // `'1` takes the coverpoint's width (19.5.7), which is not known here.
+    return literal && literal->form != support::SystemVerilogLiteral::Form::fill
+        ? literal->integer()
         : std::nullopt;
 }
 

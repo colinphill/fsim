@@ -307,7 +307,11 @@ namespace coverage_parser_detail {
         }
         const auto literal
             = support::systemverilog_literal(tokens.front().text);
-        if (!literal) {
+        // `'1`, `'x` and `'z` take the coverpoint's width (19.5.7), which is
+        // not known here: refused, never one bit wide.
+        if (!literal
+            || (literal->form == support::SystemVerilogLiteral::Form::fill
+                && literal->digits != "0")) {
             return std::nullopt;
         }
         CoverageLiteral result;

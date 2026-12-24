@@ -829,8 +829,52 @@ namespace {
         const SystemVerilogCoverageSampleValue* value { };
     };
 
+    /// The width and sign an expression is evaluated in: the most bits of
+    /// its operands, signed when all of them are (IEEE 1800-2023 11.6.1,
+    /// 11.8.1). An operand of a real one is evaluated in its own.
+    struct GuardContext {
+        std::uint64_t width { };
+        bool is_signed { true };
+        bool real { };
+
+        [[nodiscard]] GuardContext with(const GuardContext& other) const
+        {
+            return { std::max(width, other.width),
+                is_signed && other.is_signed, real || other.real };
+        }
+        /// `value` as the context's bits hold it.
+        [[nodiscard]] boost::multiprecision::cpp_int held(
+            boost::multiprecision::cpp_int value) const
+        {
+            const auto size = boost::multiprecision::cpp_int { 1 } << width;
+            value %= size;
+            if (value < 0)
+                value += size;
+            if (is_signed && width != 0U && value >= size / 2)
+                value -= size;
+            return value;
+        }
+    };
+
+    /// An operand's bits, extended by its sign only in a signed context
+    /// (11.8.2).
+    [[nodiscard]] GuardOperand guard_bits_operand(
+        const std::string_view bits, const GuardContext& context)
+    {
+        boost::multiprecision::cpp_int value { };
+        for (const auto bit : bits) {
+            value <<= 1U;
+            if (bit == '1')
+                ++value;
+        }
+        if (context.is_signed && !bits.empty() && bits.front() == '1')
+            value -= boost::multiprecision::cpp_int { 1 } << bits.size();
+        return { std::move(value), std::nullopt, true };
+    }
+
     [[nodiscard]] GuardOperand sample_guard_operand(
-        const SystemVerilogCoverageSampleValue& sample)
+        const SystemVerilogCoverageSampleValue& sample,
+        const GuardContext& context)
     {
         if (const auto real = sample.real_value()) {
             return std::isfinite(*real)
@@ -846,38 +890,36 @@ namespace {
             bits = scalar_coverage_plane(
                 static_cast<std::uint64_t>(sample.value), sample.width);
         }
-        bits = normalized_coverage_plane(
-            std::move(bits), sample.width, sample.signed_value, '0');
-        boost::multiprecision::cpp_int value { };
-        for (const auto bit : bits) {
-            value <<= 1U;
-            if (bit == '1')
-                ++value;
-        }
-        if (sample.signed_value && !bits.empty() && bits.front() == '1')
-            value -= boost::multiprecision::cpp_int { 1 } << bits.size();
-        return { std::move(value), std::nullopt, true };
+        return guard_bits_operand(
+            normalized_coverage_plane(
+                std::move(bits), sample.width, sample.signed_value, '0'),
+            context);
+    }
+
+    /// The sample alone, in its own width and sign.
+    [[nodiscard]] GuardOperand sample_guard_operand(
+        const SystemVerilogCoverageSampleValue& sample)
+    {
+        return sample_guard_operand(
+            sample, GuardContext { sample.width, sample.signed_value });
     }
 
     [[nodiscard]] GuardOperand number_guard_operand(
-        const std::string_view spelling)
+        const std::string_view spelling, const GuardContext& context)
     {
+        using Form = support::SystemVerilogLiteral::Form;
         const auto literal = support::systemverilog_literal(spelling);
         if (!literal || literal->unknown())
             return { };
-        if (literal->form == support::SystemVerilogLiteral::Form::real) {
+        if (literal->form == Form::real) {
             const auto value = literal->real();
             return value ? GuardOperand { { }, *value, true } : GuardOperand { };
         }
-        if (literal->width() > support::maximum_systemverilog_literal_width)
-            return { };
-        const auto bits = literal->bits(literal->width());
-        boost::multiprecision::cpp_int value { };
-        for (const auto bit : bits)
-            value = value * 2 + (bit == '1' ? 1 : 0);
-        if (literal->is_signed && bits.front() == '1')
-            value -= boost::multiprecision::cpp_int { 1 } << bits.size();
-        return { std::move(value), std::nullopt, true };
+        const auto width
+            = literal->form == Form::fill ? context.width : literal->width();
+        return width > support::maximum_systemverilog_literal_width
+            ? GuardOperand { }
+            : guard_bits_operand(literal->bits(width), context);
     }
 
     std::span<const Token> strip_guard_parentheses(
@@ -940,12 +982,10 @@ namespace {
         return std::nullopt;
     }
 
-    GuardOperand guard_operand(
-        std::span<const Token> tokens,
-        const SystemVerilogCoverageSampleValue& sample,
-        const std::span<const NamedGuardSample> named_samples = { })
+    /// The operator an expression without outer parentheses applies last.
+    std::optional<std::size_t> guard_operation(
+        const std::span<const Token> tokens)
     {
-        tokens = strip_guard_parentheses(tokens);
         constexpr TokenKind bitwise_or[] = { TokenKind::Pipe };
         constexpr TokenKind bitwise_xor[] = { TokenKind::Caret };
         constexpr TokenKind bitwise_and[] = { TokenKind::Ampersand };
@@ -969,23 +1009,93 @@ namespace {
             if (operation)
                 break;
         }
-        if (operation) {
-            const auto left = guard_operand(
+        return operation;
+    }
+
+    /// The sample a guard's name denotes.
+    const SystemVerilogCoverageSampleValue* guard_sample(
+        const Token& name,
+        const SystemVerilogCoverageSampleValue& sample,
+        const std::span<const NamedGuardSample> named_samples)
+    {
+        if (named_samples.empty())
+            return &sample;
+        const auto found = std::ranges::find(
+            named_samples, name.text, &NamedGuardSample::name);
+        return found == named_samples.end() ? nullptr : found->value;
+    }
+
+    GuardContext guard_context(
+        std::span<const Token> tokens,
+        const SystemVerilogCoverageSampleValue& sample,
+        const std::span<const NamedGuardSample> named_samples)
+    {
+        tokens = strip_guard_parentheses(tokens);
+        if (const auto operation = guard_operation(tokens)) {
+            const auto left = guard_context(
                 tokens.first(*operation), sample, named_samples);
-            const auto right = guard_operand(
-                tokens.subspan(*operation + 1U), sample, named_samples);
+            const auto kind = tokens[*operation].kind;
+            // A shift has its left operand's width and sign (11.4.10).
+            return kind == TokenKind::ShiftLeft
+                    || kind == TokenKind::ArithmeticShiftLeft
+                    || kind == TokenKind::ShiftRight
+                    || kind == TokenKind::ArithmeticShiftRight
+                ? left
+                : left.with(guard_context(
+                      tokens.subspan(*operation + 1U), sample, named_samples));
+        }
+        if (tokens.size() == 2U && tokens.front().kind == TokenKind::Minus)
+            tokens = tokens.subspan(1U);
+        if (tokens.size() != 1U)
+            return { };
+        if (tokens.front().kind == TokenKind::Identifier) {
+            const auto* named
+                = guard_sample(tokens.front(), sample, named_samples);
+            return named ? GuardContext { named->width, named->signed_value,
+                       named->real_value().has_value() }
+                         : GuardContext { };
+        }
+        const auto literal = support::systemverilog_literal(tokens.front().text);
+        return literal ? GuardContext { literal->width(), literal->is_signed,
+                   literal->form == support::SystemVerilogLiteral::Form::real }
+                       : GuardContext { };
+    }
+
+    GuardOperand guard_operand(
+        std::span<const Token> tokens,
+        const SystemVerilogCoverageSampleValue& sample,
+        const std::span<const NamedGuardSample> named_samples,
+        GuardContext context)
+    {
+        tokens = strip_guard_parentheses(tokens);
+        if (context.real)
+            context = guard_context(tokens, sample, named_samples);
+        const auto operation = guard_operation(tokens);
+        if (operation) {
+            const auto kind = tokens[*operation].kind;
+            const bool shift = kind == TokenKind::ShiftLeft
+                || kind == TokenKind::ArithmeticShiftLeft
+                || kind == TokenKind::ShiftRight
+                || kind == TokenKind::ArithmeticShiftRight;
+            const auto amount_tokens = tokens.subspan(*operation + 1U);
+            const auto left = guard_operand(
+                tokens.first(*operation), sample, named_samples, context);
+            const auto right = guard_operand(amount_tokens, sample,
+                named_samples,
+                shift ? guard_context(amount_tokens, sample, named_samples)
+                      : context);
             if (!left.known || !right.known) {
                 return { };
             }
-            const auto kind = tokens[*operation].kind;
+            const auto integer = [&](boost::multiprecision::cpp_int value) {
+                return GuardOperand {
+                    context.held(std::move(value)), std::nullopt, true
+                };
+            };
             if (left.real || right.real) {
                 if (kind == TokenKind::Pipe || kind == TokenKind::Caret
                     || kind == TokenKind::Ampersand
-                    || kind == TokenKind::Percent
-                    || kind == TokenKind::ShiftLeft
-                    || kind == TokenKind::ArithmeticShiftLeft
-                    || kind == TokenKind::ShiftRight
-                    || kind == TokenKind::ArithmeticShiftRight) {
+                    || kind == TokenKind::Percent || shift) {
                     return { };
                 }
                 const auto left_value = left.real.value_or(
@@ -1011,44 +1121,40 @@ namespace {
                 return { };
             }
             if (kind == TokenKind::Pipe)
-                return { left.value | right.value, std::nullopt, true };
+                return integer(left.value | right.value);
             if (kind == TokenKind::Caret)
-                return { left.value ^ right.value, std::nullopt, true };
+                return integer(left.value ^ right.value);
             if (kind == TokenKind::Ampersand)
-                return { left.value & right.value, std::nullopt, true };
+                return integer(left.value & right.value);
             if (kind == TokenKind::Plus)
-                return { left.value + right.value, std::nullopt, true };
+                return integer(left.value + right.value);
             if (kind == TokenKind::Minus)
-                return { left.value - right.value, std::nullopt, true };
+                return integer(left.value - right.value);
             if (kind == TokenKind::Star)
-                return { left.value * right.value, std::nullopt, true };
+                return integer(left.value * right.value);
             if (kind == TokenKind::Slash)
-                return { left.value / right.value, std::nullopt, true };
+                return integer(left.value / right.value);
             if (kind == TokenKind::Percent)
-                return { left.value % right.value, std::nullopt, true };
-            if (right.value < 0
-                || right.value
-                    > std::numeric_limits<std::size_t>::max()) {
-                return { };
-            }
-            const auto amount = right.value.convert_to<std::size_t>();
+                return integer(left.value % right.value);
+            // A shift amount is an unsigned number (11.4.10), and one past the
+            // width shifts every bit out.
+            const auto amount = right.value < 0 || right.value > context.width
+                ? static_cast<std::size_t>(context.width)
+                : right.value.convert_to<std::size_t>();
             if (kind == TokenKind::ShiftLeft
                 || kind == TokenKind::ArithmeticShiftLeft) {
-                return { left.value << amount, std::nullopt, true };
+                return integer(left.value << amount);
             }
-            return { left.value >> amount, std::nullopt, true };
+            // `>>` shifts zeros in, whatever the sign.
+            auto shifted = left.value;
+            if (kind == TokenKind::ShiftRight && shifted < 0)
+                shifted += boost::multiprecision::cpp_int { 1 } << context.width;
+            return integer(shifted >> amount);
         }
         if (tokens.size() == 1U && tokens.front().kind == TokenKind::Identifier) {
-            if (!named_samples.empty()) {
-                const auto found = std::ranges::find(
-                    named_samples,
-                    tokens.front().text,
-                    &NamedGuardSample::name);
-                return found != named_samples.end() && found->value
-                    ? sample_guard_operand(*found->value)
-                    : GuardOperand { };
-            }
-            return sample_guard_operand(sample);
+            const auto* named
+                = guard_sample(tokens.front(), sample, named_samples);
+            return named ? sample_guard_operand(*named, context) : GuardOperand { };
         }
         bool negative { };
         if (tokens.size() == 2U && tokens.front().kind == TokenKind::Minus) {
@@ -1058,12 +1164,22 @@ namespace {
         if (tokens.size() != 1U || tokens.front().kind != TokenKind::Number) {
             return { };
         }
-        auto value = number_guard_operand(tokens.front().text);
+        auto value = number_guard_operand(tokens.front().text, context);
         if (negative && value.known) {
             if (value.real) value.real = -*value.real;
-            else value.value = -value.value;
+            else value.value = context.held(-value.value);
         }
         return value;
+    }
+
+    /// The expression alone, in its own width and sign.
+    GuardOperand guard_operand(
+        const std::span<const Token> tokens,
+        const SystemVerilogCoverageSampleValue& sample,
+        const std::span<const NamedGuardSample> named_samples = { })
+    {
+        return guard_operand(tokens, sample, named_samples,
+            guard_context(tokens, sample, named_samples));
     }
 
     GuardTruth evaluate_guard(
@@ -1116,10 +1232,15 @@ namespace {
             const auto operation = guard_operator(tokens, comparison);
             if (!operation)
                 continue;
+            const auto left_tokens = tokens.first(*operation);
+            const auto right_tokens = tokens.subspan(*operation + 1U);
+            const auto context
+                = guard_context(left_tokens, sample, named_samples)
+                      .with(guard_context(right_tokens, sample, named_samples));
             const auto left = guard_operand(
-                tokens.first(*operation), sample, named_samples);
+                left_tokens, sample, named_samples, context);
             const auto right = guard_operand(
-                tokens.subspan(*operation + 1U), sample, named_samples);
+                right_tokens, sample, named_samples, context);
             if (!left.known || !right.known)
                 return GuardTruth::Unknown;
             if (left.real || right.real) {

@@ -39,11 +39,12 @@ namespace {
         return text;
     }
 
-    /// The characters of a number token: `_` is legal anywhere but first
-    /// (5.7.1) and means nothing.
-    [[nodiscard]] std::optional<std::string> digits_of(const std::string_view text)
+    /// The digits of `text`. `_` is legal anywhere in a number but as its
+    /// first character (5.7.1), so after a base too, and means nothing.
+    [[nodiscard]] std::optional<std::string> digits_of(
+        const std::string_view text, const bool starts_number = true)
     {
-        if (text.empty() || text.front() == '_') {
+        if (text.empty() || (starts_number && text.front() == '_')) {
             return std::nullopt;
         }
         std::string digits;
@@ -52,6 +53,9 @@ namespace {
             if (character != '_') {
                 digits.push_back(character == '?' ? 'z' : lower(character));
             }
+        }
+        if (digits.empty()) {
+            return std::nullopt;
         }
         return digits;
     }
@@ -136,6 +140,29 @@ namespace {
 
 } // namespace
 
+std::optional<std::uint64_t> systemverilog_literal_size(const std::string_view text)
+{
+    const auto quote = text.find('\'');
+    if (quote == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto size = digits_of(trimmed(text.substr(0U, quote)));
+    if (!size) {
+        return std::nullopt;
+    }
+    std::uint64_t value { };
+    const auto [end, error] = std::from_chars(
+        size->data(), size->data() + size->size(), value);
+    if (end != size->data() + size->size()) {
+        return std::nullopt;
+    }
+    // A size no 64-bit value holds is beyond every limit either way.
+    if (error == std::errc::result_out_of_range) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return error == std::errc { } ? std::optional { value } : std::nullopt;
+}
+
 std::optional<SystemVerilogLiteral> systemverilog_literal(std::string_view text)
 {
     using Form = SystemVerilogLiteral::Form;
@@ -174,20 +201,8 @@ std::optional<SystemVerilogLiteral> systemverilog_literal(std::string_view text)
         return literal;
     }
     if (quote != 0U) {
-        const auto size = digits_of(trimmed(text.substr(0U, quote)));
-        std::uint64_t value { };
-        if (!size) {
-            return std::nullopt;
-        }
-        const auto [end, error] = std::from_chars(
-            size->data(), size->data() + size->size(), value);
-        // A size no 64-bit value holds is beyond every limit either way.
-        if (error == std::errc::result_out_of_range) {
-            value = std::numeric_limits<std::uint64_t>::max();
-        } else if (error != std::errc { }) {
-            return std::nullopt;
-        }
-        if (end != size->data() + size->size() || value == 0U) {
+        const auto value = systemverilog_literal_size(text);
+        if (!value || *value == 0U) {
             return std::nullopt;
         }
         literal.size = value;
@@ -205,7 +220,7 @@ std::optional<SystemVerilogLiteral> systemverilog_literal(std::string_view text)
         && literal.base != 'h') {
         return std::nullopt;
     }
-    auto digits = digits_of(trimmed(rest.substr(1U)));
+    auto digits = digits_of(trimmed(rest.substr(1U)), false);
     if (!digits) {
         return std::nullopt;
     }
