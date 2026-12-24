@@ -1127,7 +1127,7 @@ void Resolver::retain_task_profile(
         }
         if (callable != nullptr && !ambiguous_callable) {
           auto result = resolve_alias_type(
-              callable->return_type, scope.lexical_path);
+              callable->return_type, scope);
           if (const auto identity = class_identity(result);
               identity && !result.systemverilog_container
               && find_class(*identity) != nullptr) {
@@ -2388,7 +2388,7 @@ std::optional<Type> Resolver::resolve_typed_expression(
   if (!expected_identity && !expected.named_type.empty()) {
     // A typedef of a class names that class (IEEE 1800-2017 6.18).
     expected_identity = class_identity(
-        resolve_alias_type(expected, scope.lexical_path));
+        resolve_alias_type(expected, scope));
   }
   if (!expected_identity && !expected.named_type.empty()) {
     expected_identity = expected.named_type;
@@ -3031,7 +3031,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     declare_typedef(alias, *declared_scope);
   }
   for (auto& declaration : statement.declarations) {
-    name_package_class_alias(declaration.type, *declared_scope);
+    name_typedef_class(declaration.type, *declared_scope);
     if (declaration.initializer) {
       resolve_typed_expression(
           *declaration.initializer, *declared_scope, declaration.type);
@@ -3466,7 +3466,7 @@ void Resolver::resolve_class(
     // A class specialization's actuals are names of the scope that writes
     // them, not of this class (6.18, 8.25): the type stays as written. A
     // compilation unit's typedef of a class is named as a package's is
-    // (name_package_class_alias); an array typedef's elements, and what a
+    // (name_typedef_class); an array typedef's elements, and what a
     // base class declares or binds (8.13), are taken where they are declared.
     if (origin != AliasOrigin::lexical && names_specialization(resolved)) {
       if (origin == AliasOrigin::compilation_unit

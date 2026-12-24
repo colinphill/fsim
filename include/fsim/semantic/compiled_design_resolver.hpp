@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -69,6 +70,52 @@ private:
     std::optional<sv::TypeReference> typed_;
     const sv::TypeReference* type_;
 };
+
+/// `type` with the names of vectors, of packed arrays and of other types
+/// followed (6.18), up to written packed dimensions or to the declaration of
+/// a structure, union or enumeration. `Unit` finds a type by its id.
+template <typename Unit>
+[[nodiscard]] sv::TypeReference follow_packed_typedefs(
+    sv::TypeReference type, const Unit& unit)
+{
+    std::set<TypeId> visited;
+    while (type.packed_dimensions.empty() && type.target.target.valid()
+        && visited.insert(type.target.target).second) {
+        const auto definition = unit.find_type(type.target.target);
+        if (!definition || definition->systemverilog == nullptr
+            || (definition->systemverilog->form != sv::TypeForm::alias
+                && definition->systemverilog->form
+                    != sv::TypeForm::packed_integral
+                && !sv::declares_named_packed_array(
+                    *definition->systemverilog))) {
+            break;
+        }
+        // The definition can be a temporary that holds the base.
+        type = sv::TypeReference { definition->systemverilog->base };
+    }
+    return type;
+}
+
+/// The width of the structure `aggregate` names: the sum of its members'
+/// (IEEE 1800-2023 7.2.1), each as `width_of` gives it. None when a member has
+/// none or the sum is over `limit`.
+template <typename WidthOf>
+[[nodiscard]] std::optional<std::size_t> packed_structure_bit_width(
+    const sv::TypeReference& aggregate,
+    const std::vector<sv::PackedMember>& members, const std::size_t limit,
+    const WidthOf& width_of)
+{
+    std::size_t total { };
+    for (const auto& member : members) {
+        const SystemVerilogMemberType member_type { aggregate, member.type };
+        const std::optional<std::size_t> width = width_of(*member_type);
+        if (!width || *width == 0U || *width > limit - total) {
+            return std::nullopt;
+        }
+        total += *width;
+    }
+    return total;
+}
 
 /// The unit the expressions written in the structure or union `aggregate`
 /// names evaluate in, its member initializers among them (IEEE 1800-2023

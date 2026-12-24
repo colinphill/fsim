@@ -1602,7 +1602,9 @@ Type VerilogParser::parse_named_type() {
   if (!path.scoped()) {
     if (const auto local = block_typedef_types_.find(path.last());
         local != block_typedef_types_.end() && !at(TokenKind::Hash)
-        && class_parse_depth_ == 0U) {
+        && class_parse_depth_ == 0U
+        // Dimensions written over a name are the typedef's, not the use's.
+        && local->second.systemverilog_named_type_dimensions.empty()) {
       auto type = local->second;
       set_named_type(type, path);
       type.named_type_span = span;

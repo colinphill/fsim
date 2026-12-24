@@ -9987,20 +9987,8 @@ Lowerer::lower_hir_systemverilog_packed_pattern(
                            base, specialized_hir_unit_->scope())
                        .value_or(base);
         }
-        std::set<std::uint32_t> visited_bases;
-        while (base.packed_dimensions.empty() && base.target.target.valid()
-            && visited_bases.insert(base.target.target.value()).second) {
-            const auto definition
-                = specialized_hir_unit_->find_type(base.target.target);
-            if (!definition || definition->systemverilog == nullptr
-                || (definition->systemverilog->form
-                        != semantic::sv::TypeForm::alias
-                    && definition->systemverilog->form
-                        != semantic::sv::TypeForm::packed_integral)) {
-                break;
-            }
-            base = definition->systemverilog->base;
-        }
+        base = semantic::follow_packed_typedefs(
+            std::move(base), *specialized_hir_unit_);
         if (!(base == type) && base.unpacked_dimensions.empty()) {
             return lower_hir_systemverilog_packed_pattern(
                 expression_id, base, expected_width, unpacked_image,
@@ -10244,22 +10232,8 @@ Lowerer::lower_hir_systemverilog_packed_pattern(
     // A type with its typedefs followed: an alias or a packed integral
     // typedef denotes its base (IEEE 1800-2023 6.18).
     const auto underlying = [&](semantic::sv::TypeReference member) {
-        std::set<std::uint32_t> visited;
-        while (member.packed_dimensions.empty()
-            && member.target.target.valid()
-            && visited.insert(member.target.target.value()).second) {
-            const auto definition
-                = specialized_hir_unit_->find_type(member.target.target);
-            if (!definition || definition->systemverilog == nullptr
-                || (definition->systemverilog->form
-                        != semantic::sv::TypeForm::alias
-                    && definition->systemverilog->form
-                        != semantic::sv::TypeForm::packed_integral)) {
-                break;
-            }
-            member = definition->systemverilog->base;
-        }
-        return member;
+        return semantic::follow_packed_typedefs(
+            std::move(member), *specialized_hir_unit_);
     };
     // The structure a member of `width` bits is, when its type is one: a
     // packed structure keeps at most its own `[W-1:0]` range.

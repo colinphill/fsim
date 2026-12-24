@@ -29711,23 +29711,11 @@ std::optional<std::size_t> Lowerer::hir_systemverilog_type_width(
                         || source.form
                             == semantic::sv::TypeForm::unpacked_structure)
                     && !source.members.empty()) {
-                    std::size_t aggregate_width { };
-                    for (const auto& member : source.members) {
-                        const semantic::SystemVerilogMemberType member_type {
-                            reference, member.type };
-                        const auto member_width = self(self, *member_type);
-                        if (!member_width || *member_width == 0U
-                            || *member_width
-                                > std::numeric_limits<std::size_t>::max()
-                                    - aggregate_width) {
-                            aggregate_width = 0U;
-                            break;
-                        }
-                        aggregate_width += *member_width;
-                    }
-                    if (aggregate_width != 0U) {
-                        width = aggregate_width;
-                    }
+                    width = semantic::packed_structure_bit_width(reference,
+                        source.members, std::numeric_limits<std::size_t>::max(),
+                        [&](const semantic::sv::TypeReference& member) {
+                            return self(self, member);
+                        });
                 } else if ((source.form
                         == semantic::sv::TypeForm::packed_union
                         || source.form

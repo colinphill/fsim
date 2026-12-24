@@ -682,7 +682,7 @@ std::optional<Lowerer::HirMailboxMessage> Lowerer::hir_mailbox_message_of_type(
             for (std::size_t depth { }; depth < 16U; ++depth) {
                 if (current.container_form
                     && current.container_element_types.size() == 1U) {
-                    current = current.container_element_types.front();
+                    current = semantic::sv::TypeReference { current.container_element_types.front() };
                 } else if (!current.unpacked_dimensions.empty()) {
                     current.unpacked_dimensions.clear();
                     break;

@@ -1264,9 +1264,33 @@ package sv_type_matching_pkg;
   typedef logic [W-3:6] computed_t;
   typedef int key_t;
   typedef bit signed [31:W-8] wide_key_t;
+  typedef logic [W-5:0] nibble_t;
+  typedef struct packed { logic [3:0] a; logic [3:0] b; } halves_t;
+  class Item; int v = 3; function int next(); return v + 1; endfunction endclass
+  // Types a class declares, used outside it by their selected names (8.23).
+  class Holder;
+    typedef Item item_t;
+    typedef Item queue_t[$];
+    typedef struct { int i; Item item; } record_t;
+    typedef halves_t [1:0] halves_pair_t;
+    typedef logic [3:0] nibble_t;
+  endclass
+  class Derived extends Holder; endclass
 endpackage
+// A module's type parameter takes the whole of a packed array named in a class.
+module sv_type_matching_actual #(type T = int) ();
+  T value;
+endmodule
 module sv_type_matching;
   import sv_type_matching_pkg::*;
+  Holder::item_t held, held_array[2];
+  Derived::item_t inherited;
+  Holder::queue_t held_queue;
+  Holder::record_t held_record;
+  struct { Holder::halves_pair_t f; int k; } with_pair;
+  Holder::halves_pair_t pair_value;
+  Holder::nibble_t [1:0] nibble_pairs[2];
+  sv_type_matching_actual #(Holder::halves_pair_t) actual();
   // A name of the module does not change the bounds a package wrote.
   localparam int W = 100;
   class Names;
@@ -1309,6 +1333,33 @@ module sv_type_matching;
     void'(Count#(plain_key_t)::inc());
     void'(Count#(computed_key_t)::inc());
     `CT("an associative array with a computed index type", Count#(plain_key_t)::count == 2)
+    held = new;
+    `CT("a handle type selected from a class", held.v == 3 && held.next() == 4)
+    held_array[1] = new;
+    held_array[1].v = 5;
+    `CT("an array of handles of a selected type", held_array[1].v == 5 && held_array[1].next() == 6)
+    inherited = new;
+    `CT("a handle type selected through a derived class", inherited.v == 3)
+    held_queue.push_back(held);
+    `CT("a queue of handles named in a class", held_queue[0].v == 3)
+    held_record.item = held;
+    `CT("a handle in a structure named in a class", held_record.item.next() == 4)
+    with_pair.f = 16'h12a5;
+    `CT("a structure member that is a packed array of structures", with_pair.f === 16'h12a5 && $bits(with_pair) == 48)
+    pair_value = '{'{4'd1, 4'd2}, '{4'd3, 4'd4}};
+    `CT("a pattern for a packed array of structures named in a class", pair_value === 16'h1234)
+    actual.value = 16'h12a5;
+    `CT("a packed array of structures as a type actual", actual.value === 16'h12a5)
+    nibble_pairs[1] = 8'ha5;
+    `CT("elements of dimensions over a type of a class", nibble_pairs[1][1] === 4'ha && nibble_pairs[1][0] === 4'h5)
+    begin
+      typedef nibble_t [3:0] in_block_t;
+      typedef Pass#(logic [3:0])::t [1:0] selected_t;
+      automatic in_block_t block_value = 16'hba98;
+      automatic selected_t selected_value = 8'h3c;
+      `CT("a block typedef over a type with computed bounds", $bits(block_value) == 16 && block_value[3] === 4'hb)
+      `CT("a block typedef over a type of a specialization", selected_value[1] === 4'h3)
+    end
     if (failures == 0) $display("PASS");
   end
 `undef CT

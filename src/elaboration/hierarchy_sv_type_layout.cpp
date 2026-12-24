@@ -2127,7 +2127,13 @@ std::optional<ContainerType> systemverilog_container_type(
                         && member_type->two_state;
                 }
                 visiting.erase(candidate.target.target.value());
-                const auto whole = named_packed_width(candidate, width);
+                // A bare name of an array of the aggregate has the array's
+                // shape, which its declaration writes.
+                const bool array = semantic::sv::declares_named_packed_array(type)
+                    && candidate.packed_dimensions.empty()
+                    && !candidate.packed_range;
+                const auto whole
+                    = named_packed_width(array ? type.base : candidate, width);
                 if (!whole || *whole == 0U
                     || *whole
                         > std::numeric_limits<std::uint32_t>::max()) {

@@ -1,15 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "systemverilog_declarator.hpp"
 
+#include "fsim/semantic/compiled_design.hpp"
+#include "fsim/semantic/compiled_design_specialization.hpp"
+
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace fsim::semantic {
 
+std::function<const sv::TypeDefinition*(TypeId)> type_definitions_of(
+    const CompiledDesign& design, const SpecializedHirUnit* const effective)
+{
+    return [&design, effective](const TypeId id) -> const sv::TypeDefinition* {
+        const auto own = effective != nullptr ? effective->find_type(id)
+                                              : std::nullopt;
+        const auto type = own ? own : design.find_type(id);
+        return type ? type->systemverilog : nullptr;
+    };
+}
+
+std::function<const sv::TypeDefinition*(TypeId)> type_definitions_of(
+    const std::map<TypeId, const sv::TypeDefinition*>& types)
+{
+    return [&types](const TypeId id) -> const sv::TypeDefinition* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : found->second;
+    };
+}
+
 sv::TypeReference retain_systemverilog_declarator(
     sv::TypeReference replacement, const sv::TypeReference& use,
+    const std::function<const sv::TypeDefinition*(TypeId)>& types,
     const bool packed_element)
 {
     // A class type that names its specialization already (a type actual, 8.25)
@@ -44,7 +70,7 @@ sv::TypeReference retain_systemverilog_declarator(
             composed.target_components = replacement.target_components;
             return composed;
         }
-        if (sv::compose_packed_dimensions_over(composed, replacement, { })
+        if (sv::compose_packed_dimensions_over(composed, replacement, types)
             != sv::NamedPackedDimensions::composed) {
             // Not a packed array: the use stays as declared, which
             // elaboration reports.

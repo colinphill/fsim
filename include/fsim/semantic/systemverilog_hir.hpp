@@ -2048,6 +2048,15 @@ struct TypeDefinition {
     OriginId origin;
 };
 
+/// Whether `type` names packed dimensions over another named type
+/// (`typedef s_t [1:0] t;`, IEEE 1800-2023 7.4.1): its form and members are
+/// those of the element, and its shape is its base's.
+[[nodiscard]] inline bool declares_named_packed_array(
+    const TypeDefinition& type) noexcept
+{
+    return type.base.composed_over.target.valid();
+}
+
 struct CallableProfile {
     bool function { };
     TypeReference return_type;

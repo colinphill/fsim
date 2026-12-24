@@ -9809,19 +9809,11 @@ private:
             const bool packed_structure
                 = record.form == sv::TypeForm::packed_structure;
             if (packed_structure && !record.members.empty()) {
-                std::size_t aggregate_width { };
-                for (const auto& member : record.members) {
-                    const auto member_width = systemverilog_type_bit_width(
-                        *SystemVerilogMemberType { layout_type, member.type });
-                    if (!member_width || *member_width == 0U
-                        || *member_width
-                            > maximum_systemverilog_constant_work_units
-                                - aggregate_width) {
-                        return std::nullopt;
-                    }
-                    aggregate_width += *member_width;
-                }
-                return aggregate_width;
+                return packed_structure_bit_width(layout_type, record.members,
+                    maximum_systemverilog_constant_work_units,
+                    [&](const sv::TypeReference& member) {
+                        return systemverilog_type_bit_width(member);
+                    });
             }
         }
         sv::TypeReference aggregate;
@@ -9955,26 +9947,17 @@ private:
             : std::nullopt;
         if (definition && definition->systemverilog != nullptr) {
             const auto& record = *definition->systemverilog;
+            const bool array = sv::declares_named_packed_array(record);
             if (record.form == sv::TypeForm::packed_structure
-                && !record.members.empty()) {
-                std::size_t aggregate_width { };
-                for (const auto& member : record.members) {
-                    const SystemVerilogMemberType member_type {
-                        type, member.type };
-                    const auto member_width
-                        = support::with_stack([&] { return systemverilog_specialized_type_bit_width(
-                            *member_type, depth + 1U); });
-                    if (!member_width || *member_width == 0U
-                        || *member_width
-                            > maximum_systemverilog_constant_work_units
-                                - aggregate_width) {
-                        return std::nullopt;
-                    }
-                    aggregate_width += *member_width;
-                }
-                return aggregate_width;
+                && !array && !record.members.empty()) {
+                return packed_structure_bit_width(type, record.members,
+                    maximum_systemverilog_constant_work_units,
+                    [&](const sv::TypeReference& member) {
+                        return support::with_stack([&] { return systemverilog_specialized_type_bit_width(
+                            member, depth + 1U); });
+                    });
             }
-            if (record.form == sv::TypeForm::alias
+            if (array || record.form == sv::TypeForm::alias
                 || record.form == sv::TypeForm::enumeration) {
                 if (const auto width
                     = support::with_stack([&] { return systemverilog_specialized_type_bit_width(

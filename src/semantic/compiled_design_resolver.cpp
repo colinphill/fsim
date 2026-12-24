@@ -3448,7 +3448,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                         scoped->actuals, *resolved, derived != nullptr);
                 }
                 candidate = retain_systemverilog_declarator(
-                    std::move(*resolved), candidate);
+                    std::move(*resolved), candidate, type_definitions_of(*design_, effective_));
                 selected.reset();
                 scoped_selected = true;
             }
@@ -3472,7 +3472,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                         auto resolved = self(self, *replacement,
                             bound ? scope : record.scope);
                         candidate = retain_systemverilog_declarator(
-                            std::move(resolved), candidate, true);
+                            std::move(resolved), candidate, type_definitions_of(*design_, effective_), true);
                     }
                 } else {
                     const auto nominal_target = candidate.target;
@@ -3488,7 +3488,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                         auto resolved = self(
                             self, *declared, record.scope);
                         candidate = retain_systemverilog_declarator(
-                            std::move(resolved), candidate);
+                            std::move(resolved), candidate, type_definitions_of(*design_, effective_));
                     }
                     const auto nominal_type = systemverilog_declared_type(
                         *design_, effective_, record);
@@ -4212,7 +4212,7 @@ CompiledDesignResolver::underlying_systemverilog_type(
                                .value_or(
                                    definition->systemverilog->base);
         current = retain_systemverilog_declarator(
-            std::move(replacement), current);
+            std::move(replacement), current, type_definitions_of(*design_, effective_));
     }
     return current;
 }

@@ -200,7 +200,7 @@ namespace {
                 return std::nullopt;
             }
             if (!type.container_element_types.empty()) {
-                type = type.container_element_types.front();
+                type = semantic::sv::TypeReference { type.container_element_types.front() };
                 continue;
             }
             type.container_form.reset();
@@ -375,22 +375,8 @@ Lowerer::lower_hir_container_assignment_pattern(
         }
         // A type with its typedefs followed (6.18).
         const auto underlying = [&](semantic::sv::TypeReference member) {
-            std::set<std::uint32_t> visited;
-            while (member.packed_dimensions.empty()
-                && member.target.target.valid()
-                && visited.insert(member.target.target.value()).second) {
-                const auto definition
-                    = specialized_hir_unit_->find_type(member.target.target);
-                if (!definition || definition->systemverilog == nullptr
-                    || (definition->systemverilog->form
-                            != semantic::sv::TypeForm::alias
-                        && definition->systemverilog->form
-                            != semantic::sv::TypeForm::packed_integral)) {
-                    break;
-                }
-                member = definition->systemverilog->base;
-            }
-            return member;
+            return semantic::follow_packed_typedefs(
+                std::move(member), *specialized_hir_unit_);
         };
         const auto range_width = [&](const auto& range)
             -> std::optional<std::uint64_t> {
@@ -11929,7 +11915,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     leaf.unpacked_dimensions.clear();
                     if (leaf.container_form
                         && leaf.container_element_types.size() == 1U) {
-                        leaf = leaf.container_element_types.front();
+                        leaf = semantic::sv::TypeReference { leaf.container_element_types.front() };
                     }
                     const auto synchronization
                         = lower_hir_synchronization_expression(

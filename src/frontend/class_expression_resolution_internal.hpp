@@ -334,13 +334,13 @@ class Resolver final {
       std::vector<Declaration>& declarations, const Scope& scope) const {
     release_hidden_standard_classes(declarations, scope);
     for (auto& declaration : declarations) {
-      name_package_class_alias(declaration.type, scope);
+      name_typedef_class(declaration.type, scope);
     }
   }
   // Gives a type named by a class typedef of a package, through an import or
-  // as `p::t` (IEEE 1800-2023 26.3), the class and specialization the typedef
-  // names.
-  void name_package_class_alias(Type& type, const Scope& scope) const;
+  // as `p::t` (IEEE 1800-2023 26.3), or of a class (`C::t`, 8.23), the class
+  // and specialization the typedef names.
+  void name_typedef_class(Type& type, const Scope& scope) const;
   // `type`, written with the name of the class typedef `alias`: its class,
   // and no actuals (Type::systemverilog_through_typedef).
   static void name_class_typedef(Type& type, const Type& alias);
@@ -417,6 +417,12 @@ class Resolver final {
   // `origin` receives where the typedef or type parameter was found.
   [[nodiscard]] Type resolve_alias_type(Type type,
       support::ScopedName lexical, AliasOrigin* origin = nullptr) const;
+  // The same where `scope` sees it, a typedef of a class (`C::t`) included.
+  [[nodiscard]] Type resolve_alias_type(Type type, const Scope& scope) const;
+  [[nodiscard]] const Type* scoped_typedef(const support::ScopedName& name,
+      const Scope& scope, support::ScopedName* declaring = nullptr) const;
+  [[nodiscard]] const Type* scoped_structure_type(
+      const support::ScopedName& name, const Scope& scope) const;
   // Whether `type` is a handle of a parameterized class or an array of them:
   // its actuals are names of the scope that writes them, so the type is
   // never moved to another scope.

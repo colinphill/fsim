@@ -26,77 +26,6 @@ void mark_expression(Expression& expression,
   expression.marker_member = std::move(member);
 }
 
-// The type the typedef `name` denotes where `scope` sees it (6.18): a
-// typedef of an enclosing procedural block, of the enclosing units and
-// packages walking outward from the scope's lexical identity, of its
-// compilation unit (3.12.1), or of an imported package (26.3); none for a
-// name the scope does not see. `declaring` receives the region of a typedef
-// found in a unit or package.
-const Type* scoped_typedef(const support::ScopedName& name,
-    const Scope& scope,
-    const std::map<support::ScopedName, const Type*>& aliases,
-    const std::map<std::pair<std::string, std::string>,
-        std::vector<const Type*>>& unit_aliases,
-    support::ScopedName* const declaring = nullptr)
-{
-  if (name.empty()) return nullptr;
-  if (!name.scoped()) {
-    if (const auto local = scope.aliases.find(name.last());
-        local != scope.aliases.end()) {
-      return local->second;
-    }
-  }
-  const auto find = [&](const support::ScopedName& prefix) -> const Type* {
-    const auto found = aliases.find(prefix.joined(name));
-    return found == aliases.end() ? nullptr : found->second;
-  };
-  for (auto lexical = scope.lexical_path; !lexical.empty();
-       lexical = lexical.qualifier()) {
-    if (const auto* found = find(lexical)) {
-      if (declaring != nullptr) *declaring = lexical;
-      return found;
-    }
-  }
-  // A typedef of the compilation unit or of an imported package is named
-  // by one identifier.
-  if (name.scoped()) return nullptr;
-  // A compilation-unit typedef, unique in the scope's library as
-  // Resolver::resolve_alias_type takes it.
-  if (const auto candidates
-      = unit_aliases.find({scope.library, name.last()});
-      candidates != unit_aliases.end() && candidates->second.size() == 1U) {
-    return candidates->second.front();
-  }
-  const Type* imported = nullptr;
-  for (const auto* import : scope.imports) {
-    if (import == nullptr
-        || (!import->name.empty() && import->name != name.last())) {
-      continue;
-    }
-    const auto* found =
-        find(support::ScopedName{{scope.library, import->package}});
-    if (found == nullptr) continue;
-    if (imported != nullptr && imported != found) return nullptr;
-    imported = found;
-    if (declaring != nullptr) {
-      *declaring = support::ScopedName{{scope.library, import->package}};
-    }
-  }
-  return imported;
-}
-
-// The structure type (IEEE 1800-2023 7.2) the typedef `name` denotes where
-// `scope` sees it; none for another type.
-const Type* scoped_structure_type(const support::ScopedName& name,
-    const Scope& scope,
-    const std::map<support::ScopedName, const Type*>& aliases,
-    const std::map<std::pair<std::string, std::string>,
-        std::vector<const Type*>>& unit_aliases)
-{
-  const auto* type = scoped_typedef(name, scope, aliases, unit_aliases);
-  return type != nullptr && !type->packed_members.empty() ? type : nullptr;
-}
-
 // The number of identifiers before a `#(...)` the parser read (the link's
 // name, gate BE R5).
 [[nodiscard]] std::size_t selection_link_size(const Type& link)
@@ -280,6 +209,7 @@ void Resolver::resolve_typedef_actuals(
 // its class-scoped type and its actuals resolved there, then visible by name.
 void Resolver::declare_typedef(TypeAliasDeclaration& alias, Scope& scope) {
   resolve_typedef_actuals(alias, scope, nullptr);
+  name_typedef_class(alias.type, scope);
   scope.aliases.insert_or_assign(alias.name, &alias.type);
 }
 // Before any use is resolved: the actuals of every typedef a use can name
@@ -1252,6 +1182,88 @@ std::vector<SystemVerilogClassParameterActual> Resolver::base_class_actuals(
   }
   return actuals;
 }
+// The type the typedef `name` denotes where `scope` sees it (6.18): a
+// typedef of an enclosing procedural block, of the enclosing units and
+// packages walking outward from the scope's lexical identity, of its
+// compilation unit (3.12.1), or of an imported package (26.3); none for a
+// name the scope does not see. `declaring` receives the region of a typedef
+// found in a unit or package.
+const Type* Resolver::scoped_typedef(const support::ScopedName& name,
+    const Scope& scope, support::ScopedName* const declaring) const {
+  if (name.empty()) return nullptr;
+  if (!name.scoped()) {
+    if (const auto local = scope.aliases.find(name.last());
+        local != scope.aliases.end()) {
+      return local->second;
+    }
+  }
+  const auto find = [&](const support::ScopedName& prefix) -> const Type* {
+    const auto found = class_aliases_.find(prefix.joined(name));
+    return found == class_aliases_.end() ? nullptr : found->second;
+  };
+  for (auto lexical = scope.lexical_path; !lexical.empty();
+       lexical = lexical.qualifier()) {
+    if (const auto* found = find(lexical)) {
+      if (declaring != nullptr) *declaring = lexical;
+      return found;
+    }
+  }
+  // `C::t`: one the class C, seen from here, declares or inherits (8.23); one
+  // of a parameterized class is each specialization's.
+  if (name.scoped()) {
+    const auto owners = resolve_class_name(name.qualifier(), scope);
+    const SystemVerilogClassDeclaration* holder = nullptr;
+    const auto* const member = owners.size() == 1U
+            && !specialized_scope(owners.front()->identity_path)
+        ? class_member_alias(owners.front()->identity_path,
+              support::ScopedName{{name.last()}}, true, &holder)
+        : nullptr;
+    if (member == nullptr || specialized_scope(holder->identity_path)) {
+      return nullptr;
+    }
+    if (declaring != nullptr) *declaring = holder->identity_path;
+    return member;
+  }
+  // A compilation-unit typedef, unique in the scope's library as
+  // Resolver::resolve_alias_type takes it.
+  if (const auto candidates
+      = compilation_unit_aliases_.find({scope.library, name.last()});
+      candidates != compilation_unit_aliases_.end() && candidates->second.size() == 1U) {
+    return candidates->second.front();
+  }
+  const Type* imported = nullptr;
+  for (const auto* import : scope.imports) {
+    if (import == nullptr
+        || (!import->name.empty() && import->name != name.last())) {
+      continue;
+    }
+    const auto* found =
+        find(support::ScopedName{{scope.library, import->package}});
+    if (found == nullptr) continue;
+    if (imported != nullptr && imported != found) return nullptr;
+    imported = found;
+    if (declaring != nullptr) {
+      *declaring = support::ScopedName{{scope.library, import->package}};
+    }
+  }
+  return imported;
+}
+
+// The structure type (IEEE 1800-2023 7.2) the typedef `name` denotes where
+// `scope` sees it; none for another type.
+const Type* Resolver::scoped_structure_type(
+    const support::ScopedName& name, const Scope& scope) const {
+  const auto* type = scoped_typedef(name, scope);
+  return type != nullptr && !type->packed_members.empty() ? type : nullptr;
+}
+Type Resolver::resolve_alias_type(Type type, const Scope& scope) const {
+  // A typedef selected from a class the scope sees (`C::t`, 8.23).
+  if (const auto written = named_type_name(type); written.scoped()
+      && !type.systemverilog_container && !class_identity(type)) {
+    if (const auto* const alias = scoped_typedef(written, scope)) return *alias;
+  }
+  return resolve_alias_type(std::move(type), scope.lexical_path);
+}
 [[nodiscard]] Type Resolver::resolve_alias_type(Type type,
     support::ScopedName lexical, AliasOrigin* const origin) const {
   // The written name (`t`, `C::t`), looked up below each enclosing scope.
@@ -1432,18 +1444,35 @@ const Type* Resolver::imported_class_alias(
   }
   return found;
 }
-void Resolver::name_package_class_alias(
+void Resolver::name_typedef_class(
     Type& type, const Scope& scope) const {
+  // The elements of an array and the members of a structure are declared
+  // with types of their own (7.2, 7.4).
+  if (type.systemverilog_container) {
+    for (auto& element : type.systemverilog_container->element_types) {
+      name_typedef_class(element, scope);
+    }
+    return;
+  }
+  for (auto& member : type.packed_members) {
+    for (auto& nested : member.nested_types) name_typedef_class(nested, scope);
+  }
   if (type.named_type.empty() || class_identity(type)
-      || type.systemverilog_container || type.systemverilog_virtual_interface) {
+      || type.systemverilog_virtual_interface) {
     return;
   }
   const auto written = named_type_name(type);
   const Type* alias = nullptr;
-  if (!written.scoped()) {
+  // `C::t`: a typedef C declares or inherits (8.23). One that a
+  // parameterized class declares is each specialization's: analysis binds it
+  // (8.25).
+  if (const auto* const member
+      = written.scoped() ? scoped_typedef(written, scope) : nullptr) {
+    if (class_identity(*member)) alias = member;
+  } else if (!written.scoped()) {
     // A declaration of the scope hides the import.
     if (scope.aliases.contains(written.last())
-        || resolve_alias_type(type, scope.lexical_path).named_type
+        || resolve_alias_type(type, scope).named_type
             != type.named_type) {
       return;
     }
@@ -1504,8 +1533,7 @@ void Resolver::name_virtual_interface(
   Scope region;
   // A typedef names a type declared before it, so the chain ends (6.18).
   for (std::size_t depth = 0; depth < 64U; ++depth) {
-    alias = scoped_typedef(named_type_name(*alias), *seen, class_aliases_,
-        compilation_unit_aliases_, &declaring);
+    alias = scoped_typedef(named_type_name(*alias), *seen, &declaring);
     if (alias == nullptr || alias->systemverilog_container) return;
     if (alias->systemverilog_virtual_interface) {
       type = *alias;
@@ -1597,7 +1625,7 @@ std::optional<Type> Resolver::structure_member_class_type(
   const auto* structure = &type;
   if (type.packed_members.empty()) {
     if (const auto* named = scoped_structure_type(written_type_name(type),
-            scope, class_aliases_, compilation_unit_aliases_)) {
+            scope)) {
       structure = named;
     }
   }
@@ -1633,15 +1661,13 @@ std::optional<Type> Resolver::packed_member_type(
 const Type* Resolver::structure_type(
     const Type& type, const Scope& scope) const {
   if (!type.packed_members.empty()) return &type;
-  return scoped_structure_type(written_type_name(type), scope,
-      class_aliases_, compilation_unit_aliases_);
+  return scoped_structure_type(written_type_name(type), scope);
 }
 std::optional<Type> Resolver::structure_value_member_type(
     const Type& type, const std::string_view member, const Scope& scope) const {
   const Type* structure = &type;
   if (type.packed_members.empty()) {
-    structure = scoped_structure_type(written_type_name(type), scope,
-        class_aliases_, compilation_unit_aliases_);
+    structure = scoped_structure_type(written_type_name(type), scope);
     if (structure == nullptr) return std::nullopt;
   }
   auto result = packed_member_type(*structure, member);
@@ -1649,8 +1675,7 @@ std::optional<Type> Resolver::structure_value_member_type(
   // A member of a named structure type has that type's members (7.2, 6.18).
   if (result->packed_members.empty()) {
     if (const auto* named = scoped_structure_type(
-            member_type_name(*structure_member(*structure, member)), scope,
-            class_aliases_, compilation_unit_aliases_)) {
+            member_type_name(*structure_member(*structure, member)), scope)) {
       result = *named;
     }
   }
@@ -1680,7 +1705,7 @@ std::optional<Type> Resolver::structure_value_member_type(
       name_class_typedef(retained, *alias);
     }
   } else if (classes.size() == 1U) {
-    name_package_class_alias(retained, scope);
+    name_typedef_class(retained, scope);
   }
   return retained;
 }
@@ -1726,8 +1751,7 @@ Resolver::ClassConstantMark Resolver::mark_class_constant(
             declaring,
             {}};
         if (const auto* structure = scoped_structure_type(
-                named_type_name(type), declared, class_aliases_,
-          compilation_unit_aliases_)) {
+                named_type_name(type), declared)) {
           type = *structure;
         }
       }
@@ -1748,8 +1772,7 @@ Resolver::ClassConstantMark Resolver::mark_class_constant(
               {}};
           if (const auto* structure = scoped_structure_type(
                   member_type_name(*structure_member(container, field)),
-                  declared, class_aliases_,
-          compilation_unit_aliases_)) {
+                  declared)) {
             field_type = *structure;
           }
         }
@@ -1984,7 +2007,7 @@ std::optional<Type> Resolver::package_class_object(
   package_scope.objects.clear();
   package_scope.instances.clear();
   auto type = resolve_alias_type(
-      *selected.second, package_scope.lexical_path);
+      *selected.second, package_scope);
   type = canonicalize_selected_type(std::move(type), package_scope);
   if (class_identity(type)) return type;
   if (type.named_type.empty()) return std::nullopt;
@@ -2443,7 +2466,7 @@ void Resolver::normalize_selection_actuals(
   }
   Type named;
   set_named_type(named, name);
-  if (auto resolved = resolve_alias_type(named, scope.lexical_path);
+  if (auto resolved = resolve_alias_type(named, scope);
       class_identity(resolved)) {
     return resolved;
   }
@@ -2690,7 +2713,7 @@ Resolver::resolve_class_name(
   if (matches.empty() && !name.scoped()) {
     Type named;
     set_named_type(named, name);
-    const auto resolved = resolve_alias_type(named, scope.lexical_path);
+    const auto resolved = resolve_alias_type(named, scope);
     auto identity = class_identity(resolved);
     // A typedef a package import makes visible (IEEE 1800-2017 26.3).
     if (!identity) {
@@ -2966,7 +2989,7 @@ Type Resolver::class_member_result_type(
   }
   if (const auto* found = scope.objects.find(expression.text);
       found != nullptr) {
-    const auto type = resolve_alias_type(*found, scope.lexical_path);
+    const auto type = resolve_alias_type(*found, scope);
     if (const auto identity = class_identity(type)) {
       expression.nominal_type = *identity;
     }
@@ -3040,7 +3063,7 @@ Type Resolver::class_member_result_type(
     declaration_scope.objects.clear();
     declaration_scope.instances.clear();
     auto type = resolve_alias_type(
-        variable->type, declaration_scope.lexical_path);
+        variable->type, declaration_scope);
     type = canonicalize_selected_type(std::move(type), declaration_scope);
     if (!class_identity(type) && !type.named_type.empty()) {
       const auto declarations
@@ -3319,8 +3342,7 @@ Type Resolver::class_member_result_type(
       const Type* structure_receiver = &*receiver_type;
       if (receiver_type->packed_members.empty()) {
         if (const auto* named = scoped_structure_type(
-                written_type_name(*receiver_type), scope, class_aliases_,
-                compilation_unit_aliases_)) {
+                written_type_name(*receiver_type), scope)) {
           structure_receiver = named;
         }
       }
@@ -3343,7 +3365,7 @@ Type Resolver::class_member_result_type(
       if (type->packed_members.empty()) {
         if (const auto* structure = scoped_structure_type(
                 member_type_name(*structure_member(*structure_receiver, member)),
-                scope, class_aliases_, compilation_unit_aliases_)) {
+                scope)) {
           type = *structure;
         }
       }

@@ -6054,7 +6054,7 @@ std::optional<std::uint32_t> Lowerer::hir_hierarchical_handle_class(
         return std::nullopt;
     }
     if (element && !type->container_element_types.empty()) {
-        type = type->container_element_types.front();
+        type = semantic::sv::TypeReference { type->container_element_types.front() };
     }
     if (type->class_identity.empty()) {
         return std::nullopt;

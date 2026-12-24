@@ -2654,7 +2654,7 @@ private:
         const auto* const base
             = record_for(types_, definition.base.target.target);
         return sv::has_nominal_type_identity(definition.form)
-            && !definition.base.composed_over.target.valid()
+            && !sv::declares_named_packed_array(definition)
             && (base == nullptr || base->name.empty());
     }
 
@@ -2698,7 +2698,8 @@ private:
                 current.packed_dimensions.clear();
             }
             current = retain_systemverilog_declarator(
-                std::move(renamed->type), current);
+                std::move(renamed->type), current,
+                type_definitions_of(types_));
         }
         return describe_systemverilog_type_shape(current,
             { [&](const TypeReference& part) {
@@ -3303,9 +3304,7 @@ private:
                 }
                 if (compose_packed_dimensions_over(input,
                         replacement->second.type,
-                        [this](const TypeId id) {
-                            return record_for(types_, id);
-                        })
+                        type_definitions_of(types_))
                     != NamedPackedDimensions::composed) {
                     report(ClassSpecializationErrorKind::unresolved_member,
                         std::string { owner }, source,
