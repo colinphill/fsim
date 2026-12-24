@@ -21,6 +21,7 @@ Statement VerilogParser::parse_fork_statement(const Token& start) {
     statement.label = name.text;
   }
 
+  const SystemVerilogDeclaredNames::Scope block_names { declared_names_ };
   while (!at_end() && current().text != "join"
          && current().text != "join_any"
          && current().text != "join_none") {

@@ -1,6 +1,6 @@
-// fsim: top=sv_sparse_fixed_shapes top=sv_statement_labels top=sv_std_class_names top=sv_stream_assign_widen top=sv_string_nonblocking_order top=sv_sync_method_contexts top=sv_sync_method_receivers top=sv_type_and_class_forms top=b59_typed_packed_pattern_context top=b59_typed_packed_pattern_edges top=sv_typedef_alias top=sv_typedef_packed_over_type_parameter top=sv_typedef_real_declarations top=sv_typedef_string_declarations top=sv_typeless_mailbox top=sv_typename_type_parameter std=2017
+// fsim: top=sv_sparse_fixed_shapes top=sv_statement_labels top=sv_std_class_names top=sv_stream_assign_widen top=sv_string_nonblocking_order top=sv_sync_method_contexts top=sv_sync_method_receivers top=sv_type_and_class_forms top=b59_typed_packed_pattern_context top=b59_typed_packed_pattern_edges top=sv_typedef_alias top=sv_typedef_packed_over_type_parameter top=sv_typedef_real_declarations top=sv_typedef_string_declarations top=sv_typeless_mailbox top=sv_typename_type_parameter top=sv_array_size_names std=2017
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 16 self-checking designs, each run as its own top (run_compliance.cmake).
+// Topic file: 17 self-checking designs, each run as its own top (run_compliance.cmake).
 
 // ==== sv_sparse_fixed_shapes ====
 // IEEE 1800-2023 7.4, 8.9, 10.9.1: fixed unpacked arrays far beyond any dense
@@ -1516,3 +1516,117 @@ module sv_typename_type_parameter;
   end
 endmodule
 `undef CHECK
+
+
+// ==== sv_array_size_names ====
+// `[name]` is an array size when the name is a constant and an index type
+// when it is a type (IEEE 1800-2023 7.4.2, 7.8), whichever scope declares it
+// (23.9, 26.3).
+package sv_array_size_names_pkg;
+  localparam int P3 = 3;
+  typedef byte key_t;
+  typedef enum { A0, A1, A2, E3 } e_t;
+  typedef logic [6:2] sized_t [P3];
+  class Base;
+    localparam int N = 3;
+    typedef byte t;
+  endclass
+endpackage
+module sv_array_size_names;
+  import sv_array_size_names_pkg::*;
+  localparam int L = 2;
+  logic [6:2] wild [P3];
+  int scoped [sv_array_size_names_pkg::P3];
+  int literal [E3];
+  int by_type [key_t];
+  int by_scoped_type [sv_array_size_names_pkg::key_t];
+  sized_t by_typedef;
+  wire nets [P3];
+  int two [L][P3 + 1];
+  int second_type [2][sv_array_size_names_pkg::key_t];
+  class Derived extends Base;
+    int sized [N];
+    int keyed [t];
+  endclass
+  Derived derived = new;
+  function automatic int constant_in_function();
+    localparam int K = 3;
+    int v [K];
+    return $size(v);
+  endfunction
+  function automatic int type_in_function();
+    typedef byte K;
+    int v [K];
+    v[7] = 1;
+    v[9] = 1;
+    return v.num();
+  endfunction
+  // A constant of a named or nested block (6.20.1), read there and by a
+  // hierarchical name (23.6).
+  int in_named, in_nested, packed_bits;
+  initial begin : named
+    localparam int B = 3;
+    localparam struct packed { logic signed [3:0] low; byte high; } S = '{-3, 5};
+    int v [B];
+    bit [B:0] bits;
+    in_named = $size(v);
+    packed_bits = $bits(bits);
+    begin : inner
+      parameter int C = B + 2;
+      int w [C];
+      in_nested = $size(w);
+    end
+  end
+  function automatic int adds(int x);
+    localparam int F = 7;
+    return x + F;
+  endfunction
+  int from_loop;
+  for (genvar i = 4; i < 5; i++) begin : loop
+    int v [i];
+    initial from_loop = $size(v);
+  end
+  int failures;
+  task automatic check(input string what, input int got, input int want);
+    if (got != want) begin
+      failures++;
+      $display("FAIL %s: %0d, not %0d", what, got, want);
+    end
+  endtask
+  initial begin
+    typedef byte L;
+    int hides_constant [L];
+    #1;
+    hides_constant[7] = 1;
+    by_type[7] = 1;
+    by_scoped_type[9] = 1;
+    second_type[1][5] = 1;
+    derived.keyed[1] = 1;
+    check("a size by a wildcard import", $size(wild), 3);
+    check("a size by a package scope", $size(scoped), 3);
+    check("a size by an imported literal", $size(literal), 3);
+    check("an index by an imported type", by_type.num(), 1);
+    check("an index by a scoped type", by_scoped_type.num(), 1);
+    check("a size in an imported typedef", $size(by_typedef), 3);
+    check("a size of a net array", $size(nets), 3);
+    check("two sizes, the first", $size(two), 2);
+    check("two sizes, the second", $size(two, 2), 4);
+    check("a scoped index in the second dimension", second_type[1].num(), 1);
+    check("an inherited constant", $size(derived.sized), 3);
+    check("an inherited type", derived.keyed.num(), 1);
+    check("a function's constant", constant_in_function(), 3);
+    check("another function's type of that name", type_in_function(), 2);
+    check("a genvar", from_loop, 4);
+    check("a block's type over a module's constant", hides_constant.num(), 1);
+    check("a named block's constant", in_named, 3);
+    check("a packed size by a named block's constant", packed_bits, 4);
+    check("a nested block's parameter", in_nested, 5);
+    check("a block's constant by a hierarchical name", named.B, 3);
+    check("a nested block's parameter by a hierarchical name",
+        sv_array_size_names.named.inner.C, 5);
+    check("a function's constant by a hierarchical name", adds.F, 7);
+    check("a signed member of a block's structure constant", named.S.low, -3);
+    if (failures == 0) $display("PASS");
+  end
+endmodule
+`resetall

@@ -1153,6 +1153,7 @@ src/frontend/sdf_lexer.cpp
 src/frontend/sdf_normalization.cpp
 src/frontend/sdf_parser.cpp
 src/frontend/string_case.hpp
+src/frontend/systemverilog_declared_names.hpp
 src/frontend/systemverilog_package_members.cpp
 src/frontend/systemverilog_scalar_folding.cpp
 src/frontend/systemverilog_standard_package.cpp
@@ -4505,6 +4506,7 @@ tests/fuzz/corpus/frontend/minimal_vhdl
 tests/fuzz/corpus/frontend/vhdl_adjacent_context_identifiers
 tests/fuzz/frontend_fuzz.cpp
 tests/library/library_artifact_test.cpp
+tests/oracle/check_systemverilog_array_sizes.py
 tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py

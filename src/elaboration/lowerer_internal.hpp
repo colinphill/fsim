@@ -8719,22 +8719,6 @@ private:
             frontend::SystemVerilogScalarKind::None
         };
     };
-    // The packed member `path` of a structure parameter value (7.2.1).
-    // A parameter `name` of the generate block `occurrence` (a loop
-    // iteration's, its genvar bound; IEEE 1800-2023 27.4, 23.6), evaluated in
-    // the block's own unit.
-    [[nodiscard]] std::optional<HirHierarchicalParameter>
-    hir_generate_block_parameter_value(
-        OccurrenceId occurrence, std::string_view name) const;
-    // The parameter `name` declared in `scope` of `unit`, evaluated there.
-    [[nodiscard]] std::optional<HirHierarchicalParameter>
-    hir_scope_parameter_value(const semantic::SpecializedHirUnit& unit,
-        semantic::ScopeId scope, std::string_view name) const;
-    [[nodiscard]] std::optional<HirHierarchicalParameter>
-    hir_parameter_member_slice(const HirHierarchicalParameter& whole,
-        std::optional<OccurrenceId> owner_occurrence,
-        std::string_view owner_instance, semantic::UnitId unit,
-        std::string_view formal, std::string_view path) const;
     // The signal an external name denotes (IEEE 1076-2008 8.7), checked
     // against the name's subtype; a mismatch is reported.
     [[nodiscard]] std::optional<SignalId> hir_vhdl_external_signal(

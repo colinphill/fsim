@@ -1109,9 +1109,7 @@ void VerilogParser::parse_verilog_attribute_instances()
                         const auto names_object = [&](const auto& self,
                                                       const Expression& expression) -> bool {
                             if (expression.kind == ExpressionKind::Identifier) {
-                                return expression.text.find('.') == std::string::npos
-                                    && !unit_value_parameter_names_.contains(expression.text)
-                                    && !declared_genvars_.contains(expression.text);
+                                return !names_constant(expression);
                             }
                             return std::ranges::any_of(expression.operands,
                                 [&](const Expression& operand) { return self(self, operand); });

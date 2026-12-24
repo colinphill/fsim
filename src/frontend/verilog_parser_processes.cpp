@@ -1094,6 +1094,7 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
         Statement block;
         block.kind = StatementKind::Block;
         block.label = opening_label;
+        const SystemVerilogDeclaredNames::Scope block_names { declared_names_ };
         const auto prior_import_count = active_package_imports_.size();
         bool block_statement_started { };
         DesignUnit local_declarations;

@@ -811,6 +811,8 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
   const auto name = expect_identifier("class name");
   declaration.name = name.text;
   set_class_identity(declaration, std::move(enclosing_scope));
+  std::optional<SystemVerilogDeclaredNames::Scope> body_names {
+      std::in_place, declared_names_ };
 
   if (match(TokenKind::Hash)) {
     DesignUnit parameter_owner;
@@ -857,6 +859,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
   std::vector<Token> base_constructor_arguments;
   if (match_keyword("extends")) {
     declaration.base = parse_base();
+    declared_names_.inherit(named_class_identity(declaration.base->name_path));
     if (!interface_class && at(TokenKind::LeftParen)) {
       std::size_t depth {};
       do {
@@ -921,6 +924,8 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
             previous(),
             "FSIM-SV-PARSE-369");
         declaration.extended_interfaces.push_back(parse_base());
+        declared_names_.inherit(named_class_identity(
+            declaration.extended_interfaces.back().name_path));
       }
     }
   }
@@ -1296,6 +1301,10 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
   }
   declaration.span = span_from(start, previous());
   check_class_randomization_rules(declaration);
+  declared_names_.retain_class(declaration.canonical_identity, *body_names);
+  body_names.reset();
+  declared_names_.declare_class(
+      declaration.name, declaration.canonical_identity);
   return declaration;
 }
 

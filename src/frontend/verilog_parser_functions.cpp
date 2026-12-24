@@ -245,6 +245,7 @@ FunctionDeclaration VerilogParser::parse_function(
   (void)parse_optional_container_dimension(
       function.return_type);
 
+  const SystemVerilogDeclaredNames::Scope callable_names { declared_names_ };
   auto saved_names = std::move(current_procedural_names_);
   auto saved_types = std::move(current_procedural_types_);
   auto saved_arguments = std::move(current_function_arguments_);
@@ -1005,6 +1006,7 @@ TaskDeclaration VerilogParser::parse_task(
       implicit_net_references_.size(),
       task.name_path.scoped() };
 
+  const SystemVerilogDeclaredNames::Scope callable_names { declared_names_ };
   auto saved_names = std::move(current_procedural_names_);
   auto saved_types = std::move(current_procedural_types_);
   const bool saved_in_task = in_task_;
@@ -1511,6 +1513,7 @@ bool VerilogParser::parse_local_type_parameter(DesignUnit& local_declarations)
   packed_typedef_types_.insert_or_assign(
       support::scoped_name(name.text), type);
   current_procedural_types_.insert_or_assign(name.text, type);
+  declared_names_.declare(name.text, SystemVerilogDeclaredNames::Kind::type);
   local_declarations.type_aliases.push_back({ name.text,
       std::move(type),
       cover(start.span, previous().span),

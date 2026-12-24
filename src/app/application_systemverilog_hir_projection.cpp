@@ -539,17 +539,13 @@ template <typename Input>
     const semantic::ScopeId scope,
     const semantic::OriginId parent)
 {
-    // A scalar parameter of a task, function or block is a constant of its
-    // scope (IEEE 1800-2017 6.20.1, 6.20.4); one declared with `parameter`
-    // stays a parameter a defparam can redefine (23.10.1).
-    if (input.systemverilog_local_parameter
-        && !input.type.systemverilog_container
-        && !input.systemverilog_named_container && input.initializer) {
+    if (const auto form
+        = systemverilog_hir_detail::local_scalar_parameter_form(input)) {
         frontend::ParameterDeclaration parameter;
         parameter.name = input.name;
         parameter.type = input.type;
         parameter.default_value = *input.initializer;
-        parameter.local = !input.systemverilog_parameter;
+        parameter.local = *form == sv::DeclarationForm::local_parameter;
         parameter.span = input.span;
         return add_parameter(parameter, scope, parent);
     }
@@ -567,10 +563,7 @@ template <typename Input>
     } else if (input.systemverilog_static) {
         declaration(id).lifetime = sv::Lifetime::static_lifetime;
     }
-    declaration(id).array_parameter = input.systemverilog_parameter
-        && !input.systemverilog_local_parameter;
-    declaration(id).array_local_parameter
-        = input.systemverilog_local_parameter;
+    systemverilog_hir_detail::retain_array_parameter(declaration(id), input);
     if (input.type.systemverilog_virtual_interface) {
         declaration(id).interface_type
             = input.type.systemverilog_interface_type;

@@ -195,6 +195,32 @@ inline void inherit_named_systemverilog_type_shape(
     return sv::TypeForm::packed_integral;
 }
 
+/// The form of a scalar parameter declared in a task, function or block: a
+/// constant of that scope (IEEE 1800-2023 6.20.1, 6.20.4), one declared with
+/// `parameter` still redefinable by a defparam (23.10.1). Null for a
+/// variable, and for an array parameter, which is a constant object.
+[[nodiscard]] inline std::optional<semantic::sv::DeclarationForm>
+local_scalar_parameter_form(const frontend::VariableDeclaration& input)
+{
+    if (!input.systemverilog_local_parameter || input.type.systemverilog_container
+        || input.systemverilog_named_container || !input.initializer) {
+        return std::nullopt;
+    }
+    return input.systemverilog_parameter
+        ? semantic::sv::DeclarationForm::parameter
+        : semantic::sv::DeclarationForm::local_parameter;
+}
+
+/// What an array parameter's object retains of its declaration (6.20.2).
+inline void retain_array_parameter(
+    semantic::sv::Declaration& output,
+    const frontend::VariableDeclaration& input)
+{
+    output.array_parameter = input.systemverilog_parameter
+        && !input.systemverilog_local_parameter;
+    output.array_local_parameter = input.systemverilog_local_parameter;
+}
+
 // The fields of a parsed import its HIR import keeps besides its names, for
 // every builder: the declaration's source order, and whether it is the
 // compilation-unit package's import or one of the compilation-unit scope

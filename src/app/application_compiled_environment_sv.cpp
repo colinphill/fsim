@@ -3622,6 +3622,33 @@ private:
             bind_owner(nested, scope);
     }
 
+    // `[N]` with a constant N is an array size (IEEE 1800-2023 7.4.2). The
+    // parser reads a name it knows no constant for as an index type: a
+    // constant only the compiled design declares (a base class of another
+    // library) is refused, never made an associative array.
+    void refuse_constant_index_type(const sv::TypeReference& index,
+        const semantic::ScopeId scope,
+        const semantic::CompiledDesignResolver& resolver)
+    {
+        if (index.target.target.valid() || !index.class_identity.empty()
+            || !index.names_type() || sv::names_builtin_type(index)
+            || index.qualifier.type_parameter) {
+            return;
+        }
+        const auto written = sv::type_target_path(index);
+        if (!resolver.resolve_systemverilog_named_type(
+                         written, scope, index.source_order).candidates.empty()
+            || resolver.resolve_systemverilog_constant(
+                           written, scope, index.source_order).candidates.empty()) {
+            return;
+        }
+        diagnostics_.error("FSIM-SV-SEM-487", "array size '"
+                + index.target.spelling
+                + "' names a constant that analysis reads too late; write "
+                  "the range as [0:" + index.target.spelling + "-1]",
+            source_span(index.target.source));
+    }
+
     void bind_type(sv::TypeReference& type, semantic::ScopeId scope)
     {
         if (type.type_of)
@@ -3741,6 +3768,7 @@ private:
             auto index = sv::type_reference_from_associative_index_metadata(
                 *type.associative_index_metadata);
             bind_type(index, scope);
+            refuse_constant_index_type(index, scope, resolver);
             type.associative_index = index.target;
             type.associative_index_metadata
                 = sv::make_associative_index_metadata(index);

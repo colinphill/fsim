@@ -15892,6 +15892,132 @@ Lowerer::hir_hierarchical_parameter(
             });
         return found;
     };
+    const auto unit_in = [](const auto& units, const OccurrenceId occurrence)
+        -> const semantic::SpecializedHirUnit* {
+        const auto found = units.find(occurrence.value());
+        return found == units.end() ? nullptr : found->second.get();
+    };
+    const auto generate_unit = [&](const OccurrenceId occurrence) {
+        return unit_in(occurrence_interface_tables_->generate_units, occurrence);
+    };
+    // The unit an occurrence's declarations are evaluated in; null until it
+    // is elaborated.
+    const auto unit_of = [&](const OccurrenceId occurrence) {
+        if (occurrence_ && occurrence == *occurrence_) {
+            return specialized_hir_unit_;
+        }
+        const auto* const block = generate_unit(occurrence);
+        return block != nullptr ? block
+                                : unit_in(occurrence_interface_tables_->specializations,
+                                      occurrence);
+    };
+    // The value of the parameter or enumeration literal `id` in `unit`.
+    const auto constant_of = [](const semantic::SpecializedHirUnit* const unit,
+                                 const semantic::DeclarationId id)
+        -> std::optional<HirHierarchicalParameter> {
+        using Form = semantic::sv::DeclarationForm;
+        const auto declaration = unit != nullptr ? unit->find_declaration(id)
+                                                 : std::nullopt;
+        if (!declaration || declaration->systemverilog == nullptr
+            || (declaration->systemverilog->form != Form::parameter
+                && declaration->systemverilog->form != Form::local_parameter
+                && declaration->systemverilog->form
+                    != Form::enumeration_literal)) {
+            return std::nullopt;
+        }
+        std::string error;
+        const auto value = evaluate_hir_systemverilog_declaration_value(
+            *unit, id, error);
+        if (!value) {
+            return std::nullopt;
+        }
+        if (value->scalar) {
+            const auto kind = value->scalar->kind;
+            return HirHierarchicalParameter {
+                PackedLogic4::from_aval_bval(
+                    kind == frontend::SystemVerilogScalarKind::ShortReal ? 32U : 64U,
+                    value->scalar->bits, 0U),
+                false, kind };
+        }
+        return HirHierarchicalParameter { value->packed, value->signed_value };
+    };
+    // The member or element `path` (`.m`, `[n]`) of a structure or array
+    // parameter of type `type`, laid out in `unit` (6.24.3, 7.2.1, 7.4).
+    const auto member_of = [](const semantic::SpecializedHirUnit& unit,
+                               const semantic::sv::TypeReference& type,
+                               const HirHierarchicalParameter& whole,
+                               const std::string_view path)
+        -> std::optional<HirHierarchicalParameter> {
+        const auto slice = hir_systemverilog_aggregate_slice(unit, type, path);
+        if (!slice || slice->whole_width != whole.value.width()
+            || slice->offset + slice->width > whole.value.width()) {
+            return std::nullopt;
+        }
+        PackedLogic4 value { static_cast<std::size_t>(slice->width),
+            runtime::Logic4::x };
+        for (std::uint64_t bit { }; bit < slice->width; ++bit) {
+            value.set(static_cast<std::size_t>(bit),
+                whole.value.get(static_cast<std::size_t>(slice->offset + bit)));
+        }
+        return HirHierarchicalParameter { std::move(value), slice->signed_value };
+    };
+    // The same of the parameter `named` of the instance `owner`, which lays
+    // it out.
+    const auto member_in = [&](const SpecializationInfo& owner,
+                               const std::string_view named,
+                               const HirHierarchicalParameter& whole,
+                               const std::string_view path)
+        -> std::optional<HirHierarchicalParameter> {
+        const auto* const unit
+            = owner.occurrence ? unit_of(*owner.occurrence) : nullptr;
+        const auto source = unit != nullptr && owner.source_unit
+            ? unit->design().find_unit(*owner.source_unit) : std::nullopt;
+        if (!source || source->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        for (const auto id : source->systemverilog->declarations) {
+            const auto declaration = unit->find_declaration(id);
+            if (declaration && declaration->systemverilog != nullptr
+                && declaration->systemverilog->name == named
+                && declaration->systemverilog->type) {
+                return member_of(
+                    *unit, *declaration->systemverilog->type, whole, path);
+            }
+        }
+        return std::nullopt;
+    };
+    const auto selected_elements = [](const std::vector<std::int64_t>& indices) {
+        std::string text;
+        for (const auto index : indices) {
+            text += "[" + std::to_string(index) + "]";
+        }
+        return text;
+    };
+    // What a name selects in the object its component `object` names.
+    const auto selection_after = [&](const auto& components, const auto& indices,
+                                     const std::size_t object) {
+        auto path = selected_elements(indices[object]);
+        for (auto at = object + 1U; at < components.size(); ++at) {
+            path += "." + components[at].name.spelling
+                + selected_elements(indices[at]);
+        }
+        return path;
+    };
+    const auto parameter_in = [&](const semantic::SpecializedHirUnit* const unit,
+                                  const semantic::ScopeId scope,
+                                  const std::string_view named)
+        -> std::optional<HirHierarchicalParameter> {
+        const auto declarations = unit != nullptr
+            ? unit->design().systemverilog_declarations_named_in_scope(scope, named)
+            : std::nullopt;
+        for (const auto id : declarations.value_or(
+                 std::remove_cvref_t<decltype(*declarations)> { })) {
+            if (auto value = constant_of(unit, id)) {
+                return value;
+            }
+        }
+        return std::nullopt;
+    };
     // The rest by the expression's path text: the verify oracle of the
     // record route below and the route for what it does not decide.
     const auto text_cascade = [&]() -> std::optional<HirHierarchicalParameter> {
@@ -15987,15 +16113,11 @@ Lowerer::hir_hierarchical_parameter(
                                 ? "1"
                                 : "0"));
                 }
-                if (!whole || matched_specialization == nullptr
-                    || !matched_specialization->source_unit) {
+                if (!whole || matched_specialization == nullptr) {
                     continue;
                 }
-                if (auto member = hir_parameter_member_slice(*whole,
-                        matched_specialization->occurrence,
-                        matched_specialization->instance,
-                        *matched_specialization->source_unit, formal,
-                        member_path)) {
+                if (auto member = member_in(*matched_specialization, formal,
+                        *whole, member_path)) {
                     hierarchical_reference_used_ = true;
                     return member;
                 }
@@ -16045,6 +16167,42 @@ Lowerer::hir_hierarchical_parameter(
             return hir_undecided("parameter", hierarchy_);
         }
         const std::optional<HirHierarchicalParameter> none;
+        // A parameter of a block, task or function of an instance (`u.b.L`,
+        // 6.20.1, 9.3.5), whichever scope the name starts in.
+        const auto indices = hir_hierarchical_component_indices(*recorded);
+        if (published_prefix.empty() && !element_only && indices) {
+            std::optional<HirHierarchicalParameter> local;
+            const auto walked = hir_walk_occurrence_hierarchical_name(*recorded,
+                [&](const OccurrenceId holder, const semantic::DeclarationId id,
+                    const std::string&, const std::size_t position,
+                    const std::vector<std::int64_t>&,
+                    const std::optional<SignalId> clockvar) {
+                    const auto* const declaration = id.valid()
+                        ? specialized_hir_unit_->design()
+                              .systemverilog_hir.find_declaration(id)
+                        : nullptr;
+                    if (clockvar || declaration == nullptr || !declaration->type
+                        || declaration->scope
+                            == design_.occurrences_.at(holder).scope) {
+                        return false;
+                    }
+                    const auto* const unit = unit_of(holder);
+                    local = constant_of(unit, id);
+                    if (const auto path = selection_after(
+                            recorded->components, *indices, position);
+                        local && !path.empty()) {
+                        local = member_of(*unit, *declaration->type, *local, path);
+                    }
+                    return local.has_value();
+                },
+                true);
+            if (walked && *walked) {
+                // The text cascade reads published parameters only: no
+                // oracle exists for this answer.
+                generate_unit_answer = true;
+                return std::optional { std::move(local) };
+            }
+        }
         switch (recorded->start) {
         case Start::data_object:
         case Start::virtual_interface:
@@ -16058,7 +16216,6 @@ Lowerer::hir_hierarchical_parameter(
             break;
         }
         const auto& components = recorded->components;
-        const auto indices = hir_hierarchical_component_indices(*recorded);
         if (!indices) {
             return hir_undecided("parameter", hierarchy_);
         }
@@ -16142,7 +16299,7 @@ Lowerer::hir_hierarchical_parameter(
             if (occurrence_ && holder == *occurrence_
                 && published_prefix.empty() && formal + 1U == components.size()
                 && (*indices)[formal].empty()) {
-                if (auto own = hir_scope_parameter_value(*specialized_hir_unit_,
+                if (auto own = parameter_in(specialized_hir_unit_,
                         design_.occurrences_.at(*deepest).scope,
                         components[formal].name.spelling)) {
                     // The text cascade reads recorded specializations only:
@@ -16154,17 +16311,11 @@ Lowerer::hir_hierarchical_parameter(
             return none;
         }
         const auto& owner = design_.specializations_[position->second];
-        const auto spelled = [&](const std::size_t component) {
-            auto text = components[component].name.spelling;
-            for (const auto index : (*indices)[component]) {
-                text += "[" + std::to_string(index) + "]";
-            }
-            return text;
-        };
         std::string blocks;
         for (auto component = instance_count; component < count;
              ++component) {
-            blocks += spelled(component) + ".";
+            blocks += components[component].name.spelling
+                + selected_elements((*indices)[component]) + ".";
         }
         if (element_only) {
             return hir_undecided("parameter", hierarchy_);
@@ -16182,8 +16333,9 @@ Lowerer::hir_hierarchical_parameter(
             // published by name: the iteration's own unit (its genvar
             // bound, 27.4) evaluates it (F119).
             if (!found && published_prefix.empty() && !blocks.empty()) {
-                found = hir_generate_block_parameter_value(
-                    *deepest, components[formal].name.spelling);
+                found = parameter_in(generate_unit(*deepest),
+                    design_.occurrences_.at(*deepest).scope,
+                    components[formal].name.spelling);
                 generate_unit_answer = found.has_value();
             }
             if (!found) {
@@ -16192,8 +16344,7 @@ Lowerer::hir_hierarchical_parameter(
             return std::optional { std::move(found) };
         }
         // A member or element of a structure or array parameter.
-        if (!published_prefix.empty() || !blocks.empty()
-            || !owner.source_unit) {
+        if (!published_prefix.empty() || !blocks.empty()) {
             return hir_undecided("parameter", hierarchy_);
         }
         const auto whole = lookup_parameter(owner.instance,
@@ -16201,17 +16352,8 @@ Lowerer::hir_hierarchical_parameter(
         if (!whole) {
             return hir_undecided("parameter", hierarchy_);
         }
-        std::string member_path;
-        for (const auto index : (*indices)[formal]) {
-            member_path += "[" + std::to_string(index) + "]";
-        }
-        for (auto component = formal + 1U; component < components.size();
-             ++component) {
-            member_path += "." + spelled(component);
-        }
-        auto member = hir_parameter_member_slice(*whole, owner.occurrence,
-            owner.instance, *owner.source_unit,
-            components[formal].name.spelling, member_path);
+        auto member = member_in(owner, components[formal].name.spelling,
+            *whole, selection_after(components, *indices, formal));
         if (!member) {
             return hir_undecided("parameter", hierarchy_);
         }
@@ -16269,225 +16411,6 @@ Lowerer::hir_hierarchical_parameter(
         }
     }
     return std::nullopt;
-}
-
-std::optional<Lowerer::HirHierarchicalParameter>
-Lowerer::hir_generate_block_parameter_value(const OccurrenceId occurrence,
-    const std::string_view name) const
-{
-    if (occurrence_interface_tables_ == nullptr) {
-        return std::nullopt;
-    }
-    const auto& units = occurrence_interface_tables_->generate_units;
-    const auto found = units.find(occurrence.value());
-    if (found == units.end() || !found->second) {
-        return std::nullopt;
-    }
-    return hir_scope_parameter_value(*found->second,
-        design_.occurrences_.at(occurrence).scope, name);
-}
-
-std::optional<Lowerer::HirHierarchicalParameter>
-Lowerer::hir_scope_parameter_value(const semantic::SpecializedHirUnit& unit,
-    const semantic::ScopeId scope, const std::string_view name) const
-{
-    const auto named = unit.design().systemverilog_declarations_named_in_scope(
-        scope, name);
-    if (!named) {
-        return std::nullopt;
-    }
-    using Form = semantic::sv::DeclarationForm;
-    for (const auto id : *named) {
-        const auto declaration = unit.find_declaration(id);
-        if (!declaration || declaration->systemverilog == nullptr) {
-            continue;
-        }
-        const auto& record = *declaration->systemverilog;
-        if (record.form != Form::parameter
-            && record.form != Form::local_parameter
-            && record.form != Form::enumeration_literal) {
-            continue;
-        }
-        // As a conditional generate block's parameters are published
-        // (hierarchy_packages.cpp publish_regions): the initializer in the
-        // block's unit, converted to an explicit integral type.
-        std::string error;
-        std::optional<HirSystemVerilogConstant> constant;
-        if (record.initializer) {
-            constant = evaluate_hir_systemverilog_constant(
-                unit, *record.initializer, error);
-        }
-        if (!constant && record.form == Form::enumeration_literal) {
-            if (const auto value = unit.evaluate_integral_declaration(id)) {
-                HirSystemVerilogConstant ordinal;
-                ordinal.packed = PackedLogic4::from_aval_bval(32U,
-                    static_cast<std::uint64_t>(*value) & 0xffffffffU, 0U);
-                ordinal.width = 32U;
-                ordinal.signed_value = true;
-                ordinal.domain = frontend::ValueDomain::Integer;
-                constant = std::move(ordinal);
-            }
-        }
-        if (constant && record.type
-            && hir_systemverilog_explicit_integral_type(*record.type)) {
-            constant = convert_hir_systemverilog_constant(
-                std::move(*constant), *record.type, error, &unit);
-        }
-        if (!constant) {
-            return std::nullopt;
-        }
-        const auto decoded
-            = decode_hir_systemverilog_constant(constant->canonical());
-        if (!decoded) {
-            return std::nullopt;
-        }
-        return HirHierarchicalParameter { decoded->packed,
-            decoded->signed_value };
-    }
-    return std::nullopt;
-}
-
-std::optional<Lowerer::HirHierarchicalParameter>
-Lowerer::hir_parameter_member_slice(const HirHierarchicalParameter& whole,
-    const std::optional<OccurrenceId> owner_occurrence,
-    const std::string_view owner_instance,
-    const semantic::UnitId unit_id, const std::string_view formal,
-    std::string_view path) const
-{
-    // The owning instance lays its parameter's value out (IEEE 1800-2017
-    // 6.24.3, 7.2.1, 7.4): its specialization by occurrence (gate BE H3).
-    const auto text_owner = [&]() -> const semantic::SpecializedHirUnit* {
-        if (systemverilog_instance_units_ == nullptr) {
-            return nullptr;
-        }
-        const auto found = systemverilog_instance_units_->find(
-            std::string { owner_instance });
-        return found == systemverilog_instance_units_->end()
-            ? nullptr
-            : found->second.get();
-    };
-    const semantic::SpecializedHirUnit* owner_unit = nullptr;
-    if (owner_occurrence && occurrence_interface_tables_ != nullptr) {
-        const auto& units = occurrence_interface_tables_->specializations;
-        if (const auto found = units.find(owner_occurrence->value());
-            found != units.end()) {
-            owner_unit = found->second.get();
-            if (semantic::lookup_verify_enabled() && text_owner() != owner_unit) {
-                std::fprintf(stderr, "hir_parameter_member_slice: '%.*s'\n",
-                    static_cast<int>(owner_instance.size()),
-                    owner_instance.data());
-                semantic::lookup_mismatch("hir_parameter_member_slice");
-            }
-        }
-    }
-    // The occurrence decides; text_owner only verifies (gate BE H6
-    // close-out: it never decided over ctest, UVM and the corpora).
-    if (owner_unit != nullptr) {
-        {
-            const auto& unit_hir = *owner_unit;
-            const auto source_unit = unit_hir.design().find_unit(unit_id);
-            if (source_unit && source_unit->systemverilog != nullptr) {
-                for (const auto id : source_unit->systemverilog->declarations) {
-                    const auto declaration = unit_hir.find_declaration(id);
-                    if (!declaration || declaration->systemverilog == nullptr
-                        || declaration->systemverilog->name != formal
-                        || !declaration->systemverilog->type) {
-                        continue;
-                    }
-                    const auto slice = hir_systemverilog_aggregate_slice(
-                        unit_hir, *declaration->systemverilog->type, path);
-                    if (!slice || slice->whole_width != whole.value.width()
-                        || slice->offset + slice->width
-                            > whole.value.width()) {
-                        break;
-                    }
-                    runtime::PackedLogic4 value {
-                        static_cast<std::size_t>(slice->width),
-                        runtime::Logic4::x };
-                    for (std::uint64_t bit = 0U; bit < slice->width; ++bit) {
-                        value.set(static_cast<std::size_t>(bit),
-                            whole.value.get(
-                                static_cast<std::size_t>(slice->offset + bit)));
-                    }
-                    return HirHierarchicalParameter {
-                        std::move(value), slice->signed_value };
-                }
-            }
-        }
-    }
-    if (path.starts_with('[')) {
-        return std::nullopt;
-    }
-    if (path.starts_with('.')) {
-        path.remove_prefix(1U);
-    }
-    const auto& design = specialized_hir_unit_->design();
-    const auto unit = design.find_unit(unit_id);
-    if (!unit || unit->systemverilog == nullptr) {
-        return std::nullopt;
-    }
-    const semantic::sv::Declaration* parameter = nullptr;
-    for (const auto id : unit->systemverilog->declarations) {
-        const auto declaration = design.find_declaration(id);
-        if (declaration && declaration->systemverilog != nullptr
-            && declaration->systemverilog->name == formal
-            && declaration->systemverilog->type) {
-            parameter = declaration->systemverilog;
-            break;
-        }
-    }
-    if (parameter == nullptr) {
-        return std::nullopt;
-    }
-    const semantic::CompiledDesignResolver resolver { design, unit_id };
-    auto type = *parameter->type;
-    std::uint64_t offset { };
-    std::uint64_t width = whole.value.width();
-    while (!path.empty()) {
-        const auto separator = path.find('.');
-        const auto segment = path.substr(0U, separator);
-        if (const auto effective = resolver.effective_systemverilog_type(
-                type, parameter->scope)) {
-            type = *effective;
-        }
-        const auto definition = type.target.target.valid()
-            ? design.find_type(type.target.target)
-            : std::nullopt;
-        if (!definition || definition->systemverilog == nullptr
-            || definition->systemverilog->form
-                != semantic::sv::TypeForm::packed_structure) {
-            return std::nullopt;
-        }
-        const auto& members = definition->systemverilog->members;
-        const auto member = std::ranges::find(
-            members, segment, &semantic::sv::PackedMember::name);
-        if (member == members.end() || member->lsb_offset >= width) {
-            return std::nullopt;
-        }
-        // A member extends to the next member above it (7.2.1).
-        auto upper = width;
-        for (const auto& other : members) {
-            if (other.lsb_offset > member->lsb_offset) {
-                upper = std::min(upper, other.lsb_offset);
-            }
-        }
-        offset += member->lsb_offset;
-        width = upper - member->lsb_offset;
-        type = member->type;
-        path = separator == std::string_view::npos
-            ? std::string_view { }
-            : path.substr(separator + 1U);
-    }
-    if (width == 0U || offset + width > whole.value.width()) {
-        return std::nullopt;
-    }
-    runtime::PackedLogic4 value {
-        static_cast<std::size_t>(width), runtime::Logic4::x };
-    for (std::uint64_t bit = 0U; bit < width; ++bit) {
-        value.set(static_cast<std::size_t>(bit),
-            whole.value.get(static_cast<std::size_t>(offset + bit)));
-    }
-    return HirHierarchicalParameter { std::move(value), false };
 }
 
 std::optional<Lowerer::HirHierarchicalParameter>

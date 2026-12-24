@@ -147,7 +147,8 @@ void VerilogParser::parse_parameter_overrides(
         || (at(TokenKind::Identifier) && at(TokenKind::LeftBracket, 1)
             && (packed_typedef_types_.contains(
                     support::scoped_name(current().text))
-                || unit_type_parameter_names_.contains(current().text)))
+                || declared_names_.find(current().text)
+                    == SystemVerilogDeclaredNames::Kind::type))
         || (at(TokenKind::Identifier) && at(TokenKind::Scope, 1)
             && at(TokenKind::Identifier, 2) && at(TokenKind::LeftBracket, 3)
             && (packed_typedef_types_.contains(support::ScopedName {
@@ -2734,6 +2735,9 @@ void VerilogParser::parse_procedural_declaration(Statement& block) {
     current_procedural_names_.insert(name.text);
     current_procedural_types_.insert_or_assign(
         name.text, declaration_type);
+    if (local_parameter) {
+      declared_names_.declare(name.text, SystemVerilogDeclaredNames::Kind::constant);
+    }
     std::optional<Expression> initializer;
     if (match(TokenKind::Assign)) {
       initializer = parse_expression();

@@ -24,6 +24,7 @@ void VerilogParser::parse_import_clause(
       name.clear();
     } else {
       name = expect_identifier("imported package item").text;
+      declare_imported_name(package.text, name);
     }
     imports.push_back({
         package.text,
@@ -38,6 +39,25 @@ void VerilogParser::parse_import_clause(
       TokenKind::Semicolon,
       "';' after package import",
       "FSIM-SV-PARSE-079");
+}
+
+void VerilogParser::declare_imported_name(
+    const std::string& package, const std::string& name) {
+  // An explicit import declares its name in the importing scope (26.3).
+  switch (package_member(package, name)) {
+  case SystemVerilogPackageMember::none:
+    return;
+  case SystemVerilogPackageMember::value:
+    declared_names_.declare(name, SystemVerilogDeclaredNames::Kind::constant);
+    return;
+  case SystemVerilogPackageMember::class_type:
+    declared_names_.declare_class(name, support::member_identity(package, name));
+    return;
+  case SystemVerilogPackageMember::type:
+  case SystemVerilogPackageMember::unpacked_type:
+    declared_names_.declare(name, SystemVerilogDeclaredNames::Kind::type);
+    return;
+  }
 }
 
 void VerilogParser::parse_export_clause(
@@ -526,7 +546,8 @@ bool VerilogParser::standard_class_name_visible(
   // A type of that name still makes the actual a type; the resolver binds
   // it to the design's type.
   const std::string key { name };
-  return !unit_value_parameter_names_.contains(key)
+  return declared_names_.find(key)
+          != SystemVerilogDeclaredNames::Kind::constant
       && !unit_port_names_.contains(key)
       && !unit_foreach_types_.contains(key)
       && !non_ansi_ports_.contains(key)
@@ -536,6 +557,56 @@ bool VerilogParser::standard_class_name_visible(
       && !unit_string_names_.contains(key)
       && imported_member(support::scoped_name(key))
           != SystemVerilogPackageMember::value;
+}
+
+std::string VerilogParser::named_class_identity(
+    const support::ScopedName& written) const {
+  if (written.empty()) return {};
+  if (written.scoped()) {
+    // `p::C`, `C::D`.
+    const auto exact = support::spelled(written);
+    if (declared_names_.knows_class(exact)) return exact;
+    const auto owner = named_class_identity(written.qualifier());
+    const auto nested = support::member_identity(owner, written.last());
+    return !owner.empty() && declared_names_.knows_class(nested)
+        ? nested : std::string{};
+  }
+  if (declared_names_.find(written.last())) {
+    return declared_names_.class_identity(written.last());
+  }
+  for (std::size_t index = active_package_imports_.size(); index > 0U;
+       --index) {
+    const auto& import_item = active_package_imports_[index - 1U];
+    if (!import_item.name.empty() && import_item.name != written.last()) {
+      continue;
+    }
+    const auto identity
+        = support::member_identity(import_item.package, written.last());
+    if (declared_names_.knows_class(identity)) return identity;
+  }
+  return {};
+}
+
+bool VerilogParser::names_constant(const support::ScopedName& written) const {
+  if (written.empty()) return false;
+  if (!written.scoped()) {
+    if (const auto kind = declared_names_.find(written.last())) {
+      return *kind == SystemVerilogDeclaredNames::Kind::constant;
+    }
+  } else if (const auto owner = named_class_identity(written.qualifier());
+             !owner.empty()) {
+    return declared_names_.find_in_class(owner, written.last())
+        == SystemVerilogDeclaredNames::Kind::constant;
+  }
+  return imported_member(written) == SystemVerilogPackageMember::value;
+}
+
+bool VerilogParser::names_constant(const Expression& written) const {
+  // A name selected with `.` names an object or a constant: a type has no
+  // hierarchical name (IEEE 1800-2023 A.2.2.1, 23.6).
+  const auto& components = written.name_components;
+  return (components.size() > 1U && !components.back().scoped)
+      || names_constant(expression_scope_path(written));
 }
 
 SystemVerilogPackageMember VerilogParser::imported_member(
@@ -1123,8 +1194,7 @@ DesignUnit VerilogParser::parse_module(
     non_ansi_ports_.clear();
     non_ansi_port_selections_.clear();
     non_ansi_port_expressions_.clear();
-    unit_value_parameter_names_.clear();
-    unit_type_parameter_names_.clear();
+    const SystemVerilogDeclaredNames::Scope unit_names { declared_names_ };
     explicit_port_types_.clear();
     body_port_declarations_.clear();
     unit_container_names_.clear();

@@ -1975,13 +1975,11 @@ namespace {
             sv::Declaration output;
             output.id = declaration_id;
             output.scope = scope;
-            // A block `parameter` stays a constant a defparam can redefine
-            // (IEEE 1800-2017 6.20.1, 23.10.1).
-            output.form = input.systemverilog_parameter
-                    && !input.type.systemverilog_container
-                    && input.initializer
-                ? sv::DeclarationForm::parameter
-                : sv::DeclarationForm::variable;
+            output.form = systemverilog_hir_detail::local_scalar_parameter_form(input)
+                              .value_or(sv::DeclarationForm::variable);
+            if (output.form == sv::DeclarationForm::variable) {
+                systemverilog_hir_detail::retain_array_parameter(output, input);
+            }
             output.name = input.name;
             output.lifetime = input.systemverilog_automatic
                 ? sv::Lifetime::automatic

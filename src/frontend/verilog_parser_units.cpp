@@ -30,7 +30,7 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
   non_ansi_ports_.clear();
   explicit_port_types_.clear();
   body_port_declarations_.clear();
-    unit_type_parameter_names_.clear();
+    const SystemVerilogDeclaredNames::Scope unit_names { declared_names_ };
     unit_container_names_.clear();
     unit_string_names_.clear();
     unit_port_names_.clear();
@@ -385,6 +385,8 @@ void VerilogParser::parse_genvar_declaration(DesignUnit& unit) {
           "duplicate or conflicting genvar declaration '"
               + name.text + "'");
     } else {
+      declared_names_.declare(name.text,
+          SystemVerilogDeclaredNames::Kind::constant);
       ++current_generate_names_[name.text];
     }
     if (!match(TokenKind::Comma)) {
@@ -430,6 +432,7 @@ void VerilogParser::parse_generated_genvar_declaration(
               + name.text + "'");
     } else {
       declared_genvars_.insert(name.text);
+      declared_names_.declare(name.text, SystemVerilogDeclaredNames::Kind::constant);
       ++current_generate_names_[name.text];
       local_genvars.push_back(name.text);
     }
@@ -766,6 +769,9 @@ GenerateRegion VerilogParser::parse_iterative_generate(const Token& start) {
     external_genvar_uses_.push_back(variable);
   }
   ++current_generate_names_[result.variable];
+  const SystemVerilogDeclaredNames::Scope loop_names { declared_names_ };
+  declared_names_.declare(result.variable,
+      SystemVerilogDeclaredNames::Kind::constant);
   expect(
       TokenKind::Assign,
       "'=' after generate loop variable",
@@ -970,6 +976,7 @@ void VerilogParser::parse_generate_branch(
     }
     return;
   }
+  const SystemVerilogDeclaredNames::Scope block_names { declared_names_ };
   const auto parent_generate_ordinal = next_implicit_generate_scope_;
   next_implicit_generate_scope_ = 1;
   auto outer_dpi_exports = std::move(block_dpi_exports_);
@@ -1550,6 +1557,7 @@ void VerilogParser::parse_generated_parameter_group(
           cover(start.span, previous().span),
           ParameterKind::Value,
           std::nullopt});
+      declared_names_.declare(name.text, SystemVerilogDeclaredNames::Kind::constant);
       ++current_generate_names_[name.text];
       local_names.push_back(name.text);
     }
@@ -1822,9 +1830,10 @@ void VerilogParser::add_parameter(
     return;
   }
   if (parameter.kind == ParameterKind::Value) {
-    unit_value_parameter_names_.insert(parameter.name);
+    declared_names_.declare(parameter.name,
+        SystemVerilogDeclaredNames::Kind::constant);
   } else {
-    unit_type_parameter_names_.insert(parameter.name);
+    declared_names_.declare(parameter.name, SystemVerilogDeclaredNames::Kind::type);
   }
   unit.parameters.push_back(std::move(parameter));
 }

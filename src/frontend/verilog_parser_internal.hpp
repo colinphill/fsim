@@ -3,6 +3,7 @@
 #include "fsim/frontend/parser.hpp"
 
 #include "parser_support.hpp"
+#include "systemverilog_declared_names.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
@@ -333,12 +334,18 @@ class VerilogParser final : private detail::ParserBase {
   // Reports undeclared names a compilation-unit subprogram noted since
   // `first` (it declares no implicit nets) and drops the references.
   void resolve_compilation_unit_references(std::size_t first, const std::string& callable);
-  // Value parameters declared so far in the current unit: `[N]` with a
-  // parameter N is a constant array size, not an associative index type.
-  std::unordered_set<std::string> unit_value_parameter_names_;
-  // Type parameters declared so far in the current unit: `T [1:0]` in a
-  // parameter override is a type actual (IEEE 1800-2023 6.20.3, 7.4.1).
-  std::unordered_set<std::string> unit_type_parameter_names_;
+  // The constants and types in scope: `[N]` with a constant N is an array
+  // size, not an associative index type.
+  SystemVerilogDeclaredNames declared_names_;
+  // Whether `written` (`N`, `p::N`, `C::N`) names a constant: a declaration
+  // in scope, else a package member an import or the package scope gives.
+  [[nodiscard]] bool names_constant(const support::ScopedName& written) const;
+  [[nodiscard]] bool names_constant(const Expression& written) const;
+  void declare_imported_name(
+      const std::string& package, const std::string& name);
+  // The identity of the class `written` names; empty for any other name.
+  [[nodiscard]] std::string named_class_identity(
+      const support::ScopedName& written) const;
   // Discards the implicit-net references noted while it lives: names in a
   // class body or an out-of-block method (`C::m`) resolve to class members
   // (IEEE 1800-2017 6.10, 8.24).

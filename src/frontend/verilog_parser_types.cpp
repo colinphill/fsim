@@ -460,6 +460,8 @@ Type VerilogParser::parse_systemverilog_enum_type(
                 literal.span
             };
         }
+        declared_names_.declare(literal_name,
+            SystemVerilogDeclaredNames::Kind::constant);
         type.enumeration_literals.push_back(literal_name);
         type.systemverilog_enumeration_values.push_back(value);
         if (retained_literals != nullptr) {
@@ -865,6 +867,7 @@ void VerilogParser::parse_typedef(
         packed_typedef_types_.insert_or_assign(
             support::ScopedName { { unit.name, name.text } }, type);
     }
+    declared_names_.declare(name.text, SystemVerilogDeclaredNames::Kind::type);
     unit.type_aliases.push_back({ name.text,
         std::move(type),
         cover(start.span, previous().span),
@@ -1245,6 +1248,27 @@ void VerilogParser::parse_optional_range(Type& type)
     }
 }
 
+namespace {
+
+// The range `[0:N-1]` a C-style size `[N]` stands for (IEEE 1800-2023 7.4.2);
+// specialization evaluates a size that is not a literal.
+PackedRangeExpression size_range(Expression size, SourceSpan span)
+{
+    const auto size_span = size.span;
+    const auto literal = [&](std::string text) {
+        return Expression {
+            ExpressionKind::IntegerLiteral, std::move(text), { }, size_span };
+    };
+    const auto known = simple_verilog_integer_constant(size);
+    auto last = known
+        ? literal(std::to_string(*known - 1))
+        : Expression { ExpressionKind::Binary, "-",
+              { std::move(size), literal("1") }, size_span };
+    return { literal("0"), std::move(last), std::move(span), std::nullopt };
+}
+
+} // namespace
+
 bool VerilogParser::parse_optional_container_dimension(Type& type)
 {
     if (!match(TokenKind::LeftBracket)) {
@@ -1349,23 +1373,10 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
                     container.static_range = PackedRange {
                         0, right_value, false
                     };
-                    const auto size_span = left.span;
-                    container.static_range_expressions.push_back(
-                        PackedRangeExpression {
-                            Expression {
-                                ExpressionKind::IntegerLiteral,
-                                "0",
-                                { },
-                                size_span },
-                            Expression {
-                                ExpressionKind::IntegerLiteral,
-                                std::to_string(right_value),
-                                { },
-                                size_span },
-                            cover(start.span, previous().span),
-                            std::nullopt });
+                    container.static_range_expressions.push_back(size_range(
+                        std::move(left), cover(start.span, previous().span)));
                 } else if (left.kind == ExpressionKind::Identifier
-                    && !unit_value_parameter_names_.contains(left.text)) {
+                    && !names_constant(left)) {
                     // `[key_t]` names an index type, not a net.
                     if (implicit_net_references_.size() > references_before) {
                         implicit_net_references_.resize(references_before);
@@ -1383,29 +1394,9 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
                     container.associative_index_type = std::make_shared<Type>(std::move(index_type));
                 } else if (left.kind != ExpressionKind::IntegerLiteral
                     && left.kind != ExpressionKind::LogicLiteral) {
-                    // A constant size expression `[N + 1]` is `[0:N]`
-                    // (IEEE 1800-2017 7.4.2); specialization evaluates it.
                     container.kind = SystemVerilogContainerKind::StaticArray;
-                    const auto size_span = left.span;
-                    container.static_range_expressions.push_back(
-                        PackedRangeExpression {
-                            Expression {
-                                ExpressionKind::IntegerLiteral,
-                                "0",
-                                { },
-                                size_span },
-                            Expression {
-                                ExpressionKind::Binary,
-                                "-",
-                                { std::move(left),
-                                    Expression {
-                                        ExpressionKind::IntegerLiteral,
-                                        "1",
-                                        { },
-                                        size_span } },
-                                size_span },
-                            cover(start.span, previous().span),
-                            std::nullopt });
+                    container.static_range_expressions.push_back(size_range(
+                        std::move(left), cover(start.span, previous().span)));
                 } else {
                     error(
                         start,
@@ -1459,8 +1450,18 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
             || keyword("$", 1)) {
             return true;
         }
-        return at(TokenKind::Identifier, 1)
-            && at(TokenKind::RightBracket, 2);
+        // `[t]`, `[p::t]`: an index type unless the name is a constant.
+        support::ScopedName name;
+        std::size_t cursor = 1U;
+        while (at(TokenKind::Identifier, cursor)) {
+            name.components.emplace_back(current(cursor).text);
+            if (at(TokenKind::RightBracket, cursor + 1U))
+                return !names_constant(name);
+            if (!at(TokenKind::Scope, cursor + 1U))
+                return false;
+            cursor += 2U;
+        }
+        return false;
     };
     if (at(TokenKind::LeftBracket)) {
         // Multidimensional unpacked arrays are part of Verilog-2001;
@@ -1478,28 +1479,13 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
         while (match(TokenKind::LeftBracket)) {
             const auto dimension_start = previous();
             auto left = parse_expression();
-            // A C-style size `[N]` is `[0:N-1]` (IEEE 1800-2017 7.4.2).
-            if (at(TokenKind::RightBracket)) {
-                if (const auto size = simple_verilog_integer_constant(left);
-                    size && *size > 0) {
-                    advance();
-                    const auto size_span = left.span;
-                    container.static_range_expressions.push_back(
-                        PackedRangeExpression {
-                            Expression {
-                                ExpressionKind::IntegerLiteral,
-                                "0",
-                                { },
-                                size_span },
-                            Expression {
-                                ExpressionKind::IntegerLiteral,
-                                std::to_string(*size - 1),
-                                { },
-                                size_span },
-                            cover(dimension_start.span, previous().span),
-                            std::nullopt });
-                    continue;
-                }
+            const auto size = simple_verilog_integer_constant(left);
+            if (at(TokenKind::RightBracket) && (!size || *size > 0)) {
+                advance();
+                container.static_range_expressions.push_back(
+                    size_range(std::move(left),
+                        cover(dimension_start.span, previous().span)));
+                continue;
             }
             expect(
                 TokenKind::Colon,
