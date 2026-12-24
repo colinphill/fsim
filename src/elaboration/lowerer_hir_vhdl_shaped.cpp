@@ -556,13 +556,13 @@ Lowerer::hir_vhdl_shaped_profile(
     }
     // Only a range that does not fold needs a run-time shape (unless the
     // object is a view of a shaped one, `static_bounds`).
+    const auto bound_folds = [&](const std::optional<std::int64_t> value,
+                                 const std::optional<semantic::ExpressionId> source) {
+        return value || (source && hir_constant_integer(*source));
+    };
     const auto folds = [&](const semantic::vhdl::RangeConstraint& constraint) {
-        return (constraint.left
-                   || (constraint.left_expression
-                       && hir_constant_integer(*constraint.left_expression)))
-            && (constraint.right
-                || (constraint.right_expression
-                    && hir_constant_integer(*constraint.right_expression)));
+        return bound_folds(constraint.left, constraint.left_expression)
+            && bound_folds(constraint.right, constraint.right_expression);
     };
     // An element subtype whose index ranges do not fold (an array of
     // `bit_vector(n - 1 downto 0)` with n known only at run time, 5.3.2.1):
@@ -576,10 +576,12 @@ Lowerer::hir_vhdl_shaped_profile(
             && std::ranges::any_of(element->constraints,
                 [&](const semantic::vhdl::RangeConstraint& constraint) {
                     // `s'range` of a signal formal folds in each call, but
-                    // gives the declared subtype no width.
+                    // gives the declared subtype no width, or none that a
+                    // packed element holds (a null actual).
                     return constraint.kind
                             == semantic::vhdl::RangeKind::array_index
-                        && (!folds(constraint) || !element->executable_width);
+                        && (!folds(constraint)
+                            || element->executable_width.value_or(0U) == 0U);
                 })) {
             runtime_element = std::move(declared_element);
         }
@@ -889,9 +891,7 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
         bounds.push_back(*right);
         // `X'range` takes X's direction (IEEE 1076-2008 5.3.2.2); that of
         // an X whose bounds are known only at run time is read then.
-        const auto direction = constraint.direction_from_bounds
-            ? hir_vhdl_range_direction(constraint, hir_process_scope_)
-            : std::optional<bool> { constraint.descending };
+        const auto direction = hir_vhdl_constraint_descending(constraint);
         if (!direction) {
             const auto runtime = lower_hir_vhdl_shaped_range_ascending(
                 constraint,
@@ -7761,10 +7761,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
             }
             bounds.push_back(*left);
             bounds.push_back(*right);
-            const bool descending = constraint.direction_from_bounds
-                ? hir_vhdl_range_direction(constraint, hir_process_scope_)
-                      .value_or(constraint.descending)
-                : constraint.descending;
+            const bool descending = hir_vhdl_constraint_descending(constraint)
+                                    .value_or(constraint.descending);
             directions.push_back(descending ? 1U : 0U);
         }
         create(std::move(bounds), std::move(directions));
@@ -7827,10 +7825,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
             runtime_source_location(span),
             runtime::simir::RunTimeCheck::length,
         });
-        const bool descending = constraint.direction_from_bounds
-            ? hir_vhdl_range_direction(constraint, hir_process_scope_)
-                  .value_or(constraint.descending)
-            : constraint.descending;
+        const bool descending = hir_vhdl_constraint_descending(constraint)
+                                    .value_or(constraint.descending);
         create({ *left, *right }, { static_cast<std::uint8_t>(
                                       descending ? 1U : 0U) });
         process_.operations.emplace_back(VhdlShaped {
@@ -7927,10 +7923,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
         if (!lowered) {
             return std::nullopt;
         }
-        const bool descending = constraint.direction_from_bounds
-            ? hir_vhdl_range_direction(constraint, hir_process_scope_)
-                  .value_or(constraint.descending)
-            : constraint.descending;
+        const bool descending = hir_vhdl_constraint_descending(constraint)
+                                    .value_or(constraint.descending);
         create({ *left, *right }, { static_cast<std::uint8_t>(
                                       descending ? 1U : 0U) });
         process_.operations.emplace_back(VhdlShaped {

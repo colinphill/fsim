@@ -10936,17 +10936,40 @@ public:
         return value;
     }
 
-    /// The index range of a constant of the unconstrained array subtype
-    /// `subtype`: that of its value (5.3.2.2), by the rule of the operation
-    /// or literal that gives it.
+    /// The index range of a constant or generic of the unconstrained array
+    /// subtype `subtype`: that of its value (5.3.2.2, 6.5.6.2), by the rule of
+    /// the operation or literal that gives it.
     [[nodiscard]] std::optional<vhdl_range::ArrayRange> vhdl_constant_index_range(
         const vhdl::Declaration& constant, const vhdl::SubtypeIndication& subtype,
         const std::size_t elements = 0U)
     {
-        if (constant.form != vhdl::DeclarationForm::constant || !constant.initializer) {
+        const bool generic
+            = constant.form == vhdl::DeclarationForm::generic_constant;
+        // The actual its binding frame associates, else the unit's (6.5.6.2).
+        const auto bound = generic && binding_ != nullptr
+            ? (*binding_)(constant.id) : std::nullopt;
+        const auto* const actual = generic && !bound
+            ? unit_.specialization().actual_identities.find(constant.id)
+            : nullptr;
+        if (actual != nullptr && actual->vhdl_packed_value && elements == 0U) {
+            return vhdl_packed_range(*actual->vhdl_packed_value);
+        }
+        if (actual != nullptr && actual->actual_declaration
+            && *actual->actual_declaration != constant.id) {
+            const auto named = unit_.find_declaration(*actual->actual_declaration);
+            return named && named->vhdl != nullptr
+                ? vhdl_constant_index_range(*named->vhdl, subtype, elements)
+                : std::nullopt;
+        }
+        // An unassociated generic has its default (6.5.6.2).
+        const auto initial = bound ? bound
+            : actual != nullptr && actual->actual_expression
+            ? actual->actual_expression : constant.initializer;
+        if (!initial
+            || (!generic && constant.form != vhdl::DeclarationForm::constant)) {
             return std::nullopt;
         }
-        auto value = evaluate_vhdl_value(*constant.initializer);
+        auto value = evaluate_vhdl_value(*initial);
         for (std::size_t level { }; level < elements; ++level) {
             if (!value || value->kind != VhdlConstantValue::Kind::array
                 || value->elements.empty()) {
@@ -10956,7 +10979,7 @@ public:
             value = std::move(element);
         }
         return value ? vhdl_value_range(value)
-                     : vhdl_written_value_range(*constant.initializer, subtype);
+                     : vhdl_written_value_range(*initial, subtype);
     }
 
 private:
@@ -11644,6 +11667,13 @@ private:
                 && denotes_character(*subtype, expression.scope);
         }();
         const auto bound = [&](const ExpressionId id)
+        // A predefined type's range is ascending (16.3).
+        const auto predefined_range = [&](const vhdl::RangeKind kind,
+                                          const std::int64_t first,
+                                          const std::int64_t last) {
+            return vhdl::RangeConstraint { kind, first, last, std::nullopt,
+                std::nullopt, false, false, prefix->vhdl->source };
+        };
             -> std::optional<std::int64_t> {
             if (const auto literal = vhdl_intrinsic_literal(id)) {
                 return literal->second;
@@ -11700,6 +11730,8 @@ private:
         // mark's analysis stored (12.3), never by its spelling.
         const auto predefined_array = subtype != nullptr
             && (subtype->provided_type == vhdl::ProvidedType::bit_vector
+                        && declaration->vhdl->form == vhdl::DeclarationForm::constant
+                        && declaration->vhdl->initializer
                 || subtype->builtin_type
                     == vhdl::BuiltinTypeIdentity::std_standard_bit_vector
                 || vhdl_native_logic_vector(*subtype)
@@ -11740,13 +11772,11 @@ private:
                 && (definition == nullptr || definition->array_dimensions.empty()
                     || definition->array_dimensions.front().unconstrained)
                 && declaration && declaration->vhdl != nullptr;
-            // An unconstrained constant has the bounds of its value (IEEE
-            // 1076-2008 5.3.2.2): a packed value holds its two bounds, a
+            // An unconstrained constant or generic has the bounds of its value
+            // (IEEE 1076-2008 5.3.2.2, 6.5.6.2): a packed value holds its two bounds, a
             // null one the bounds its producer declares; an array value
             // (STRING, INTEGER_VECTOR, ...) its index bounds.
-            if (open_index
-                && declaration->vhdl->form == vhdl::DeclarationForm::constant
-                && declaration->vhdl->initializer) {
+            if (open_index) {
                 const auto bounds = vhdl_constant_index_range(*declaration->vhdl, *subtype);
                 const auto value = bounds ? vhdl_range_attribute(*bounds, attribute)
                     : attribute == Attribute::length
@@ -11754,26 +11784,6 @@ private:
                     : std::nullopt;
                 if (value) {
                     return value;
-                }
-            }
-            // An unconstrained generic constant has the bounds of the
-            // actual its binding frame associates (IEEE 1076-2008
-            // 6.5.6.2); 'LENGTH, 'HIGH and 'LOW do not depend on the
-            // direction a literal actual takes from its context.
-            if (open_index && binding_ != nullptr && declaration_id
-                && (attribute == Attribute::length || attribute == Attribute::high
-                    || attribute == Attribute::low)
-                && declaration->vhdl->form
-                    == vhdl::DeclarationForm::generic_constant) {
-                // An unassociated generic takes its default (6.5.6.2).
-                auto actual = (*binding_)(*declaration_id);
-                if (!actual) {
-                    actual = declaration->vhdl->initializer;
-                }
-                const auto bounds = vhdl_value_range(
-                    actual ? evaluate_vhdl_value(*actual) : std::nullopt);
-                if (bounds && !bounds->null) {
-                    return vhdl_range_attribute(*bounds, attribute);
                 }
             }
             // A targetless implicit STD.STANDARD.BIT_VECTOR formal is the
@@ -12003,33 +12013,17 @@ private:
                     ? std::numeric_limits<std::int64_t>::max()
                     : static_cast<std::int64_t>(
                           std::numeric_limits<std::int32_t>::max());
-                range = vhdl::RangeConstraint {
-                    vhdl::RangeKind::integer,
-                    first,
-                    last,
-                    std::nullopt,
-                    std::nullopt,
-                    false,
-                    false,
-                    prefix->vhdl->source,
-                };
+                range = predefined_range(vhdl::RangeKind::integer, first, last);
             }
             // TIME spans the 64-bit femtosecond count and DELAY_LENGTH is its
             // nonnegative subtype (IEEE 1076-2008 16.3).
             if (!range && scalar == Scalar::time) {
-                range = vhdl::RangeConstraint {
-                    vhdl::RangeKind::integer,
+                range = predefined_range(vhdl::RangeKind::integer,
                     identity.standard_scalar_subtype
                             == ScalarSubtype::delay_length
                         ? 0
                         : std::numeric_limits<std::int64_t>::min(),
-                    std::numeric_limits<std::int64_t>::max(),
-                    std::nullopt,
-                    std::nullopt,
-                    false,
-                    false,
-                    prefix->vhdl->source,
-                };
+                    std::numeric_limits<std::int64_t>::max());
             }
             // The predefined enumeration types without a HIR definition
             // (IEEE 1076-2008 16.3; IEEE 1164 STD_ULOGIC).
@@ -12069,16 +12063,8 @@ private:
                 }
             }
             if (!range && last_ordinal) {
-                range = vhdl::RangeConstraint {
-                    vhdl::RangeKind::enumeration,
-                    0,
-                    *last_ordinal,
-                    std::nullopt,
-                    std::nullopt,
-                    false,
-                    false,
-                    prefix->vhdl->source,
-                };
+                range = predefined_range(
+                    vhdl::RangeKind::enumeration, 0, *last_ordinal);
             }
         }
         if (!range || !range->left || !range->right) {
@@ -18093,7 +18079,7 @@ SpecializedHirUnit::vhdl_constant_descending(
     const auto effective = CompiledDesignResolver { *this }.effective_vhdl_subtype(
         *declaration->vhdl->subtype, declaration->vhdl->scope);
     if (!effective
-        || (elements == 0U && (!effective->unconstrained || !effective->constraints.empty()))) {
+        || (elements == 0U && !effective->constraints.empty())) {
         return std::nullopt;
     }
     HirIntegralEvaluator evaluator {

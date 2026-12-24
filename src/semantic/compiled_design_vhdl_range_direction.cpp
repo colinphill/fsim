@@ -54,11 +54,11 @@ public:
     RangeDirection(const CompiledDesign& design,
         const SpecializedHirUnit* const effective,
         const CompiledDesignResolver& resolver,
-        const CompiledDesignResolver::BoundaryFallback* const fallback)
+        const CompiledDesignResolver::VhdlRangeDirection& elaborated)
         : design_(&design)
         , effective_(effective)
         , resolver_(resolver)
-        , fallback_(fallback)
+        , elaborated_(elaborated)
     {
     }
 
@@ -66,8 +66,7 @@ public:
     [[nodiscard]] std::optional<bool> of(const vhdl::RangeConstraint& constraint)
     {
         const auto known = declared(constraint);
-        return known || fallback_ == nullptr ? known
-                                             : fallback_->descending(constraint);
+        return known || !elaborated_ ? known : elaborated_(constraint);
     }
 
 private:
@@ -383,7 +382,13 @@ private:
             || (source_subtype && source_subtype->unconstrained)
             || (!steps.empty() && record_subtype());
         if (actual_shape_is_authoritative) {
-            if (auto actual_subtype = vhdl_bound_type(*design_, resolver_, effective_, *declaration_id, true)) {
+            // The formal may have its actual's ranges already, which the
+            // subtype of an actual declared without any does not repeat.
+            if (auto actual_subtype = vhdl_bound_type(*design_, resolver_, effective_, *declaration_id, true);
+                actual_subtype
+                && !(actual_subtype->constraints.empty()
+                    && actual_subtype->element_constraints.empty()
+                    && source_subtype && !source_subtype->constraints.empty())) {
                 // A generic constant's actual has the formal's type (IEEE
                 // 1076-2008 6.5.6.2), so an actual subtype that names its
                 // mark without an identity denotes the formal's type.
@@ -633,10 +638,11 @@ private:
             type_id = definition.base.type_mark.target;
         }
         if (!source_range) {
-            // A constant of an unconstrained subtype has the range of its
-            // value (5.3.2.2).
+            // A constant or generic of an unconstrained subtype has the
+            // range of its value (5.3.2.2, 6.5.6.2).
             const auto value = effective_ != nullptr && dimension == 0U
-                    && form == vhdl::DeclarationForm::constant
+                    && (form == vhdl::DeclarationForm::constant
+                        || form == vhdl::DeclarationForm::generic_constant)
                     && std::ranges::all_of(steps, &SelectionStep::element)
                 ? effective_->vhdl_constant_descending(*declaration_id, steps.size())
                 : std::nullopt;
@@ -657,7 +663,7 @@ private:
     const CompiledDesign* design_;
     const SpecializedHirUnit* effective_;
     const CompiledDesignResolver& resolver_;
-    const CompiledDesignResolver::BoundaryFallback* fallback_;
+    const CompiledDesignResolver::VhdlRangeDirection& elaborated_;
     // The ranges being followed, by their bounds: a cycle has no direction.
     std::set<std::pair<std::uint32_t, std::uint32_t>> path_;
 };
@@ -714,16 +720,22 @@ std::optional<vhdl::SubtypeIndication> vhdl_bound_type(
 }
 
 std::optional<bool> CompiledDesignResolver::vhdl_range_descending(
-    const vhdl::RangeConstraint& range) const
+    const vhdl::RangeConstraint& range,
+    const VhdlRangeDirection& elaborated) const
 {
     return design_ == nullptr ? std::nullopt
-                              : RangeDirection { *design_, effective_, *this, boundary_fallback_ }.of(range);
+                              : RangeDirection { *design_, effective_, *this,
+                                    elaborated || boundary_fallback_ == nullptr
+                                        ? elaborated
+                                        : boundary_fallback_->descending }
+                                    .of(range);
 }
 
 std::optional<bool> vhdl_range_descending(
-    const SpecializedHirUnit& unit, const vhdl::RangeConstraint& range)
+    const SpecializedHirUnit& unit, const vhdl::RangeConstraint& range,
+    const CompiledDesignResolver::VhdlRangeDirection& elaborated)
 {
-    return CompiledDesignResolver { unit }.vhdl_range_descending(range);
+    return CompiledDesignResolver { unit }.vhdl_range_descending(range, elaborated);
 }
 
 std::optional<bool> vhdl_range_descending(

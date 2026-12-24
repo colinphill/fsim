@@ -5835,14 +5835,20 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    const auto resolve = [&](const auto& self,
-                             const semantic::vhdl::RangeConstraint& source,
-                             std::unordered_set<std::uint32_t>& visiting)
+    const auto resolve = [&](const auto& lowered,
+                             const semantic::vhdl::RangeConstraint& source) {
+        return hir_resolver().vhdl_range_descending(source,
+            [&](const semantic::vhdl::RangeConstraint& open) {
+                return lowered(lowered, open);
+            });
+    };
+    std::unordered_set<std::uint32_t> visiting;
+    const auto lowered = [&](const auto& self,
+                             const semantic::vhdl::RangeConstraint& source)
         -> std::optional<bool> {
-        const auto declared = hir_resolver().vhdl_range_descending(source);
-        if (declared || !source.left_expression
+        if (!source.left_expression
             || !visiting.insert(source.left_expression->value()).second) {
-            return declared;
+            return std::nullopt;
         }
         // The declarations do not give it: the range of an object whose
         // bounds come from the call or the signal lowered here (16.2.3).
@@ -5887,7 +5893,7 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
             const auto ranges = semantic::vhdl::index_ranges(subtype->constraints);
             if (dimension < ranges.size()) {
                 return oriented(support::with_stack(
-                    [&] { return self(self, *ranges[dimension], visiting); }));
+                    [&] { return resolve(self, *ranges[dimension]); }));
             }
         }
         if (const auto shape = hir_vhdl_shape(prefix_id);
@@ -5912,8 +5918,7 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
         }
         return std::nullopt;
     };
-    std::unordered_set<std::uint32_t> visiting;
-    return resolve(resolve, range, visiting);
+    return resolve(lowered, range);
 }
 
 std::optional<Lowerer::HirConstantSelection>
@@ -6773,9 +6778,7 @@ VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
     bounds.right_expression = constraint->right_expression;
     // `string(s'range)` takes its direction from the bounds of `s`
     // (5.2.1).
-    bounds.descending = constraint->direction_from_bounds
-        ? hir_vhdl_range_direction(*constraint, hir_process_scope_).value_or(false)
-        : constraint->descending;
+    bounds.descending = hir_vhdl_constraint_descending(*constraint).value_or(false);
     // A left bound the object's elaboration evaluated (14.4.2.1): the value
     // captured then (initialize_hir_declarations), with the direction when
     // only that elaboration gave it (a named range of a run-time STRING).
@@ -14613,9 +14616,10 @@ Lowerer::hir_runtime_binding(
                                 == semantic::vhdl::TypeForm::array
                             || definition->vhdl->form
                                 == semantic::vhdl::TypeForm::record))
-                    // A predefined VHDL-2008 vector (INTEGER_VECTOR, ...)
-                    // has no HIR type definition, only index constraints.
-                    || (!definition && effective
+                    // A predefined VHDL-2008 vector (INTEGER_VECTOR, ...), or
+                    // a subtype of one, names no array definition: its index
+                    // constraints tell.
+                    || (effective
                         && std::ranges::any_of(effective->constraints,
                             [](const semantic::vhdl::RangeConstraint& range) {
                                 return range.kind
@@ -26637,9 +26641,10 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
         }
         return repeated_packed_element(*value, *element_width, width);
     }
-    if (definition == nullptr) {
-        // STD.STANDARD vectors of INTEGER, TIME, REAL and BOOLEAN start at
-        // their element's leftmost value (IEEE 1076-2008 6.4.2.3).
+    if (definition == nullptr
+        || definition->form == semantic::vhdl::TypeForm::subtype) {
+        // STD.STANDARD vectors of INTEGER, TIME, REAL and BOOLEAN, and
+        // subtypes of them, start at their element's leftmost value (6.4.2.3).
         const auto identity = hir_vhdl_standard_array_builtin_type(
             subtype, hir_process_scope_,
             hir_resolver());

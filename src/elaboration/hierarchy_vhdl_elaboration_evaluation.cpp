@@ -897,33 +897,36 @@ std::optional<bool> HierarchyBuilder::evaluate_compiled_vhdl_descending(
     ContainerMap& container_objects)
 {
     using Attribute = semantic::vhdl::PredefinedAttribute;
-    const auto declared = semantic::vhdl_range_descending(specialization, range);
-    const auto bound = !declared && range.left_expression
-        ? specialization.find_expression(*range.left_expression)
-        : std::nullopt;
-    if (!bound || bound->vhdl == nullptr
-        || (bound->vhdl->predefined_attribute != Attribute::left
-            && bound->vhdl->predefined_attribute != Attribute::right)) {
-        return declared;
-    }
-    // The left bound's node, asked for 'ASCENDING of the same prefix.
-    auto attribute = *bound->vhdl;
-    const bool reversed = attribute.predefined_attribute == Attribute::right;
-    attribute.text = "'ascending";
-    attribute.predefined_attribute = Attribute::ascending;
-    attribute.nominal_type.clear();
-    attribute.type = { };
-    attribute.type.kind = semantic::vhdl::TypeIdentity::Kind::standard;
-    attribute.type.standard = support::StandardDeclaration::boolean;
-    auto asked = specialization;
-    if (!asked.replace(std::move(attribute))) {
-        return std::nullopt;
-    }
-    const auto ascending = evaluate_compiled_vhdl_integer(asked,
-        *range.left_expression, 1U, path, signals, read_only_signals,
-        container_objects, frontend::ValueDomain::Boolean);
-    return ascending ? std::optional { (*ascending == 0) != reversed }
-                     : std::nullopt;
+    const auto evaluated = [&](const semantic::vhdl::RangeConstraint& open)
+        -> std::optional<bool> {
+        const auto bound = open.left_expression
+            ? specialization.find_expression(*open.left_expression)
+            : std::nullopt;
+        if (!bound || bound->vhdl == nullptr
+            || (bound->vhdl->predefined_attribute != Attribute::left
+                && bound->vhdl->predefined_attribute != Attribute::right)) {
+            return std::nullopt;
+        }
+        // The left bound's node, asked for 'ASCENDING of the same prefix.
+        auto attribute = *bound->vhdl;
+        const bool reversed = attribute.predefined_attribute == Attribute::right;
+        attribute.text = "'ascending";
+        attribute.predefined_attribute = Attribute::ascending;
+        attribute.nominal_type.clear();
+        attribute.type = { };
+        attribute.type.kind = semantic::vhdl::TypeIdentity::Kind::standard;
+        attribute.type.standard = support::StandardDeclaration::boolean;
+        auto asked = specialization;
+        if (!asked.replace(std::move(attribute))) {
+            return std::nullopt;
+        }
+        const auto ascending = evaluate_compiled_vhdl_integer(asked,
+            *open.left_expression, 1U, path, signals, read_only_signals,
+            container_objects, frontend::ValueDomain::Boolean);
+        return ascending ? std::optional { (*ascending == 0) != reversed }
+                         : std::nullopt;
+    };
+    return semantic::vhdl_range_descending(specialization, range, evaluated);
 }
 
 namespace {

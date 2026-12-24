@@ -1105,7 +1105,8 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity vhdl_range_name_direction_child is
-  generic (g : bit_vector);
+  generic (g : bit_vector; pass : std_logic_vector;
+    init : std_logic_vector := x"A5"; ints : integer_vector := (1, 2, 3));
   port (p : in unsigned; q : in std_logic_vector; e : in unsigned);
 end entity;
 
@@ -1113,9 +1114,34 @@ architecture rtl of vhdl_range_name_direction_child is
   signal sp : unsigned(p'range);
   signal sq : std_logic_vector(q'reverse_range);
   signal sg : bit_vector(g'range);
-begin
-  process
+  -- The same through index subtypes, which the range they name reaches.
+  subtype initbits is natural range init'range;
+  subtype passbits is natural range pass'range;
+  subtype introw is integer_vector(ints'range);
+  signal seen : bit_vector(1 to 3) := "000";
+  function blank return unsigned is
+    subtype portbits is natural range p'range;
+    variable v : unsigned(portbits) := (others => '0');
   begin
+    return v;
+  end function;
+  constant kblank : unsigned := blank;
+begin
+  steps : for i in passbits generate
+    seen(i) <= '1';
+  end generate;
+  process
+    variable vinit : std_logic_vector(initbits) := init;
+    variable vints : introw := ints;
+    variable vzero : introw;
+  begin
+    assert vinit'ascending and vinit'left = 0 and vinit'length = 8 and vinit(2) = '1'
+      report "variable of a default generic's index subtype" severity failure;
+    assert vints'ascending and vints'right = 2 and vints(1) = 2
+        and vzero(1) = integer'left
+      report "variable of a default INTEGER_VECTOR generic's subtype" severity failure;
+    assert not kblank'ascending and kblank'left = 5 and kblank'length = 1
+      report "function local of a port's index subtype" severity failure;
     assert not sp'ascending and sp'left = 5 and sp'length = 1
       report "signal with a one-element port's range" severity failure;
     assert sq'ascending and sq'left = 1 and sq'length = 0
@@ -1124,6 +1150,9 @@ begin
       report "null UNSIGNED port" severity failure;
     assert not sg'ascending and sg'left = 3 and sg'length = 1
       report "signal with a one-element generic's range" severity failure;
+    wait for 1 ns;
+    assert seen = "110"
+      report "generate over the index subtype of a generic's constant actual" severity failure;
     wait;
   end process;
 end architecture;
@@ -1172,6 +1201,10 @@ architecture sim of vhdl_range_name_direction is
   constant khex : std_logic_vector := x"A" & x"5";
   subtype hexword is std_logic_vector(khex'range);
   signal shex : hexword := khex;
+  constant kpass : std_logic_vector := khex(1 to 2);
+  constant ksum : unsigned := to_unsigned(9, 4) + 1;
+  subtype sumindex is natural range ksum'range;
+  signal ssum : unsigned(sumindex);
   signal wide : std_logic_vector(5 downto 2) := "1010";
   subtype wideindex is natural range wide'range;
   signal sindex : std_logic_vector(wideindex);
@@ -1190,6 +1223,13 @@ architecture sim of vhdl_range_name_direction is
     assert not i'ascending and i'left = 5 and i(5) = '1' and i(4) = '0'
       report "local variable of a formal's index subtype" severity failure;
   end procedure;
+  procedure null_elements(variable x : inout std_logic_vector) is
+    type rows is array (1 to 2) of std_logic_vector(x'range);
+    variable l : rows;
+  begin
+    assert not l(1)'ascending and l(1)'left = 2 and l(1)'length = 0
+      report "local array of a null formal's range" severity failure;
+  end procedure;
   procedure null_formal(signal x : in unsigned) is
   begin
     assert not x'ascending and x'length = 0
@@ -1202,7 +1242,7 @@ architecture sim of vhdl_range_name_direction is
   end procedure;
 begin
   child : entity work.vhdl_range_name_direction_child
-    generic map (g => k1) port map (p => u, q => n, e => ue);
+    generic map (g => k1, pass => kpass) port map (p => u, q => n, e => ue);
   steps : for i in shex'range generate
     assert i <= 7 and shex(i) = khex(i)
       report "generate over a signal of a constant range's subtype" severity failure;
@@ -1217,6 +1257,8 @@ begin
     variable f : bit_vector(km'range(2));
     variable s : string(ks'range);
     variable x : string(4 downto 4) := "x";
+    variable none_v : std_logic_vector(2 downto 3) := "";
+    variable sum_v : unsigned(sumindex);
   begin
     assert not a'ascending and a'length = 1
       report "variable with a one-element range" severity failure;
@@ -1254,7 +1296,10 @@ begin
       report "signal of an array range's index subtype" severity failure;
     assert not awide'ascending and awide'left = 5 and awide(5) = '0' and awide(4) = '1'
       report "alias with the range of an object's subtype" severity failure;
+    assert not ssum'ascending and ssum'left = 3 and not sum_v'ascending and sum_v'length = 4
+      report "objects of a computed constant's index subtype" severity failure;
     local_record(pattern);
+    null_elements(none_v);
     null_formal(ue);
     formal(name => "a formal's default decides its range", up => true);
     formal(x, "a formal's default does not decide its actual's range", false);

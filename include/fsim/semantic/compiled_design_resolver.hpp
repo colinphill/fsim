@@ -369,10 +369,11 @@ public:
     // Gives what the specialization does not know of a VHDL range, such as
     // that of a formal whose actual a caller knows: the value of a bound's
     // expression, and whether the range descends.
+    using VhdlRangeDirection = std::function<std::optional<bool>(
+        const vhdl::RangeConstraint&)>;
     struct BoundaryFallback {
         std::function<std::optional<std::int64_t>(ExpressionId)> bound;
-        std::function<std::optional<bool>(const vhdl::RangeConstraint&)>
-            descending;
+        VhdlRangeDirection descending;
     };
     // The fallback is borrowed and must outlive this resolver.
     void set_boundary_fallback(const BoundaryFallback* fallback) noexcept
@@ -628,8 +629,11 @@ public:
 
     /// Whether a range descends (5.2.1); of a range written as a name, the
     /// range it denotes decides (16.2.3). None when only run time knows.
+    /// `elaborated` answers for the range the declarations leave open, which
+    /// may be reached through others (`subtype ix is natural range x'range`).
     [[nodiscard]] std::optional<bool> vhdl_range_descending(
-        const vhdl::RangeConstraint&) const;
+        const vhdl::RangeConstraint&,
+        const VhdlRangeDirection& elaborated = { }) const;
 
     /// Resolve a constant object's subtype and infer per-dimension bounds
     /// from a positional nested aggregate when every unconstrained index is
@@ -904,7 +908,8 @@ private:
 /// CompiledDesignResolver::vhdl_range_descending of a range of the unit, or
 /// of the design outside any specialization.
 [[nodiscard]] std::optional<bool> vhdl_range_descending(
-    const SpecializedHirUnit&, const vhdl::RangeConstraint&);
+    const SpecializedHirUnit&, const vhdl::RangeConstraint&,
+    const CompiledDesignResolver::VhdlRangeDirection& elaborated = { });
 [[nodiscard]] std::optional<bool> vhdl_range_descending(
     const CompiledDesign&, const vhdl::RangeConstraint&);
 
