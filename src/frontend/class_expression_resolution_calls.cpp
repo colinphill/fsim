@@ -1197,6 +1197,11 @@ void Resolver::retain_task_profile(
                     && !scope.objects.contains(iterator_name)))) {
           auto element = *receiver_type;
           element.systemverilog_container.reset();
+          if (class_element) {
+            with_scope.iterators.insert_or_assign(
+                support::systemverilog_symbol(iterator_name),
+                element.systemverilog_class_declaration);
+          }
           with_scope.objects.assign(iterator_name, std::move(element));
         }
         for (auto& operand :
@@ -1979,6 +1984,23 @@ std::optional<Type> Resolver::resolve_expression(
       });
   }
   if (!expression.valid()) return std::nullopt;
+  // `item.index` is the iterator's own method (7.12.4), not a member of the
+  // element's class, unless the class has a property of the name.
+  if (expression.builtin_method == support::BuiltinMethod::index
+      && !scope.iterators.empty()) {
+    const auto& receiver = expression.kind == ExpressionKind::Call
+            && !expression.operands.empty()
+        ? expression.operands.front() : expression;
+    const auto iterator = scope.iterators.find(support::systemverilog_symbol(
+        receiver.name_components.empty()
+            ? receiver.text : receiver.name_components.front().name));
+    if (iterator != scope.iterators.end()
+        && find_property(iterator->second, "index").property == nullptr) {
+      return systemverilog_builtin_type(ValueDomain::Integer,
+          support::SystemVerilogBuiltinType::int_type,
+          PackedRange{31, 0, true}, true);
+    }
+  }
   release_hidden_process_member(expression, scope);
   if (expression.kind == ExpressionKind::Identifier) {
     return resolve_identifier(expression, scope);

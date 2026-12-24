@@ -1193,6 +1193,11 @@ namespace systemverilog_hir_detail {
             selected.valid()) {
             return selected;
         }
+        // An import makes the type's own name visible, not one selected
+        // from a class or package (26.3).
+        if (written.qualifier.valid()) {
+            return { };
+        }
         // The imports of the unit being built, before its HIR unit exists.
         for (const auto& imported : current_imports_) {
             if (!before_use(imported.systemverilog_source_order)) {

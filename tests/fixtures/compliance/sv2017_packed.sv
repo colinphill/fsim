@@ -1276,7 +1276,12 @@ package sv_type_matching_pkg;
     typedef logic [3:0] nibble_t;
   endclass
   class Derived extends Holder; endclass
+  // A class and its package each declare a type of this name.
+  typedef byte shared_name_t;
+  class Narrow; typedef logic [2:0] shared_name_t; typedef virtual sv_type_matching_if port_array_t[2]; endclass
+  class Relay; typedef Holder::item_t item_t; endclass
 endpackage
+interface sv_type_matching_if; logic [3:0] data; endinterface
 // A module's type parameter takes the whole of a packed array named in a class.
 module sv_type_matching_actual #(type T = int) ();
   T value;
@@ -1291,6 +1296,12 @@ module sv_type_matching;
   Holder::halves_pair_t pair_value;
   Holder::nibble_t [1:0] nibble_pairs[2];
   sv_type_matching_actual #(Holder::halves_pair_t) actual();
+  Narrow::shared_name_t narrow;
+  shared_name_t wide_one;
+  Holder::item_t sorted[$];
+  Relay::item_t relayed;
+  sv_type_matching_if port();
+  Narrow::port_array_t ports;
   // A name of the module does not change the bounds a package wrote.
   localparam int W = 100;
   class Names;
@@ -1352,6 +1363,27 @@ module sv_type_matching;
     `CT("a packed array of structures as a type actual", actual.value === 16'h12a5)
     nibble_pairs[1] = 8'ha5;
     `CT("elements of dimensions over a type of a class", nibble_pairs[1][1] === 4'ha && nibble_pairs[1][0] === 4'h5)
+    narrow = '1;
+    wide_one = '1;
+    `CT("a type selected from a class, not the imported one of its name", narrow === 3'd7 && $bits(narrow) == 3 && wide_one == -1)
+    for (int i = 0; i < 3; i++) begin
+      automatic Item entry = new;
+      entry.v = 9 - i;
+      sorted.push_back(entry);
+    end
+    sorted.sort with (item.v);
+    `CT("a queue of handles of a selected type is sorted by a member", sorted[0].v == 7 && sorted[2].v == 9)
+    `CT("a reduction over handles of a selected type", sorted.sum with (item.v) == 24)
+    begin
+      automatic int found[$] = sorted.find_last_index with (item.index == 1);
+      `CT("the index of an iterator over handles", found.size() == 1 && found[0] == 1)
+    end
+    `CT("a member of a popped handle of a selected type", sorted.pop_front().v == 7)
+    relayed = new;
+    `CT("a handle type selected through two classes", relayed.v == 3)
+    ports[1] = port;
+    ports[1].data = 4'd3;
+    `CT("an array of virtual interfaces named in a class", port.data === 4'd3)
     begin
       typedef nibble_t [3:0] in_block_t;
       typedef Pass#(logic [3:0])::t [1:0] selected_t;

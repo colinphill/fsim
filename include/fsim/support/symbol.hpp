@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -39,6 +40,14 @@ private:
     }
 
     std::uint32_t value_ { };
+};
+
+/// The hash of a table keyed by symbols inside one process.
+struct SymbolHash {
+    std::size_t operator()(const SymbolId symbol) const noexcept
+    {
+        return symbol.index();
+    }
 };
 
 /// The process-wide, append-only symbol table. Thread-safe: lexing runs in

@@ -7,6 +7,7 @@
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
+#include "fsim/support/symbol.hpp"
 #include <functional>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <cstddef>
 #include <utility>
@@ -144,6 +146,10 @@ struct Scope {
   // The regions whose functions a call names lexically, outermost first
   // (IEEE 1800-2023 23.9).
   std::vector<FunctionRegion> function_regions{};
+  // The iterators over class handles that enclosing with clauses bind, each
+  // with its elements' class (7.12.4).
+  std::unordered_map<support::SymbolId, std::string, support::SymbolHash>
+      iterators{};
 };
 
 struct PropertyMatch {
@@ -419,6 +425,8 @@ class Resolver final {
       support::ScopedName lexical, AliasOrigin* origin = nullptr) const;
   // The same where `scope` sees it, a typedef of a class (`C::t`) included.
   [[nodiscard]] Type resolve_alias_type(Type type, const Scope& scope) const;
+  [[nodiscard]] const Type* denoted_typedef(
+      const Type& type, const Scope& scope) const;
   [[nodiscard]] const Type* scoped_typedef(const support::ScopedName& name,
       const Scope& scope, support::ScopedName* declaring = nullptr) const;
   [[nodiscard]] const Type* scoped_structure_type(

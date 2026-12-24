@@ -225,6 +225,7 @@ void Resolver::resolve_declared_typedef_actuals() {
         if (declaration.parameters.empty()) {
           for (auto& alias : declaration.type_aliases) {
             resolve_typedef_actuals(alias, scope, nullptr);
+            name_typedef_class(alias.type, scope);
           }
         }
         for (auto& nested : declaration.nested_classes) {
@@ -1249,6 +1250,35 @@ const Type* Resolver::scoped_typedef(const support::ScopedName& name,
   return imported;
 }
 
+// The typedef that gives the type `type` is written as, where `scope` sees
+// it, its form: the last of a chain of typedefs that each only name the next
+// (6.18). None for a name `scope` does not see.
+const Type* Resolver::denoted_typedef(
+    const Type& type, const Scope& scope) const {
+  const auto* alias = &type;
+  support::ScopedName declaring;
+  const auto* seen = &scope;
+  Scope region;
+  // A typedef names a type declared before it, so the chain ends.
+  for (std::size_t depth = 0; depth < 64U; ++depth) {
+    alias = scoped_typedef(named_type_name(*alias), *seen, &declaring);
+    if (alias == nullptr || class_identity(*alias)
+        || alias->systemverilog_container
+        || alias->systemverilog_virtual_interface
+        || alias->named_type.empty()) {
+      return alias;
+    }
+    // The typedef's own name is read where it is declared.
+    if (!declaring.empty()) {
+      region.library = scope.library;
+      region.lexical_path = declaring;
+      seen = &region;
+      declaring = {};
+    }
+  }
+  return nullptr;
+}
+
 // The structure type (IEEE 1800-2023 7.2) the typedef `name` denotes where
 // `scope` sees it; none for another type.
 const Type* Resolver::scoped_structure_type(
@@ -1452,6 +1482,14 @@ void Resolver::name_typedef_class(
     for (auto& element : type.systemverilog_container->element_types) {
       name_typedef_class(element, scope);
     }
+    // An array of handles names its elements' class too (a structure is no
+    // container).
+    if (const auto& elements = type.systemverilog_container->element_types;
+        !elements.empty() && !class_identity(type)
+        && class_identity(elements.front())) {
+      const Type element = elements.front();
+      name_class_typedef(type, element);
+    }
     return;
   }
   for (auto& member : type.packed_members) {
@@ -1467,7 +1505,21 @@ void Resolver::name_typedef_class(
   // parameterized class declares is each specialization's: analysis binds it
   // (8.25).
   if (const auto* const member
-      = written.scoped() ? scoped_typedef(written, scope) : nullptr) {
+      = written.scoped() ? denoted_typedef(type, scope) : nullptr) {
+    // A virtual interface type, or an array of them (25.9): the elements
+    // keep no name analysis could bind.
+    const auto virtual_interface = [](const auto& self, const Type& of) -> bool {
+      return of.systemverilog_virtual_interface
+          || (of.systemverilog_container
+              && !of.systemverilog_container->element_types.empty()
+              && self(self,
+                  of.systemverilog_container->element_types.front()));
+    };
+    if (virtual_interface(virtual_interface, *member)) {
+      const Type denoted = *member;
+      type = denoted;
+      return;
+    }
     if (class_identity(*member)) alias = member;
   } else if (!written.scoped()) {
     // A declaration of the scope hides the import.
@@ -1527,26 +1579,9 @@ void Resolver::name_virtual_interface(
       || class_identity(*type)) {
     return;
   }
-  const auto* alias = &*type;
-  support::ScopedName declaring;
-  const auto* seen = &scope;
-  Scope region;
-  // A typedef names a type declared before it, so the chain ends (6.18).
-  for (std::size_t depth = 0; depth < 64U; ++depth) {
-    alias = scoped_typedef(named_type_name(*alias), *seen, &declaring);
-    if (alias == nullptr || alias->systemverilog_container) return;
-    if (alias->systemverilog_virtual_interface) {
-      type = *alias;
-      return;
-    }
-    if (alias->named_type.empty()) return;
-    // The typedef's own name is read where it is declared.
-    if (!declaring.empty()) {
-      region.library = scope.library;
-      region.lexical_path = declaring;
-      seen = &region;
-      declaring = {};
-    }
+  if (const auto* const denoted = denoted_typedef(*type, scope);
+      denoted != nullptr && denoted->systemverilog_virtual_interface) {
+    type = *denoted;
   }
 }
 bool Resolver::specialization_type(
