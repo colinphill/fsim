@@ -143,7 +143,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/semantic/compiled_design_linker.cpp": {"split": 4, "string_keyed": 8, "literal_eq": 2},
     "src/semantic/compiled_design_linker_classes.cpp": {"string_keyed": 2},
     "src/semantic/compiled_design_normalization.cpp": {"string_keyed": 1, "literal_eq": 3},
-    "src/semantic/compiled_design_resolver.cpp": {"split": 10, "prefix": 5, "literal_eq": 9},
+    "src/semantic/compiled_design_resolver.cpp": {"split": 10, "prefix": 4, "literal_eq": 3},
     "src/semantic/compiled_design_specialization.cpp": {"split": 15, "string_keyed": 4, "prefix": 8, "literal_eq": 4},
     "src/semantic/compiled_design_specialization_vhdl_generate.cpp": {"string_keyed": 1},
     "src/semantic/compiled_design_vhdl_analysis.cpp": {"split": 5, "string_keyed": 1, "prefix": 1, "literal_eq": 2},

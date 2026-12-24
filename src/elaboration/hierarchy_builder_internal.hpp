@@ -1161,6 +1161,17 @@ private:
         ContainerMap& container_objects,
         frontend::ValueDomain domain = frontend::ValueDomain::Integer,
         VhdlElaborationReports* reports = nullptr);
+    // Whether a range descends (IEEE 1076-2008 5.2.1): by the declarations,
+    // else by its prefix's 'ASCENDING run at elaboration (16.2.3), as for a
+    // constant that takes its range from its value. Asked while the range
+    // still has its bounds' expressions.
+    std::optional<bool> evaluate_compiled_vhdl_descending(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::RangeConstraint& range,
+        const std::string& path,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
     // The value a call of a function whose result subtype is an
     // unconstrained one-dimensional array returns, and its index range, the
     // call run once, at elaboration (IEEE 1076-2008 4.2.1, 14.4.2.5), and

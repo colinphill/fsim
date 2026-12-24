@@ -41,6 +41,14 @@ struct IndexSubtype {
     return descending ? left < right : left > right;
 }
 
+/// The same of a range whose direction may be unknown: one element is never
+/// null; otherwise a range of unknown direction may be.
+[[nodiscard]] constexpr bool may_be_null(const std::int64_t left,
+    const std::int64_t right, const std::optional<bool> descending) noexcept
+{
+    return left != right && (!descending || is_null(left, right, *descending));
+}
+
 /// The bounds of a slice name (8.5): those of its discrete range, in the
 /// written direction; a null range gives a null slice.
 [[nodiscard]] constexpr ArrayRange slice(const std::int64_t left,

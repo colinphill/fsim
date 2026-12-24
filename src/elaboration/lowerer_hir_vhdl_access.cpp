@@ -497,9 +497,7 @@ void Lowerer::emit_hir_vhdl_access_subtype_check(
     };
     for (std::size_t dimension { }; dimension < ranges.size(); ++dimension) {
         const auto& range = *ranges[dimension];
-        const auto descending = range.direction_from_bounds
-            ? hir_vhdl_range_direction(range, hir_process_scope_)
-            : std::optional { range.descending };
+        const auto descending = hir_vhdl_range_direction(range, hir_process_scope_);
         const auto left = bound(hir_range_left(range), range.left_expression);
         const auto right = bound(hir_range_right(range), range.right_expression);
         if (!descending || !left || !right) {
@@ -1055,9 +1053,7 @@ Lowerer::HirVhdlAccessHeap* Lowerer::hir_vhdl_access_heap(
         }
         const auto left = hir_range_left(range);
         const auto right = hir_range_right(range);
-        const auto direction = range.direction_from_bounds
-            ? hir_vhdl_range_direction(range, hir_process_scope_)
-            : std::optional { range.descending };
+        const auto direction = hir_vhdl_range_direction(range, hir_process_scope_);
         if (!left || !right || !direction) {
             return std::nullopt;
         }
@@ -2498,11 +2494,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
             if (object_range != nullptr && !run_time_extent) {
                 const auto left = hir_range_left(*object_range);
                 const auto right = hir_range_right(*object_range);
-                const bool descending = object_range->direction_from_bounds
-                    ? *left > *right
-                    : object_range->descending;
-                const bool null_range = descending
-                    ? *left < *right : *left > *right;
+                const auto descending = hir_vhdl_range_direction(
+                    *object_range, hir_process_scope_);
+                if (!descending && *left != *right) {
+                    report("FSIM-ELAB-VHACCESS-006",
+                        "the direction of a VHDL STRING allocator's range is not known",
+                        span);
+                    return std::nullopt;
+                }
+                const bool null_range = *left != *right
+                    && *descending == (*left < *right);
                 extent = null_range
                     ? std::uint64_t { }
                     : index_distance(*left, *right) + 1U;
@@ -3832,9 +3833,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
     if (static_left && static_right
         && (!range.direction_from_bounds
             || hir_vhdl_range_direction(range, hir_process_scope_))) {
-        const bool descending = range.direction_from_bounds
-            ? *hir_vhdl_range_direction(range, hir_process_scope_)
-            : range.descending;
+        const bool descending = *hir_vhdl_range_direction(range, hir_process_scope_);
         const bool null_range = descending ? *static_left < *static_right
                                            : *static_left > *static_right;
         if (evaluated != nullptr) {
@@ -3872,10 +3871,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
     if (!left || !right) {
         return std::nullopt;
     }
-    bool descending = range.direction_from_bounds
-        ? hir_vhdl_range_direction(range, hir_process_scope_)
-              .value_or(range.descending)
-        : range.descending;
+    bool descending = hir_vhdl_range_direction(range, hir_process_scope_)
+                          .value_or(range.descending);
     const auto integer = [&] {
         return allocate_register(64U, ValueDomain::Integer);
     };
@@ -4445,8 +4442,7 @@ Lowerer::locate_hir_vhdl_access_write_part(
     const auto right = range != nullptr ? hir_range_right(*range)
                                         : std::nullopt;
     if (dimensions != 1U || !left || !right || range->null
-        || (*left != *right && !range->direction_from_bounds
-            && range->descending != (*left > *right))) {
+        || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(*range, hir_process_scope_))) {
         return std::nullopt;
     }
     const HirPackedRange packed {

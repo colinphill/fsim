@@ -1,6 +1,6 @@
--- fsim: top=bf_vhdl_qualified_standard_vector_subtype_concatenation(sim) top=bf_vhdl_qualified_unconstrained_constant_bounds(sim) top=m42_qualified_character_array_literal(test) top=bf_vhdl_range_attribute_slice_relation_runtime_lengths(sim) top=bf_vhdl_range_choice_aggregate_of_unconstrained_object(sim) top=bf_vhdl_range_choice_aggregate_of_vector_elements(sim) top=bf_vhdl_range_slice_forms(sim) top=bf_vhdl_range_slice_static_comparison(sim) top=vhdl_range_choice_cardinality_batch57(test) top=vhdl_rank2_constrained_shadow_natural_batch58(test) top=bf_vhdl_read_into_heap_field(sim) top=bf_vhdl_read_string_element_length(sim) top=bf_vhdl_real_generic_actuals top=bf_vhdl_real_integer_array_conversion top=bf_vhdl_real_subtype_defaults top=vhdl_real_arithmetic(sim) top=vhdl_real_generic_actual_fold_20261127(sim) top=vhdl_real_generic_user_operator_actual_20261127(sim) top=q08_record_ext(t) top=be_r5_vhdl_record_subtype_port(sim) std=2008
+-- fsim: top=bf_vhdl_qualified_standard_vector_subtype_concatenation(sim) top=bf_vhdl_qualified_unconstrained_constant_bounds(sim) top=m42_qualified_character_array_literal(test) top=bf_vhdl_range_attribute_slice_relation_runtime_lengths(sim) top=bf_vhdl_range_choice_aggregate_of_unconstrained_object(sim) top=bf_vhdl_range_choice_aggregate_of_vector_elements(sim) top=bf_vhdl_range_slice_forms(sim) top=bf_vhdl_range_slice_static_comparison(sim) top=vhdl_range_choice_cardinality_batch57(test) top=vhdl_rank2_constrained_shadow_natural_batch58(test) top=bf_vhdl_read_into_heap_field(sim) top=bf_vhdl_read_string_element_length(sim) top=bf_vhdl_real_generic_actuals top=bf_vhdl_real_integer_array_conversion top=bf_vhdl_real_subtype_defaults top=vhdl_real_arithmetic(sim) top=vhdl_real_generic_actual_fold_20261127(sim) top=vhdl_real_generic_user_operator_actual_20261127(sim) top=q08_record_ext(t) top=be_r5_vhdl_record_subtype_port(sim) top=vhdl_range_name_direction(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== bf_vhdl_qualified_standard_vector_subtype_concatenation ====
 -- T'(v) with T a subtype of an unconstrained STANDARD vector (6.3) is v,
@@ -1090,6 +1090,140 @@ begin
     wait for 1 ns;
     assert s.f = (1, 2, 3) and e.f = (4, 5, 6)
       report "FAIL" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_range_name_direction ====
+-- A range written as a name has the direction of the range it names (IEEE
+-- 1076-2008 5.2.1, 16.2.3), also with one element or none, where the
+-- bounds' order does not tell it.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_range_name_direction_child is
+  generic (g : bit_vector);
+  port (p : in unsigned; q : in std_logic_vector; e : in unsigned);
+end entity;
+
+architecture rtl of vhdl_range_name_direction_child is
+  signal sp : unsigned(p'range);
+  signal sq : std_logic_vector(q'reverse_range);
+  signal sg : bit_vector(g'range);
+begin
+  process
+  begin
+    assert not sp'ascending and sp'left = 5 and sp'length = 1
+      report "signal with a one-element port's range" severity failure;
+    assert sq'ascending and sq'left = 1 and sq'length = 0
+      report "signal with a null port's reverse range" severity failure;
+    assert not e'ascending and e'left = 0 and e'length = 0
+      report "null UNSIGNED port" severity failure;
+    assert not sg'ascending and sg'left = 3 and sg'length = 1
+      report "signal with a one-element generic's range" severity failure;
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_range_name_direction is
+end entity;
+
+architecture sim of vhdl_range_name_direction is
+  constant k1 : bit_vector(3 downto 3) := "1";
+  constant k0 : bit_vector(1 downto 2) := "";
+  constant kw : bit_vector(4 downto 1) := "0000";
+  constant ks : string := "a";
+  subtype one is integer range 7 downto 7;
+  subtype none is integer range 2 downto 5;
+  type matrix is array (natural range <>, natural range <>) of bit;
+  constant km : matrix(0 to 1, 4 downto 4) := (others => (others => '0'));
+  type rec is record
+    e : std_logic_vector(k1'range);
+    n : std_logic_vector(k0'range);
+    v : std_logic_vector(k1'reverse_range);
+    w : std_logic_vector(kw'reverse_range);
+  end record;
+  type words is array (0 to 1) of unsigned(kw'reverse_range);
+  signal r : rec;
+  signal u : unsigned(5 downto 5) := "0";
+  signal n : std_logic_vector(0 downto 1);
+  signal ue : unsigned(0 downto 1);
+  signal m : words;
+  function part(v : bit_vector; l, r : integer) return bit_vector is
+  begin
+    return v(l downto r);
+  end function;
+  constant kup : bit_vector(0 to 4) := "00000";
+  constant kslice : bit_vector := kup(3 to 3);
+  constant kcall : bit_vector := part(kw, 2, 2);
+  constant klit : std_logic_vector := "0";
+  signal sslice : bit_vector(kslice'range);
+  signal scall : bit_vector(kcall'range);
+  signal slit : std_logic_vector(klit'range);
+  procedure null_formal(signal x : in unsigned) is
+  begin
+    assert not x'ascending and x'length = 0
+      report "null UNSIGNED signal parameter" severity failure;
+  end procedure;
+  procedure formal(s : string := "b"; name : string; up : boolean) is
+    variable v : string(s'range);
+  begin
+    assert v'ascending = up report name severity failure;
+  end procedure;
+begin
+  child : entity work.vhdl_range_name_direction_child
+    generic map (g => k1) port map (p => u, q => n, e => ue);
+  process
+    variable a : bit_vector(k1'range);
+    variable b : bit_vector(k0'range);
+    variable c : bit_vector(k0'reverse_range);
+    variable d : bit_vector(one'range);
+    variable e : bit_vector(none'range);
+    variable f : bit_vector(km'range(2));
+    variable s : string(ks'range);
+    variable x : string(4 downto 4) := "x";
+  begin
+    assert not a'ascending and a'length = 1
+      report "variable with a one-element range" severity failure;
+    assert not b'ascending and b'length = 0 and b'low = 2 and b'high = 1
+      report "variable with a null range" severity failure;
+    assert c'ascending and c'left = 2 and c'length = 0
+      report "variable with a null reverse range" severity failure;
+    assert not d'ascending and d'length = 1
+      report "variable with a one-element subtype's range" severity failure;
+    assert not e'ascending and e'length = 0 and none'low = 5
+      report "variable with a null subtype's range" severity failure;
+    assert not f'ascending and f'left = 4 and f'length = 1
+      report "variable with the range of a second index" severity failure;
+    assert s'ascending and s'length = 1
+      report "variable with a string literal's range" severity failure;
+    assert not r.e'ascending and r.e'length = 1
+      report "record element with a one-element range" severity failure;
+    assert not r.n'ascending and r.n'length = 0
+      report "record element with a null range" severity failure;
+    assert r.v'ascending and r.v'length = 1
+      report "record element with a one-element reverse range" severity failure;
+    assert r.w'ascending and r.w'left = 1 and r.w'length = 4
+      report "record element with a reverse range" severity failure;
+    assert m(1)'ascending and m(1)'left = 1 and m(1)'length = 4
+      report "array element with a reverse range" severity failure;
+    assert sslice'ascending and sslice'left = 3 and sslice'length = 1
+      report "signal with the range of a constant slice" severity failure;
+    assert not scall'ascending and scall'left = 2 and scall'length = 1
+      report "signal with the range of a constant function result" severity failure;
+    assert slit'ascending and slit'left = 0 and slit'length = 1
+      report "signal with the range of a constant literal" severity failure;
+    null_formal(ue);
+    formal(name => "a formal's default decides its range", up => true);
+    formal(x, "a formal's default does not decide its actual's range", false);
+    wait for 1 ns;
     report "PASS";
     wait;
   end process;

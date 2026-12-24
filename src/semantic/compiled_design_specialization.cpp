@@ -3732,23 +3732,7 @@ private:
     vhdl_packed_bounds(const vhdl::SubtypeIndication& subtype)
     {
         for (const auto& constraint : subtype.constraints) {
-            const auto left = constraint.left
-                    ? constraint.left
-                    : constraint.left_expression
-                    ? vhdl_integer_expression(
-                          *constraint.left_expression)
-                    : std::nullopt;
-            const auto right = constraint.right
-                    ? constraint.right
-                    : constraint.right_expression
-                    ? vhdl_integer_expression(
-                          *constraint.right_expression)
-                    : std::nullopt;
-            if (left && right) {
-                auto range = vhdl_range::slice(*left, *right,
-                    constraint.direction_from_bounds ? *left > *right
-                                                     : constraint.descending);
-                range.null = range.null || constraint.null;
+            if (const auto range = vhdl_evaluated_array_range(constraint)) {
                 return range;
             }
         }
@@ -4059,13 +4043,6 @@ private:
     [[nodiscard]] std::optional<VhdlArrayRange>
     vhdl_evaluated_array_range(const vhdl::RangeConstraint& source)
     {
-        // The direction of an attribute-derived range is only known after
-        // its subtype has been materialized by the resolver. Do not infer it
-        // from the evaluated endpoints: null and singleton ranges do not
-        // determine direction from their bounds.
-        if (source.direction_from_bounds) {
-            return std::nullopt;
-        }
         const auto left = source.left
                 ? source.left
                 : source.left_expression
@@ -4076,14 +4053,15 @@ private:
                 : source.right_expression
                 ? vhdl_integer_expression(*source.right_expression)
                 : std::nullopt;
-        if (!left || !right) {
+        const auto descending = left && right
+            ? vhdl_range_descending(unit_, source)
+            : std::nullopt;
+        if (!descending) {
             return std::nullopt;
         }
-        const auto null = source.null
-            || vhdl_range::is_null(*left, *right, source.descending);
-        return VhdlArrayRange {
-            *left, *right, source.descending, null
-        };
+        auto range = vhdl_range::slice(*left, *right, *descending);
+        range.null = range.null || source.null;
+        return range;
     }
 
     /// The index subtype of a one-dimensional array subtype.
@@ -12136,11 +12114,25 @@ private:
         const auto right = *range->right;
         // T'LOW, T'HIGH and the range's values follow its direction, never
         // the bounds' order (16.2.2): (5 to 2)'LOW is 5 and no value belongs
-        // to it (5.2.1). A direction inherited from a referenced range is
-        // not known here; its bounds are then taken as a non-null range.
-        const bool descending = range->direction_from_bounds
-            ? left > right
-            : range->descending;
+        // to it (5.2.1).
+        if (range->direction_from_bounds) {
+            const auto known
+                = vhdl_range_descending(unit_, *range);
+            // These take a value of the type, so its range is not null and
+            // its bounds' order is its direction.
+            const bool takes_value = expression.operands.size() == 2U
+                && (attribute == Attribute::pos || attribute == Attribute::val
+                    || attribute == Attribute::succ || attribute == Attribute::pred
+                    || attribute == Attribute::leftof || attribute == Attribute::rightof);
+            if (!known && !(takes_value && left != right)) {
+                return attribute == Attribute::left ? std::optional { left }
+                    : attribute == Attribute::right ? std::optional { right }
+                                                    : std::nullopt;
+            }
+            range->descending = known.value_or(left > right);
+            range->direction_from_bounds = false;
+        }
+        const bool descending = range->descending;
         const auto low = support::vhdl_range_low(left, right, descending);
         const auto high = support::vhdl_range_high(left, right, descending);
         // A value of the type, from its position.
@@ -12215,19 +12207,10 @@ private:
             return value_at(high);
         }
         if (attribute == Attribute::ascending) {
-            if (range->direction_from_bounds) {
-                return std::nullopt;
-            }
-            return range->descending ? 0 : 1;
+            return descending ? 0 : 1;
         }
-        const auto null_range = !range->direction_from_bounds
-            && (range->null
-                || (range->descending ? left < right : left > right));
-        if (null_range) {
+        if (range->null || (descending ? left < right : left > right)) {
             return 0;
-        }
-        if (range->direction_from_bounds && left != right) {
-            return std::nullopt;
         }
         const auto distance = support::index_distance(left, right);
         return distance

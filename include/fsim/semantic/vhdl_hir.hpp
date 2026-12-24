@@ -1212,6 +1212,10 @@ struct AliasSignature {
     std::optional<SubtypeIndication> result;
 };
 
+/// The index ranges among `constraints`, by dimension.
+[[nodiscard]] std::vector<const RangeConstraint*> index_ranges(
+    std::span<const RangeConstraint> constraints);
+
 /// `array` with its index range left open.
 [[nodiscard]] SubtypeIndication without_index_range(SubtypeIndication array);
 

@@ -20429,8 +20429,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto left = hir_range_left(constraint);
             const auto right = hir_range_right(constraint);
             if (!left || !right
-                || (*left != *right && !constraint.direction_from_bounds
-                    && constraint.descending != (*left > *right))) {
+                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(constraint, hir_process_scope_))) {
                 return std::nullopt;
             }
             const auto distance = index_distance(*left, *right);
@@ -26490,8 +26489,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const auto left = hir_range_left(range);
                 const auto right = hir_range_right(range);
                 if (!left || !right || range.null
-                    || (*left != *right && !range.direction_from_bounds
-                        && range.descending != (*left > *right))) {
+                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range, hir_process_scope_))) {
                     return std::nullopt;
                 }
                 return std::pair { *left, *right };
@@ -26772,8 +26770,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const auto right = hir_range_right(range);
                 if (range.kind != semantic::vhdl::RangeKind::array_index
                     || range.null || !left || !right
-                    || (*left != *right && !range.direction_from_bounds
-                        && range.descending != (*left > *right))) {
+                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range, hir_process_scope_))) {
                     return std::nullopt;
                 }
                 if (array->array_dimensions[dimension].constraint) {
@@ -27142,8 +27139,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 && *selected >= std::min(*left, *right)
                 && *selected <= std::max(*left, *right);
             if (!range || range->null || !in_range
-                || (*left != *right && !range->direction_from_bounds
-                    && range->descending != (*left > *right))) {
+                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(*range, hir_process_scope_))) {
                 return std::nullopt;
             }
             const auto ordinal = index_distance(*selected, *right);
@@ -38476,9 +38472,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 const auto left = hir_range_left(range);
                 const auto right = hir_range_right(range);
                 // (A range written as a name: the named range's direction.)
-                const auto descending = range.direction_from_bounds
-                    ? hir_vhdl_range_direction(range, hir_process_scope_)
-                    : std::optional<bool> { range.descending };
+                const auto descending = hir_vhdl_range_direction(range, hir_process_scope_);
                 return left && right && descending
                     && (*descending ? *left < *right : *left > *right);
             }();
@@ -38565,9 +38559,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 if (!choice) {
                     return NullFit::no;
                 }
-                const auto choice_descending = choice->direction_from_bounds
-                    ? hir_vhdl_range_direction(*choice, hir_process_scope_)
-                    : std::optional<bool> { choice->descending };
+                const auto choice_descending = hir_vhdl_range_direction(*choice, hir_process_scope_);
                 if (!choice_descending) {
                     return NullFit::no;
                 }

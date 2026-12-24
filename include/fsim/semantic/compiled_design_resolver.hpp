@@ -622,6 +622,11 @@ public:
     effective_vhdl_subtype(
         const vhdl::SubtypeIndication&, ScopeId use_scope) const;
 
+    /// Whether a range descends (5.2.1); of a range written as a name, the
+    /// range it denotes decides (16.2.3). None when only run time knows.
+    [[nodiscard]] std::optional<bool> vhdl_range_descending(
+        const vhdl::RangeConstraint&) const;
+
     /// Resolve a constant object's subtype and infer per-dimension bounds
     /// from a positional nested aggregate when every unconstrained index is
     /// the exact predefined STD.STANDARD NATURAL subtype.
@@ -891,5 +896,12 @@ private:
 [[nodiscard]] bool systemverilog_type_signed(const SpecializedHirUnit& unit,
     const sv::TypeReference& type,
     std::optional<ScopeId> use_scope = std::nullopt);
+
+/// CompiledDesignResolver::vhdl_range_descending of a range of the unit, or
+/// of the design outside any specialization.
+[[nodiscard]] std::optional<bool> vhdl_range_descending(
+    const SpecializedHirUnit&, const vhdl::RangeConstraint&);
+[[nodiscard]] std::optional<bool> vhdl_range_descending(
+    const CompiledDesign&, const vhdl::RangeConstraint&);
 
 } // namespace fsim::semantic

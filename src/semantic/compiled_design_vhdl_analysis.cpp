@@ -6197,7 +6197,8 @@ private:
     }
 
     /// One index range of a view or of the part it views: its left bound
-    /// (static, and as written) and its direction, each when known.
+    /// (static, and as written) and its direction, each when known. A range
+    /// written as a name (`x'range`) has its 'ASCENDING read where it is used.
     struct ViewIndexRange {
         std::optional<std::int64_t> left;
         std::optional<ExpressionId> left_expression;
@@ -6211,8 +6212,6 @@ private:
         result.left_expression = range.left_expression;
         if (!range.direction_from_bounds) {
             result.descending = range.descending;
-        } else if (range.left && range.right && *range.left != *range.right) {
-            result.descending = *range.left > *range.right;
         }
         return result;
     }

@@ -1019,8 +1019,11 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
           // range is the resolved mark's, 6.4.2.3); so do a REAL element
           // and one of a STANDARD enumeration type (SEVERITY_LEVEL, ...):
           // their packed width is a representation, not an index range
-          // (5.2.5, 5.2.2, 6.3).
+          // (5.2.5, 5.2.2, 6.3). So does one with an index constraint: the
+          // packed range has no place for the direction a range name gives
+          // (5.2.1, 16.2.3).
           member_type.named_type.empty() && !member_type.integer_range
+                  && member_type.vhdl_array_constraints.empty()
                   && member_type.domain != ValueDomain::Integer
                   && member_type.systemverilog_scalar
                       != SystemVerilogScalarKind::Real

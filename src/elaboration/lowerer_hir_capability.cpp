@@ -1457,13 +1457,11 @@ first_class_with_declaration_identity(
                         ? unit.evaluate_integral_expression(
                               *range.right_expression)
                         : std::nullopt;
-                if (!left || !right) {
-                    return false;
-                }
-                const bool descending = range.direction_from_bounds
-                    ? *left > *right
-                    : range.descending;
-                return descending ? *left < *right : *left > *right;
+                const auto descending = left && right
+                    ? semantic::vhdl_range_descending(unit, range)
+                    : std::nullopt;
+                return descending
+                    && (*descending ? *left < *right : *left > *right);
             };
         // A null element constraint (`t(0 to 3)(6 to 5)`) makes the whole
         // array null too (IEEE 1076-2008 5.3.2.1).
@@ -5519,9 +5517,7 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
         if (selected_range != nullptr) {
             const auto left = hir_range_left(*selected_range);
             const auto right = hir_range_right(*selected_range);
-            const auto descending = selected_range->direction_from_bounds
-                ? hir_vhdl_range_direction(*selected_range, process_scope)
-                : std::optional<bool> { selected_range->descending };
+            const auto descending = hir_vhdl_range_direction(*selected_range, process_scope);
             auto element_width = std::optional<std::size_t> { 1U };
             if (array != nullptr) {
                 const auto element = array->element_subtype
@@ -5841,337 +5837,84 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
     }
     const auto resolve = [&](const auto& self,
                              const semantic::vhdl::RangeConstraint& source,
-                             const std::size_t depth,
                              std::unordered_set<std::uint32_t>& visiting)
         -> std::optional<bool> {
-        if (!source.direction_from_bounds) {
-            return source.descending;
-        }
-        if (!source.left_expression
-            || !source.right_expression
+        const auto declared = semantic::vhdl_range_descending(
+            *specialized_hir_unit_, source);
+        if (declared || !source.left_expression
             || !visiting.insert(source.left_expression->value()).second) {
-            return std::nullopt;
+            return declared;
         }
-        const auto finish = [&](std::optional<bool> result) {
-            visiting.erase(source.left_expression->value());
-            return result;
-        };
+        // The declarations do not give it: the range of an object whose
+        // bounds come from the call or the signal lowered here (16.2.3).
         const auto left_expression = specialized_hir_unit_->find_expression(
             *source.left_expression);
-        const auto right_expression = specialized_hir_unit_->find_expression(
-            *source.right_expression);
         if (!left_expression || left_expression->vhdl == nullptr
-            || !right_expression || right_expression->vhdl == nullptr
-            || left_expression->vhdl->kind
-                != semantic::vhdl::ExpressionKind::call
-            || right_expression->vhdl->kind
-                != semantic::vhdl::ExpressionKind::call) {
-            return finish(std::nullopt);
+            || left_expression->vhdl->operands.empty()) {
+            return std::nullopt;
         }
         const auto& left_call = *left_expression->vhdl;
-        const auto& right_call = *right_expression->vhdl;
-        const bool reverse_range = hir_attribute_is(left_call, Attribute::right)
-            && hir_attribute_is(right_call, Attribute::left);
-        if ((!reverse_range
-                && (!hir_attribute_is(left_call, Attribute::left)
-                    || !hir_attribute_is(right_call, Attribute::right)))
-            || left_call.scope != right_call.scope
-            || left_call.operands.empty()
-            || left_call.operands.size() > 2U
-            || right_call.operands.size() != left_call.operands.size()) {
-            return finish(std::nullopt);
+        const bool reverse_range = hir_attribute_is(left_call, Attribute::right);
+        if (!reverse_range && !hir_attribute_is(left_call, Attribute::left)) {
+            return std::nullopt;
         }
-        // `T'right to|downto T'left` runs against the prefix's direction.
         const auto oriented = [&](const std::optional<bool> direction) {
-            return finish(direction
-                    ? std::optional<bool> { *direction != reverse_range }
-                    : std::nullopt);
+            return direction ? std::optional { *direction != reverse_range }
+                             : std::nullopt;
         };
-        // A range expression's range record gives its direction (IEEE
-        // 1076-2019 5.3.3.2, 5.2.1).
-        if (left_call.operands.size() == 1U) {
-            if (const auto direction = hir_vhdl_range_record_element(
-                    left_call.operands.front(), "direction")) {
-                const auto position = hir_constant_integer(direction->value);
-                return oriented(position
-                        ? std::optional<bool> { *position == 1 }
-                        : std::nullopt);
-            }
-        }
-        const auto same_operand_source = [&](const auto& same,
-                                               const semantic::ExpressionId left,
-                                               const semantic::ExpressionId right,
-                                               const std::size_t operand_depth) {
-            if (left == right) {
-                return true;
-            }
-            const auto lhs = specialized_hir_unit_->find_expression(left);
-            const auto rhs = specialized_hir_unit_->find_expression(right);
-            if (!lhs || !rhs || lhs->vhdl == nullptr
-                || rhs->vhdl == nullptr
-                || lhs->vhdl->source != rhs->vhdl->source
-                || lhs->vhdl->scope != rhs->vhdl->scope
-                || lhs->vhdl->kind != rhs->vhdl->kind
-                || lhs->vhdl->text != rhs->vhdl->text
-                || lhs->vhdl->marker != rhs->vhdl->marker
-                || lhs->vhdl->marker_argument != rhs->vhdl->marker_argument
-                || lhs->vhdl->referenced_name
-                    != rhs->vhdl->referenced_name
-                || lhs->vhdl->argument_names
-                    != rhs->vhdl->argument_names
-                || lhs->vhdl->operands.size()
-                    != rhs->vhdl->operands.size()) {
-                return false;
-            }
-            for (std::size_t index = 0U;
-                index < lhs->vhdl->operands.size(); ++index) {
-                if (!same(same, lhs->vhdl->operands[index],
-                        rhs->vhdl->operands[index], operand_depth + 1U)) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        for (std::size_t index = 0U;
-            index < left_call.operands.size(); ++index) {
-            if (!same_operand_source(same_operand_source,
-                    left_call.operands[index], right_call.operands[index],
-                    0U)) {
-                return finish(std::nullopt);
-            }
-        }
+        const auto prefix_id = left_call.operands.front();
         std::size_t dimension { };
         if (left_call.operands.size() == 2U) {
-            const auto left_dimension = hir_constant_integer(
-                left_call.operands[1]);
-            const auto right_dimension = hir_constant_integer(
-                right_call.operands[1]);
-            if (!left_dimension || !right_dimension
-                || *left_dimension <= 0
-                || *left_dimension != *right_dimension
-                || static_cast<std::uint64_t>(*left_dimension)
-                    > std::numeric_limits<std::size_t>::max()) {
-                return finish(std::nullopt);
+            const auto written = hir_constant_integer(left_call.operands[1]);
+            if (!written || *written <= 0) {
+                return std::nullopt;
             }
-            dimension = static_cast<std::size_t>(*left_dimension - 1);
-        }
-        const auto prefix_id = left_call.operands.front();
-        auto prefix_subtype = hir_vhdl_expression_subtype(prefix_id);
-        if (!prefix_subtype) {
-            prefix_subtype = hir_vhdl_type_actual(prefix_id);
+            dimension = static_cast<std::size_t>(*written - 1);
+        } else if (const auto direction
+            = hir_vhdl_range_record_element(prefix_id, "direction")) {
+            // A range expression's range record (IEEE 1076-2019 5.3.3.2).
+            const auto position = hir_constant_integer(direction->value);
+            return oriented(position ? std::optional { *position == 1 }
+                                     : std::nullopt);
         }
         const auto prefix_declaration = hir_referenced_declaration(prefix_id);
         if (prefix_declaration) {
-            const auto callable_range = hir_vhdl_callable_formal_range(
-                *prefix_declaration, dimension);
-            if (callable_range) {
-                if (!*callable_range) {
-                    return finish(std::nullopt);
-                }
-                return oriented((**callable_range).descending);
+            if (const auto formal = hir_vhdl_callable_formal_range(
+                    *prefix_declaration, dimension)) {
+                return *formal ? oriented((**formal).descending) : std::nullopt;
             }
         }
-        const auto prefix_declaration_record = prefix_declaration
-            ? specialized_hir_unit_->find_declaration(*prefix_declaration)
+        if (const auto subtype = hir_vhdl_expression_subtype(prefix_id)) {
+            const auto ranges = semantic::vhdl::index_ranges(subtype->constraints);
+            if (dimension < ranges.size()) {
+                return oriented(support::with_stack(
+                    [&] { return self(self, *ranges[dimension], visiting); }));
+            }
+        }
+        if (const auto shape = hir_vhdl_shape(prefix_id);
+            shape && dimension < shape->ranges.size()
+            && shape->ranges[dimension]) {
+            return oriented(shape->ranges[dimension]->descending);
+        }
+        const auto binding = prefix_declaration
+            ? hir_runtime_binding(*prefix_declaration, process_scope, false)
             : std::nullopt;
-        const auto prefix_expression
-            = specialized_hir_unit_->find_expression(prefix_id);
-        const bool proven_type_prefix =
-            (prefix_declaration_record
-                && prefix_declaration_record->vhdl != nullptr
-                && (prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::type
-                    || prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::subtype
-                    || prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::generic_type))
-            || (!prefix_declaration
-                && prefix_expression
-                && prefix_expression->vhdl != nullptr
-                && prefix_expression->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::name
-                && prefix_subtype
-                && prefix_subtype->type_mark.target.valid());
-        auto prefix_type_id = prefix_subtype
-                && prefix_subtype->type_mark.target.valid()
-            ? prefix_subtype->type_mark.target
-            : semantic::TypeId { };
-        if (!prefix_type_id.valid() && prefix_declaration_record) {
-            if (prefix_declaration_record->vhdl != nullptr
-                && prefix_declaration_record->vhdl->declared_type) {
-                prefix_type_id
-                    = *prefix_declaration_record->vhdl->declared_type;
+        if (binding && binding->signal
+            && static_cast<std::size_t>(hir_signal_info_id(*binding->signal))
+                < design_.signal_info_.size()) {
+            const auto& signal = design_.signal_info_[
+                static_cast<std::size_t>(hir_signal_info_id(*binding->signal))];
+            if (signal.vhdl_array
+                && dimension < signal.vhdl_array->dimensions.size()
+                && signal.vhdl_array->dimensions[dimension].range) {
+                return oriented(
+                    signal.vhdl_array->dimensions[dimension].range->descending);
             }
         }
-        const auto* prefix_array = prefix_type_id.valid()
-            ? vhdl_array_definition(
-                  *specialized_hir_unit_, prefix_type_id)
-            : nullptr;
-        std::vector<const semantic::vhdl::RangeConstraint*>
-            prefix_constraints;
-        if (prefix_subtype) {
-            for (const auto& constraint : prefix_subtype->constraints) {
-                if (constraint.kind
-                    == semantic::vhdl::RangeKind::array_index) {
-                    prefix_constraints.push_back(&constraint);
-                }
-            }
-        }
-        const semantic::vhdl::RangeConstraint* prefix_range { };
-        const bool complete_prefix_constraints
-            = prefix_array == nullptr
-            || prefix_constraints.size()
-                == prefix_array->array_dimensions.size();
-        const bool fully_constrained_declared_type
-            = prefix_array != nullptr
-            && !prefix_array->array_dimensions.empty()
-            && std::ranges::all_of(
-                prefix_array->array_dimensions,
-                [](const semantic::vhdl::ArrayDimension& array_dimension) {
-                    return array_dimension.constraint.has_value();
-                });
-        const bool authoritative_type_dimensions = proven_type_prefix
-            || (prefix_declaration_record
-                && prefix_constraints.empty()
-                && fully_constrained_declared_type);
-        if (complete_prefix_constraints
-            && dimension < prefix_constraints.size()) {
-            prefix_range = prefix_constraints[dimension];
-        }
-        if (prefix_range == nullptr && authoritative_type_dimensions
-            && prefix_array != nullptr
-            && dimension < prefix_array->array_dimensions.size()
-            && prefix_array->array_dimensions[dimension].constraint) {
-            prefix_range
-                = &*prefix_array->array_dimensions[dimension].constraint;
-        }
-        if (prefix_range != nullptr) {
-            const auto direction = prefix_range->direction_from_bounds
-                ? support::with_stack([&] { return self(self, *prefix_range, depth + 1U, visiting); })
-                : std::optional<bool> { prefix_range->descending };
-            return oriented(direction);
-        }
-        // Otherwise the prefix value's shape: a member or element of an
-        // object whose bounds come from its actual (16.2.3).
-        if (!proven_type_prefix) {
-            if (const auto shape = hir_vhdl_shape(prefix_id);
-                shape && dimension < shape->ranges.size()
-                && shape->ranges[dimension]) {
-                return oriented(shape->ranges[dimension]->descending);
-            }
-        }
-        // A generated range can be written as `index_subtype'left to
-        // index_subtype'right` when an array subtype names a scalar index
-        // subtype. In that case the prefix is a scalar type, not an array;
-        // its INTEGER/ENUMERATION/DISCRETE range carries the declared
-        // direction needed to resolve the generated array-index range.
-        // Keep this separate from array constraints so an unrelated scalar
-        // object's bounds are never used as an array's occurrence range.
-        const semantic::vhdl::RangeConstraint* scalar_prefix_range { };
-        if (prefix_array == nullptr && prefix_subtype) {
-            const auto found = std::ranges::find_if(
-                prefix_subtype->constraints,
-                [](const semantic::vhdl::RangeConstraint& candidate) {
-                    return candidate.kind
-                            == semantic::vhdl::RangeKind::integer
-                        || candidate.kind
-                            == semantic::vhdl::RangeKind::enumeration
-                        || candidate.kind
-                            == semantic::vhdl::RangeKind::discrete;
-                });
-            if (found != prefix_subtype->constraints.end()) {
-                scalar_prefix_range = &*found;
-            }
-            const auto scalar_range_kind = [](
-                const semantic::vhdl::RangeConstraint& candidate) {
-                return candidate.kind
-                        == semantic::vhdl::RangeKind::integer
-                    || candidate.kind
-                        == semantic::vhdl::RangeKind::enumeration
-                    || candidate.kind
-                        == semantic::vhdl::RangeKind::discrete;
-            };
-            const auto scalar_range_in_type_chain =
-                [&](semantic::TypeId scalar_type_id)
-                -> const semantic::vhdl::RangeConstraint* {
-                std::unordered_set<std::uint32_t> scalar_types;
-                while (scalar_type_id.valid()
-                    && scalar_types.insert(scalar_type_id.value()).second) {
-                    const auto type = specialized_hir_unit_->find_type(
-                        scalar_type_id);
-                    if (!type || type->vhdl == nullptr) {
-                        break;
-                    }
-                    if (type->vhdl->scalar_range
-                        && scalar_range_kind(*type->vhdl->scalar_range)) {
-                        return &*type->vhdl->scalar_range;
-                    }
-                    if (type->vhdl->form
-                            != semantic::vhdl::TypeForm::subtype
-                        && type->vhdl->form
-                            != semantic::vhdl::TypeForm::alias) {
-                        break;
-                    }
-                    const auto& base = type->vhdl->base;
-                    const auto base_range = std::ranges::find_if(
-                        base.constraints, scalar_range_kind);
-                    if (base_range != base.constraints.end()) {
-                        return &*base_range;
-                    }
-                    scalar_type_id = base.type_mark.target;
-                }
-                return nullptr;
-            };
-            const auto declaration_is_type_prefix
-                = prefix_declaration_record
-                && prefix_declaration_record->vhdl != nullptr
-                && (prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::type
-                    || prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::subtype
-                    || prefix_declaration_record->vhdl->form
-                        == semantic::vhdl::DeclarationForm::generic_type);
-            if (declaration_is_type_prefix
-                && prefix_declaration_record->vhdl->declared_type) {
-                if (const auto declared_range = scalar_range_in_type_chain(
-                        *prefix_declaration_record->vhdl->declared_type)) {
-                    scalar_prefix_range = declared_range;
-                }
-            }
-            if (scalar_prefix_range == nullptr) {
-                scalar_prefix_range
-                    = scalar_range_in_type_chain(prefix_type_id);
-            }
-        }
-        if (scalar_prefix_range != nullptr) {
-            const auto direction = scalar_prefix_range->direction_from_bounds
-                ? support::with_stack([&] { return self(self, *scalar_prefix_range, depth + 1U, visiting); })
-                : std::optional<bool> { scalar_prefix_range->descending };
-            return oriented(direction);
-        }
-        if (prefix_declaration) {
-            const auto binding = hir_runtime_binding(
-                *prefix_declaration, process_scope, false);
-            if (binding && binding->signal
-                && static_cast<std::size_t>(hir_signal_info_id(*binding->signal))
-                    < design_.signal_info_.size()) {
-                const auto& signal = design_.signal_info_[
-                    static_cast<std::size_t>(hir_signal_info_id(*binding->signal))];
-                if (signal.vhdl_array
-                    && dimension
-                        < signal.vhdl_array->dimensions.size()) {
-                    const auto& actual_range = signal.vhdl_array->dimensions[
-                        dimension].range;
-                    if (actual_range) {
-                        return oriented(actual_range->descending);
-                    }
-                }
-            }
-        }
-        return finish(std::nullopt);
+        return std::nullopt;
     };
     std::unordered_set<std::uint32_t> visiting;
-    return resolve(resolve, range, 0U, visiting);
+    return resolve(resolve, range, visiting);
 }
 
 std::optional<Lowerer::HirConstantSelection>
@@ -6929,13 +6672,9 @@ bool Lowerer::hir_vhdl_static_index_outside(
     const auto dimension_range = [&](const std::size_t dimension)
         -> std::optional<StaticRange> {
         const semantic::vhdl::RangeConstraint* range = nullptr;
-        std::size_t position { };
-        for (const auto& constraint : subtype->constraints) {
-            if (constraint.kind == semantic::vhdl::RangeKind::array_index
-                && position++ == dimension) {
-                range = &constraint;
-                break;
-            }
+        if (const auto ranges = semantic::vhdl::index_ranges(subtype->constraints);
+            dimension < ranges.size()) {
+            range = ranges[dimension];
         }
         if (range == nullptr && subtype->constraints.empty() && type != nullptr
             && dimension < type->array_dimensions.size()
@@ -15290,6 +15029,15 @@ Lowerer::hir_runtime_binding(
             && std::ranges::any_of(
                 signal.vhdl_array->dimensions,
                 [](const auto& dimension) { return dimension.null; });
+        if (result.width == 0U && !signal.vhdl_array
+            && declaration->vhdl != nullptr && declaration->vhdl->subtype) {
+            // UNSIGNED and SIGNED have no array metadata.
+            const auto effective
+                = hir_effective_vhdl_subtype(*declaration->vhdl->subtype);
+            null_vhdl_array = effective
+                && vhdl_null_array_subtype(*specialized_hir_unit_, *effective,
+                    vhdl_standard_ >= frontend::VhdlStandard::Vhdl2008);
+        }
         const auto valid_signal_profile = !result.name.empty()
             && (result.width != 0U || null_vhdl_array)
             && scalar_domain(result.domain)
@@ -19808,9 +19556,7 @@ bool Lowerer::can_lower_hir_string_expression(
             const auto& range = effective_context->constraints.front();
             const auto left = hir_range_left(range);
             const auto right = hir_range_right(range);
-            const auto descending = range.direction_from_bounds
-                ? hir_vhdl_range_direction(range, process_scope)
-                : std::optional<bool> { range.descending };
+            const auto descending = hir_vhdl_range_direction(range, process_scope);
             if ((width && *width == 0U)
                 || (left && right && descending
                     && (*descending ? *left < *right : *left > *right))) {
@@ -34738,9 +34484,7 @@ Lowerer::hir_vhdl_constant_array_shape(
         const auto resolve_range = [&](const auto& range) {
             const auto left = hir_range_left(range);
             const auto right = hir_range_right(range);
-            const auto descending = range.direction_from_bounds
-                ? hir_vhdl_range_direction(range, declaration->vhdl->scope)
-                : std::optional { range.descending };
+            const auto descending = hir_vhdl_range_direction(range, declaration->vhdl->scope);
             return std::tuple { left, right, descending, range.null };
         };
         const auto object_shape = resolve_range(*outer_range);
@@ -34770,9 +34514,7 @@ Lowerer::hir_vhdl_constant_array_shape(
         : outer_range->right_expression
         ? hir_constant_integer(*outer_range->right_expression)
         : std::nullopt;
-    const auto descending = outer_range->direction_from_bounds
-        ? hir_vhdl_range_direction(*outer_range, declaration->vhdl->scope)
-        : std::optional { outer_range->descending };
+    const auto descending = hir_vhdl_range_direction(*outer_range, declaration->vhdl->scope);
     if (!left || !right || !descending
         || (*left != *right && *descending != (*left > *right))
         || (*descending ? *left < *right : *left > *right)) {
@@ -35655,18 +35397,21 @@ Lowerer::compute_hir_vhdl_array_selection(
         const auto count = left && right && !range->null
             ? index_distance(*left, *right) + 1U
             : 0U;
+        const auto known_direction = range != nullptr
+            ? hir_vhdl_range_direction(*range, hir_process_scope_)
+            : std::nullopt;
         if (!left || !right
             || (!null_object
                 && (count == 0U || count > selected_width
                     || selected_width % count != 0U
-                    || (*left != *right && !range->direction_from_bounds
-                        && range->descending != (*left > *right))))) {
+                    || semantic::vhdl_range::may_be_null(*left, *right, known_direction)))) {
             return std::nullopt;
         }
-        const auto range_descending
-            = range->direction_from_bounds && *left != *right
-            ? *left > *right
-            : range->descending;
+        if (!known_direction && null_object) {
+            return std::nullopt;
+        }
+        // Outside a null object the check above leaves no null range.
+        const bool range_descending = known_direction.value_or(range->descending);
         // In a null object each index is checked against its own range
         // when evaluated; a null one admits no value (LOW > HIGH).
         if (null_object) {

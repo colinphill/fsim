@@ -623,17 +623,18 @@ private:
         const SourceSpanId source)
     {
         for (std::size_t dimension = 1U; dimension <= count; ++dimension) {
-            const auto bound = [&](const char* attribute) {
+            const auto bound = [&](const vhdl::PredefinedAttribute identity,
+                                   const char* attribute) {
                 std::vector<ExpressionId> operands { prefix() };
                 if (count > 1U) {
                     operands.push_back(literal(dimension, scope, origin, source));
                 }
-                return call(attribute, std::move(operands), scope, origin, source);
+                return call(identity, attribute, std::move(operands), scope, origin, source);
             };
             RangeConstraint range;
             range.kind = vhdl::RangeKind::array_index;
-            range.left_expression = bound("'left");
-            range.right_expression = bound("'right");
+            range.left_expression = bound(vhdl::PredefinedAttribute::left, "'left");
+            range.right_expression = bound(vhdl::PredefinedAttribute::right, "'right");
             range.descending = true;
             range.source = source;
             range.direction_from_bounds = true;
@@ -672,7 +673,7 @@ private:
 
     ExpressionId element_expression(const vhdl::Name& mark, const ScopeId scope, const OriginId origin)
     {
-        return call("'element", { name_expression(mark, scope, origin) }, scope, origin, mark.source);
+        return call(vhdl::PredefinedAttribute::element, "'element", { name_expression(mark, scope, origin) }, scope, origin, mark.source);
     }
 
     ExpressionId member_expression(const std::string& member, const ExpressionId prefix,
@@ -685,7 +686,8 @@ private:
         return add(std::move(expression));
     }
 
-    ExpressionId call(const char* attribute, std::vector<ExpressionId> operands,
+    ExpressionId call(const vhdl::PredefinedAttribute identity, const char* attribute,
+        std::vector<ExpressionId> operands,
         const ScopeId scope, const OriginId origin, const SourceSpanId source)
     {
         auto expression = made(vhdl::ExpressionKind::call, attribute, scope, origin, source);
@@ -694,6 +696,7 @@ private:
         designator.canonical = attribute;
         designator.source = source;
         expression.referenced_name = std::move(designator);
+        expression.predefined_attribute = identity;
         expression.operands = std::move(operands);
         return add(std::move(expression));
     }

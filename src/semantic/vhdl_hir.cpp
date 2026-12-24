@@ -340,11 +340,30 @@ SubtypeIndication constrained_element_subtype(
     return constrained_element_subtype(owner, record_element_identifier(element), element.subtype);
 }
 
+namespace {
+
+    bool is_index_range(const RangeConstraint& range)
+    {
+        return range.kind == RangeKind::array_index;
+    }
+
+} // namespace
+
+std::vector<const RangeConstraint*> index_ranges(
+    const std::span<const RangeConstraint> constraints)
+{
+    std::vector<const RangeConstraint*> ranges;
+    for (const auto& range : constraints) {
+        if (is_index_range(range)) {
+            ranges.push_back(&range);
+        }
+    }
+    return ranges;
+}
+
 SubtypeIndication without_index_range(SubtypeIndication array)
 {
-    std::erase_if(array.constraints, [](const RangeConstraint& range) {
-        return range.kind == RangeKind::array_index;
-    });
+    std::erase_if(array.constraints, is_index_range);
     array.unconstrained = true;
     array.executable_width.reset();
     return array;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "elaboration_vhdl_configuration_hir.hpp"
+#include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/active_set.hpp"
 #include "fsim/support/vhdl_range_bounds.hpp"
@@ -467,12 +468,14 @@ std::optional<std::int64_t> static_range_bound(
     if (!left || !right) {
         return std::nullopt;
     }
-    // A direction inherited from a referenced range is not known here; its
-    // bounds then give it.
-    const bool descending = range->direction_from_bounds
-        ? *left > *right
-        : range->descending;
     using Attribute = semantic::vhdl::PredefinedAttribute;
+    const auto direction = attribute == Attribute::left || attribute == Attribute::right
+        ? std::optional { false }
+        : semantic::vhdl_range_descending(compiled, *range);
+    if (!direction) {
+        return std::nullopt;
+    }
+    const bool descending = *direction;
     switch (attribute) {
     case Attribute::left:
         return left;

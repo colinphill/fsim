@@ -20226,11 +20226,8 @@ Lowerer::compute_hir_vhdl_function_result_proof(
                     const auto left = hir_range_left(returned_range);
                     const auto right = hir_range_right(returned_range);
                     const auto descending
-                        = returned_range.direction_from_bounds
-                        ? hir_vhdl_range_direction(
-                              returned_range, process_scope)
-                        : std::optional<bool> {
-                              returned_range.descending };
+                        = hir_vhdl_range_direction(
+                              returned_range, process_scope);
                     const bool null_range = left && right && descending
                         && ((returned_range.null
                                 && !returned_range.direction_from_bounds)
@@ -20769,15 +20766,12 @@ Lowerer::compute_hir_vhdl_function_result_proof(
                 }
                 right = evaluated;
             }
-            if (!left || !right) {
+            const auto descending
+                = hir_vhdl_range_direction(constraint, hir_process_scope_);
+            if (!left || !right || !descending) {
                 return std::nullopt;
             }
-            return HirPackedRange {
-                *left,
-                *right,
-                constraint.direction_from_bounds
-                    ? *left > *right : constraint.descending,
-            };
+            return HirPackedRange { *left, *right, *descending };
         };
         const auto resolved_type_id = [&](
             const semantic::vhdl::SubtypeIndication& subtype)
@@ -23069,11 +23063,8 @@ Lowerer::hir_vhdl_predefined_string_concat_length(
                         const auto left = hir_range_left(constraint);
                         const auto right = hir_range_right(constraint);
                         const auto descending
-                            = constraint.direction_from_bounds
-                            ? hir_vhdl_range_direction(
-                                  constraint, process_scope)
-                            : std::optional<bool> {
-                                  constraint.descending };
+                            = hir_vhdl_range_direction(
+                                  constraint, process_scope);
                         if (constraint.kind
                                 == semantic::vhdl::RangeKind::array_index
                             && left && right && descending) {
@@ -28733,9 +28724,7 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_single_index_range(
     }
     const auto left = hir_range_left(*index_range);
     const auto right = hir_range_right(*index_range);
-    const auto descending = index_range->direction_from_bounds
-        ? hir_vhdl_range_direction(*index_range, use_scope)
-        : std::optional<bool> { index_range->descending };
+    const auto descending = hir_vhdl_range_direction(*index_range, use_scope);
     if (!left || !right || !descending) {
         return std::nullopt;
     }
@@ -31226,13 +31215,11 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                         != actual_effective->constraints.end()) {
                         const auto left = hir_range_left(*constraint);
                         const auto right = hir_range_right(*constraint);
-                        if (left && right) {
-                            const auto descending
-                                = constraint->direction_from_bounds
-                                    ? *left > *right
-                                    : constraint->descending;
+                        const auto descending = hir_vhdl_range_direction(
+                            *constraint, hir_process_scope_);
+                        if (left && right && descending) {
                             range = HirPackedRange {
-                                *left, *right, descending };
+                                *left, *right, *descending };
                             null_actual_range = true;
                         }
                     }
@@ -31304,9 +31291,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 const auto& row_range = nested.constraints.front();
                 const auto row_left = hir_range_left(row_range);
                 const auto row_right = hir_range_right(row_range);
-                const auto row_descending = row_range.direction_from_bounds
-                    ? hir_vhdl_range_direction(row_range, hir_process_scope_)
-                    : std::optional<bool> { row_range.descending };
+                const auto row_descending = hir_vhdl_range_direction(row_range, hir_process_scope_);
                 if (row_range.kind
                         != semantic::vhdl::RangeKind::array_index
                     || row_range.null || !row_left || !row_right
@@ -33436,9 +33421,7 @@ bool Lowerer::emit_hir_callable_scalar_range_check(
     const auto descending
         = captured != nullptr
         ? std::optional<bool> { captured->descending }
-        : range->direction_from_bounds
-        ? hir_vhdl_range_direction(*range, range_scope)
-        : std::optional<bool> { range->descending };
+        : hir_vhdl_range_direction(*range, range_scope);
     if (left && right) {
         const bool directionally_null = descending
             && (*descending ? *left < *right : *left > *right);
