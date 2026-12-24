@@ -241,7 +241,7 @@ end package;
 use work.Nested_Enumeration_Component_Types.all;
 package Nested_Enumeration_Component_Profiles is
   component Nested_Enumeration_Leaf is
-    port (Value : in Active_Mode_T);
+    port (Target_Value : in Active_Mode_T);
   end component;
 end package;
 

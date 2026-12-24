@@ -1011,20 +1011,20 @@ architecture rtl of Array_Top is
   end component;
   component Array_Generic_Boundary_Child is
     generic (
-      Component_Rows : positive := 2;
-      Component_Columns : positive := 3
+      Rows : positive := 2;
+      Columns : positive := 3
     );
     port (
       Matrix_Input : in Boundary_Matrix_T(
-        0 to Component_Rows - 1,
-        Component_Columns downto 1);
+        0 to Rows - 1,
+        Columns downto 1);
       Matrix_Output : out Boundary_Matrix_T(
-        0 to Component_Rows - 1,
-        Component_Columns downto 1);
+        0 to Rows - 1,
+        Columns downto 1);
       Cells_Input : in Boundary_Cells_T(
-        0 to Component_Rows - 1);
+        0 to Rows - 1);
       Cells_Output : out Boundary_Cells_T(
-        0 to Component_Rows - 1)
+        0 to Rows - 1)
     );
   end component;
   function Local_Cells_Copy(
@@ -1266,8 +1266,8 @@ begin
     );
   generic_boundary : Array_Generic_Boundary_Child
     generic map (
-      Component_Rows => 2,
-      Component_Columns => 3
+      Rows => 2,
+      Columns => 3
     )
     port map (
       Matrix_Input => Generic_Boundary_Matrix_Input,

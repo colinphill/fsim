@@ -52,22 +52,22 @@ architecture rtl of component_top is
   signal direct_input : std_logic_vector(8 downto 0);
   signal direct_output : std_logic_vector(8 downto 0);
   component component_leaf is
-    generic (constant component_width : in positive := 4);
+    generic (constant entity_width : in positive := 4);
     port (
-      component_input :
-        in std_logic_vector(component_width - 1 downto 0);
-      component_output :
-        out std_logic_vector(component_width - 1 downto 0));
+      entity_input :
+        in std_logic_vector(entity_width - 1 downto 0);
+      entity_output :
+        out std_logic_vector(entity_width - 1 downto 0));
   end component component_leaf;
 begin
   positional_child: component_leaf
     generic map (4)
     port map (first_input, first_output);
   default_child: component_leaf
-    generic map (component_width => open)
+    generic map (entity_width => open)
     port map (
-      component_input => second_input,
-      component_output => second_output);
+      entity_input => second_input,
+      entity_output => second_output);
   direct_open_child: entity work.component_leaf(rtl)
     generic map (entity_width => open)
     port map (direct_input, direct_output);
@@ -672,6 +672,20 @@ architecture rtl of nonvalue_component_top is
       component_input : in component_t;
       component_output : out component_t);
   end component;
+  -- Default binding pairs generics and ports of the same name (7.3.3).
+  component named_component_leaf is
+    generic (
+      type entity_t;
+      function entity_function(value : entity_t)
+        return entity_t is <>;
+      procedure entity_procedure(
+        variable value : inout entity_t) is <>;
+      package entity_helpers is new work.nonvalue_component_template
+        generic map (<>));
+    port (
+      entity_input : in entity_t;
+      entity_output : out entity_t);
+  end component;
   for configured_child : nonvalue_component_leaf
     use entity work.nonvalue_component_leaf(configured)
     generic map (
@@ -682,9 +696,9 @@ architecture rtl of nonvalue_component_top is
     port map (
       entity_input => component_input,
       entity_output => component_output);
-  for omitted_child : nonvalue_component_leaf
+  for omitted_child : named_component_leaf
     use entity work.nonvalue_component_leaf(configured);
-  for explicit_child : nonvalue_component_leaf
+  for explicit_child : named_component_leaf
     use entity work.nonvalue_component_leaf(configured);
 begin
   configured_child: nonvalue_component_leaf
@@ -696,14 +710,14 @@ begin
     port map (
       component_input => input_value,
       component_output => output_value);
-  omitted_child: nonvalue_component_leaf
+  omitted_child: named_component_leaf
     generic map (
-      component_t => integer,
-      component_helpers => helper_instance)
+      entity_t => integer,
+      entity_helpers => helper_instance)
     port map (
-      component_input => input_value,
-      component_output => omitted_output);
-  explicit_child: nonvalue_component_leaf
+      entity_input => input_value,
+      entity_output => omitted_output);
+  explicit_child: named_component_leaf
     generic map (
       integer,
       increment,
@@ -912,7 +926,7 @@ use work.first_record_types.all;
 architecture rtl of nominal_profile_top is
   signal value : packet_t;
   component nominal_profile_leaf is
-    port (source : in packet_t);
+    port (target : in packet_t);
   end component;
 begin
   child: nominal_profile_leaf port map (value);
@@ -950,7 +964,7 @@ use work.component_record_types.all;
 architecture rtl of nominal_actual_top is
   signal value : second_packet_t;
   component nominal_actual_leaf is
-    port (source : in first_packet_t);
+    port (target : in first_packet_t);
   end component;
 begin
   child: nominal_actual_leaf port map (value);
@@ -1154,7 +1168,7 @@ use work.component_default_types.all;
 architecture rtl of composite_default_top is
   signal value : packet_t;
   component composite_default_leaf is
-    port (source : in packet_t := default_packet);
+    port (target : in packet_t := default_packet);
   end component;
 begin
   child: composite_default_leaf port map (value);
@@ -1205,8 +1219,8 @@ end entity;
 architecture rtl of component_missing_nonvalue_top is
   signal value : integer;
   component component_missing_nonvalue_leaf is
-    generic (type component_t);
-    port (value : in component_t);
+    generic (type entity_t);
+    port (value : in entity_t);
   end component;
 begin
   child: component_missing_nonvalue_leaf
@@ -1240,7 +1254,7 @@ architecture rtl of component_nonvalue_profile_top is
   end function;
   component component_nonvalue_profile_leaf is
     generic (
-      function component_function(value : bit)
+      function entity_function(value : bit)
         return bit is <>);
   end component;
 begin
@@ -1272,7 +1286,7 @@ architecture rtl of component_wrong_nonvalue_top is
     return value;
   end function;
   component component_wrong_nonvalue_leaf is
-    generic (type component_t);
+    generic (type entity_t);
   end component;
 begin
   child: component_wrong_nonvalue_leaf
@@ -1305,7 +1319,7 @@ end entity;
 architecture rtl of component_missing_package_top is
   component component_missing_package_leaf is
     generic (
-      package component_helpers is new work.missing_package_template
+      package entity_helpers is new work.missing_package_template
         generic map (<>));
   end component;
 begin
@@ -1601,8 +1615,8 @@ end entity;
 architecture rtl of invalid_component_maps is
   signal value : integer;
   component mapped_leaf is
-    generic (component_amount : integer);
-    port (component_value : in integer);
+    generic (amount : integer);
+    port (value : in integer);
   end component;
 begin
   child: mapped_leaf
@@ -1632,16 +1646,16 @@ end entity;
 architecture rtl of configured_profile_top is
   signal value : integer;
   component configured_profile_leaf is
-    generic (component_amount : integer := 1);
-    port (component_value : in integer);
+    generic (amount : integer := 1);
+    port (value : in integer);
   end component;
   for child : configured_profile_leaf
     use entity work.configured_profile_leaf(rtl)
-      generic map (missing_amount => component_amount);
+      generic map (missing_amount => amount);
 begin
   child: configured_profile_leaf
-    generic map (component_amount => 2)
-    port map (component_value => value);
+    generic map (amount => 2)
+    port map (value => value);
 end architecture;
 )",
         "vhdl:work.configured_profile_top(rtl)");
@@ -1667,15 +1681,15 @@ end entity;
 architecture rtl of defaulted_port_top is
   component defaulted_port_leaf is
     port (
-      component_input : in integer := 7;
-      component_output : out integer);
+      entity_input : in integer := 7;
+      entity_output : out integer);
   end component;
 begin
   omitted_child: defaulted_port_leaf port map ();
   open_child: defaulted_port_leaf
     port map (
-      component_input => open,
-      component_output => open);
+      entity_input => open,
+      entity_output => open);
   direct_omitted_child: entity work.defaulted_port_leaf(rtl)
     port map (entity_output => open);
   direct_open_child: entity work.defaulted_port_leaf(rtl)
@@ -1756,8 +1770,8 @@ architecture rtl of expression_port_top is
   subtype nibble_t is bit_vector(3 downto 0);
   component expression_port_leaf is
     port (
-      component_input : in bit_vector(3 downto 0);
-      component_output : out bit_vector(3 downto 0));
+      entity_input : in bit_vector(3 downto 0);
+      entity_output : out bit_vector(3 downto 0));
   end component;
 begin
   literal_child: expression_port_leaf
@@ -1896,10 +1910,10 @@ use work.component_default_types.all;
 architecture rtl of composite_default_top is
   component composite_default_leaf is
     port (
-      component_mode : in mode_t := active;
-      component_packet : in packet_t :=
+      entity_mode : in mode_t := active;
+      entity_packet : in packet_t :=
         (payload => "1010", valid => '1');
-      component_lane : in nibble_t :=
+      entity_lane : in nibble_t :=
         (3 => '1', others => '0'));
   end component;
 begin
@@ -1941,10 +1955,10 @@ end architecture;
 package visible_default_profiles is
   constant bias : integer := 1;
   component visible_default_leaf is
-    generic (component_seed : integer := 2);
+    generic (entity_seed : integer := 2);
     port (
-      component_input : in integer :=
-        component_seed + bias);
+      entity_input : in integer :=
+        entity_seed + bias);
   end component;
 end package;
 entity visible_default_leaf is
@@ -1960,7 +1974,7 @@ end entity;
 architecture rtl of visible_default_top is
 begin
   child: visible_default_leaf
-    generic map (component_seed => 4)
+    generic map (entity_seed => 4)
     port map ();
 end architecture;
 )",
@@ -1998,7 +2012,7 @@ end entity;
 architecture rtl of dynamic_default_top is
   signal runtime_value : integer;
   component dynamic_default_leaf is
-    port (component_input : in integer := runtime_value);
+    port (entity_input : in integer := runtime_value);
   end component;
 begin
   child: dynamic_default_leaf port map ();
@@ -2022,11 +2036,11 @@ entity required_open_top is
 end entity;
 architecture rtl of required_open_top is
   component required_open_leaf is
-    port (component_input : in integer);
+    port (entity_input : in integer);
   end component;
 begin
   child: required_open_leaf
-    port map (component_input => open);
+    port map (entity_input => open);
 end architecture;
 )",
         "vhdl:work.required_open_top(rtl)");

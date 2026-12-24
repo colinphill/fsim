@@ -668,10 +668,10 @@ architecture rtl of configuration_top is
   signal resolved_source : std_logic;
   signal resolved_sub_elements : std_logic_vector(1 downto 0);
   component configuration_leaf is
-    generic (component_amount : integer := 1);
+    generic (amount : integer := 1);
     port (
-      component_input : in integer;
-      component_output : out integer);
+      input_value : in integer;
+      output_value : out integer);
   end component;
   component configuration_wrapper is
   end component;
@@ -683,15 +683,15 @@ architecture rtl of configuration_top is
     use entity work.configuration_marker(rtl);
 begin
   configured_child: configuration_leaf
-    generic map (component_amount => 3)
+    generic map (amount => 3)
     port map (
-      component_input => configured_input,
-      component_output => configured_output);
+      input_value => configured_input,
+      output_value => configured_output);
   remaining_child: configuration_leaf
-    generic map (component_amount => 4)
+    generic map (amount => 4)
     port map (
-      component_input => remaining_input,
-      component_output => remaining_output);
+      input_value => remaining_input,
+      output_value => remaining_output);
   direct_child: entity work.configuration_leaf(rtl)
     generic map (amount => 5)
     port map (
@@ -762,10 +762,10 @@ configuration runtime_configuration of configuration_top is
       use entity work.configuration_leaf()"
                << (fast_configured ? "fast" : "rtl")
                << R"()
-        generic map (AMOUNT => COMPONENT_AMOUNT)
+        generic map (AMOUNT => AMOUNT)
         port map (
-          INPUT_VALUE => COMPONENT_INPUT,
-          OUTPUT_VALUE => COMPONENT_OUTPUT);
+          INPUT_VALUE => INPUT_VALUE,
+          OUTPUT_VALUE => OUTPUT_VALUE);
     end for;
     for others : configuration_leaf
       use entity work.configuration_leaf()"

@@ -111,17 +111,17 @@ architecture rtl of configured_top is
   signal configured_direct_input : integer;
   signal configured_direct_output : integer;
   component configured_leaf is
-    generic (component_amount : integer := 1);
+    generic (amount : integer := 1);
     port (
-      component_input : in integer;
-      component_output : out integer);
+      input_value : in integer;
+      output_value : out integer);
   end component;
   for exact_child : configured_leaf
     use entity work.configured_leaf(fast)
-      generic map (amount => component_amount)
+      generic map (amount => amount)
       port map (
-        input_value => component_input,
-        output_value => component_output);
+        input_value => input_value,
+        output_value => output_value);
   for others : configured_leaf
     use entity work.configured_leaf(rtl);
 begin
@@ -129,10 +129,10 @@ begin
     generic map (3)
     port map (exact_input, exact_output);
   remaining_child: configured_leaf
-    generic map (component_amount => 4)
+    generic map (amount => 4)
     port map (
-      component_input => remaining_input,
-      component_output => remaining_output);
+      input_value => remaining_input,
+      output_value => remaining_output);
   direct_child: entity work.configured_leaf(rtl)
     generic map (amount => 5)
     port map (
@@ -156,10 +156,10 @@ configuration selected_configuration of configured_top is
   for rtl
     for exact_child : configured_leaf
       use entity work.configured_leaf(rtl)
-        generic map (amount => component_amount)
+        generic map (amount => amount)
         port map (
-          input_value => component_input,
-          output_value => component_output);
+          input_value => input_value,
+          output_value => output_value);
     end for;
     for others : configured_leaf
       use entity work.configured_leaf(fast);
@@ -400,14 +400,14 @@ entity referenced_wrapper is
 end entity;
 architecture rtl of referenced_wrapper is
   component nested_leaf is
-    generic (selected_amount : integer := 1);
+    generic (amount : integer := 1);
   end component;
   for all : nested_leaf
     use entity work.nested_leaf(rtl)
-      generic map (amount => selected_amount);
+      generic map (amount => amount);
 begin
   nested: nested_leaf
-    generic map (selected_amount => bias)
+    generic map (amount => bias)
     port map ();
 end architecture;
 
@@ -415,19 +415,19 @@ entity nested_configuration_top is
 end entity;
 architecture rtl of nested_configuration_top is
   component nested_leaf is
-    generic (selected_amount : integer := 1);
+    generic (amount : integer := 1);
   end component;
   component stable_leaf is
   end component;
   component referenced_wrapper is
-    generic (wrapper_bias : integer := 1);
+    generic (bias : integer := 1);
   end component;
 begin
   outer_block: block
   begin
     loop_gen: for index in 0 to 1 generate
       generated: nested_leaf
-        generic map (selected_amount => index)
+        generic map (amount => index)
         port map ();
     end generate;
     open_child: stable_leaf
@@ -435,17 +435,17 @@ begin
   end block;
   if_gen: if 1 = 1 generate
     if_child: nested_leaf
-      generic map (selected_amount => 8)
+      generic map (amount => 8)
       port map ();
   end generate;
   case_gen: case 1 generate
     when selected_case: 1 =>
       case_child: nested_leaf
-        generic map (selected_amount => 9)
+        generic map (amount => 9)
         port map ();
   end generate;
   referenced_child: referenced_wrapper
-    generic map (wrapper_bias => 7)
+    generic map (bias => 7)
     port map ();
 end architecture;
 
@@ -453,13 +453,13 @@ configuration nested_configuration of nested_configuration_top is
   for rtl
     for all : nested_leaf
       use entity work.nested_leaf(rtl)
-        generic map (amount => selected_amount);
+        generic map (amount => amount);
     end for;
     for outer_block
       for loop_gen(1)
         for all : nested_leaf
           use entity work.nested_leaf(fast)
-            generic map (amount => selected_amount);
+            generic map (amount => amount);
         end for;
       end for;
       for open_child : stable_leaf
@@ -469,18 +469,18 @@ configuration nested_configuration of nested_configuration_top is
     for if_gen
       for all : nested_leaf
         use entity work.nested_leaf(fast)
-          generic map (amount => selected_amount);
+          generic map (amount => amount);
       end for;
     end for;
     for case_gen (selected_case)
       for all : nested_leaf
         use entity work.nested_leaf(fast)
-          generic map (amount => selected_amount);
+          generic map (amount => amount);
       end for;
     end for;
     for referenced_child : referenced_wrapper
       use configuration work.referenced_wrapper_configuration
-        generic map (bias => wrapper_bias);
+        generic map (bias => bias);
     end for;
   end for;
 end configuration;
@@ -495,7 +495,7 @@ configuration referenced_wrapper_configuration
   for rtl
     for all : nested_leaf
       use entity work.nested_leaf(fast)
-        generic map (amount => selected_amount);
+        generic map (amount => amount);
     end for;
   end for;
 end configuration;
@@ -790,10 +790,10 @@ architecture rtl of invalid_configuration_top is
   signal input_value : integer;
   signal output_value : integer;
   component invalid_leaf is
-    generic (component_amount : integer := 1);
+    generic (amount : integer := 1);
     port (
-      component_input : in integer;
-      component_output : out integer);
+      input_value : in integer;
+      output_value : out integer);
   end component;
   component absent_component is
   end component;
@@ -805,10 +805,10 @@ architecture rtl of invalid_configuration_top is
     use entity work.invalid_leaf(rtl);
   for actual : invalid_leaf
     use entity work.invalid_leaf(rtl)
-      generic map (amount => component_amount)
+      generic map (amount => amount)
       port map (
-        input_value => component_input,
-        output_value => component_output);
+        input_value => input_value,
+        output_value => output_value);
 begin
   actual: invalid_leaf
     generic map (2)
@@ -850,19 +850,19 @@ architecture rtl of invalid_configuration_names_top is
   signal input_value : integer;
   signal output_value : integer;
   component invalid_name_leaf is
-    generic (component_amount : integer := 1);
+    generic (amount : integer := 1);
     port (
-      component_input : in integer;
-      component_output : out integer);
+      input_value : in integer;
+      output_value : out integer);
   end component;
   for actual : invalid_name_leaf
     use entity work.missing_leaf(rtl);
   for actual : invalid_name_leaf
     use entity work.invalid_name_leaf(rtl)
-      generic map (amount => component_amount)
+      generic map (amount => amount)
       port map (
         input_value => missing_component_port,
-        output_value => component_output);
+        output_value => output_value);
 begin
   actual: invalid_name_leaf
     generic map (2)
@@ -900,23 +900,23 @@ architecture rtl of invalid_configuration_map_top is
   signal input_value : integer;
   signal output_value : integer;
   component invalid_map_leaf is
-    generic (component_amount : integer := 1);
+    generic (amount : integer := 1);
     port (
-      component_input : in integer;
-      component_output : out integer);
+      input_value : in integer;
+      output_value : out integer);
   end component;
   for actual : invalid_map_leaf
     use entity work.invalid_map_leaf(rtl)
-      generic map (amount => component_amount)
+      generic map (amount => amount)
       port map (
-        input_value => component_input,
-        output_value => component_output);
+        input_value => input_value,
+        output_value => output_value);
 begin
   actual: invalid_map_leaf
     generic map (unknown_amount => 2)
     port map (
       unknown_input => input_value,
-      component_output => output_value);
+      output_value => output_value);
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);

@@ -614,22 +614,22 @@ end architecture;
 
 library ieee; use ieee.std_logic_1164.all; entity component_runtime_nonvalue is
   generic (
-    type entity_t;
-    function entity_function(value : entity_t) return entity_t is <>;
-    procedure entity_procedure(variable value : inout entity_t) is <>;
-    package entity_helpers is new work.component_runtime_helper_template
+    type component_t;
+    function component_function(value : component_t) return component_t is <>;
+    procedure component_procedure(variable value : inout component_t) is <>;
+    package component_helpers is new work.component_runtime_helper_template
       generic map (<>));
   port (
-    entity_input : in entity_t;
-    entity_output : out entity_t);
+    entity_input : in component_t;
+    entity_output : out component_t);
 end entity;
 architecture rtl of component_runtime_nonvalue is
 begin
   process(entity_input)
-    variable temporary : entity_t;
+    variable temporary : component_t;
   begin
-    temporary := entity_function(entity_input);
-    entity_procedure(temporary);
+    temporary := component_function(entity_input);
+    component_procedure(temporary);
     entity_output <= temporary;
   end process;
 end architecture;
@@ -705,12 +705,6 @@ end architecture;
   }
 
   const auto write_profiles = [&](const bool revised_profile) {
-    const auto amount_name =
-        revised_profile ? "revised_amount" : "component_amount";
-    const auto input_name =
-        revised_profile ? "revised_input" : "component_input";
-    const auto output_name =
-        revised_profile ? "revised_output" : "component_output";
     const auto member_name =
         revised_profile ? "revised_payload" : "payload";
     std::ofstream output(
@@ -732,16 +726,12 @@ library ieee; use ieee.std_logic_1164.all; package component_runtime_profiles is
     valid : bit;
   end record;
   component component_runtime_leaf is
-    generic ()"
-           << amount_name
-           << R"( : integer := 3);
-    port ()"
-           << input_name
-           << R"( : in integer; )"
-           << output_name
-           << R"( : out integer;
-      component_packet_input : in packet_t;
-      component_packet_output : out packet_t);
+    generic (entity_amount : integer := 3);
+    port (
+      entity_input : in integer;
+      entity_output : out integer;
+      entity_packet_input : in packet_t;
+      entity_packet_output : out packet_t);
   end component;
   component component_runtime_nonvalue is
     generic (
@@ -753,8 +743,8 @@ library ieee; use ieee.std_logic_1164.all; package component_runtime_profiles is
       package component_helpers is new
         work.component_runtime_helper_template generic map (<>));
     port (
-      component_input : in component_t;
-      component_output : out component_t);
+      entity_input : in component_t;
+      entity_output : out component_t);
   end component;
   component component_runtime_width is
     generic (width : positive := 4);
@@ -783,10 +773,10 @@ end package body;
 package component_default_profiles is
   component component_runtime_defaulted is
     port (
-      component_default_input : in integer := )"
+      entity_default_input : in integer := )"
                << default_value
                << R"(;
-      component_default_output : out integer);
+      entity_default_output : out integer);
   end component;
 end package;
 )";
@@ -817,9 +807,9 @@ architecture rtl of component_runtime_top is
     generic map (seed => 4);
   component component_runtime_generic_defaults is
     generic (
-      constant component_base : in integer := 5;
-      component_derived : integer := component_base + 1);
-    port (component_output : out integer);
+      constant base_value : in integer := 5;
+      derived_value : integer := base_value + 1);
+    port (output_value : out integer);
   end component;
   signal positional_input : integer;
   signal positional_output : integer;
@@ -876,16 +866,16 @@ begin
       component_procedure => triple_value,
       component_helpers => helper_instance)
     port map (
-      component_input => nonvalue_input,
-      component_output => nonvalue_output);
+      entity_input => nonvalue_input,
+      entity_output => nonvalue_output);
   defaulted_child: component_runtime_defaulted
     port map (
-      component_default_input => open,
-      component_default_output => open);
+      entity_default_input => open,
+      entity_default_output => open);
   component_expression_child: component_runtime_defaulted
     port map (
-      component_default_input => 20 + 21,
-      component_default_output => open);
+      entity_default_input => 20 + 21,
+      entity_default_output => open);
   direct_expression_child: entity work.component_runtime_stable(rtl)
     port map (
       input_value => 42,
@@ -938,7 +928,7 @@ begin
       derived_value => open)
     port map (output_value => direct_dependent_open_output);
   component_dependent_default: component_runtime_generic_defaults
-    port map (component_output => component_dependent_default_output);
+    port map (output_value => component_dependent_default_output);
   aggregate_generic_default: entity work.component_runtime_aggregate_generic(rtl)
     port map (output_value => aggregate_generic_default_output);
   aggregate_generic_explicit: entity work.component_runtime_aggregate_generic(rtl)
