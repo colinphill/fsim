@@ -3634,11 +3634,34 @@ private:
         return std::nullopt;
     }
 
-    /// The upper (`high`) or lower bound of a range, null or not (16.2.3).
-    [[nodiscard]] static std::int64_t vhdl_range_bound(
-        const vhdl_range::ArrayRange& range, const bool high)
+    /// The attribute of an array index or a scalar type that a range alone
+    /// gives (16.2.2, 16.2.3); none for another attribute, or a length no
+    /// 64-bit value holds.
+    [[nodiscard]] static std::optional<std::int64_t> vhdl_range_attribute(
+        const vhdl_range::ArrayRange& range,
+        const vhdl::PredefinedAttribute attribute)
     {
-        return high == range.descending ? range.left : range.right;
+        using Attribute = vhdl::PredefinedAttribute;
+        switch (attribute) {
+        case Attribute::left:
+            return range.left;
+        case Attribute::right:
+            return range.right;
+        case Attribute::low:
+            return support::vhdl_range_low(range.left, range.right, range.descending);
+        case Attribute::high:
+            return support::vhdl_range_high(range.left, range.right, range.descending);
+        case Attribute::ascending:
+            return range.descending ? 0 : 1;
+        case Attribute::length: {
+            const auto length = vhdl_range::length(range);
+            return std::in_range<std::int64_t>(length)
+                ? std::optional { static_cast<std::int64_t>(length) }
+                : std::nullopt;
+        }
+        default:
+            return std::nullopt;
+        }
     }
 
     /// `length - 1 downto 0`, the range NUMERIC_STD's results have (16.8.5).
@@ -10700,24 +10723,10 @@ private:
     [[nodiscard]] std::optional<std::uint64_t> vhdl_actual_static_length(
         const ExpressionId actual)
     {
-        const auto length = [](const std::int64_t left, const std::int64_t right,
-                                const bool descending) -> std::uint64_t {
-            if (vhdl_range::is_null(left, right, descending)) {
-                return 0U;
-            }
-            return (left > right ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
-                                 : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left))
-                + 1U;
-        };
         // The static index range of a whole object of a constrained subtype
         // (5.3.2.2).
-        struct StaticRange {
-            std::int64_t left { };
-            std::int64_t right { };
-            bool descending { };
-        };
         const auto object_range = [&](const vhdl::Expression& expression)
-            -> std::optional<StaticRange> {
+            -> std::optional<vhdl_range::ArrayRange> {
             if (expression.kind != vhdl::ExpressionKind::name || !expression.referenced_name
                 || !expression.referenced_name->selected
                 || expression.referenced_name->selected_parts != 0U) {
@@ -10739,7 +10748,7 @@ private:
                 || index->direction_from_bounds) {
                 return std::nullopt;
             }
-            return StaticRange { *index->left, *index->right, index->descending };
+            return vhdl_range::slice(*index->left, *index->right, index->descending);
         };
         const auto view = unit_.find_expression(actual);
         if (!view || view->vhdl == nullptr) {
@@ -10763,14 +10772,14 @@ private:
             }
             const bool descending
                 = expression.range_direction == vhdl::WrittenRangeDirection::downto;
-            const auto count = length(*left, *right, descending);
+            const auto count = vhdl_range::length(vhdl_range::slice(*left, *right, descending));
             if (count == 0U) {
                 return count;
             }
             const auto low = std::min(range->left, range->right);
             const auto high = std::max(range->left, range->right);
             if (descending != range->descending
-                || length(range->left, range->right, range->descending) == 0U
+                || range->null
                 || *left < low || *left > high || *right < low || *right > high) {
                 return std::nullopt;
             }
@@ -10780,7 +10789,7 @@ private:
         if (!range) {
             return std::nullopt;
         }
-        return length(range->left, range->right, range->descending);
+        return vhdl_range::length(*range);
     }
 
     // Whether the actual's own subtype keeps every value it can have inside
@@ -10927,6 +10936,29 @@ public:
         return value;
     }
 
+    /// The index range of a constant of the unconstrained array subtype
+    /// `subtype`: that of its value (5.3.2.2), by the rule of the operation
+    /// or literal that gives it.
+    [[nodiscard]] std::optional<vhdl_range::ArrayRange> vhdl_constant_index_range(
+        const vhdl::Declaration& constant, const vhdl::SubtypeIndication& subtype,
+        const std::size_t elements = 0U)
+    {
+        if (constant.form != vhdl::DeclarationForm::constant || !constant.initializer) {
+            return std::nullopt;
+        }
+        auto value = evaluate_vhdl_value(*constant.initializer);
+        for (std::size_t level { }; level < elements; ++level) {
+            if (!value || value->kind != VhdlConstantValue::Kind::array
+                || value->elements.empty()) {
+                return std::nullopt;
+            }
+            auto element = value->elements.front();
+            value = std::move(element);
+        }
+        return value ? vhdl_value_range(value)
+                     : vhdl_written_value_range(*constant.initializer, subtype);
+    }
+
 private:
     [[nodiscard]] std::optional<std::int64_t> execute_vhdl_integral_callable(
         const vhdl::Declaration& declaration, CallFrame frame)
@@ -10974,37 +11006,16 @@ private:
                             || index->direction_from_bounds) {
                             return std::nullopt;
                         }
-                        const bool null_range = index->null
-                            || (*index->left != *index->right
-                                && index->descending != (*index->left > *index->right));
-                        return null_range ? std::uint64_t { }
-                            : (*index->left > *index->right
-                                      ? static_cast<std::uint64_t>(*index->left)
-                                          - static_cast<std::uint64_t>(*index->right)
-                                      : static_cast<std::uint64_t>(*index->right)
-                                          - static_cast<std::uint64_t>(*index->left))
-                                + 1U;
+                        return vhdl_range::length(
+                            { *index->left, *index->right, index->descending,
+                                index->null || vhdl_range::is_null(*index->left, *index->right, index->descending) });
                     }();
                     const bool fits_statically = !known_text && actual && formal_length
                         && vhdl_actual_static_length(*actual) == formal_length;
                     if (index != subtype.constraints.end() && !fits_statically
                         && (known_text || !actual
                             || vhdl_reads_dynamic_object(*actual, 0U))) {
-                        if (!known_text || !index->left || !index->right) {
-                            return refuse();
-                        }
-                        const bool null_range = index->null
-                            || (*index->left != *index->right
-                                && index->descending
-                                    != (*index->left > *index->right));
-                        const auto length = null_range ? std::uint64_t { }
-                            : (*index->left > *index->right
-                                      ? static_cast<std::uint64_t>(*index->left)
-                                          - static_cast<std::uint64_t>(*index->right)
-                                      : static_cast<std::uint64_t>(*index->right)
-                                          - static_cast<std::uint64_t>(*index->left))
-                                + 1U;
-                        if (length != text->second->size()) {
+                        if (!known_text || formal_length != text->second->size()) {
                             return refuse();
                         }
                     }
@@ -11725,65 +11736,33 @@ private:
             if (index < subtype->constraints.size()) {
                 range = concrete_range(subtype->constraints[index]);
             }
-            // An unconstrained constant's length is its value's (IEEE
-            // 1076-2008 5.3.2.2).
-            if (!range && index == 0U && attribute == Attribute::length
+            const bool open_index = !range && index == 0U
                 && (definition == nullptr || definition->array_dimensions.empty()
                     || definition->array_dimensions.front().unconstrained)
-                && declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->form == vhdl::DeclarationForm::constant
-                && declaration->vhdl->initializer) {
-                if (const auto value = evaluate_vhdl_value(*declaration->vhdl->initializer)) {
-                    if (value->kind == VhdlConstantValue::Kind::array) {
-                        return static_cast<std::int64_t>(value->elements.size());
-                    }
-                    if (value->kind == VhdlConstantValue::Kind::packed) {
-                        return static_cast<std::int64_t>(value->packed.bits.size());
-                    }
-                }
-                if (const auto length = vhdl_value_shape_length(
-                        *declaration->vhdl->initializer, 0U)) {
-                    return length;
-                }
-            }
+                && declaration && declaration->vhdl != nullptr;
             // An unconstrained constant has the bounds of its value (IEEE
             // 1076-2008 5.3.2.2): a packed value holds its two bounds, a
             // null one the bounds its producer declares; an array value
             // (STRING, INTEGER_VECTOR, ...) its index bounds.
-            if (!range && index == 0U
-                && (attribute == Attribute::left || attribute == Attribute::right
-                    || attribute == Attribute::high || attribute == Attribute::low
-                    || attribute == Attribute::ascending)
-                && (definition == nullptr || definition->array_dimensions.empty()
-                    || definition->array_dimensions.front().unconstrained)
-                && declaration && declaration->vhdl != nullptr
+            if (open_index
                 && declaration->vhdl->form == vhdl::DeclarationForm::constant
                 && declaration->vhdl->initializer) {
-                // (The value's own range: the rule of the operation or
-                // literal that gives it.)
-                const auto value = evaluate_vhdl_value(*declaration->vhdl->initializer);
-                auto bounds = vhdl_value_range(value);
-                if (!value && subtype != nullptr) {
-                    bounds = vhdl_written_value_range(
-                        *declaration->vhdl->initializer, *subtype);
-                }
-                if (bounds) {
-                    return attribute == Attribute::ascending ? (bounds->descending ? 0 : 1)
-                        : attribute == Attribute::left       ? bounds->left
-                        : attribute == Attribute::right      ? bounds->right
-                        : vhdl_range_bound(*bounds, attribute == Attribute::high);
+                const auto bounds = vhdl_constant_index_range(*declaration->vhdl, *subtype);
+                const auto value = bounds ? vhdl_range_attribute(*bounds, attribute)
+                    : attribute == Attribute::length
+                    ? vhdl_value_shape_length(*declaration->vhdl->initializer, 0U)
+                    : std::nullopt;
+                if (value) {
+                    return value;
                 }
             }
             // An unconstrained generic constant has the bounds of the
             // actual its binding frame associates (IEEE 1076-2008
             // 6.5.6.2); 'LENGTH, 'HIGH and 'LOW do not depend on the
             // direction a literal actual takes from its context.
-            if (!range && index == 0U && binding_ != nullptr && declaration_id
+            if (open_index && binding_ != nullptr && declaration_id
                 && (attribute == Attribute::length || attribute == Attribute::high
                     || attribute == Attribute::low)
-                && (definition == nullptr || definition->array_dimensions.empty()
-                    || definition->array_dimensions.front().unconstrained)
-                && declaration && declaration->vhdl != nullptr
                 && declaration->vhdl->form
                     == vhdl::DeclarationForm::generic_constant) {
                 // An unassociated generic takes its default (6.5.6.2).
@@ -11791,15 +11770,10 @@ private:
                 if (!actual) {
                     actual = declaration->vhdl->initializer;
                 }
-                const auto value = actual ? evaluate_vhdl_value(*actual)
-                                          : std::nullopt;
-                const auto bounds = vhdl_value_range(value);
+                const auto bounds = vhdl_value_range(
+                    actual ? evaluate_vhdl_value(*actual) : std::nullopt);
                 if (bounds && !bounds->null) {
-                    const auto low = vhdl_range_bound(*bounds, false);
-                    const auto high = vhdl_range_bound(*bounds, true);
-                    return attribute == Attribute::length ? high - low + 1
-                        : attribute == Attribute::high    ? high
-                                                          : low;
+                    return vhdl_range_attribute(*bounds, attribute);
                 }
             }
             // A targetless implicit STD.STANDARD.BIT_VECTOR formal is the
@@ -12194,31 +12168,12 @@ private:
             }
             return value_at(*result);
         }
-        if (attribute == Attribute::left) {
-            return value_at(left);
-        }
-        if (attribute == Attribute::right) {
-            return value_at(right);
-        }
-        if (attribute == Attribute::low) {
-            return value_at(low);
-        }
-        if (attribute == Attribute::high) {
-            return value_at(high);
-        }
-        if (attribute == Attribute::ascending) {
-            return descending ? 0 : 1;
-        }
-        if (range->null || (descending ? left < right : left > right)) {
-            return 0;
-        }
-        const auto distance = support::index_distance(left, right);
-        return distance
-                < static_cast<std::uint64_t>(
-                    std::numeric_limits<std::int64_t>::max())
-            ? std::optional {
-                  static_cast<std::int64_t>(distance + 1U) }
-            : std::nullopt;
+        const auto value = vhdl_range_attribute(
+            { left, right, descending, range->null || vhdl_range::is_null(left, right, descending) },
+            attribute);
+        return value && attribute != Attribute::ascending && attribute != Attribute::length
+            ? value_at(*value)
+            : value;
     }
 
     [[nodiscard]] std::optional<std::int64_t>
@@ -18117,6 +18072,42 @@ SpecializedHirUnit::evaluate_vhdl_constant_expression(
         *this, nullptr, initializer_memo_context_
     };
     return evaluator.evaluate_vhdl_constant(expression);
+}
+
+std::optional<bool>
+SpecializedHirUnit::vhdl_constant_descending(
+    const DeclarationId constant, const std::size_t elements) const
+{
+    const auto declaration = find_declaration(constant);
+    if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype) {
+        return std::nullopt;
+    }
+    auto& memo = resolution_memo();
+    {
+        detail::SharedCacheLock lock { memo.mutex };
+        if (const auto found = memo.vhdl_constant_directions.find({ constant.value(), elements });
+            found != memo.vhdl_constant_directions.end()) {
+            return found->second;
+        }
+    }
+    const auto effective = CompiledDesignResolver { *this }.effective_vhdl_subtype(
+        *declaration->vhdl->subtype, declaration->vhdl->scope);
+    if (!effective
+        || (elements == 0U && (!effective->unconstrained || !effective->constraints.empty()))) {
+        return std::nullopt;
+    }
+    HirIntegralEvaluator evaluator {
+        *this, nullptr, initializer_memo_context_
+    };
+    const auto range = evaluator.vhdl_constant_index_range(
+        *declaration->vhdl, *effective, elements);
+    if (!range) {
+        return std::nullopt;
+    }
+    detail::SharedCacheLock lock { memo.mutex };
+    memo.vhdl_constant_directions.emplace(
+        std::pair { constant.value(), elements }, range->descending);
+    return range->descending;
 }
 
 bool SpecializedHirUnit::vhdl_std_ulogic_expression(

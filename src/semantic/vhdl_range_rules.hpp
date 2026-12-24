@@ -57,6 +57,13 @@ struct IndexSubtype {
     return { left, right, descending, is_null(left, right, descending) };
 }
 
+/// The number of a range's values (5.2.1). The whole 64-bit range has one
+/// more than the result holds, which no array has.
+[[nodiscard]] constexpr std::uint64_t length(const ArrayRange& range) noexcept
+{
+    return range.null ? 0U : support::index_distance(range.left, range.right) + 1U;
+}
+
 /// Which index range the result of a logical or shift operator of
 /// one-dimensional arrays has: that of its (left) array operand (the
 /// predefined ones, 9.2.2, 9.2.4), or the one a package's body declares for

@@ -739,6 +739,14 @@ public:
     [[nodiscard]] std::optional<SpecializedHirVhdlConstantValue>
     evaluate_vhdl_constant_expression(ExpressionId expression) const;
 
+    /// Whether the index range that a constant of an unconstrained
+    /// one-dimensional array subtype takes from its value descends (IEEE
+    /// 1076-2008 5.3.2.2); none for another declaration and for a value only
+    /// elaboration gives. With `elements`, the range of the value's elements
+    /// that many array levels down, which all have one subtype.
+    [[nodiscard]] std::optional<bool> vhdl_constant_descending(
+        DeclarationId constant, std::size_t elements = 0U) const;
+
     /// Whether a VHDL expression is a value of IEEE.STD_LOGIC_1164's
     /// STD_ULOGIC or a subtype of it (IEEE 1076-2019 16.7), whose integral
     /// value is its position in STD_ULOGIC.

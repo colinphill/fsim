@@ -53,15 +53,27 @@ class RangeDirection {
 public:
     RangeDirection(const CompiledDesign& design,
         const SpecializedHirUnit* const effective,
-        const CompiledDesignResolver& resolver)
+        const CompiledDesignResolver& resolver,
+        const CompiledDesignResolver::BoundaryFallback* const fallback)
         : design_(&design)
         , effective_(effective)
         , resolver_(resolver)
+        , fallback_(fallback)
     {
     }
 
     /// Whether the range descends; none when only run time knows.
     [[nodiscard]] std::optional<bool> of(const vhdl::RangeConstraint& constraint)
+    {
+        const auto known = declared(constraint);
+        return known || fallback_ == nullptr ? known
+                                             : fallback_->descending(constraint);
+    }
+
+private:
+    /// What the declarations and the values of constants say.
+    [[nodiscard]] std::optional<bool> declared(
+        const vhdl::RangeConstraint& constraint)
     {
         if (!constraint.direction_from_bounds) {
             return constraint.descending;
@@ -180,6 +192,14 @@ public:
                     && selected->vhdl->kind == vhdl::ExpressionKind::index
                     && selected->vhdl->operands.size() >= 2U) {
                     steps.insert(steps.begin(), SelectionStep { true, { } });
+                    id = selected->vhdl->operands.front();
+                    continue;
+                }
+                if (selected && selected->vhdl != nullptr
+                    && selected->vhdl->predefined_attribute
+                        == vhdl::PredefinedAttribute::subtype
+                    && selected->vhdl->operands.size() == 1U) {
+                    // `x'subtype` has the ranges of the object (16.2.3).
                     id = selected->vhdl->operands.front();
                     continue;
                 }
@@ -511,13 +531,18 @@ public:
             [&](const vhdl::RangeConstraint& candidate) {
                 return scalar_range_kind(candidate.kind);
             });
-        const bool allow_scalar_index_source
-            = !scalar_range_kind(constraint.kind)
-            && (source_type_shape == SourceTypeShape::scalar
+        // The prefix decides which range the attribute names: an array's
+        // index range or a scalar type's range (16.2.2, 16.2.3). The range
+        // being given (`natural range x'range`, `(t'range)`) does not.
+        using Builtin = vhdl::BuiltinTypeIdentity;
+        const bool array_source = source_type_shape == SourceTypeShape::array
+            || !vhdl::index_ranges(source_subtype->constraints).empty()
+            || source_subtype->builtin_type == Builtin::std_standard_string
+            || source_subtype->builtin_type == Builtin::std_standard_bit_vector;
+        const bool scalar_source = !array_source
+            && (scalar_range_kind(constraint.kind)
+                || source_type_shape == SourceTypeShape::scalar
                 || declared_scalar_constraint);
-        const bool scalar_constraint_source
-            = scalar_range_kind(constraint.kind)
-            || allow_scalar_index_source;
         // The number of indexes of the array type; one for an array type of
         // STANDARD, which has no model type (16.3).
         const auto source_dimensions = [&]() -> std::size_t {
@@ -539,7 +564,7 @@ public:
             const std::vector<vhdl::RangeConstraint>& constraints)
             -> std::pair<std::optional<vhdl::RangeConstraint>, bool> {
             std::optional<vhdl::RangeConstraint> found;
-            if (!scalar_range_kind(constraint.kind)) {
+            if (!scalar_source) {
                 const auto indexes = vhdl::index_ranges(constraints);
                 if (dimension < indexes.size()) {
                     found = *indexes[dimension];
@@ -549,9 +574,7 @@ public:
                 if (!indexes.empty() && indexes.size() != source_dimensions) {
                     return { std::nullopt, true };
                 }
-                if (found || !allow_scalar_index_source) {
-                    return { found, false };
-                }
+                return { found, false };
             }
             for (const auto& candidate : constraints) {
                 if (!scalar_range_kind(candidate.kind)) {
@@ -580,24 +603,18 @@ public:
             }
             const auto& definition = *fallback->vhdl;
             if (definition.form == vhdl::TypeForm::array) {
-                if (scalar_range_kind(constraint.kind)
-                    || dimension >= definition.array_dimensions.size()
-                    || !definition.array_dimensions[dimension].constraint) {
-                    return finish(std::nullopt);
+                if (dimension < definition.array_dimensions.size()) {
+                    source_range = definition.array_dimensions[dimension].constraint;
                 }
-                source_range = *definition.array_dimensions[dimension].constraint;
                 break;
             }
-            if (definition.scalar_range
-                && (definition.scalar_range->kind == constraint.kind
-                    || (scalar_constraint_source
-                        && scalar_range_kind(
-                            definition.scalar_range->kind)))) {
+            if (scalar_source && definition.scalar_range
+                && scalar_range_kind(definition.scalar_range->kind)) {
                 source_range = *definition.scalar_range;
                 break;
             }
             if (definition.form == vhdl::TypeForm::enumeration
-                && scalar_constraint_source) {
+                && scalar_source) {
                 // An enumeration type's implicit base range follows literal
                 // declaration order. Do not infer this from endpoint values.
                 const auto direction = reverse_range;
@@ -616,24 +633,15 @@ public:
             type_id = definition.base.type_mark.target;
         }
         if (!source_range) {
-            // A constant of unconstrained STRING or BIT_VECTOR whose value
-            // is a string literal has the direction of the index subtype,
-            // ascending (5.3.2.2, 9.3.2). A formal's default does not
-            // decide: its actual does.
-            using Builtin = vhdl::BuiltinTypeIdentity;
-            const auto value = steps.empty()
+            // A constant of an unconstrained subtype has the range of its
+            // value (5.3.2.2).
+            const auto value = effective_ != nullptr && dimension == 0U
                     && form == vhdl::DeclarationForm::constant
-                    && declaration->vhdl->direction == vhdl::Direction::unknown
-                    && declaration->vhdl->initializer
-                ? find_expression(
-                      *design_, effective_, *declaration->vhdl->initializer)
+                    && std::ranges::all_of(steps, &SelectionStep::element)
+                ? effective_->vhdl_constant_descending(*declaration_id, steps.size())
                 : std::nullopt;
-            if (value && value->vhdl != nullptr
-                && value->vhdl->kind == vhdl::ExpressionKind::string_literal
-                && (source_subtype->builtin_type == Builtin::std_standard_string
-                    || source_subtype->builtin_type
-                        == Builtin::std_standard_bit_vector)) {
-                return finish(reverse_range);
+            if (value) {
+                return finish(*value != reverse_range);
             }
             return finish(std::nullopt);
         }
@@ -646,10 +654,10 @@ public:
             : direction);
     }
 
-private:
     const CompiledDesign* design_;
     const SpecializedHirUnit* effective_;
     const CompiledDesignResolver& resolver_;
+    const CompiledDesignResolver::BoundaryFallback* fallback_;
     // The ranges being followed, by their bounds: a cycle has no direction.
     std::set<std::pair<std::uint32_t, std::uint32_t>> path_;
 };
@@ -709,7 +717,7 @@ std::optional<bool> CompiledDesignResolver::vhdl_range_descending(
     const vhdl::RangeConstraint& range) const
 {
     return design_ == nullptr ? std::nullopt
-                              : RangeDirection { *design_, effective_, *this }.of(range);
+                              : RangeDirection { *design_, effective_, *this, boundary_fallback_ }.of(range);
 }
 
 std::optional<bool> vhdl_range_descending(

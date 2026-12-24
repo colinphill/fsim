@@ -3036,7 +3036,7 @@ bool CompiledDesignResolver::resolutions_memoizable() const noexcept
     return design_ != nullptr && effective_ != nullptr
         && &effective_->design() == design_
         && selected_unit_ == effective_->unit()
-        && (boundary_fallback_ == nullptr || !*boundary_fallback_)
+        && boundary_fallback_ == nullptr
         // A name resolution in progress hides its own expression.
         && resolving_expression_names_.empty();
 }
@@ -5099,9 +5099,8 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                 value = effective_->evaluate_integral_expression(*residual);
             }
         }
-        if (!value && residual && boundary_fallback_ != nullptr
-            && *boundary_fallback_) {
-            value = (*boundary_fallback_)(*residual);
+        if (!value && residual && boundary_fallback_ != nullptr) {
+            value = boundary_fallback_->bound(*residual);
         }
         return value;
     };

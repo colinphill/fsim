@@ -1167,6 +1167,29 @@ architecture sim of vhdl_range_name_direction is
   signal sslice : bit_vector(kslice'range);
   signal scall : bit_vector(kcall'range);
   signal slit : std_logic_vector(klit'range);
+  -- The same ranges through a named subtype, an index subtype, 'subtype
+  -- and a subprogram's record.
+  constant khex : std_logic_vector := x"A" & x"5";
+  subtype hexword is std_logic_vector(khex'range);
+  signal shex : hexword := khex;
+  signal wide : std_logic_vector(5 downto 2) := "1010";
+  subtype wideindex is natural range wide'range;
+  signal sindex : std_logic_vector(wideindex);
+  signal up4 : std_logic_vector(1 to 4) := "0110";
+  alias awide : std_logic_vector(wide'subtype'range) is up4;
+  procedure local_record(variable x : inout std_logic_vector) is
+    subtype xindex is natural range x'range;
+    type local is record f : std_logic_vector(x'range); end record;
+    variable l : local;
+    variable i : std_logic_vector(xindex);
+  begin
+    l.f := x;
+    i := x;
+    assert not l.f'ascending and l.f'left = 5 and l.f(5) = '1' and l.f(4) = '0'
+      report "local record element with a formal's range" severity failure;
+    assert not i'ascending and i'left = 5 and i(5) = '1' and i(4) = '0'
+      report "local variable of a formal's index subtype" severity failure;
+  end procedure;
   procedure null_formal(signal x : in unsigned) is
   begin
     assert not x'ascending and x'length = 0
@@ -1180,7 +1203,12 @@ architecture sim of vhdl_range_name_direction is
 begin
   child : entity work.vhdl_range_name_direction_child
     generic map (g => k1) port map (p => u, q => n, e => ue);
+  steps : for i in shex'range generate
+    assert i <= 7 and shex(i) = khex(i)
+      report "generate over a signal of a constant range's subtype" severity failure;
+  end generate;
   process
+    variable pattern : std_logic_vector(5 downto 2) := "1010";
     variable a : bit_vector(k1'range);
     variable b : bit_vector(k0'range);
     variable c : bit_vector(k0'reverse_range);
@@ -1220,6 +1248,13 @@ begin
       report "signal with the range of a constant function result" severity failure;
     assert slit'ascending and slit'left = 0 and slit'length = 1
       report "signal with the range of a constant literal" severity failure;
+    assert shex'ascending and shex'left = 0 and shex'length = 8
+      report "signal of a constant range's subtype" severity failure;
+    assert not sindex'ascending and sindex'left = 5 and sindex'length = 4
+      report "signal of an array range's index subtype" severity failure;
+    assert not awide'ascending and awide'left = 5 and awide(5) = '0' and awide(4) = '1'
+      report "alias with the range of an object's subtype" severity failure;
+    local_record(pattern);
     null_formal(ue);
     formal(name => "a formal's default decides its range", up => true);
     formal(x, "a formal's default does not decide its actual's range", false);

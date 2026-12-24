@@ -5839,8 +5839,7 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
                              const semantic::vhdl::RangeConstraint& source,
                              std::unordered_set<std::uint32_t>& visiting)
         -> std::optional<bool> {
-        const auto declared = semantic::vhdl_range_descending(
-            *specialized_hir_unit_, source);
+        const auto declared = hir_resolver().vhdl_range_descending(source);
         if (declared || !source.left_expression
             || !visiting.insert(source.left_expression->value()).second) {
             return declared;

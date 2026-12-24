@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace fsim::semantic::detail {
@@ -80,6 +81,11 @@ struct ResolutionMemo {
     /// empty for an expression found not to be constant.
     std::unordered_map<std::uint32_t, std::optional<std::int64_t>>
         integral_values;
+
+    /// SpecializedHirUnit::vhdl_constant_descending, by declaration and
+    /// element level.
+    std::map<std::pair<std::uint32_t, std::size_t>, bool>
+        vhdl_constant_directions;
 
     /// What the identity of one of the unit's generic actuals reads as: an
     /// integral value and a SystemVerilog string, each when it is one. An

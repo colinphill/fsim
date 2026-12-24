@@ -4166,38 +4166,7 @@ private:
     // A resolver over the specialized unit being lowered in, whose actual
     // identities bind the instance's generics, a derived parameter unit's
     // formals and a class specialization unit's parameters.
-    [[nodiscard]] semantic::CompiledDesignResolver hir_resolver() const
-    {
-        semantic::CompiledDesignResolver resolver { *specialized_hir_unit_ };
-        // In a callable body a bound may depend on its formals' actuals
-        // (IEEE 1076-2008 5.3.2.2), which the lowerer's frame knows.
-        if (active_hir_callable_ && !hir_boundary_fallback_active_) {
-            if (!hir_boundary_fallback_) {
-                hir_boundary_fallback_
-                    = [this](const semantic::ExpressionId expression) {
-                          struct ActiveGuard {
-                              bool& active;
-                              ~ActiveGuard() { active = false; }
-                          } guard { hir_boundary_fallback_active_ };
-                          hir_boundary_fallback_active_ = true;
-                          ++hir_boundary_fallback_calls_;
-                          // A STD_ULOGIC bound is its position, not the BIT
-                          // encoding of '0' and '1' (R62-1: a function's
-                          // local of `std_ulogic range g to '-'`).
-                          auto value = hir_vhdl_logic9_position(expression);
-                          if (!value) {
-                              value = hir_constant_integer(expression);
-                          }
-                          if (value) {
-                              ++hir_boundary_fallback_folds_;
-                          }
-                          return value;
-                      };
-            }
-            resolver.set_boundary_fallback(&hir_boundary_fallback_);
-        }
-        return resolver;
-    }
+    [[nodiscard]] semantic::CompiledDesignResolver hir_resolver() const;
     // The CHARACTER code of a VHDL character literal lowered self-determined
     // or in an 8-bit context: a non-logic character, a CHARACTER control
     // name (NUL), or a logic character ('0') whose context is CHARACTER.

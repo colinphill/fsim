@@ -98,17 +98,20 @@ using namespace hierarchy_sv_parameters_detail;
 
 namespace {
     /// Stores the direction of a range whose bounds are now values, and
-    /// whether it is null. An unknown direction stays marked as one.
-    void settle_compiled_vhdl_range(semantic::vhdl::RangeConstraint& range,
+    /// whether it is null. An unknown direction stays marked as one. Returns
+    /// whether the direction was open before.
+    bool settle_compiled_vhdl_range(semantic::vhdl::RangeConstraint& range,
         const std::optional<bool> descending)
     {
         if (!range.left || !range.right || !descending) {
-            return;
+            return false;
         }
+        const bool open = range.direction_from_bounds;
         range.descending = *descending;
         range.direction_from_bounds = false;
         range.null = *descending ? *range.left < *range.right
                                  : *range.left > *range.right;
+        return open;
     }
 
 // Verify mode: whether `selected` is the object that the import statements
@@ -4822,12 +4825,12 @@ provided_type_of_stored_identity(
             return std::to_string(definition.id.value()) + ":"
                 + canonical_name(definition.name);
         };
-        const auto concrete_range = [&](const semantic::vhdl::RangeConstraint&
-                                            constraint)
+        const auto range_of = [&](const semantic::vhdl::RangeConstraint& constraint,
+                                  const auto& boundary_value)
             -> std::optional<frontend::IntegerRange> {
-            const auto left = boundary(
+            const auto left = boundary_value(
                 constraint.left, constraint.left_expression);
-            const auto right = boundary(
+            const auto right = boundary_value(
                 constraint.right, constraint.right_expression);
             const auto descending
                 = semantic::vhdl_range_descending(specialization, constraint);
@@ -4835,6 +4838,9 @@ provided_type_of_stored_identity(
                 return std::nullopt;
             }
             return frontend::IntegerRange { *left, *right, *descending };
+        };
+        const auto concrete_range = [&](const semantic::vhdl::RangeConstraint& constraint) {
+            return range_of(constraint, boundary);
         };
         const auto concrete_dimension_range = [&](
             const semantic::vhdl::RangeConstraint& constraint,
@@ -4855,16 +4861,7 @@ provided_type_of_stored_identity(
                 }
                 return boundary(value, expression);
             };
-            const auto left = contextual_boundary(
-                constraint.left, constraint.left_expression);
-            const auto right = contextual_boundary(
-                constraint.right, constraint.right_expression);
-            const auto descending
-                = semantic::vhdl_range_descending(specialization, constraint);
-            if (!left || !right || !descending) {
-                return std::nullopt;
-            }
-            return frontend::IntegerRange { *left, *right, *descending };
+            return range_of(constraint, contextual_boundary);
         };
         const auto resolved_packed_range = [&](
             const semantic::vhdl::SubtypeIndication& subtype)
@@ -26792,7 +26789,7 @@ HierarchyBuilder::evaluate_compiled_vhdl_residual_bounds(
             expression->reset();
             changed = true;
         }
-        settle_compiled_vhdl_range(range, descending);
+        changed = settle_compiled_vhdl_range(range, descending) || changed;
     }
     if (!changed) {
         return std::nullopt;
@@ -30980,7 +30977,9 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             const semantic::vhdl::RangeConstraint& range) {
             return (range.kind == semantic::vhdl::RangeKind::array_index
                        && ((!range.left && range.left_expression)
-                           || (!range.right && range.right_expression)))
+                           || (!range.right && range.right_expression)
+                           || !semantic::vhdl_range_descending(
+                               working_specialization, range)))
                 || residual_scalar_bound(range);
         };
         // Bounds that a named subtype declares are evaluated the same way
@@ -31182,7 +31181,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     working_read_only_signals, container_objects);
             bound(range.left, range.left_expression);
             bound(range.right, range.right_expression);
-            settle_compiled_vhdl_range(range, descending);
+            changed = settle_compiled_vhdl_range(range, descending) || changed;
         }
         // A VHDL-2019 signal of an unconstrained or partially constrained
         // subtype takes the rest of its shape from its initial value (IEEE
