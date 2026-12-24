@@ -3185,10 +3185,48 @@ private:
                 break;
             current = resolver.resolve_systemverilog(sv::name_path(name),
                 *scope->parent, { }, std::nullopt, name.source_order).unique();
+            if (const auto inherited
+                = inherited_member(name, *scope->parent, current))
+                return inherited;
             if (current)
                 around = current;
         }
         return around;
+    }
+
+    // The member of its base classes that a class around `inner` gives `name`
+    // before a scope outside the class does (8.13, 23.9). `found` is what the
+    // scopes around `inner` declare, none for nothing.
+    std::optional<semantic::DeclarationId> inherited_member(const sv::Name& name,
+        const semantic::ScopeId inner,
+        const std::optional<semantic::DeclarationId> found) const
+    {
+        const auto declaration = found
+            ? design_.find_declaration(*found) : std::nullopt;
+        for (auto current = std::optional { inner }; current;) {
+            const auto* const scope = design_.find_scope(*current);
+            if (scope == nullptr || (declaration && declaration->systemverilog
+                    && declaration->systemverilog->scope == *current))
+                break;
+            const auto* base = design_.systemverilog_class_of_body_scope(*current);
+            std::unordered_set<const sv::ClassDeclaration*> visited;
+            while (base != nullptr && base->base && visited.insert(base).second) {
+                base = design_.systemverilog_class_with_declaration_identity(
+                    base->base->declaration_identity);
+                const auto* const unit = base != nullptr
+                    ? scope_unit(base->scope) : nullptr;
+                if (unit == nullptr)
+                    break;
+                const semantic::CompiledDesignResolver resolver {
+                    design_, unit->id };
+                if (const auto member = resolver.resolve_systemverilog(
+                        sv::name_path(name), base->scope, { }, base->scope)
+                        .unique())
+                    return member;
+            }
+            current = scope->parent;
+        }
+        return std::nullopt;
     }
 
     // A name selected through a type parameter (`V::t`) denotes a member

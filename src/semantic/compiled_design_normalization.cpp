@@ -2301,10 +2301,10 @@ bool materialize_range(SystemVerilogBoundValues& bounds, sv::PackedRange& range)
         if (!bounds.known(*id)) {
             return false;
         }
+        // A bound folded before names were bound again (6.21) is not kept.
         const auto value = bounds.value(*id);
-        if (value && value->kind == ConstantKind::integer) {
-            output = value->integer;
-        }
+        output = value && value->kind == ConstantKind::integer
+            ? std::optional { value->integer } : std::nullopt;
         return true;
     };
     return materialize(range.left_expression, range.left)

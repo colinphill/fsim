@@ -1583,6 +1583,21 @@ module sv_array_size_names;
   typedef text_t texts_t [2];
   int in_array, in_text, in_number, in_mixed;
   int from_element, sized_by_element, in_small, in_texts;
+  // The bits of a vector of a named type have the numbers of its range, also
+  // in an element of an array (IEEE 1800-2017 6.18, 7.4.1).
+  typedef logic [0:4] ascending_t;
+  function automatic int ascending_read(int value);
+    ascending_t whole, list[3];
+    whole = value; list[1] = value;
+    return {whole[4], whole[0], list[1][4], list[1][0]};
+  endfunction
+  function automatic int ascending_write(int value);
+    ascending_t whole;
+    whole = 0; whole[4] = value;
+    return whole;
+  endfunction
+  localparam int ASCENDING_READ = ascending_read(1);
+  localparam int ASCENDING_WRITE = ascending_write(1);
   initial begin : typed
     localparam three_t A = '{5, 6, 7};
     localparam text_t T = "hey";
@@ -1614,6 +1629,54 @@ module sv_array_size_names;
     size_before = $size(sized);
     width_before = $bits(bits);
     after_hiding = AFTER;
+  end
+  // Elements whose type is a typedef's name, two-dimensional arrays and the
+  // members of an element, in constants, sizes and functions (6.18, 7.2.1).
+  typedef struct packed { bit [3:0] high, low; } pair_t;
+  int named_element, named_size, element_member, two_dimensions, packed_member;
+  initial begin : named_elements
+    localparam small_t B [2] = '{8'h12, 8'h34};
+    localparam pair_t S [2] = '{'{2, 3}, '{4, 5}};
+    localparam pair_t [1:0] Q = '{'{2, 3}, '{4, 5}};
+    localparam small_t D [2][2] = '{'{1, 2}, '{3, 4}};
+    localparam int E = B[1];
+    localparam int M = S[1].low;
+    localparam int P = Q[1].low;
+    localparam int T = D[1][0];
+    int sized [B[0]];
+    named_element = E;
+    named_size = $size(sized);
+    element_member = M;
+    packed_member = P;
+    two_dimensions = T;
+  end
+  function automatic int member_in_function(int index);
+    pair_t v [2];
+    v[1] = '{4, 5};
+    return v[index].low;
+  endfunction
+  localparam int FUNCTION_MEMBER = member_in_function(1);
+  // Before a method declares it, a name is the one its class inherits
+  // (8.13, 23.9).
+  class Hides extends Base;
+    function int before_own();
+      int v [N];
+      localparam int N = 2;
+      return $size(v) * 10 + N;
+    endfunction
+  endclass
+  Hides hides = new;
+  localparam int N = 5;
+  // The outer one may be a parameter an instance can override.
+  parameter int OVERRIDABLE = 8;
+  int parameter_width, parameter_left, parameter_size;
+  initial begin : hiding_parameter
+    logic [OVERRIDABLE-1:0] bits;
+    int sized [OVERRIDABLE];
+    localparam int OVERRIDABLE = 4;
+    parameter_width = $bits(bits);
+    parameter_left = $left(bits);
+    parameter_size = $size(sized) + OVERRIDABLE;
   end
   initial begin : own_name
     localparam int HIDDEN = HIDDEN + 1;
@@ -1711,6 +1774,29 @@ module sv_array_size_names;
     check("a constant after the block hides its name", after_hiding, 2);
     check("a size before the block hides its name", size_before, 9);
     check("a width before the block hides its name", width_before, 9);
+    check("$bits of a width written before a constant hides its parameter",
+          parameter_width, 8);
+    check("$left of a width written before a constant hides its parameter",
+          parameter_left, 7);
+    check("a size written before a constant hides its parameter",
+          parameter_size, 12);
+    check("an element of a named type in a constant",
+          named_element, 'h34);
+    check("an element of a named type as a size", named_size, 'h12);
+    check("a member of an array constant's element",
+          element_member, 5);
+    check("a member of a packed array constant's element",
+          packed_member, 3);
+    check("an element of a two-dimensional constant",
+          two_dimensions, 3);
+    check("a member of an element in a constant function",
+          FUNCTION_MEMBER, 5);
+    check("a bit of a named ascending vector in a constant function",
+          ASCENDING_READ, 'b1010);
+    check("a write of a bit of a named ascending vector in one",
+          ASCENDING_WRITE, 1);
+    check("an inherited size before a method hides its name",
+          hides.before_own(), 32);
     check("a constant from an element of a constant", from_element, 7);
     check("a size from an element of a constant", sized_by_element, 5);
     check("an element of a named type", in_small, 3);

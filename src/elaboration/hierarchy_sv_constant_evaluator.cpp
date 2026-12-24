@@ -945,10 +945,13 @@ private:
             });
     }
 
-    /// A declared range with the bounds it has here.
-    [[nodiscard]] std::optional<semantic::sv::PackedRange> bounded_range(
-        std::optional<semantic::sv::PackedRange> range)
+    /// The range that numbers the bits of a vector of `type`, which may be a
+    /// typedef of one (6.18), with the bounds it has here.
+    [[nodiscard]] std::optional<semantic::sv::PackedRange> vector_range(
+        const semantic::sv::TypeReference& type)
     {
+        auto range = type.packed_range || !type.target.target.valid()
+            ? type.packed_range : effective_aggregate_type(type).packed_range;
         if (range && (range->left_expression || range->right_expression)) {
             const auto bounds = range_bounds(*range);
             range->left = bounds ? std::optional { bounds->first } : std::nullopt;
@@ -964,8 +967,8 @@ private:
     {
         auto result = convert_constant_to_type(std::move(value), type, error_,
             &specialization_, width, signed_value);
-        if (result && result->packed_range) {
-            result->packed_range = bounded_range(result->packed_range);
+        if (result) {
+            result->packed_range = vector_range(type);
         }
         return result;
     }
@@ -984,6 +987,7 @@ private:
         type.unpacked_dimensions.erase(type.unpacked_dimensions.begin());
         if (type.unpacked_dimensions.empty()) {
             type.container_form.reset();
+            type.container_element_types.clear();
         }
         return type;
     }
@@ -1032,15 +1036,78 @@ private:
             && type.builtin != support::SystemVerilogBuiltinType::time;
     }
 
-    [[nodiscard]] static bool fixed_one_dimensional_array_type(
-        const semantic::sv::TypeReference& type) noexcept
+    /// A fixed one-dimensional unpacked array of integral elements; the
+    /// element type may be a typedef of one (6.18).
+    [[nodiscard]] bool fixed_one_dimensional_array_type(
+        const semantic::sv::TypeReference& type) const
     {
         return type.unpacked_dimensions.size() == 1U
             && (!type.container_form
                 || *type.container_form
                     == semantic::sv::TypeForm::static_array)
             && !type.associative_index && !type.queue_maximum
-            && integral_array_element_type(type);
+            && (integral_array_element_type(type)
+                || integral_array_element_type(
+                    effective_aggregate_type(array_element_type(type))));
+    }
+
+    /// The declaration a name expression denotes.
+    [[nodiscard]] std::optional<semantic::DeclarationId> named_declaration(
+        const semantic::ExpressionId expression) const
+    {
+        const auto view = specialization_.find_expression(expression);
+        return view && view->systemverilog != nullptr
+                && view->systemverilog->kind == ExpressionKind::name
+                && view->systemverilog->referenced_name
+            ? view->systemverilog->referenced_name->selected : std::nullopt;
+    }
+
+    /// An element of a frame-local array; the default for an index outside it.
+    [[nodiscard]] std::optional<Value> local_array_element(
+        const semantic::DeclarationId declaration,
+        const semantic::ExpressionId selected)
+    {
+        const auto index = evaluate(selected);
+        const auto* const array = index && consume_work(1U)
+            ? find_local_array(declaration) : nullptr;
+        if (array == nullptr) {
+            return std::nullopt;
+        }
+        const auto integer = index->integer_value();
+        const auto offset = integer
+            ? local_array_offset(*array, *integer) : std::nullopt;
+        return offset ? array->elements[*offset] : array->default_value;
+    }
+
+    /// Whether `expression` is an unpacked array: a name of one, or an
+    /// element of one that has dimensions left (7.4.5). An index of it
+    /// selects an element, never a bit.
+    [[nodiscard]] bool unpacked_array_operand(
+        const semantic::ExpressionId expression)
+    {
+        std::size_t selected { };
+        for (auto view = specialization_.find_expression(expression);
+             view && view->systemverilog != nullptr; ++selected) {
+            const auto& record = *view->systemverilog;
+            if (record.kind == ExpressionKind::index
+                && record.operands.size() == 2U) {
+                view = specialization_.find_expression(
+                    record.operands.front());
+                continue;
+            }
+            if (record.kind != ExpressionKind::name || !record.referenced_name
+                || !record.referenced_name->selected || dotted_name(record)) {
+                return false;
+            }
+            const auto& type
+                = declaration_type(*record.referenced_name->selected);
+            if (!type) {
+                return false;
+            }
+            auto array = with_unpacked_dimensions(*type);
+            return array.unpacked_dimensions.size() > selected;
+        }
+        return false;
     }
 
     [[nodiscard]] LocalUnpackedArray* find_local_array(
@@ -1115,9 +1182,7 @@ private:
             || index > std::max(array.left, array.right)) {
             return std::nullopt;
         }
-        const auto distance = array.left <= array.right
-            ? static_cast<std::uint64_t>(index - array.left)
-            : static_cast<std::uint64_t>(array.left - index);
+        const auto distance = support::index_distance(array.left, index);
         if (distance >= array.elements.size()) {
             return std::nullopt;
         }
@@ -1207,12 +1272,7 @@ private:
             error_ = "constant function local arrays exceed the element limit";
             return false;
         }
-        auto element_type = declared_type;
-        element_type.container_form.reset();
-        element_type.unpacked_dimensions.clear();
-        element_type.container_element_types.clear();
-        element_type.associative_index.reset();
-        element_type.queue_maximum.reset();
+        auto element_type = array_element_type(declared_type);
         const auto width = type_width(element_type);
         if (!width || *width == 0U || *width > maximum_constant_width) {
             error_ = "constant function array element width is unresolved";
@@ -1238,21 +1298,16 @@ private:
         if (!consume_work(element_count)) {
             return false;
         }
-        const auto element_domain = hir_systemverilog_type_domain(element_type);
-        // Two-state elements, including the integer atoms other than
-        // `integer`, start at zero (IEEE 1800-2017 6.8, Table 6-7).
-        const auto two_state = element_domain == frontend::ValueDomain::Bit2;
-        auto default_value = make_value(
-            PackedLogic4 { static_cast<std::uint32_t>(*width),
-                two_state ? Logic4::zero : Logic4::x },
-            element_type.signed_value, false, element_domain);
-        default_value.packed_range = bounded_range(element_type.packed_range);
+        const auto default_value = variable_start_value(element_type);
+        if (!default_value) {
+            return false;
+        }
 
         LocalUnpackedArray array;
         array.left = left;
         array.right = right;
         array.element_type = std::move(element_type);
-        array.default_value = default_value;
+        array.default_value = *default_value;
         array.elements.resize(element_count, array.default_value);
         auto& frame = frames_.back();
         frame.array_elements += element_count;
@@ -1841,7 +1896,9 @@ private:
             : view && view->systemverilog != nullptr
             ? view->systemverilog->initializer
             : std::nullopt;
-        if (!initializer) {
+        // An unpacked array has elements, not one value (7.4.2).
+        if (!initializer || (view->systemverilog->type && unpacked_array_type(
+                *view->systemverilog->type, view->systemverilog->scope))) {
             remove();
             return std::nullopt;
         }
@@ -2068,8 +2125,8 @@ private:
                 && declaration->systemverilog->type) {
                 // Bounds written as constant expressions (`[base+15:base]`)
                 // still number the parameter's bits (IEEE 1800-2017 6.20.2).
-                result->packed_range = bounded_range(
-                    declaration->systemverilog->type->packed_range);
+                result->packed_range
+                    = vector_range(*declaration->systemverilog->type);
             }
         }
         return result;
@@ -2762,19 +2819,23 @@ private:
             slice->signed_value, slice->four_state });
     }
 
-    [[nodiscard]] std::optional<Value> evaluate_array_parameter_element(
-        const semantic::sv::Expression& record)
+    /// Where an unpacked array parameter's elements come from: its instance
+    /// actual, its default's pattern, or another array expression (6.20.2).
+    struct ArrayParameterSource {
+        semantic::sv::TypeReference type;
+        DeclaredBounds bounds;
+        std::optional<std::vector<std::string>> actual;
+        std::optional<ArrayPatternItems> items;
+        semantic::ExpressionId initializer;
+    };
+
+    [[nodiscard]] std::optional<ArrayParameterSource> array_parameter_source(
+        const semantic::DeclarationId declaration_id)
     {
-        const auto base_view = specialization_.find_expression(
-            record.operands.front());
-        if (!base_view || base_view->systemverilog == nullptr
-            || base_view->systemverilog->kind != ExpressionKind::name
-            || !base_view->systemverilog->referenced_name
-            || !base_view->systemverilog->referenced_name->selected) {
-            return std::nullopt;
-        }
-        const auto declaration = specialization_.find_declaration(
-            *base_view->systemverilog->referenced_name->selected);
+        const auto declaration
+            = specialization_.find_declaration(declaration_id);
+        // An unpacked array parameter or local parameter may be kept as a
+        // constant container variable (6.20.2).
         if (!declaration || declaration->systemverilog == nullptr
             || !declaration->systemverilog->type
             || (declaration->systemverilog->form
@@ -2782,53 +2843,78 @@ private:
                 && declaration->systemverilog->form
                     != semantic::sv::DeclarationForm::local_parameter
                 && !declaration->systemverilog->array_parameter
-                && !declaration->systemverilog->array_local_parameter)
-            || !fixed_one_dimensional_array_type(
-                *declaration->systemverilog->type)) {
+                && !declaration->systemverilog->array_local_parameter)) {
             return std::nullopt;
         }
-        const auto& declared_type = *declaration->systemverilog->type;
-        const auto& dimension = declared_type.unpacked_dimensions.front();
-        const auto bounds = range_bounds(dimension);
-        auto element_type = declared_type;
-        element_type.container_form.reset();
-        element_type.unpacked_dimensions.clear();
-        element_type.container_element_types.clear();
-        const auto width = type_width(element_type);
-        if (!bounds || !width || *width == 0U) {
+        auto type = unpacked_array_type(*declaration->systemverilog->type,
+            declaration->systemverilog->scope);
+        const auto bounds = type
+            ? range_bounds(type->unpacked_dimensions.front()) : std::nullopt;
+        if (!bounds) {
             return std::nullopt;
         }
-        const auto [left, right] = *bounds;
-        const auto pattern = declaration->systemverilog->initializer
-            ? specialization_.find_expression(
-                  *declaration->systemverilog->initializer)
-            : std::nullopt;
-        const auto count = static_cast<std::uint64_t>(
-            left >= right ? left - right : right - left) + 1U;
-        // An instance's value for the parameter replaces its default.
-        const auto actual = declaration->systemverilog->array_parameter
-            ? specialization_.systemverilog_array_elements(
-                  *base_view->systemverilog->referenced_name->selected)
-            : std::nullopt;
-        if (actual && actual->size() != count) {
+        ArrayParameterSource source { std::move(*type), *bounds, { }, { }, { } };
+        if (declaration->systemverilog->array_parameter) {
+            source.actual
+                = specialization_.systemverilog_array_elements(declaration_id);
+        }
+        if (source.actual) {
+            const auto count
+                = support::index_distance(bounds->first, bounds->second) + 1U;
+            return source.actual->size() == count
+                ? std::optional { std::move(source) } : std::nullopt;
+        }
+        const auto initializer = declaration->systemverilog->initializer;
+        const auto pattern = initializer
+            ? specialization_.find_expression(*initializer) : std::nullopt;
+        if (!pattern || pattern->systemverilog == nullptr) {
             return std::nullopt;
         }
-        std::optional<ArrayPatternItems> items;
-        std::optional<LocalUnpackedArray> source;
-        if (!actual && !pattern) {
-            return std::nullopt;
-        }
-        if (!actual && pattern->systemverilog != nullptr
-            && pattern->systemverilog->kind
-                == ExpressionKind::assignment_pattern) {
-            items = array_pattern_items(*pattern->systemverilog, left, right);
-            if (!items) {
+        source.initializer = *initializer;
+        if (pattern->systemverilog->kind == ExpressionKind::assignment_pattern) {
+            source.items = array_pattern_items(
+                *pattern->systemverilog, bounds->first, bounds->second);
+            if (!source.items) {
                 return std::nullopt;
             }
-        } else if (!actual) {
-            source = array_parameter_value(
-                *base_view->systemverilog->referenced_name->selected);
-            if (!source || source->elements.size() != count) {
+        }
+        return source;
+    }
+
+    /// Element `ordinal`, counted from the left bound, of a source with
+    /// written elements.
+    [[nodiscard]] std::optional<Value> array_parameter_element(
+        const ArrayParameterSource& source,
+        const semantic::sv::TypeReference& element_type,
+        const std::size_t ordinal)
+    {
+        auto element = source.actual
+            ? array_element_value((*source.actual)[ordinal])
+            : evaluate_typed(source.items->at(ordinal), element_type);
+        if (!element) {
+            if (source.actual) {
+                error_ = "array parameter element is not a constant value";
+            }
+            return std::nullopt;
+        }
+        return value_of_type(std::move(*element), element_type);
+    }
+
+    /// An element of an unpacked array constant, with its type.
+    [[nodiscard]] std::optional<std::pair<Value, semantic::sv::TypeReference>>
+    evaluate_array_parameter_element(const semantic::sv::Expression& record)
+    {
+        const auto declaration = named_declaration(record.operands.front());
+        const auto source = declaration
+            ? array_parameter_source(*declaration) : std::nullopt;
+        if (!source) {
+            return std::nullopt;
+        }
+        const auto element_type = array_element_type(source->type);
+        std::optional<LocalUnpackedArray> whole;
+        if (!source->actual && !source->items) {
+            whole = array_parameter_value(*declaration);
+            if (!whole) {
                 if (error_.empty()) {
                     error_ = "array parameter value is not a constant";
                 }
@@ -2839,37 +2925,43 @@ private:
         if (!index) {
             return std::nullopt;
         }
+        const auto [left, right] = source->bounds;
         const auto integer = index->integer_value();
+        std::optional<Value> element;
         if (!integer || !support::offset_from_right(left, right, *integer)) {
             // An out-of-range element reads the element type's default.
-            return value_of_type(
-                make_value(PackedLogic4 { static_cast<std::uint32_t>(*width),
-                               hir_systemverilog_type_domain(element_type)
-                                       == frontend::ValueDomain::Bit2
-                                   ? Logic4::zero : Logic4::x },
-                    false, false, hir_systemverilog_type_domain(element_type)),
-                element_type);
+            element = variable_start_value(element_type);
+        } else {
+            const auto ordinal = static_cast<std::size_t>(
+                support::index_distance(left, *integer));
+            element = whole
+                ? std::optional { std::move(whole->elements[ordinal]) }
+                : array_parameter_element(*source, element_type, ordinal);
         }
-        const auto ordinal = static_cast<std::size_t>(
-            support::index_distance(left, *integer));
-        if (actual) {
-            auto element = array_element_value((*actual)[ordinal]);
-            if (!element) {
-                error_ = "array parameter element is not a constant value";
-                return std::nullopt;
-            }
-            return value_of_type(
-                std::move(*element), element_type);
+        return element ? std::optional { std::pair {
+                             std::move(*element), element_type } }
+                       : std::nullopt;
+    }
+
+    /// The type of what a name expression reads: its declaration's, or that
+    /// of the member it selects (`s.m`, IEEE 1800-2017 7.2.1), which is
+    /// stored in `member`.
+    [[nodiscard]] const semantic::sv::TypeReference* named_type(
+        const semantic::sv::Expression& name,
+        semantic::sv::TypeReference& member)
+    {
+        const auto declaration = named_declaration(name.id);
+        const auto* const declared
+            = declaration ? &declaration_type(*declaration) : nullptr;
+        if (declared == nullptr || !*declared) {
+            return nullptr;
         }
-        if (source) {
-            return source->elements[ordinal];
+        const auto dotted = dotted_name(name);
+        if (!dotted) {
+            return &**declared;
         }
-        auto element = evaluate_typed(items->at(ordinal), element_type);
-        if (!element) {
-            return std::nullopt;
-        }
-        return value_of_type(
-            std::move(*element), element_type);
+        return packed_member_slice(**declared, dotted->path, &member)
+            ? &member : nullptr;
     }
 
     /// The packed dimensions of a name or of an element of one, outermost
@@ -2895,18 +2987,8 @@ private:
             || !record.referenced_name->selected) {
             return std::nullopt;
         }
-        const auto& declared
-            = declaration_type(*record.referenced_name->selected);
-        const auto* type = declared ? &*declared : nullptr;
-        // A member of a structure (`s.m`) has its member's dimensions
-        // (IEEE 1800-2017 7.2.1).
         semantic::sv::TypeReference member_type;
-        if (const auto dotted = dotted_name(record); type && dotted) {
-            if (!packed_member_slice(*type, dotted->path, &member_type)) {
-                return std::nullopt;
-            }
-            type = &member_type;
-        }
+        const auto* const type = named_type(record, member_type);
         if (!type || type->packed_dimensions.size() < 2U
             || !type->unpacked_dimensions.empty() || type->container_form) {
             return std::nullopt;
@@ -2927,33 +3009,16 @@ private:
     {
         if (record.kind == ExpressionKind::index
             && record.operands.size() == 2U) {
-            const auto base_view = specialization_.find_expression(
-                record.operands.front());
-            if (base_view && base_view->systemverilog != nullptr
-                && base_view->systemverilog->kind == ExpressionKind::name
-                && base_view->systemverilog->referenced_name
-                && base_view->systemverilog->referenced_name->selected) {
-                const auto declaration
-                    = *base_view->systemverilog->referenced_name->selected;
-                if (find_local_array(declaration) != nullptr) {
-                    const auto index = evaluate(record.operands.back());
-                    if (!index || !consume_work(1U)) {
-                        return std::nullopt;
-                    }
-                    const auto* array = find_local_array(declaration);
-                    if (array == nullptr) {
-                        return std::nullopt;
-                    }
-                    const auto integer = index->integer_value();
-                    if (!integer) {
-                        return array->default_value;
-                    }
-                    const auto offset = local_array_offset(*array, *integer);
-                    return offset ? std::optional { array->elements[*offset] }
-                                  : std::optional { array->default_value };
-                }
+            const bool member = semantic::sv::index_selects_members(record);
+            if (const auto declaration
+                = named_declaration(record.operands.front());
+                !member && declaration
+                && find_local_array(*declaration) != nullptr) {
+                return local_array_element(
+                    *declaration, record.operands.back());
             }
-            // An element of a packed structure array constant (7.4.1).
+            // An element of an unpacked array constant or of a packed
+            // structure array one (7.4.1, 7.4.5).
             if (auto element = typed_constant(record.id)) {
                 if (sv_const_trace()) {
                     sv_const_printf(
@@ -2967,13 +3032,10 @@ private:
                     "no structure array element (%s)",
                     error_.c_str());
             }
-            error_.clear();
-            if (auto element = evaluate_array_parameter_element(record)) {
-                return element;
-            }
-            if (!error_.empty()) {
+            if (member || unpacked_array_operand(record.operands.front())) {
                 return std::nullopt;
             }
+            error_.clear();
             if (auto element = evaluate_member_array_element(record)) {
                 return element;
             }
@@ -4839,31 +4901,15 @@ private:
     [[nodiscard]] std::optional<LocalUnpackedArray> array_parameter_value(
         const semantic::DeclarationId declaration_id)
     {
-        const auto declaration
-            = specialization_.find_declaration(declaration_id);
-        // An unpacked array parameter or local parameter may be kept as a
-        // constant container variable (6.20.2).
-        if (!declaration || declaration->systemverilog == nullptr
-            || !declaration->systemverilog->type
-            || (declaration->systemverilog->form
-                    != semantic::sv::DeclarationForm::parameter
-                && declaration->systemverilog->form
-                    != semantic::sv::DeclarationForm::local_parameter
-                && !declaration->systemverilog->array_parameter
-                && !declaration->systemverilog->array_local_parameter)) {
-            return std::nullopt;
-        }
-        const auto array_type = unpacked_array_type(
-            *declaration->systemverilog->type,
-            declaration->systemverilog->scope);
-        if (!array_type) {
+        const auto source = array_parameter_source(declaration_id);
+        if (!source) {
             return std::nullopt;
         }
         // The array is built in a scratch frame so that the frame-array
         // limits apply.
         Frame scratch;
         frames_.push_back(std::move(scratch));
-        const bool created = create_local_array(declaration_id, *array_type);
+        const bool created = create_local_array(declaration_id, source->type);
         auto result = created
             ? std::optional { std::move(
                   frames_.back().arrays.at(declaration_id)) }
@@ -4872,58 +4918,20 @@ private:
         if (!result) {
             return std::nullopt;
         }
-        if (const auto actual = declaration->systemverilog->array_parameter
-                ? specialization_.systemverilog_array_elements(declaration_id)
-                : std::nullopt) {
-            if (actual->size() != result->elements.size()) {
+        if (!source->actual && !source->items) {
+            const auto whole = evaluate_array(source->initializer);
+            if (!whole || !copy_array(*result, *whole)) {
                 return std::nullopt;
-            }
-            for (std::size_t index = 0; index < actual->size(); ++index) {
-                auto value = array_element_value((*actual)[index]);
-                if (!value) {
-                    return std::nullopt;
-                }
-                auto element = value_of_type(
-                    std::move(*value), result->element_type);
-                if (!element) {
-                    return std::nullopt;
-                }
-                result->elements[index] = std::move(*element);
             }
             return result;
         }
-        const auto initializer = declaration->systemverilog->initializer;
-        const auto pattern = initializer
-            ? specialization_.find_expression(*initializer)
-            : std::nullopt;
-        if (!pattern || pattern->systemverilog == nullptr) {
-            return std::nullopt;
-        }
-        if (pattern->systemverilog->kind == ExpressionKind::assignment_pattern) {
-            const auto items = array_pattern_items(
-                *pattern->systemverilog, result->left, result->right);
-            if (!items) {
+        for (std::size_t index = 0; index < result->elements.size(); ++index) {
+            auto element = array_parameter_element(
+                *source, result->element_type, index);
+            if (!element) {
                 return std::nullopt;
             }
-            for (std::size_t index = 0; index < result->elements.size();
-                 ++index) {
-                auto element = evaluate_typed(
-                    items->at(index), result->element_type);
-                if (!element) {
-                    return std::nullopt;
-                }
-                auto converted = value_of_type(
-                    std::move(*element), result->element_type);
-                if (!converted) {
-                    return std::nullopt;
-                }
-                result->elements[index] = std::move(*converted);
-            }
-            return result;
-        }
-        const auto source = evaluate_array(*initializer);
-        if (!source || !copy_array(*result, *source)) {
-            return std::nullopt;
+            result->elements[index] = std::move(*element);
         }
         return result;
     }
@@ -5554,17 +5562,12 @@ private:
         }
         if (record.kind == ExpressionKind::name && record.referenced_name
             && record.referenced_name->selected) {
-            const auto declaration = specialization_.find_declaration(
-                *record.referenced_name->selected);
-            if (!declaration || declaration->systemverilog == nullptr
-                || !declaration->systemverilog->type) {
+            semantic::sv::TypeReference member_type;
+            const auto* const declared = named_type(record, member_type);
+            if (declared == nullptr) {
                 return std::nullopt;
             }
-            auto type = *declaration->systemverilog->type;
-            if (const auto dotted = dotted_name(record);
-                dotted && !packed_member_slice(type, dotted->path, &type)) {
-                return std::nullopt;
-            }
+            auto type = *declared;
             auto value = evaluate(id);
             if (sv_const_trace()) {
                 sv_const_printf("typed name '%s' = %s",
@@ -5574,82 +5577,91 @@ private:
             if (!value) return std::nullopt;
             return std::pair { std::move(*value), std::move(type) };
         }
-        if (record.kind == ExpressionKind::call
+        const bool selected = record.kind == ExpressionKind::call
             && record.marker == support::ExpressionMarker::sv_select
-            && record.operands.size() == 1U) {
-            auto base = typed_constant(record.operands.front());
+            && record.operands.size() == 1U;
+        const bool element = record.kind == ExpressionKind::index
+            && record.operands.size() == 2U;
+        if (selected
+            || (element && semantic::sv::index_selects_members(record))) {
+            const auto base = selected
+                ? typed_constant(record.operands.front())
+                : typed_element(record, typed_bits);
             semantic::sv::TypeReference type;
             const auto member = base
-                ? packed_member_slice(base->second,
-                      std::string_view { record.marker_argument }, &type)
+                ? packed_member_slice(base->second, selected
+                          ? std::string { record.marker_argument }
+                          : semantic::sv::index_member_path(record), &type)
                 : std::nullopt;
             if (!member) return std::nullopt;
             return std::pair { typed_bits(base->first, member->first,
                                    member->second, type),
                 type };
         }
-        if (record.kind == ExpressionKind::index
-            && record.operands.size() == 2U) {
-            // A named base is checked by its type before its value is read.
-            if (const auto named = specialization_.find_expression(
-                    record.operands.front());
-                named && named->systemverilog != nullptr
-                && named->systemverilog->kind == ExpressionKind::name) {
-                const auto& name = *named->systemverilog;
-                const auto declaration = name.referenced_name
-                        && name.referenced_name->selected
-                    ? specialization_.find_declaration(
-                          *name.referenced_name->selected)
-                    : std::nullopt;
-                if (!declaration || declaration->systemverilog == nullptr
-                    || !declaration->systemverilog->type) {
-                    return std::nullopt;
-                }
-                const auto* declared = &*declaration->systemverilog->type;
-                semantic::sv::TypeReference member_type;
-                if (const auto dotted = dotted_name(name)) {
-                    if (!packed_member_slice(
-                            *declared, dotted->path, &member_type)) {
-                        return std::nullopt;
-                    }
-                    declared = &member_type;
-                }
-                const auto& type = *declared;
-                if (sv_const_trace()) {
-                    sv_const_printf(
-                        "element of '%s': type '%s' range=%d "
-                        "dimensions=%zu array=%d",
-                        name.text.c_str(), type.target.spelling.c_str(),
-                        type.packed_range ? 1 : 0,
-                        type.packed_dimensions.size(),
-                        packed_structure_array(type) ? 1 : 0);
-                }
-                if (!structure_array_name(name, type)
-                    || !packed_structure_array(type)) {
-                    return std::nullopt;
+        return element ? typed_element(record, typed_bits) : std::nullopt;
+    }
+
+    /// The element an index selects, before any member (`a[i].m`).
+    template <typename TypedBits>
+    [[nodiscard]] std::optional<std::pair<Value, semantic::sv::TypeReference>>
+    typed_element(const semantic::sv::Expression& record,
+        const TypedBits& typed_bits)
+    {
+        // A named base is checked by its type before its value is read.
+        if (const auto named = specialization_.find_expression(
+                record.operands.front());
+            named && named->systemverilog != nullptr
+            && named->systemverilog->kind == ExpressionKind::name) {
+            const auto& name = *named->systemverilog;
+            if (const auto local = named_declaration(name.id)) {
+                if (const auto* const array = find_local_array(*local)) {
+                    auto type = array->element_type;
+                    auto value = local_array_element(
+                        *local, record.operands.back());
+                    return value ? std::optional { std::pair {
+                                       std::move(*value), std::move(type) } }
+                                 : std::nullopt;
                 }
             }
-            auto base = typed_constant(record.operands.front());
-            const auto array = base ? packed_structure_array(base->second)
-                                    : std::nullopt;
-            const auto index = array ? evaluate(record.operands.back())
-                                     : std::nullopt;
-            const auto integer = index ? index->integer_value()
-                                       : std::nullopt;
-            if (!integer
-                || *integer < std::min(array->left, array->right)
-                || *integer > std::max(array->left, array->right)) {
+            semantic::sv::TypeReference member_type;
+            const auto* const declared = named_type(name, member_type);
+            if (declared == nullptr) {
                 return std::nullopt;
             }
-            const auto position = static_cast<std::uint64_t>(
-                array->left >= array->right ? *integer - array->right
-                                            : array->right - *integer);
-            return std::pair { typed_bits(base->first,
-                                   position * array->element_width,
-                                   array->element_width, array->element),
-                array->element };
+            const auto& type = *declared;
+            if (sv_const_trace()) {
+                sv_const_printf(
+                    "element of '%s': type '%s' range=%d "
+                    "dimensions=%zu array=%d",
+                    name.text.c_str(), type.target.spelling.c_str(),
+                    type.packed_range ? 1 : 0,
+                    type.packed_dimensions.size(),
+                    packed_structure_array(type) ? 1 : 0);
+            }
+            if (auto element = evaluate_array_parameter_element(record)) {
+                return element;
+            }
+            if (!structure_array_name(name, type)
+                || !packed_structure_array(type)) {
+                return std::nullopt;
+            }
         }
-        return std::nullopt;
+        auto base = typed_constant(record.operands.front());
+        const auto array = base ? packed_structure_array(base->second)
+                                : std::nullopt;
+        const auto index = array ? evaluate(record.operands.back())
+                                 : std::nullopt;
+        const auto integer = index ? index->integer_value()
+                                   : std::nullopt;
+        const auto position = integer ? support::offset_from_right(
+            array->left, array->right, *integer) : std::nullopt;
+        if (!position) {
+            return std::nullopt;
+        }
+        return std::pair { typed_bits(base->first,
+                               *position * array->element_width,
+                               array->element_width, array->element),
+            array->element };
     }
 
     /// The elements of a packed array type, for an assignment pattern
@@ -6341,16 +6353,11 @@ private:
         if ((record.kind == ExpressionKind::index
                 || record.kind == ExpressionKind::slice)
             && !record.operands.empty()) {
-            const auto base_view = specialization_.find_expression(
-                record.operands.front());
-            if (!base_view || base_view->systemverilog == nullptr
-                || base_view->systemverilog->kind != ExpressionKind::name
-                || !base_view->systemverilog->referenced_name
-                || !base_view->systemverilog->referenced_name->selected) {
+            const auto named = named_declaration(record.operands.front());
+            if (!named) {
                 return false;
             }
-            const auto declaration
-                = *base_view->systemverilog->referenced_name->selected;
+            const auto declaration = *named;
             auto base = value_for_declaration(declaration);
             if (!base) {
                 return false;
@@ -6971,13 +6978,8 @@ private:
                 return Flow::failed;
             }
             const auto target = specialization_.find_expression(*record.target);
-            const auto* named = target && target->systemverilog != nullptr
-                    && target->systemverilog->kind == ExpressionKind::name
-                    && target->systemverilog->referenced_name
-                    && target->systemverilog->referenced_name->selected
-                ? &*target->systemverilog->referenced_name->selected
-                : nullptr;
-            if (named != nullptr) {
+            const auto named = named_declaration(*record.target);
+            if (named) {
                 if (const auto assigned
                     = assign_local_array(*named, *record.value)) {
                     return *assigned ? Flow::normal : Flow::failed;
@@ -6997,7 +6999,7 @@ private:
                 if (!pattern) {
                     return std::nullopt;
                 }
-                if (named != nullptr) {
+                if (named) {
                     const auto declared
                         = specialization_.find_declaration(*named);
                     return declared && declared->systemverilog != nullptr
@@ -7010,15 +7012,9 @@ private:
                     || target->systemverilog->operands.size() != 2U) {
                     return std::nullopt;
                 }
-                const auto base = specialization_.find_expression(
+                const auto base = named_declaration(
                     target->systemverilog->operands.front());
-                const auto* array = base && base->systemverilog != nullptr
-                        && base->systemverilog->kind == ExpressionKind::name
-                        && base->systemverilog->referenced_name
-                        && base->systemverilog->referenced_name->selected
-                    ? find_local_array(
-                          *base->systemverilog->referenced_name->selected)
-                    : nullptr;
+                const auto* array = base ? find_local_array(*base) : nullptr;
                 return array != nullptr
                     ? std::optional { array->element_type } : std::nullopt;
             }();
@@ -7836,24 +7832,18 @@ private:
     /// one must reach the plain path.
     [[nodiscard]] bool plain_bit_select(const semantic::sv::Expression& record)
     {
-        const auto base_view
-            = specialization_.find_expression(record.operands.front());
-        if (!base_view || base_view->systemverilog == nullptr
-            || base_view->systemverilog->kind != ExpressionKind::name
-            || !base_view->systemverilog->referenced_name
-            || !base_view->systemverilog->referenced_name->selected) {
+        const auto declaration = named_declaration(record.operands.front());
+        if (!declaration || semantic::sv::index_selects_members(record)) {
             return false;
         }
-        const auto declaration
-            = *base_view->systemverilog->referenced_name->selected;
         return frame_free([&]() -> bool {
-            if (find_local_array(declaration) != nullptr
-                || typed_constant(record.id)) {
+            if (find_local_array(*declaration) != nullptr
+                || typed_constant(record.id)
+                || unpacked_array_operand(record.operands.front())) {
                 return false;
             }
             error_.clear();
-            if (evaluate_array_parameter_element(record) || !error_.empty()
-                || evaluate_member_array_element(record)) {
+            if (evaluate_member_array_element(record)) {
                 return false;
             }
             const auto shape = packed_shape(record.operands.front());
