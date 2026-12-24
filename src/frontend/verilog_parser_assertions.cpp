@@ -1561,7 +1561,7 @@ VerilogParser::parse_assertion_declaration(
 // between the parentheses parse as an event control's sensitivities (IEEE
 // 1800-2023 16.16, 9.4.2). Empty when they do not parse completely.
 std::vector<Sensitivity> VerilogParser::assertion_clock_events(
-    const std::span<const Token> tokens)
+    const std::span<const Token> tokens, std::optional<Expression>* const guard)
 {
     if (tokens.empty()) {
         return { };
@@ -1585,6 +1585,9 @@ std::vector<Sensitivity> VerilogParser::assertion_clock_events(
     auto events = parse_sensitivity();
     const bool complete = at_end() && diagnostics_.size() == saved_diagnostics;
     diagnostics_.resize(saved_diagnostics);
+    if (guard != nullptr && complete) {
+        *guard = std::move(event_guard_);
+    }
     event_guard_ = std::move(saved_guard);
     if (!complete) {
         events.clear();

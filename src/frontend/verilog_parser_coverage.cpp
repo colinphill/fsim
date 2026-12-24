@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "verilog_parser_coverage_internal.hpp"
 #include "fsim/frontend/coverage_options.hpp"
+#include "fsim/frontend/coverage_sampling.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -1277,6 +1278,7 @@ VerilogParser::parse_covergroup_declaration(
     const SystemVerilogCovergroupOwnerKind owner_kind,
     const DesignUnit* const parameter_unit)
 {
+    const auto diagnostics_before = diagnostics_.size();
     SystemVerilogCovergroupDeclaration declaration;
     declaration.owner_kind = owner_kind;
     declaration.standard_revision = standard_revision_;
@@ -1418,11 +1420,34 @@ VerilogParser::parse_covergroup_declaration(
         structure_covergroup_declarations(declaration);
     }
     {
+        // A formal is visible in the definition (19.3); the module's
+        // undeclared-name check does not see it.
+        const auto forget_formal_references
+            = [this, &declaration](const std::size_t first_reference) {
+                  const auto names_formal
+                      = [](const std::vector<SystemVerilogCovergroupFormal>& formals,
+                            const std::string& name) {
+                            return std::ranges::any_of(formals,
+                                [&](const SystemVerilogCovergroupFormal& formal) {
+                                    return formal.name == name;
+                                });
+                        };
+                  std::erase_if(implicit_net_references_,
+                      [&, position = std::size_t { }](
+                          const ImplicitNetReference& reference) mutable {
+                          const bool added = position++ >= first_reference;
+                          return added && !reference.declares
+                              && (names_formal(declaration.formals, reference.name)
+                                  || (declaration.sampling
+                                      && names_formal(declaration.sampling->formals,
+                                          reference.name)));
+                      });
+              };
         // An instance option the definition assigns from a non-constant
         // expression is evaluated when the covergroup is instantiated (IEEE
-        // 1800-2023 19.7): its value is the expression its tokens spell.
+        // 1800-2023 19.7).
         const auto read_value
-            = [this, &declaration](SystemVerilogCovergroupOptionAssignment& option) {
+            = [&](SystemVerilogCovergroupOptionAssignment& option) {
                   if (option.scope != SystemVerilogCovergroupOptionScope::Instance
                       || option.evaluated_value || option.evaluated_text
                       || option.evaluated_real_bits
@@ -1440,18 +1465,7 @@ VerilogParser::parse_covergroup_declaration(
                   const auto first_reference = implicit_net_references_.size();
                   auto expression = parse_expression();
                   const bool whole = at_end();
-                  // A covergroup formal is visible in the definition (19.3);
-                  // the module's undeclared-name check does not see it.
-                  std::erase_if(implicit_net_references_,
-                      [&, position = std::size_t { }](
-                          const ImplicitNetReference& reference) mutable {
-                          const bool added = position++ >= first_reference;
-                          return added && !reference.declares
-                              && std::ranges::any_of(declaration.formals,
-                                  [&](const SystemVerilogCovergroupFormal& formal) {
-                                      return formal.name == reference.name;
-                                  });
-                      });
+                  forget_formal_references(first_reference);
                   reading.reset();
                   if (diagnostics_.size() != saved_diagnostics) {
                       return;
@@ -1471,6 +1485,11 @@ VerilogParser::parse_covergroup_declaration(
             for (auto& option : item.option_assignments) {
                 read_value(option);
             }
+        }
+        if (diagnostics_.size() == diagnostics_before) {
+            const auto first_reference = implicit_net_references_.size();
+            read_covergroup_expressions(declaration, start);
+            forget_formal_references(first_reference);
         }
     }
     coverage_parser_detail::diagnose_coverpoint_bin_overlaps(
@@ -1574,6 +1593,118 @@ void VerilogParser::structure_covergroup_header(
         }
     }
     declaration.sampling = std::move(sampling);
+}
+
+// Reads the formals, coverpoint expressions, `iff` guards and sampling events
+// of `declaration` with the reader of every other expression (IEEE 1800-2023
+// 19.3, 19.5): the formals as those of a function, and the values a sample
+// takes as the actuals of a call in the body of a function with the sample
+// formals.
+void VerilogParser::read_covergroup_expressions(
+    SystemVerilogCovergroupDeclaration& declaration, const Token& start)
+{
+    const auto generated = [&](const TokenKind kind, std::string text) {
+        Token token;
+        token.kind = kind;
+        token.text = std::move(text);
+        token.span = start.span;
+        return token;
+    };
+    // `void name(formals); [values(actuals);] endfunction`.
+    const auto read_function
+        = [&](const std::span<const Token> formals,
+              const std::vector<const std::vector<Token>*>& values) {
+              std::vector<Token> source;
+              source.push_back(generated(TokenKind::Identifier, "void"));
+              source.push_back(generated(TokenKind::Identifier,
+                  "$covergroup$" + declaration.name));
+              source.push_back(generated(TokenKind::LeftParen, "("));
+              source.insert(source.end(), formals.begin(), formals.end());
+              source.push_back(generated(TokenKind::RightParen, ")"));
+              source.push_back(generated(TokenKind::Semicolon, ";"));
+              if (!values.empty()) {
+                  auto callee = generated(TokenKind::Identifier, "$sample");
+                  callee.marker
+                      = support::ExpressionMarker::sv_coverage_sample_explicit;
+                  source.push_back(std::move(callee));
+                  source.push_back(generated(TokenKind::LeftParen, "("));
+                  for (std::size_t index = 0U; index < values.size(); ++index) {
+                      if (index != 0U)
+                          source.push_back(generated(TokenKind::Comma, ","));
+                      source.insert(source.end(), values[index]->begin(),
+                          values[index]->end());
+                  }
+                  source.push_back(generated(TokenKind::RightParen, ")"));
+                  source.push_back(generated(TokenKind::Semicolon, ";"));
+              }
+              source.push_back(generated(TokenKind::Identifier, "endfunction"));
+              source.push_back(generated(TokenKind::EndOfFile, ""));
+              const SavedTokenReading reading { *this, std::move(source) };
+              return parse_function(start, false, true);
+          };
+    const auto formal_tokens = [](const std::vector<Token>& list) {
+        const std::span<const Token> tokens { list };
+        const auto left = std::ranges::find(
+            tokens, TokenKind::LeftParen, &Token::kind);
+        if (left == tokens.end())
+            return std::span<const Token> { };
+        const auto open = static_cast<std::size_t>(left - tokens.begin());
+        const auto right = matching_right_parenthesis(tokens, open);
+        return right ? tokens.subspan(open + 1U, *right - open - 1U)
+                     : std::span<const Token> { };
+    };
+    if (declaration.sampling
+        && declaration.sampling->kind
+            == SystemVerilogCovergroupSamplingKind::Event) {
+        // `@(e or f iff g)`, `@e`.
+        auto& sampling = *declaration.sampling;
+        auto events = std::span<const Token> { sampling.tokens }.subspan(1U);
+        if (events.size() >= 2U && events.front().kind == TokenKind::LeftParen
+            && matching_right_parenthesis(events, 0U) == events.size() - 1U) {
+            events = events.subspan(1U, events.size() - 2U);
+        }
+        sampling.events = assertion_clock_events(events, &sampling.event_guard);
+    }
+    if (!declaration.formals.empty()) {
+        declaration.constructor_function
+            = read_function(formal_tokens(declaration.header_tokens), { });
+    }
+    std::vector<const std::vector<Token>*> values;
+    for (const auto& item : declaration.coverage_declarations) {
+        if (item.kind == SystemVerilogCoverageDeclarationKind::Coverpoint) {
+            if (item.expression_tokens.empty())
+                return;
+            values.push_back(&item.expression_tokens);
+        }
+        const auto guards = systemverilog_coverage_guards(item);
+        values.insert(values.end(), guards.begin(), guards.end());
+    }
+    const bool sample_formals = declaration.sampling
+        && declaration.sampling->kind
+            == SystemVerilogCovergroupSamplingKind::WithFunctionSample;
+    auto sample = read_function(sample_formals
+            ? formal_tokens(declaration.sampling->tokens)
+            : std::span<const Token> { },
+        values);
+    const auto body = std::exchange(sample.statements, { });
+    declaration.sample_function = std::move(sample);
+    if (values.empty() || body.empty())
+        return;
+    auto actuals = body.front().task_arguments;
+    if (actuals.size() != values.size()) {
+        error(start, "FSIM-SV-SEM-244",
+            "each coverpoint and iff guard of covergroup '" + declaration.name
+                + "' requires one expression");
+        return;
+    }
+    auto actual = actuals.begin();
+    for (auto& item : declaration.coverage_declarations) {
+        if (item.kind == SystemVerilogCoverageDeclarationKind::Coverpoint)
+            item.expression = std::move(*actual++);
+        const auto count = systemverilog_coverage_guards(item).size();
+        for (std::size_t index = 0U; index < count; ++index)
+            item.guards.push_back(std::move(*actual++));
+    }
 }
 
 void VerilogParser::structure_covergroup_formals(
@@ -2208,9 +2339,11 @@ void VerilogParser::structure_cross_bins(
         bin.weight = declaration.effective_weight;
         bin.goal = declaration.effective_goal;
         bin.at_least = declaration.effective_at_least;
-        bin.cross_selection_tokens.assign(
-            statement.begin() + static_cast<std::ptrdiff_t>(*assignment + 1U),
-            statement.end());
+        auto selection = std::span<const Token> { statement }.subspan(
+            *assignment + 1U);
+        if (!take_bin_guard(selection, bin))
+            continue;
+        bin.cross_selection_tokens.assign(selection.begin(), selection.end());
         bin.span = span_from(statement.front(), statement.back());
         declaration.bins.push_back(std::move(bin));
     }

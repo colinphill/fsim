@@ -78,6 +78,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -89,27 +90,6 @@
 namespace fsim::app {
 
 namespace {
-
-// `value` assigned to a formal of `type` (IEEE 1800-2023 19.3, 10.7):
-// extended by the actual's sign or truncated; a 2-state type reads X and Z
-// as 0.
-runtime::PackedLogic4 coverage_formal_value(const runtime::PackedLogic4& value,
-    const bool actual_signed, const frontend::SystemVerilogCoverageFormalType& type)
-{
-    runtime::PackedLogic4 result { type.width, runtime::Logic4::zero };
-    const auto width = value.width();
-    for (std::size_t bit = 0U; bit < type.width; ++bit) {
-        auto state = bit < width ? runtime::to_logic4(value.get_logic9(bit))
-            : actual_signed && width != 0U
-                ? runtime::to_logic4(value.get_logic9(width - 1U))
-                : runtime::Logic4::zero;
-        if (type.two_state && state != runtime::Logic4::one) {
-            state = runtime::Logic4::zero;
-        }
-        result.set(bit, state);
-    }
-    return result;
-}
 
 // A package object's runtime storage index as its storage id type, when it
 // fits.
@@ -2162,15 +2142,27 @@ Simulation::Impl::Impl(
                     "procedural covergroup sampling requires a resolved sample profile"
                 };
             }
-            const auto expected_actuals = procedural
-                ? hir_declaration->sampling->formals.size()
-                : static_cast<std::size_t>(std::ranges::count_if(
-                      hir_declaration->items,
-                      [](const auto& item) {
-                          return item.kind
-                              == semantic::sv::CoverageItemKind::coverpoint;
-                      }));
-            if (actuals.size() != expected_actuals
+            const auto declaration_adapter
+                = project_systemverilog_covergroup_declaration(
+                    *hir_declaration, built.semantics);
+            // The values of the coverpoints in declaration order, then those
+            // of the guards of every item (the frontend's
+            // coverage_sample_statement).
+            const auto& items = declaration_adapter.coverage_declarations;
+            const auto is_coverpoint = [](const auto& item) {
+                return item.kind
+                    == frontend::SystemVerilogCoverageDeclarationKind::Coverpoint;
+            };
+            auto guard_index = static_cast<std::size_t>(
+                std::ranges::count_if(items, is_coverpoint));
+            std::vector<std::size_t> guard_counts;
+            guard_counts.reserve(items.size());
+            for (const auto& item : items) {
+                guard_counts.push_back(
+                    frontend::systemverilog_coverage_guards(item).size());
+            }
+            if (actuals.size() != std::accumulate(guard_counts.begin(),
+                    guard_counts.end(), guard_index)
                 || signed_actuals.size() != actuals.size()
                 || scalar_kinds.size() != actuals.size()) {
                 throw std::invalid_argument {
@@ -2179,68 +2171,30 @@ Simulation::Impl::Impl(
                 };
             }
             std::vector<frontend::SystemVerilogCovergroupSampleInput> inputs;
-            inputs.reserve(hir_declaration->items.size());
+            inputs.reserve(items.size());
             std::size_t coverpoint_index { };
-            for (const auto& item : hir_declaration->items) {
-                if (item.kind
-                    != semantic::sv::CoverageItemKind::coverpoint) {
+            for (std::size_t item_index = 0U; item_index < items.size();
+                 ++item_index) {
+                std::vector<bool> guards;
+                guards.reserve(guard_counts[item_index]);
+                for (std::size_t guard = 0U; guard < guard_counts[item_index];
+                     ++guard) {
+                    guards.push_back(
+                        runtime::to_logic4(actuals[guard_index++].get_logic9(0U))
+                        == runtime::Logic4::one);
+                }
+                if (!is_coverpoint(items[item_index])) {
+                    if (!guards.empty())
+                        inputs.push_back({ item_index, { }, std::move(guards) });
                     continue;
                 }
-                if (procedural
-                    && (item.expression_tokens.size() != 1U
-                        || item.expression_tokens.front().kind
-                            != static_cast<std::uint16_t>(
-                                frontend::TokenKind::Identifier))) {
-                    throw std::invalid_argument {
-                        "executable covergroup sampling currently requires "
-                        "each coverpoint to be one direct sample formal"
-                    };
-                }
-                std::size_t actual_index { coverpoint_index++ };
-                if (procedural) {
-                    const auto formal = std::ranges::find(
-                        hir_declaration->sampling->formals,
-                        item.expression_tokens.front().text,
-                        &semantic::sv::CovergroupFormal::name);
-                    if (formal
-                        == hir_declaration->sampling->formals.end()) {
-                        throw std::invalid_argument {
-                            "coverpoint expression does not resolve to a sample formal"
-                        };
-                    }
-                    actual_index = static_cast<std::size_t>(std::distance(
-                        hir_declaration->sampling->formals.begin(), formal));
-                }
-                // A sample formal's coverpoint has the formal's type: the
-                // actual is assigned to it (19.3; xsim: an int formal given
-                // a 2-bit actual has 64 automatic bins).
-                const auto formal_type = procedural
-                        && scalar_kinds[actual_index]
-                            == frontend::SystemVerilogScalarKind::None
-                    ? [&] {
-                          const auto& tokens = hir_declaration->sampling
-                              ->formals[actual_index].type_tokens;
-                          std::vector<frontend::SystemVerilogTypeToken> words;
-                          words.reserve(tokens.size());
-                          for (const auto& token : tokens) {
-                              words.push_back({ token.text, token.builtin });
-                          }
-                          return frontend::systemverilog_coverage_formal_integral_type(words);
-                      }()
-                    : std::nullopt;
-                const auto converted = formal_type
-                    ? std::optional<runtime::PackedLogic4> { coverage_formal_value(
-                          actuals[actual_index], signed_actuals[actual_index] != 0U,
-                          *formal_type) }
-                    : std::nullopt;
-                const auto& value = converted ? *converted : actuals[actual_index];
+                const auto actual_index = coverpoint_index++;
+                const auto& value = actuals[actual_index];
                 frontend::SystemVerilogCoverageSampleValue sample;
                 sample.width = static_cast<std::uint32_t>(value.width());
-                sample.signed_value = formal_type
-                    ? formal_type->signed_value
-                    : signed_actuals[actual_index] != 0U;
+                sample.signed_value = signed_actuals[actual_index] != 0U;
                 sample.scalar_kind = scalar_kinds[actual_index];
-                if (!formal_type && actual_index < enum_values.size()) {
+                if (actual_index < enum_values.size()) {
                     sample.enum_values = enum_values[actual_index];
                 }
                 if (sample.is_real()) {
@@ -2276,9 +2230,8 @@ Simulation::Impl::Impl(
                             ? '1'
                             : '0');
                 }
-                inputs.push_back({
-                    static_cast<std::size_t>(item.declaration_index),
-                    std::move(sample) });
+                inputs.push_back(
+                    { item_index, std::move(sample), std::move(guards) });
             }
             auto* const instance = coverage_instance(identity);
             if (instance == nullptr) {
@@ -2293,9 +2246,6 @@ Simulation::Impl::Impl(
             if (const auto* options = coverage_options(identity)) {
                 instance_adapter.options = *options;
             }
-            const auto declaration_adapter
-                = project_systemverilog_covergroup_declaration(
-                    *hir_declaration, built.semantics);
             const auto diagnostics_before = coverage_diagnostics.size();
             const auto result
                 = frontend::execute_systemverilog_covergroup_sample(

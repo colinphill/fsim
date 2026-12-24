@@ -48,6 +48,11 @@ struct SystemVerilogCovergroupSampling {
         SystemVerilogCovergroupSamplingKind::Event
     };
     std::vector<Token> tokens;
+    // The events of a sampling event, read as an event control's (19.3,
+    // 9.4.2).
+    std::vector<Sensitivity> events;
+    // The `iff` guard of a sampling control of one event (9.4.2.3).
+    std::optional<Expression> event_guard;
     std::vector<SystemVerilogCovergroupFormal> formals;
     SourceSpan span;
 };
@@ -228,6 +233,10 @@ struct SystemVerilogCoverageDeclaration {
     std::optional<std::uint64_t> effective_real_interval_bits;
     std::vector<Token> expression_tokens;
     SourceSpan expression_span;
+    // The expression expression_tokens spell, and those of the item's `iff`
+    // guards in the order of systemverilog_coverage_guards.
+    std::optional<Expression> expression;
+    std::vector<Expression> guards;
     std::vector<SystemVerilogCoverageCrossOperand> cross_operands;
     std::vector<Token> iff_tokens;
     SourceSpan iff_span;
@@ -265,6 +274,10 @@ struct SystemVerilogCovergroupDeclaration {
     SourceSpan header_span;
     std::vector<SystemVerilogCovergroupFormal> formals;
     std::optional<SystemVerilogCovergroupSampling> sampling;
+    // Functions without a body whose formals are the constructor's and the
+    // sample method's (19.3: the syntax of a tf port list).
+    std::optional<FunctionDeclaration> constructor_function;
+    std::optional<FunctionDeclaration> sample_function;
     std::vector<Token> body_tokens;
     SourceSpan body_span;
     std::vector<SystemVerilogCovergroupOptionAssignment> option_assignments;
@@ -406,6 +419,8 @@ struct SystemVerilogCovergroupInstanceSyntax {
     std::string runtime_identity;
     std::vector<Expression> constructor_actuals;
     std::vector<SystemVerilogCovergroupSampleSyntax> sample_calls;
+    // The unit has the function the instance's sample method is.
+    bool sample_function { };
 };
 
 /// Owning HIR for one SystemVerilog class declaration.

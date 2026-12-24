@@ -434,13 +434,17 @@ endmodule
         "constructor/sample actuals and runtime instance identity are exact");
     const auto& resolved_process
         = resolved_instances.design.units[1].processes.front();
+    const auto& sample_function
+        = resolved_instances.design.units[1].functions.back();
     require(
         resolved_process.statements.size() == 3
             && resolved_process.statements[0].task_marker
                 == fsim::support::ExpressionMarker::sv_coverage_control_stop
             && resolved_process.statements[1].task_marker
                 == fsim::support::ExpressionMarker::sv_coverage_control_start
-            && resolved_process.statements[2].task_marker
+            && resolved_process.statements[2].task_name == sample_function.name
+            && sample_function.statements.size() == 1
+            && sample_function.statements[0].task_marker
                 == fsim::support::ExpressionMarker::
                     sv_coverage_sample_procedural
             && resolved_process.statements[0].task_arguments.empty()
@@ -1097,19 +1101,19 @@ endmodule
     std::vector<Diagnostic> guarded_sample_diagnostics;
     const auto gated_coverpoint = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 0U, 0,
-        guarded_sample_diagnostics);
+        guarded_sample_diagnostics, { false, false });
     const auto ignored_precedence = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 0U, 1,
-        guarded_sample_diagnostics);
+        guarded_sample_diagnostics, { true, false });
     const auto illegal_precedence = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 0U, 2,
-        guarded_sample_diagnostics);
+        guarded_sample_diagnostics, { true, false });
     const auto guarded_match = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 0U, 4,
-        guarded_sample_diagnostics);
+        guarded_sample_diagnostics, { true, true });
     const auto overlap_match = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 0U, 5,
-        guarded_sample_diagnostics);
+        guarded_sample_diagnostics, { true, true });
     const auto wildcard_unknown_dontcare = sample_systemverilog_coverpoint(
         guarded_instance, guarded_group, 1U,
         SystemVerilogCoverageSampleValue { 8, 0x1U, 4U },

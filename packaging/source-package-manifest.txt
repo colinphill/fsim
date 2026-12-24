@@ -4510,6 +4510,7 @@ tests/oracle/check_systemverilog_array_sizes.py
 tests/oracle/check_systemverilog_class_parameters.py
 tests/oracle/check_systemverilog_constants.py
 tests/oracle/check_systemverilog_constraints.py
+tests/oracle/check_systemverilog_coverage.py
 tests/oracle/check_systemverilog_delays.py
 tests/oracle/check_systemverilog_nets.py
 tests/oracle/check_systemverilog_operands.py

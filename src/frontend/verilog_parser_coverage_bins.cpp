@@ -24,6 +24,40 @@ namespace fsim::frontend {
 
 using namespace coverage_parser_detail;
 
+// Takes the `iff (expression)` that ends the bin declaration `rhs` (IEEE
+// 1800-2023 19.5, 19.6.1), if it has one, into `bin`; false after a
+// diagnostic.
+bool VerilogParser::take_bin_guard(
+    std::span<const Token>& rhs, SystemVerilogCoverageBin& bin)
+{
+    const auto iff = find_top_level_keyword(rhs, "iff");
+    if (iff) {
+        const auto left = *iff + 1U;
+        if (*iff == 0U || left >= rhs.size()
+            || rhs[left].kind != TokenKind::LeftParen) {
+            error(
+                rhs[*iff],
+                "FSIM-SV-PARSE-322",
+                "a bin iff guard requires a nonempty parenthesized expression");
+            return false;
+        }
+        const auto right = matching_right_parenthesis(rhs, left);
+        if (!right || *right + 1U != rhs.size() || *right == left + 1U) {
+            error(
+                rhs[*iff],
+                "FSIM-SV-PARSE-322",
+                "a bin iff guard requires a nonempty balanced expression");
+            return false;
+        }
+        bin.iff_tokens.assign(
+            rhs.begin() + static_cast<std::ptrdiff_t>(left + 1U),
+            rhs.begin() + static_cast<std::ptrdiff_t>(*right));
+        bin.iff_span = span_from(rhs[*iff], rhs[*right]);
+        rhs = rhs.first(*iff);
+    }
+    return true;
+}
+
 void VerilogParser::structure_coverpoint_bins(
     SystemVerilogCoverageDeclaration& declaration)
 {
@@ -117,31 +151,8 @@ void VerilogParser::structure_coverpoint_bins(
         bin.goal = declaration.effective_goal;
         bin.at_least = declaration.effective_at_least;
         bin.span = span_from(statement.front(), statement.back());
-        const auto iff = find_top_level_keyword(rhs, "iff");
-        if (iff) {
-            const auto left = *iff + 1U;
-            if (*iff == 0U || left >= rhs.size()
-                || rhs[left].kind != TokenKind::LeftParen) {
-                error(
-                    rhs[*iff],
-                    "FSIM-SV-PARSE-322",
-                    "a bin iff guard requires a nonempty parenthesized expression");
-                continue;
-            }
-            const auto right = matching_right_parenthesis(rhs, left);
-            if (!right || *right + 1U != rhs.size() || *right == left + 1U) {
-                error(
-                    rhs[*iff],
-                    "FSIM-SV-PARSE-322",
-                    "a bin iff guard requires a nonempty balanced expression");
-                continue;
-            }
-            bin.iff_tokens.assign(
-                rhs.begin() + static_cast<std::ptrdiff_t>(left + 1U),
-                rhs.begin() + static_cast<std::ptrdiff_t>(*right));
-            bin.iff_span = span_from(rhs[*iff], rhs[*right]);
-            rhs = rhs.first(*iff);
-        }
+        if (!take_bin_guard(rhs, bin))
+            continue;
         if (const auto matches = find_top_level_keyword(rhs, "matches")) {
             error(
                 rhs[*matches],

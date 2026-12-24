@@ -1632,7 +1632,6 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SV-SEM-205` | error | A covergroup name duplicates an earlier declaration in the same owner. |
 | `FSIM-SV-SEM-206` | error | A covergroup constructor or sample formal name is duplicated in its profile. |
 | `FSIM-SV-SEM-207` | error | A coverpoint or cross name duplicates an earlier declaration in the same covergroup. |
-| `FSIM-SV-SEM-208` | error | An unqualified coverage expression name is not visible from its covergroup scope. |
 | `FSIM-SV-SEM-209` | error | A cross operand does not resolve to an explicit coverpoint or visible implicit-coverpoint expression. |
 | `FSIM-SV-SEM-210` | error | Covergroup constructor or sample actuals do not match the resolved formal profile. |
 | `FSIM-SV-SEM-211` | error | A covergroup type name resolves ambiguously in its lexical/package/class scope. |

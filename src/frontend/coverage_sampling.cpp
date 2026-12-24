@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -800,9 +801,50 @@ namespace {
             });
     }
 
-    bool guard_allows(
+    bool with_allows(
         const std::vector<Token>& tokens,
         const SystemVerilogCoverageSampleValue& sample);
+
+    // The place of the guard `tokens` write in `guards`.
+    [[nodiscard]] std::optional<std::size_t> guard_number(
+        const std::span<const std::vector<Token>* const> guards,
+        const std::vector<Token>& tokens)
+    {
+        const auto found = std::ranges::find_if(
+            guards, [&](const std::vector<Token>* const guard) {
+                return std::ranges::equal(*guard, tokens, { },
+                    &Token::text, &Token::text);
+            });
+        return found == guards.end()
+            ? std::nullopt
+            : std::optional<std::size_t> { found - guards.begin() };
+    }
+
+    // The values one sample gave the `iff` guards of a coverpoint or cross.
+    class SampledGuards {
+    public:
+        SampledGuards(const SystemVerilogCoverageDeclaration& item,
+            const std::vector<bool>& values)
+            : guards_(systemverilog_coverage_guards(item))
+            , values_(values)
+        {
+            if (guards_.size() != values_.size()) {
+                throw std::logic_error {
+                    "a coverage sample has not one value for each iff guard of '"
+                    + item.name + "'"
+                };
+            }
+        }
+
+        [[nodiscard]] bool allows(const std::vector<Token>& tokens) const
+        {
+            return tokens.empty() || values_[*guard_number(guards_, tokens)];
+        }
+
+    private:
+        std::vector<const std::vector<Token>*> guards_;
+        const std::vector<bool>& values_;
+    };
 
     bool exact_match(
         const SystemVerilogCoverageBin& bin,
@@ -811,7 +853,7 @@ namespace {
         const bool base_match = bin.values.empty()
             ? !bin.with_tokens.empty()
             : values_match(bin.values, value);
-        return base_match && guard_allows(bin.with_tokens, value);
+        return base_match && with_allows(bin.with_tokens, value);
     }
 
     enum class GuardTruth { False,
@@ -1294,7 +1336,7 @@ namespace {
             : operand.value != 0 ? GuardTruth::True : GuardTruth::False;
     }
 
-    bool guard_allows(
+    bool with_allows(
         const std::vector<Token>& tokens,
         const SystemVerilogCoverageSampleValue& sample)
     {
@@ -1589,7 +1631,7 @@ namespace {
         const SystemVerilogCoverageBin& bin)
     {
         auto candidate = in_coverpoint_type(bin_value, sampled);
-        if (!guard_allows(bin.with_tokens, candidate))
+        if (!with_allows(bin.with_tokens, candidate))
             return true;
         const auto identity = sample_identity(candidate);
         if (identities.insert(identity).second) {
@@ -1604,7 +1646,8 @@ namespace {
     cross_bin_domain(
         const SystemVerilogCoverageBin& bin,
         const SystemVerilogCoverageSampleValue& current,
-        const SystemVerilogCoverageDeclaration& coverpoint)
+        const SystemVerilogCoverageDeclaration& coverpoint,
+        const SampledGuards& guards)
     {
         std::vector<SystemVerilogCoverageSampleValue> result;
         std::unordered_set<std::string> identities;
@@ -1632,7 +1675,7 @@ namespace {
                             && other.selection
                             == SystemVerilogCoverageBinSelection::Explicit
                             && other.transitions.empty()
-                            && guard_allows(other.iff_tokens, candidate)
+                            && guards.allows(other.iff_tokens)
                             && exact_match(other, candidate);
                     });
                 if (!claimed
@@ -1808,7 +1851,8 @@ namespace {
             if (selected_bin == coverpoint.bins.end())
                 return std::nullopt;
             auto domain = cross_bin_domain(
-                *selected_bin, input->value, coverpoint);
+                *selected_bin, input->value, coverpoint,
+                SampledGuards { coverpoint, input->guards });
             if (!domain || domain->empty()
                 || domain->size()
                     > kSystemVerilogCoverageMaximumWork / product) {
@@ -2014,6 +2058,20 @@ namespace {
 
 } // namespace
 
+std::vector<const std::vector<Token>*> systemverilog_coverage_guards(
+    const SystemVerilogCoverageDeclaration& item)
+{
+    std::vector<const std::vector<Token>*> guards;
+    const auto add = [&](const std::vector<Token>& tokens) {
+        if (!tokens.empty() && !guard_number(guards, tokens))
+            guards.push_back(&tokens);
+    };
+    add(item.iff_tokens);
+    for (const auto& bin : item.bins)
+        add(bin.iff_tokens);
+    return guards;
+}
+
 bool systemverilog_coverage_with_allows(
     const std::span<const Token> tokens,
     const SystemVerilogCoverageSampleValue& value)
@@ -2037,7 +2095,8 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
     const SystemVerilogCovergroupDeclaration& declaration,
     const std::size_t coverage_declaration_index,
     const SystemVerilogCoverageSampleValue& value,
-    std::vector<Diagnostic>& diagnostics)
+    std::vector<Diagnostic>& diagnostics,
+    const std::vector<bool>& guard_values)
 {
     SystemVerilogCoverageSampleResult result;
     if (instance.declaration_identity != declaration.canonical_identity
@@ -2053,7 +2112,8 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
     if (!ensure_automatic_bins(instance, declaration, coverpoint, value,
             result.automatic_bins_created, diagnostics))
         return result;
-    if (!guard_allows(coverpoint.iff_tokens, value))
+    const SampledGuards guards { coverpoint, guard_values };
+    if (!guards.allows(coverpoint.iff_tokens))
         return result;
 
     auto previous = std::ranges::find(
@@ -2070,13 +2130,13 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
         if (bin.selection != SystemVerilogCoverageBinSelection::Explicit) {
             continue;
         }
-        if (!guard_allows(bin.iff_tokens, value))
-            continue;
         has_transition_bins = has_transition_bins || !bin.transitions.empty();
+        // A false guard keeps the count from being incremented at this
+        // sample; the transition takes place all the same (19.5.1).
         const bool matched = bin.transitions.empty()
             ? exact_match(bin, value)
             : advance_transition_bin(instance, coverpoint, bin, value);
-        if (!matched)
+        if (!matched || !guards.allows(bin.iff_tokens))
             continue;
         if (bin.kind == SystemVerilogCoverageBinKind::Ignore) {
             if (!ignore_match)
@@ -2106,7 +2166,7 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
             coverpoint.bins,
             [&](const SystemVerilogCoverageBin& bin) {
                 return bin.selection == fallback_selection
-                    && guard_allows(bin.iff_tokens, value)
+                    && guards.allows(bin.iff_tokens)
                     && (!has_transition_bins
                         || (had_previous && !active_transition));
             });
@@ -2122,7 +2182,7 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
             [&](const SystemVerilogCoverageBin& bin) {
                 return bin.selection
                     == SystemVerilogCoverageBinSelection::Automatic
-                    && guard_allows(bin.iff_tokens, value);
+                    && guards.allows(bin.iff_tokens);
             });
         if (found != coverpoint.bins.end())
             selected = &*found;
@@ -2205,14 +2265,15 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
     const SystemVerilogCovergroupDeclaration& declaration,
     const std::size_t coverage_declaration_index,
     const std::int64_t value,
-    std::vector<Diagnostic>& diagnostics)
+    std::vector<Diagnostic>& diagnostics,
+    const std::vector<bool>& guard_values)
 {
     return sample_systemverilog_coverpoint(
         instance,
         declaration,
         coverage_declaration_index,
         SystemVerilogCoverageSampleValue { value, 0U, 64U },
-        diagnostics);
+        diagnostics, guard_values);
 }
 
 SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
@@ -2234,8 +2295,6 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
     for (const auto& input : inputs) {
         if (input.coverage_declaration_index
                 >= declaration.coverage_declarations.size()
-            || declaration.coverage_declarations[input.coverage_declaration_index].kind
-                != SystemVerilogCoverageDeclarationKind::Coverpoint
             || std::ranges::find(seen, input.coverage_declaration_index)
                 != seen.end()) {
             return { };
@@ -2270,13 +2329,18 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
     result.coverpoints.reserve(inputs.size());
     bool automatic_bins_created { };
     for (const auto& input : inputs) {
+        if (declaration.coverage_declarations[input.coverage_declaration_index].kind
+            != SystemVerilogCoverageDeclarationKind::Coverpoint) {
+            continue;
+        }
         result.coverpoints.push_back({ input.coverage_declaration_index,
             sample_systemverilog_coverpoint(
                 instance,
                 declaration,
                 input.coverage_declaration_index,
                 input.value,
-                diagnostics) });
+                diagnostics,
+                input.guards) });
         automatic_bins_created = automatic_bins_created
             || result.coverpoints.back().result.automatic_bins_created;
     }
@@ -2292,6 +2356,17 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
 
     for (const auto& cross : declaration.coverage_declarations) {
         if (cross.kind != SystemVerilogCoverageDeclarationKind::Cross)
+            continue;
+        const auto cross_input = std::ranges::find_if(
+            inputs, [&](const SystemVerilogCovergroupSampleInput& input) {
+                return &declaration.coverage_declarations[input.coverage_declaration_index]
+                    == &cross;
+            });
+        const std::vector<bool> unguarded;
+        const SampledGuards guards { cross,
+            cross_input == inputs.end() ? unguarded : cross_input->guards };
+        // A cross whose guard is false is ignored at this sample (19.6).
+        if (!guards.allows(cross.iff_tokens))
             continue;
         std::vector<std::string> tuple;
         bool excluded { };
@@ -2319,6 +2394,8 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
         const SystemVerilogCoverageBin* illegal_cross_bin { };
         const SystemVerilogCoverageBin* ignore_cross_bin { };
         for (const auto& bin : cross.bins) {
+            if (!guards.allows(bin.iff_tokens))
+                continue;
             bool work_exceeded { };
             if (!cross_selection_match(
                     bin.cross_selection_tokens, declaration, instance, cross, result,

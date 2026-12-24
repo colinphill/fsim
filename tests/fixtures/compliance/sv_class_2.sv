@@ -1,6 +1,6 @@
-// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking
+// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+// Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
 
 // ==== sv_class_instance_statics ====
 // IEEE 1800-2023 6.22, 8.9, 8.25 and 27.4: a class declared in a module,
@@ -857,6 +857,165 @@ module sv_covergroup_automatic_bins_edges;
     check("l1", l1.get_inst_coverage(), 50.0);
     if (failures == 0)
       $display("PASS");
+  end
+endmodule
+
+
+// ==== sv_covergroup_expressions ====
+// IEEE 1800-2023 19.3, 19.5, 19.6, 19.8: a coverpoint, an `iff` guard, a
+// formal and a sampling event are expressions of the covergroup's scope like
+// any others. A guard reads its own variables, not the coverpoint's value; a
+// value formal of the constructor keeps the value `new` gave it and a `ref`
+// formal follows its variable; a sample formal has its declared type and
+// default; the names where sample() is called do not hide the covergroup's.
+// A subprogram that samples may be called from another unit: it samples the
+// covergroup of its own instance (25.7, 25.9). A false guard of a transition
+// bin stops its count, not the transition (19.5.1).
+interface sv_covergroup_expressions_bus;
+  logic [1:0] op;
+  covergroup cg; c: coverpoint op; endgroup
+  covergroup cg_value with function sample(bit [1:0] value);
+    c: coverpoint value;
+  endgroup
+  cg g = new;
+  cg_value v = new;
+  function void sample_both(bit [1:0] value); op = value; g.sample(); v.sample(value); endfunction
+  task sample_op(); g.sample(); endtask
+  real of_op, of_value;
+  function void read(); of_op = g.c.get_inst_coverage(); of_value = v.c.get_inst_coverage(); endfunction
+endinterface
+module sv_covergroup_expressions;
+  typedef enum bit [1:0] { IDLE, RUN } state_t;
+  localparam int LIMIT = 7;
+  state_t state;
+  int a, other, bound = 5;
+  int list[4];
+  bit p, q, en, first, second, clk;
+  byte s;
+  struct packed { bit [3:0] h, l; } r;
+  int failures;
+
+  function automatic bit above(int value);
+    return value > 2;
+  endfunction
+
+  covergroup cg_guard;
+    c: coverpoint a iff (other == LIMIT) { bins b[] = {[0:3]}; }
+  endgroup
+  covergroup cg_bins;
+    c: coverpoint a {
+      bins x = {1} iff (first);
+      bins y = {2} iff (second);
+      bins z[] = {[3:4]} iff (first & second);
+    }
+  endgroup
+  covergroup cg_cross;
+    cp: coverpoint p;
+    cq: coverpoint q;
+    x: cross cp, cq iff (en);
+  endgroup
+  covergroup cg_formals(ref int follows, input int kept);
+    c: coverpoint follows iff (follows < kept) { bins b[] = {[0:9]}; }
+  endgroup
+  covergroup cg_sample with function sample(bit [2:0] value, bit ok = 1);
+    c: coverpoint value iff (ok) { bins b[] = {[0:3]}; }
+    d: coverpoint value + 4'd1 { bins b[] = {[0:3]}; }
+  endgroup
+  covergroup cg_event @(posedge clk iff en);
+    c: coverpoint a[1:0];
+    d: coverpoint s iff (s < 0) { bins n[] = {-2, -1}; bins p = {1}; }
+  endgroup
+  covergroup cg_steps;
+    c: coverpoint a { bins t = (1 => 2) iff (en); }
+  endgroup
+  covergroup cg_forms;
+    c: coverpoint a iff (state == RUN) { bins b[] = {[0:3]}; }
+    d: coverpoint r.h iff (above(a)) { bins b[] = {[0:3]}; }
+    e: coverpoint list[2] iff (!(a inside {[0:1]})) { bins b[] = {[0:3]}; }
+    f: coverpoint int'(s) * 2 { bins b[] = {[0:3]}; }
+  endgroup
+
+  cg_guard guard = new;
+  cg_bins bins_of = new;
+  cg_cross crossed = new;
+  cg_event timed = new;
+  cg_formals formals;
+  cg_sample sampled;
+  cg_forms forms = new;
+  cg_steps steps = new;
+  cg_steps other_steps = new;
+  sv_covergroup_expressions_bus bus();
+  sv_covergroup_expressions_bus idle_bus();
+  class Driver;
+    virtual sv_covergroup_expressions_bus bus;
+    task run(); bus.op = 3; bus.sample_op(); endtask
+  endclass
+  Driver driver;
+
+  function automatic void hidden(int a);
+    guard.sample();
+  endfunction
+
+  task automatic check(string what, real got, real want);
+    if (got != want) begin
+      failures++;
+      $display("FAIL %s: %f, not %f", what, got, want);
+    end
+  endtask
+
+  initial begin
+    other = LIMIT; a = 1; guard.sample();
+    other = 0; a = 2; guard.sample();
+    check("a coverpoint guard reads its own variable", guard.c.get_inst_coverage(), 25.0);
+    other = LIMIT; a = 3; hidden(0);
+    check("a caller's local does not hide the coverpoint's variable", guard.c.get_inst_coverage(), 50.0);
+
+    first = 1; a = 1; bins_of.sample(); a = 2; bins_of.sample(); a = 3; bins_of.sample();
+    second = 1; a = 4; bins_of.sample();
+    check("each bin has its own guard", bins_of.c.get_inst_coverage(), 50.0);
+
+    p = 0; q = 0; crossed.sample();
+    en = 1; p = 1; crossed.sample();
+    check("a cross has a guard", crossed.x.get_inst_coverage(), 25.0);
+    en = 0;
+
+    formals = new(a, bound);
+    bound = 100; a = 3; formals.sample(); a = 7; formals.sample();
+    check("a ref formal follows, a value formal is kept", formals.c.get_inst_coverage(), 10.0);
+
+    sampled = new;
+    sampled.sample(9); sampled.sample(.ok(0), .value(2));
+    check("sample formals have their type and default", sampled.c.get_inst_coverage(), 25.0);
+    check("a coverpoint is an expression of the formals", sampled.d.get_inst_coverage(), 50.0);
+
+    a = 1; #1 clk = 1; #1 clk = 0;
+    en = 1; a = 6; s = -2; #1 clk = 1; #1 clk = 0;
+    a = 2; s = 1; #1 clk = 1; #1;
+    check("a sampling event has a guard", timed.c.get_inst_coverage(), 25.0);
+    check("a guard compares signed", timed.d.get_inst_coverage(), 100.0 / 3.0);
+
+    r.h = 2; list[2] = 3; a = 1; s = 1; forms.sample();
+    state = RUN; a = 3; forms.sample();
+    check("a guard names an enumeration value", forms.c.get_inst_coverage(), 25.0);
+    check("a guard calls a function", forms.d.get_inst_coverage(), 25.0);
+    check("a guard is an inside expression", forms.e.get_inst_coverage(), 25.0);
+    check("a coverpoint casts and multiplies", forms.f.get_inst_coverage(), 25.0);
+
+    en = 0; a = 1; steps.sample(); en = 1; a = 2; steps.sample();
+    check("a transition starts at a false guard", steps.c.get_inst_coverage(), 100.0);
+    en = 1; a = 1; other_steps.sample(); en = 0; a = 5; other_steps.sample();
+    en = 1; a = 2; other_steps.sample();
+    check("a transition ends at a false guard", other_steps.c.get_inst_coverage(), 0.0);
+
+    bus.sample_both(1); bus.sample_both(2);
+    bus.read();
+    check("sampled by another unit's function", bus.of_op, 50.0);
+    check("sampled with an actual by another unit's function", bus.of_value, 50.0);
+    driver = new; driver.bus = bus; driver.run();
+    bus.read(); idle_bus.read();
+    check("sampled through a virtual interface", bus.of_op, 75.0);
+    check("another instance is not sampled", idle_bus.of_op, 0.0);
+    if (failures == 0) $display("PASS");
   end
 endmodule
 

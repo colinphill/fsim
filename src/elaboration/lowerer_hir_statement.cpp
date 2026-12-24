@@ -27742,38 +27742,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     if (!actual) {
                         return false;
                     }
-                    const auto declaration_id
-                        = hir_referenced_declaration(*argument.actual);
-                    const auto declaration = declaration_id
-                        ? specialized_hir_unit_->find_declaration(
-                              *declaration_id)
-                        : std::nullopt;
                     actuals.push_back(*actual);
                     widths.push_back(static_cast<std::uint32_t>(*width));
                     signed_actuals.push_back(
                         hir_expression_signed(*argument.actual) ? 1U : 0U);
-                    auto scalar_kind = declaration
-                            && declaration->systemverilog != nullptr
-                            && declaration->systemverilog->type
-                        ? hir_declared_type_scalar_kind(
-                              *declaration->systemverilog->type,
-                              declaration->systemverilog->scope)
-                        : frontend::SystemVerilogScalarKind::None;
-                    const auto expression
-                        = specialized_hir_unit_->find_expression(
-                            *argument.actual);
-                    if (scalar_kind
-                            == frontend::SystemVerilogScalarKind::None
-                        && expression
-                        && expression->systemverilog != nullptr
-                        && expression->systemverilog->kind
-                            == semantic::sv::ExpressionKind::integer_literal
-                        && systemverilog_real_literal(
-                            expression->systemverilog->text)) {
-                        scalar_kind
-                            = frontend::SystemVerilogScalarKind::Real;
-                    }
-                    scalar_kinds.push_back(scalar_kind);
+                    scalar_kinds.push_back(
+                        hir_systemverilog_scalar_kind(*argument.actual));
                     auto& named = enum_values.emplace_back();
                     if (const auto type
                         = hir_systemverilog_value_type(*argument.actual)) {

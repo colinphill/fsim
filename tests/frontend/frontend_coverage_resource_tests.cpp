@@ -627,12 +627,12 @@ void test_systemverilog_coverage_resources_and_persistence(
         Language::SystemVerilog2017);
     const auto with_selection = parse_text(
         "covergroup-selection-with.sv",
-        "module bad; covergroup cg; coverpoint value { "
+        "module bad; int value; covergroup cg; coverpoint value { "
         "bins filtered = {1} with (item > 0); } endgroup endmodule",
         Language::SystemVerilog2017);
     const auto cross_with_selection = parse_text(
         "covergroup-cross-selection-with.sv",
-        "module bad; covergroup cg; a: coverpoint x; b: coverpoint y; "
+        "module bad; int x, y; covergroup cg; a: coverpoint x; b: coverpoint y; "
         "c: cross a, b { bins filtered = binsof(a) with (item > 0); } "
         "endgroup endmodule",
         Language::SystemVerilog2017);
@@ -932,9 +932,9 @@ endmodule
             + ambiguous_type_failure);
     require(
         std::ranges::any_of(
-            unresolved_diagnostics,
+            unresolved_coverage.diagnostics,
             [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-SEM-208";
+                return diagnostic.code == "FSIM-SV-SEM-411";
             })
             && std::ranges::any_of(
                 unresolved_diagnostics,

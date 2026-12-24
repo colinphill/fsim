@@ -67,9 +67,14 @@ struct SystemVerilogCoverageSampleResult {
     bool hit_count_overflow { };
 };
 
+// One sampled value of a coverpoint. The values of the `iff` guards of a
+// coverpoint or cross (IEEE 1800-2023 19.5, 19.6), in the order of
+// systemverilog_coverage_guards: true when the guard's value is (12.4). A
+// cross has an input only for its guards.
 struct SystemVerilogCovergroupSampleInput {
     std::size_t coverage_declaration_index { };
     SystemVerilogCoverageSampleValue value;
+    std::vector<bool> guards { };
 };
 
 struct SystemVerilogCovergroupSampledCoverpoint {
@@ -82,6 +87,13 @@ struct SystemVerilogCovergroupSampleResult {
     std::vector<std::string> hit_cross_bin_identities;
     std::vector<std::string> excluded_cross_bin_identities;
 };
+
+// The distinct `iff` guards of a coverpoint or cross: its own first, then its
+// bins' in declaration order. Bins of one bin array share a guard, and so do
+// guards written alike: they are expressions of one scope. The parser, the
+// sample call and the sampler number a guard by this order.
+[[nodiscard]] std::vector<const std::vector<Token>*>
+systemverilog_coverage_guards(const SystemVerilogCoverageDeclaration& item);
 
 // Evaluates a retained covergroup `with` expression against one candidate
 // value. The same evaluator is used while distributing bin arrays and while
@@ -96,7 +108,8 @@ sample_systemverilog_coverpoint(
     const SystemVerilogCovergroupDeclaration& declaration,
     std::size_t coverage_declaration_index,
     const SystemVerilogCoverageSampleValue& value,
-    std::vector<Diagnostic>& diagnostics);
+    std::vector<Diagnostic>& diagnostics,
+    const std::vector<bool>& guards = { });
 
 [[nodiscard]] SystemVerilogCoverageSampleResult
 sample_systemverilog_coverpoint(
@@ -104,7 +117,8 @@ sample_systemverilog_coverpoint(
     const SystemVerilogCovergroupDeclaration& declaration,
     std::size_t coverage_declaration_index,
     std::int64_t value,
-    std::vector<Diagnostic>& diagnostics);
+    std::vector<Diagnostic>& diagnostics,
+    const std::vector<bool>& guards = { });
 
 [[nodiscard]] SystemVerilogCovergroupSampleResult
 sample_systemverilog_covergroup(

@@ -682,6 +682,10 @@ class VerilogParser final : private detail::ParserBase {
       std::vector<SystemVerilogCovergroupFormal>& formals,
       std::string_view description);
 
+  void read_covergroup_expressions(
+      SystemVerilogCovergroupDeclaration& declaration, const Token& start);
+  bool take_bin_guard(
+      std::span<const Token>& rhs, SystemVerilogCoverageBin& bin);
   void structure_covergroup_options(
       SystemVerilogCovergroupDeclaration& declaration);
 
@@ -724,7 +728,10 @@ class VerilogParser final : private detail::ParserBase {
       std::vector<SystemVerilogConcurrentAssertion>& assertions);
   // A clocking event's tokens as an event control's sensitivities; empty
   // when they do not parse completely.
-  std::vector<Sensitivity> assertion_clock_events(std::span<const Token> tokens);
+  // `guard`, if given, receives the `iff` guard of a control of one event;
+  // each of several events carries its own (parse_sensitivity).
+  std::vector<Sensitivity> assertion_clock_events(
+      std::span<const Token> tokens, std::optional<Expression>* guard = nullptr);
   // A clocked inline property `assert property (@(e) ...)` becomes a
   // synthesized property declaration that the directive names.
   bool parse_generate_concurrent_assertion(GenerateBody& body);
