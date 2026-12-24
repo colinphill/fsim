@@ -43,8 +43,6 @@ struct SystemVerilogCoverageState {
     // One entry per instance, in the order of `instances`.
     std::vector<SystemVerilogCovergroupOptionState> options;
     std::vector<frontend::SystemVerilogCoverageTypeReport> reports;
-    std::vector<frontend::SystemVerilogCoverageCallbackEvent> callback_events;
-    std::vector<frontend::SystemVerilogCoverageTraceEvent> trace_events;
     std::vector<frontend::SystemVerilogCoverageAlias> aliases;
 };
 

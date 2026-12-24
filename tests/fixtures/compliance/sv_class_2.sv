@@ -1,6 +1,6 @@
-// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking
+// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking top=sv_covergroup_sample_times
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
+// Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
 
 // ==== sv_class_instance_statics ====
 // IEEE 1800-2023 6.22, 8.9, 8.25 and 27.4: a class declared in a module,
@@ -1279,5 +1279,59 @@ module sv_covergroup_option_nonblocking;
     else
       $display("FAIL before_value=%0d inactive=%0d after=%0d goal=%0d/%0d early=%f late=%f",
         before_value, inactive, after, goal_before, goal_after, early, late);
+  end
+endmodule
+
+
+// ==== sv_covergroup_sample_times ====
+// IEEE 1800-2023 19.3, 4.4.2: a covergroup samples at the instant of its
+// clocking event or of the call of sample(), before the nonblocking
+// assignments of that time step. `stamp` counts the even time steps and the
+// clock changes at odd ones, so a sample at any other step hits a bin of
+// `late`, and one after the NBA region a wrong bin of `count`.
+//   posedge at 3, 7, 11: stamp 1, 3, 5, count 0, 1, 2.
+//   negedge at 5, 9, 13: stamp 2, 4, 6, count 1, 2, 3.
+module sv_covergroup_sample_times;
+  bit clk;
+  int stamp, count;
+  covergroup cg_event @(posedge clk);
+    at: coverpoint stamp { bins b[] = {1, 3, 5}; }
+    late: coverpoint stamp { bins b[] = {0, 2, 4, [6:15]}; }
+    value: coverpoint count { bins b[] = {[0:2]}; }
+    next: coverpoint count { bins b[] = {[3:15]}; }
+  endgroup
+  covergroup cg_call;
+    at: coverpoint stamp { bins b[] = {2, 4, 6}; }
+    late: coverpoint stamp { bins b[] = {[0:1], 3, 5, [7:15]}; }
+    value: coverpoint count { bins b[] = {[1:3]}; }
+    next: coverpoint count { bins b[] = {0, [4:15]}; }
+  endgroup
+  cg_event on_event = new;
+  cg_call on_call = new;
+  initial repeat (8) #2 stamp++;
+  initial begin
+    #3 clk = 1;
+    repeat (5) #2 clk = !clk;
+  end
+  always @(posedge clk) count <= count + 1;
+  always @(negedge clk) on_call.sample();
+  int failures;
+  task automatic check(string what, real got, real want);
+    if (got != want) begin
+      failures++;
+      $display("FAIL %s: %f, not %f", what, got, want);
+    end
+  endtask
+  initial begin
+    #20;
+    check("an event samples at its time", on_event.at.get_inst_coverage(), 100.0);
+    check("an event samples at no other time", on_event.late.get_inst_coverage(), 0.0);
+    check("an event samples before the NBA region", on_event.value.get_inst_coverage(), 100.0);
+    check("an event samples no later value", on_event.next.get_inst_coverage(), 0.0);
+    check("a call samples at its time", on_call.at.get_inst_coverage(), 100.0);
+    check("a call samples at no other time", on_call.late.get_inst_coverage(), 0.0);
+    check("a call samples the value of its time", on_call.value.get_inst_coverage(), 100.0);
+    check("a call samples no other value", on_call.next.get_inst_coverage(), 0.0);
+    if (failures == 0) $display("PASS");
   end
 endmodule

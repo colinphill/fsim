@@ -5,6 +5,7 @@
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/support/covergroup_run_state.hpp"
 #include "fsim/support/dpi_identity.hpp"
 #include "fsim/support/rare_vector.hpp"
 #include "fsim/support/uvm_role.hpp"
@@ -306,67 +307,11 @@ struct SystemVerilogCovergroupSampleSyntax {
     SourceSpan span;
 };
 
-struct SystemVerilogCoverageBinHit {
-    std::size_t coverage_declaration_index { };
-    std::size_t bin_declaration_index { };
-    std::string identity;
-    std::optional<std::int64_t> automatic_value;
-    std::string automatic_value_bits;
-    std::string automatic_unknown_bits;
-    std::uint32_t automatic_width { 64U };
-    bool automatic_signed { };
-    std::uint64_t hit_count { };
-    std::uint64_t at_least { 1U };
-    bool covered { };
-};
-
-struct SystemVerilogCoverageTransitionProgress {
-    std::size_t coverage_declaration_index { };
-    std::size_t bin_declaration_index { };
-    std::size_t sequence_index { };
-    std::size_t step_index { };
-    std::uint32_t repetition_count { };
-    std::uint32_t samples_since_step { };
-};
-
-struct SystemVerilogCoveragePreviousSample {
-    std::size_t coverage_declaration_index { };
-    std::int64_t value { };
-    std::uint64_t unknown_mask { };
-    std::uint32_t width { 64U };
-    std::string value_bits;
-    std::string unknown_bits;
-    bool signed_value { };
-};
-
-struct SystemVerilogCoverageCrossBinState {
-    std::size_t coverage_declaration_index { };
-    std::optional<std::size_t> bin_declaration_index;
-    std::string identity;
-    std::vector<std::string> operand_bin_identities;
-    std::uint64_t hit_count { };
-    std::uint64_t exclusion_count { };
-    std::uint32_t weight { 1U };
-    std::uint32_t goal { 100U };
-    std::uint64_t at_least { 1U };
-    bool covered { };
-    bool excluded { };
-};
-
-struct SystemVerilogCoverageIllegalBinReport {
-    std::string bin_identity;
-    std::int64_t sampled_value { };
-    std::uint64_t sampled_unknown_mask { };
-    std::uint32_t sampled_width { 64U };
-    std::string sampled_value_bits;
-    std::string sampled_unknown_bits;
-    bool sampled_signed { };
-    SystemVerilogScalarKind sampled_scalar_kind {
-        SystemVerilogScalarKind::None
-    };
-    std::uint64_t sampled_scalar_bits { };
-    SourceSpan span;
-};
+using SystemVerilogCoverageBinHit = support::CoverageBinHit;
+using SystemVerilogCoverageTransitionProgress = support::CoverageTransitionProgress;
+using SystemVerilogCoveragePreviousSample = support::CoveragePreviousSample;
+using SystemVerilogCoverageCrossBinState = support::CoverageCrossBinState;
+using SystemVerilogCoverageIllegalBinReport = support::CoverageIllegalBinReport;
 
 /// The instance option values of a covergroup, or of one of its coverpoints
 /// or crosses, in one instance (IEEE 1800-2023 19.7, Table 19-1).

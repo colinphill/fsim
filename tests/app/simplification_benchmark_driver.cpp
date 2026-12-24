@@ -243,15 +243,8 @@ validate_functional_coverage_roundtrip(
         std::cerr << "functional coverage roundtrip oracle failed\n";
         return std::nullopt;
     }
-    auto canonical = *decoded;
-    for (auto& event : canonical.callback_events) {
-        // The execution backend is provenance, not coverage semantics. Keep
-        // every callback field but normalize this one backend-specific enum
-        // before using the existing validated codec for canonical hashing.
-        event.mode = fsim::frontend::SystemVerilogCoverageExecutionMode::Interpreter;
-    }
     const auto canonical_bytes = fsim::app::serialize_systemverilog_coverage_state(
-        canonical, project->systemverilog_hir, project->semantics, diagnostics);
+        *decoded, project->systemverilog_hir, project->semantics, diagnostics);
     if (!canonical_bytes || diagnostics.has_error()) {
         if (diagnostics.has_error()) {
             fsim::diagnostic::print_text(std::cerr, diagnostics);

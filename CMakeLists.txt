@@ -1621,6 +1621,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_systemverilog_class_hir.cpp
       src/app/application_systemverilog_hir.cpp
       src/app/application_systemverilog_hir_projection.cpp
+      src/app/application_functional_coverage.cpp
       src/app/application_systemverilog_coverage_hir.cpp
       src/app/application_systemverilog_executable_hir.cpp
       src/app/application_vhdl_hir.cpp

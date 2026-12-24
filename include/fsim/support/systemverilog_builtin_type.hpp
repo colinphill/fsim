@@ -276,4 +276,15 @@ enum class SystemVerilogStandardClass : std::uint8_t {
     return { };
 }
 
+// The kind of a value that is not a packed one (IEEE 1800-2023 6.12, 6.14)
+// or a time.
+enum class SystemVerilogScalarKind {
+    None,
+    ShortReal,
+    Real,
+    Realtime,
+    Time,
+    Chandle,
+};
+
 }  // namespace fsim::support

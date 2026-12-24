@@ -57,100 +57,6 @@ find_systemverilog_covergroup_instance(
     return found == inventory.instances.end() ? nullptr : &*found;
 }
 
-void synchronize_systemverilog_covergroup_runtime_state(
-    semantic::sv::CovergroupInstance& destination,
-    const frontend::SystemVerilogCovergroupInstance& source,
-    semantic::Model& semantics)
-{
-    destination.bin_hits.clear();
-    destination.bin_hits.reserve(source.bin_hits.size());
-    for (const auto& hit : source.bin_hits) {
-        destination.bin_hits.push_back({
-            static_cast<std::uint64_t>(hit.coverage_declaration_index),
-            static_cast<std::uint64_t>(hit.bin_declaration_index),
-            hit.identity,
-            hit.automatic_value,
-            hit.automatic_value_bits,
-            hit.automatic_unknown_bits,
-            hit.automatic_width,
-            hit.automatic_signed,
-            hit.hit_count,
-            hit.at_least,
-            hit.covered,
-        });
-    }
-    destination.transition_progress.clear();
-    destination.transition_progress.reserve(
-        source.transition_progress.size());
-    for (const auto& progress : source.transition_progress) {
-        destination.transition_progress.push_back({
-            static_cast<std::uint64_t>(
-                progress.coverage_declaration_index),
-            static_cast<std::uint64_t>(progress.bin_declaration_index),
-            static_cast<std::uint64_t>(progress.sequence_index),
-            static_cast<std::uint64_t>(progress.step_index),
-            progress.repetition_count,
-            progress.samples_since_step,
-        });
-    }
-    destination.previous_samples.clear();
-    destination.previous_samples.reserve(source.previous_samples.size());
-    for (const auto& sample : source.previous_samples) {
-        destination.previous_samples.push_back({
-            static_cast<std::uint64_t>(
-                sample.coverage_declaration_index),
-            sample.value,
-            sample.unknown_mask,
-            sample.width,
-            sample.value_bits,
-            sample.unknown_bits,
-            sample.signed_value,
-        });
-    }
-    destination.cross_bin_state.clear();
-    destination.cross_bin_state.reserve(source.cross_bin_state.size());
-    for (const auto& state : source.cross_bin_state) {
-        destination.cross_bin_state.push_back({
-            static_cast<std::uint64_t>(
-                state.coverage_declaration_index),
-            state.bin_declaration_index
-                ? std::optional<std::uint64_t> {
-                      static_cast<std::uint64_t>(
-                          *state.bin_declaration_index) }
-                : std::nullopt,
-            state.identity,
-            state.operand_bin_identities,
-            state.hit_count,
-            state.exclusion_count,
-            state.weight,
-            state.goal,
-            state.at_least,
-            state.covered,
-            state.excluded,
-        });
-    }
-    destination.illegal_bin_reports.clear();
-    destination.illegal_bin_reports.reserve(
-        source.illegal_bin_reports.size());
-    for (const auto& report : source.illegal_bin_reports) {
-        destination.illegal_bin_reports.push_back({
-            report.bin_identity,
-            report.sampled_value,
-            report.sampled_unknown_mask,
-            report.sampled_width,
-            report.sampled_value_bits,
-            report.sampled_unknown_bits,
-            report.sampled_signed,
-            static_cast<semantic::sv::CoverageScalarKind>(
-                report.sampled_scalar_kind),
-            report.sampled_scalar_bits,
-            intern_semantic_span(semantics, report.span),
-        });
-    }
-    destination.cross_inventory_initialized
-        = source.cross_inventory_initialized;
-}
-
 namespace {
 
 class CoverageProjection {
@@ -199,8 +105,6 @@ public:
         std::ranges::sort(
             state.instances, { },
             &frontend::SystemVerilogCovergroupInstance::runtime_identity);
-        state.callback_events = runtime_state.callback_events;
-        state.trace_events = runtime_state.trace_events;
         state.aliases = runtime_state.aliases;
         frontend::refresh_systemverilog_coverage_reports(state);
         return state;
@@ -549,90 +453,8 @@ public:
         for (const auto& option : input.initial_option_state) {
             output.initial_option_state.push_back(project_option(option));
         }
-        output.bin_hits.reserve(input.bin_hits.size());
-        for (const auto& hit : input.bin_hits) {
-            output.bin_hits.push_back({
-                static_cast<std::size_t>(
-                    hit.coverage_declaration_index),
-                static_cast<std::size_t>(hit.bin_declaration_index),
-                hit.identity,
-                hit.automatic_value,
-                hit.automatic_value_bits,
-                hit.automatic_unknown_bits,
-                hit.automatic_width,
-                hit.automatic_signed,
-                hit.hit_count,
-                hit.at_least,
-                hit.covered
-            });
-        }
-        output.transition_progress.reserve(input.transition_progress.size());
-        for (const auto& progress : input.transition_progress) {
-            output.transition_progress.push_back({
-                static_cast<std::size_t>(
-                    progress.coverage_declaration_index),
-                static_cast<std::size_t>(progress.bin_declaration_index),
-                static_cast<std::size_t>(progress.sequence_index),
-                static_cast<std::size_t>(progress.step_index),
-                progress.repetition_count,
-                progress.samples_since_step
-            });
-        }
-        output.previous_samples.reserve(input.previous_samples.size());
-        for (const auto& previous : input.previous_samples) {
-            output.previous_samples.push_back({
-                static_cast<std::size_t>(
-                    previous.coverage_declaration_index),
-                previous.value,
-                previous.unknown_mask,
-                previous.width,
-                previous.value_bits,
-                previous.unknown_bits,
-                previous.signed_value
-            });
-        }
-        output.cross_bin_state.reserve(input.cross_bin_state.size());
-        for (const auto& cross : input.cross_bin_state) {
-            frontend::SystemVerilogCoverageCrossBinState projected;
-            projected.coverage_declaration_index
-                = static_cast<std::size_t>(
-                    cross.coverage_declaration_index);
-            if (cross.bin_declaration_index) {
-                projected.bin_declaration_index
-                    = static_cast<std::size_t>(
-                        *cross.bin_declaration_index);
-            }
-            projected.identity = cross.identity;
-            projected.operand_bin_identities
-                = cross.operand_bin_identities;
-            projected.hit_count = cross.hit_count;
-            projected.exclusion_count = cross.exclusion_count;
-            projected.weight = cross.weight;
-            projected.goal = cross.goal;
-            projected.at_least = cross.at_least;
-            projected.covered = cross.covered;
-            projected.excluded = cross.excluded;
-            output.cross_bin_state.push_back(std::move(projected));
-        }
-        output.illegal_bin_reports.reserve(input.illegal_bin_reports.size());
-        for (const auto& report : input.illegal_bin_reports) {
-            output.illegal_bin_reports.push_back({
-                report.bin_identity,
-                report.sampled_value,
-                report.sampled_unknown_mask,
-                report.sampled_width,
-                report.sampled_value_bits,
-                report.sampled_unknown_bits,
-                report.sampled_signed,
-                static_cast<frontend::SystemVerilogScalarKind>(
-                    report.sampled_scalar_kind),
-                report.sampled_scalar_bits,
-                span(report.source)
-            });
-        }
+        support::copy_covergroup_run_state(output, input);
         output.class_member_template = input.class_member_template;
-        output.cross_inventory_initialized
-            = input.cross_inventory_initialized;
         output.span = span(input.source);
         return output;
     }
@@ -849,27 +671,8 @@ bool restore_systemverilog_coverage_state(
             error = "coverage state describes a different instance model";
             return false;
         }
-        if (std::ranges::any_of(
-                source_instance.illegal_bin_reports,
-                [&](const auto& report) {
-                    return !report.source.valid()
-                        || report.source.value()
-                            >= semantics.source_spans().size();
-                })) {
-            error = "coverage state contains an invalid source identity";
-            return false;
-        }
-        destination_instance->bin_hits = source_instance.bin_hits;
-        destination_instance->transition_progress
-            = source_instance.transition_progress;
-        destination_instance->previous_samples
-            = source_instance.previous_samples;
-        destination_instance->cross_bin_state
-            = source_instance.cross_bin_state;
-        destination_instance->illegal_bin_reports
-            = source_instance.illegal_bin_reports;
-        destination_instance->cross_inventory_initialized
-            = source_instance.cross_inventory_initialized;
+        support::copy_covergroup_run_state(
+            *destination_instance, source_instance);
     }
     // The instance options, one per instance (19.7).
     if (source.options.size() != restored.options.size()) {
@@ -904,8 +707,6 @@ bool restore_systemverilog_coverage_state(
         }
         found->options = source_options.options;
     }
-    restored.callback_events = source.callback_events;
-    restored.trace_events = source.trace_events;
     restored.aliases = source.aliases;
     refresh_systemverilog_coverage_reports(restored, hir, semantics);
     destination = std::move(restored);
@@ -957,8 +758,7 @@ bool merge_systemverilog_coverage_state(
             error = "coverage database merge produced an unknown instance";
             return false;
         }
-        synchronize_systemverilog_covergroup_runtime_state(
-            *destination_instance, instance, semantics);
+        support::copy_covergroup_run_state(*destination_instance, instance);
     }
     destination.reports = std::move(destination_adapter.reports);
     error.clear();

@@ -3,6 +3,7 @@
 
 #include "application_class_execution.hpp"
 #include "application_class_hir_execution.hpp"
+#include "application_functional_coverage.hpp"
 #include "application_internal.hpp"
 #include "application_uvm_registry.hpp"
 #include "fsim/runtime/class_randomize_graph.hpp"
@@ -15,7 +16,6 @@
 #include "fsim/artifact/coverage_database.hpp"
 #include "fsim/artifact/coverage_database_model.hpp"
 #include "fsim/elaboration/elaborator.hpp"
-#include "fsim/frontend/coverage_execution.hpp"
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/runtime/class_heap.hpp"
 #include "fsim/runtime/class_methods.hpp"
@@ -1102,10 +1102,6 @@ struct Simulation::Impl {
         // The first SystemVerilog HIR unit of each (library, name).
         std::map<std::pair<std::string_view, std::string_view>,
             const semantic::sv::Unit*> units_by_library_name;
-        // The first covergroup declaration of each canonical identity (unit
-        // declarations, then class declarations).
-        std::unordered_map<std::string_view,
-            const semantic::sv::CovergroupDeclaration*> covergroup_declarations;
         // The UVM helpers' view of the class specializations.
         UvmSpecializationIndex uvm;
         VpiUnitIdentityIndex vpi_units;
@@ -1149,7 +1145,6 @@ struct Simulation::Impl {
                 && left.uvm_package_variable_paths
                     == right.uvm_package_variable_paths
                 && left.units_by_library_name == right.units_by_library_name
-                && left.covergroup_declarations == right.covergroup_declarations
                 && left.constraints_by_identity == right.constraints_by_identity
                 && left.types_by_name == right.types_by_name
                 && left.specialization_by_identity
@@ -1166,34 +1161,6 @@ struct Simulation::Impl {
     [[nodiscard]] const RunLookupMaps& run_lookup() const;
     // The tables of run_lookup(), built from the finished tables of `built`.
     [[nodiscard]] std::shared_ptr<RunLookupMaps> build_run_lookup() const;
-    // The runtime coverage state's covergroup instances and option records by
-    // runtime identity (first of each), as positions. Current while the
-    // vectors keep their storage and size; reset by the writers that replace
-    // or merge into built.systemverilog_coverage (core merge, run-state
-    // restore).
-    struct CoverageRuntimeMaps {
-        const void* instances_data { };
-        std::size_t instances_size { };
-        const void* options_data { };
-        std::size_t options_size { };
-        std::unordered_map<std::string_view, std::size_t> instances;
-        std::unordered_map<std::string_view, std::size_t> options;
-        [[nodiscard]] friend bool operator==(const CoverageRuntimeMaps& left,
-            const CoverageRuntimeMaps& right)
-        {
-            return left.instances == right.instances
-                && left.options == right.options;
-        }
-    };
-    mutable std::optional<CoverageRuntimeMaps> coverage_maps;
-    [[nodiscard]] semantic::sv::CovergroupInstance* coverage_instance(
-        std::string_view runtime_identity);
-    [[nodiscard]] frontend::SystemVerilogCovergroupInstanceOptions*
-    coverage_options(std::string_view runtime_identity);
-    // The HIR covergroup declaration with this identity, or null. Instances
-    // are the coverage state's (coverage_instance).
-    [[nodiscard]] const semantic::sv::CovergroupDeclaration*
-    hir_covergroup_declaration(std::string_view identity) const;
     mutable std::shared_ptr<const RunLookupMaps> run_lookup_maps;
 
     // The classes of loop-generate iterations a loaded design names: rebuilt
@@ -1803,15 +1770,9 @@ struct Simulation::Impl {
     std::vector<ConcurrentAssertionCoverage>
         concurrent_assertion_coverage;
 
-    frontend::SystemVerilogCoverageExecutionState coverage_execution_state;
-
-    frontend::SystemVerilogCoverageExecutionMode coverage_execution_mode {
-        frontend::SystemVerilogCoverageExecutionMode::Interpreter
+    application_detail::FunctionalCoverage functional_coverage {
+        built.systemverilog_coverage, built.systemverilog_hir, built.semantics
     };
-
-    std::unordered_set<std::string> stopped_covergroups;
-
-    std::vector<frontend::Diagnostic> coverage_diagnostics;
 
     std::optional<std::filesystem::path> coverage_database_path;
 

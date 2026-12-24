@@ -654,13 +654,13 @@ void Simulation::Impl::register_save_sections()
     const auto control_io = [this](RunStateArchive& archive) {
         archive.io(reset_count);
         archive.io(reset_value);
-        archive.io(coverage_execution_state);
-        archive.io(stopped_covergroups);
+        archive.io(functional_coverage.execution);
+        archive.io(functional_coverage.stopped);
         archive.io(foreign_structure);
     };
     section_registry.add({
         .name = "app.control",
-        .version = 3U,
+        .version = 4U,
         .save = control_io,
         .restore = control_io,
         // The class S members of the application (docs/run-state-
@@ -854,7 +854,7 @@ void Simulation::Impl::register_save_sections()
                 return;
             }
             built.systemverilog_coverage = std::move(*loaded);
-            coverage_maps.reset();
+            functional_coverage.state_replaced();
         },
         .present = [this] {
             return !built.systemverilog_coverage.instances.empty();

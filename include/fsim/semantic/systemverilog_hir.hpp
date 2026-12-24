@@ -4,6 +4,7 @@
 #include <atomic>
 #include <mutex>
 #include "fsim/semantic/model.hpp"
+#include "fsim/support/covergroup_run_state.hpp"
 #include "fsim/support/dpi_identity.hpp"
 #include "fsim/support/builtin_method.hpp"
 #include "fsim/support/expression_marker.hpp"
@@ -2859,65 +2860,11 @@ struct CovergroupSampleCall {
     SourceSpanId source;
 };
 
-struct CoverageBinHit {
-    std::uint64_t coverage_declaration_index { };
-    std::uint64_t bin_declaration_index { };
-    std::string identity;
-    std::optional<std::int64_t> automatic_value;
-    std::string automatic_value_bits;
-    std::string automatic_unknown_bits;
-    std::uint32_t automatic_width { 64 };
-    bool automatic_signed { };
-    std::uint64_t hit_count { };
-    std::uint64_t at_least { 1 };
-    bool covered { };
-};
-
-struct CoverageTransitionProgress {
-    std::uint64_t coverage_declaration_index { };
-    std::uint64_t bin_declaration_index { };
-    std::uint64_t sequence_index { };
-    std::uint64_t step_index { };
-    std::uint32_t repetition_count { };
-    std::uint32_t samples_since_step { };
-};
-
-struct CoveragePreviousSample {
-    std::uint64_t coverage_declaration_index { };
-    std::int64_t value { };
-    std::uint64_t unknown_mask { };
-    std::uint32_t width { 64 };
-    std::string value_bits;
-    std::string unknown_bits;
-    bool signed_value { };
-};
-
-struct CoverageCrossBinState {
-    std::uint64_t coverage_declaration_index { };
-    std::optional<std::uint64_t> bin_declaration_index;
-    std::string identity;
-    std::vector<std::string> operand_bin_identities;
-    std::uint64_t hit_count { };
-    std::uint64_t exclusion_count { };
-    std::uint32_t weight { 1 };
-    std::uint32_t goal { 100 };
-    std::uint64_t at_least { 1 };
-    bool covered { };
-    bool excluded { };
-};
-
-struct CoverageIllegalBinReport {
-    std::string bin_identity;
-    std::int64_t sampled_value { };
-    std::uint64_t sampled_unknown_mask { };
-    std::uint32_t sampled_width { 64 };
-    std::string sampled_value_bits;
-    std::string sampled_unknown_bits;
-    bool sampled_signed { };
-    CoverageScalarKind sampled_scalar_kind { CoverageScalarKind::none };
-    std::uint64_t sampled_scalar_bits { };
-    SourceSpanId source;
-};
+using support::CoverageBinHit;
+using support::CoverageCrossBinState;
+using support::CoverageIllegalBinReport;
+using support::CoveragePreviousSample;
+using support::CoverageTransitionProgress;
 
 struct CovergroupInstance {
     std::string name;

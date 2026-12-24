@@ -450,14 +450,6 @@ find_systemverilog_covergroup_instance(
     const SystemVerilogCoverageHirInventory& inventory,
     std::string_view runtime_identity) noexcept;
 
-/// Copy mutable sampling results from the temporary frontend execution
-/// adapter into HIR-native runtime state. Declaration and constructor state
-/// are immutable and are deliberately not duplicated here.
-void synchronize_systemverilog_covergroup_runtime_state(
-    semantic::sv::CovergroupInstance& destination,
-    const frontend::SystemVerilogCovergroupInstance& source,
-    semantic::Model& semantics);
-
 /// The coverage state a design starts with. A compiled covergroup instance
 /// that `occurrences` copies is replaced by its copies, one per occurrence
 /// of its module, interface or program (IEEE 1800-2023 19.4).

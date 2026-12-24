@@ -567,6 +567,7 @@ include/fsim/support/atomic_shared_ptr.hpp
 include/fsim/support/bounded_bytes.hpp
 include/fsim/support/builtin_method.hpp
 include/fsim/support/coverage_option.hpp
+include/fsim/support/covergroup_run_state.hpp
 include/fsim/support/ctype_whitespace.hpp
 include/fsim/support/design_library.hpp
 include/fsim/support/dpi_identity.hpp
@@ -762,6 +763,8 @@ src/app/application_foreign_run_state.cpp
 src/app/application_foreign_run_state.hpp
 src/app/application_foreign_signal.cpp
 src/app/application_foreign_signal.hpp
+src/app/application_functional_coverage.cpp
+src/app/application_functional_coverage.hpp
 src/app/application_hierarchy_path_codec.cpp
 src/app/application_hierarchy_path_codec.hpp
 src/app/application_internal.hpp

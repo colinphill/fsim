@@ -219,7 +219,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/app/application_simulation_impl_setup.cpp": {"split": 2, "string_keyed": 4, "prefix": 1},
     "src/app/application_simulation_impl_source.cpp": {"split": 4},
     "src/app/application_simulation_impl_uvm.cpp": {"by_text": 1, "prefix": 1, "literal_eq": 1},
-    "src/app/application_simulation_internal.hpp": {"string_keyed": 17},
+    "src/app/application_simulation_internal.hpp": {"string_keyed": 16},
     "src/app/application_standard_library.cpp": {"split": 5, "string_keyed": 3, "prefix": 2, "literal_eq": 24},
     "src/app/application_standard_library_load.cpp": {"string_keyed": 3, "prefix": 1},
     "src/app/application_systemverilog_class_hir.cpp": {"split": 1, "string_keyed": 4, "prefix": 1, "literal_eq": 4},

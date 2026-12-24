@@ -20,8 +20,6 @@ struct SystemVerilogCoverageState {
     std::vector<SystemVerilogCovergroupTypeOptions> type_options;
     std::vector<SystemVerilogCovergroupInstance> instances;
     std::vector<SystemVerilogCoverageTypeReport> reports;
-    std::vector<SystemVerilogCoverageCallbackEvent> callback_events;
-    std::vector<SystemVerilogCoverageTraceEvent> trace_events;
     std::vector<SystemVerilogCoverageAlias> aliases;
 };
 

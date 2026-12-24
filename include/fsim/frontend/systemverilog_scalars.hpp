@@ -9,14 +9,7 @@
 
 namespace fsim::frontend {
 
-enum class SystemVerilogScalarKind {
-  None,
-  ShortReal,
-  Real,
-  Realtime,
-  Time,
-  Chandle,
-};
+using support::SystemVerilogScalarKind;
 
 // shortreal, real and realtime (IEEE 1800-2017 6.12).
 [[nodiscard]] constexpr bool is_real_scalar_kind(

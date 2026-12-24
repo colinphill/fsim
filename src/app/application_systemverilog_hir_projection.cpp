@@ -1413,78 +1413,8 @@ template <typename Input>
         }
         output.sample_calls.push_back(std::move(call));
     }
-    for (const auto& input_hit : input.bin_hits) {
-        output.bin_hits.push_back({
-            input_hit.coverage_declaration_index,
-            input_hit.bin_declaration_index,
-            input_hit.identity,
-            input_hit.automatic_value,
-            input_hit.automatic_value_bits,
-            input_hit.automatic_unknown_bits,
-            input_hit.automatic_width,
-            input_hit.automatic_signed,
-            input_hit.hit_count,
-            input_hit.at_least,
-            input_hit.covered
-        });
-    }
-    for (const auto& input_progress : input.transition_progress) {
-        output.transition_progress.push_back({
-            input_progress.coverage_declaration_index,
-            input_progress.bin_declaration_index,
-            input_progress.sequence_index,
-            input_progress.step_index,
-            input_progress.repetition_count,
-            input_progress.samples_since_step
-        });
-    }
-    for (const auto& input_sample : input.previous_samples) {
-        output.previous_samples.push_back({
-            input_sample.coverage_declaration_index,
-            input_sample.value,
-            input_sample.unknown_mask,
-            input_sample.width,
-            input_sample.value_bits,
-            input_sample.unknown_bits,
-            input_sample.signed_value
-        });
-    }
-    for (const auto& input_state : input.cross_bin_state) {
-        sv::CoverageCrossBinState state;
-        state.coverage_declaration_index =
-            input_state.coverage_declaration_index;
-        if (input_state.bin_declaration_index) {
-            state.bin_declaration_index = static_cast<std::uint64_t>(
-                *input_state.bin_declaration_index);
-        }
-        state.identity = input_state.identity;
-        state.operand_bin_identities = input_state.operand_bin_identities;
-        state.hit_count = input_state.hit_count;
-        state.exclusion_count = input_state.exclusion_count;
-        state.weight = input_state.weight;
-        state.goal = input_state.goal;
-        state.at_least = input_state.at_least;
-        state.covered = input_state.covered;
-        state.excluded = input_state.excluded;
-        output.cross_bin_state.push_back(std::move(state));
-    }
-    for (const auto& input_report : input.illegal_bin_reports) {
-        output.illegal_bin_reports.push_back({
-            input_report.bin_identity,
-            input_report.sampled_value,
-            input_report.sampled_unknown_mask,
-            input_report.sampled_width,
-            input_report.sampled_value_bits,
-            input_report.sampled_unknown_bits,
-            input_report.sampled_signed,
-            static_cast<sv::CoverageScalarKind>(
-                input_report.sampled_scalar_kind),
-            input_report.sampled_scalar_bits,
-            source(input_report.span)
-        });
-    }
+    support::copy_covergroup_run_state(output, input);
     output.class_member_template = input.class_member_template;
-    output.cross_inventory_initialized = input.cross_inventory_initialized;
     return output;
 }
 

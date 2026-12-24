@@ -759,6 +759,7 @@ Simulation::concurrent_assertion_coverage() const
 const runtime::SystemVerilogCoverageState&
 Simulation::systemverilog_coverage() const noexcept
 {
+    impl_->functional_coverage.refresh_reports();
     return impl_->built.systemverilog_coverage;
 }
 

@@ -190,7 +190,7 @@ void Simulation::Impl::load_coverage_database(const std::filesystem::path& path)
             built.systemverilog_hir, built.semantics, merge_error)) {
         throw std::runtime_error { std::move(merge_error) };
     }
-    coverage_maps.reset();
+    functional_coverage.state_replaced();
 }
 
 void Simulation::Impl::save_coverage_database()
@@ -634,10 +634,6 @@ Simulation::Impl::build_run_lookup() const
     for (const auto& unit : built.systemverilog_hir.units()) {
         maps->units_by_id[unit.id.value()].push_back(&unit);
         maps->units_by_library_name.try_emplace(unit_library_name(unit), &unit);
-        for (const auto& declaration : unit.coverage) {
-            maps->covergroup_declarations.try_emplace(
-                declaration.canonical_identity, &declaration);
-        }
         if (support::uvm_library(unit.uvm_role)) {
             for (const auto id : unit.declarations) {
                 const auto* declaration = built.systemverilog_hir.find_declaration(id);
@@ -671,12 +667,6 @@ Simulation::Impl::build_run_lookup() const
         for (const auto& constraint : candidate.constraints) {
             maps->constraints_by_identity.try_emplace(
                 constraint.canonical_identity, &constraint);
-        }
-    }
-    for (const auto& candidate : built.systemverilog_hir.classes()) {
-        for (const auto& declaration : candidate.covergroups) {
-            maps->covergroup_declarations.try_emplace(
-                declaration.canonical_identity, &declaration);
         }
     }
     for (const auto& type : built.systemverilog_hir.types())
@@ -724,69 +714,6 @@ Simulation::Impl::build_run_lookup() const
     maps->uvm = make_uvm_specialization_index(
         built.compiled_systemverilog_class_specializations);
     return maps;
-}
-
-semantic::sv::CovergroupInstance* Simulation::Impl::coverage_instance(
-    const std::string_view runtime_identity)
-{
-    auto& state = built.systemverilog_coverage;
-    if (!coverage_maps || coverage_maps->instances_data != state.instances.data()
-        || coverage_maps->instances_size != state.instances.size()
-        || coverage_maps->options_data != state.options.data()
-        || coverage_maps->options_size != state.options.size()) {
-        const auto build = [&state] {
-            CoverageRuntimeMaps maps;
-            maps.instances_data = state.instances.data();
-            maps.instances_size = state.instances.size();
-            maps.options_data = state.options.data();
-            maps.options_size = state.options.size();
-            for (std::size_t index { }; index < state.instances.size(); ++index) {
-                maps.instances.try_emplace(
-                    state.instances[index].runtime_identity, index);
-            }
-            for (std::size_t index { }; index < state.options.size(); ++index) {
-                maps.options.try_emplace(
-                    state.options[index].runtime_identity, index);
-            }
-            return maps;
-        };
-        coverage_maps = build();
-        // Checked at each (re)build, the point the tables can go stale.
-        semantic::verify_index(
-            "application_simulation_impl_core.cpp: coverage maps",
-            "sim-coverage-maps", *coverage_maps, build,
-            [](CoverageRuntimeMaps& maps) {
-                maps.instances.try_emplace("\x01corrupt", 0U);
-            });
-    }
-    const auto found = coverage_maps->instances.find(runtime_identity);
-    auto* const result = found == coverage_maps->instances.end()
-        ? nullptr
-        : &state.instances[found->second];
-    return result;
-}
-
-frontend::SystemVerilogCovergroupInstanceOptions*
-Simulation::Impl::coverage_options(const std::string_view runtime_identity)
-{
-    // Make the maps current through the instance lookup.
-    (void)coverage_instance({ });
-    const auto found = coverage_maps->options.find(runtime_identity);
-    auto* const result = found == coverage_maps->options.end()
-        ? nullptr
-        : &built.systemverilog_coverage.options[found->second].options;
-    return result;
-}
-
-const semantic::sv::CovergroupDeclaration*
-Simulation::Impl::hir_covergroup_declaration(
-    const std::string_view identity) const
-{
-    const auto& declarations = run_lookup().covergroup_declarations;
-    const auto found = declarations.find(identity);
-    const auto* const result
-        = found == declarations.end() ? nullptr : found->second;
-    return result;
 }
 
 [[nodiscard]] const semantic::sv::ClassSpecialization&

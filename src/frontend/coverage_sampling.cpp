@@ -2247,7 +2247,6 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
         report.sampled_signed = value.signed_value;
         report.sampled_scalar_kind = value.scalar_kind;
         report.sampled_scalar_bits = value.scalar_bits;
-        report.span = selected->span;
         instance.illegal_bin_reports.push_back(std::move(report));
         diagnostics.push_back(Diagnostic {
             DiagnosticSeverity::Error,

@@ -707,8 +707,6 @@ endmodule
 
 struct CoverageExecutionCapture {
     std::map<std::string, std::vector<std::uint64_t>> hits;
-    std::vector<fsim::frontend::SystemVerilogCoverageCallbackEvent> callbacks;
-    std::vector<fsim::frontend::SystemVerilogCoverageTraceEvent> trace;
     std::string report;
     std::size_t compiled_processes { };
     fsim::app::NativeCacheStatistics cache;
@@ -833,8 +831,6 @@ endmodule
                 hits.push_back(hit.hit_count);
             }
         }
-        result_capture.callbacks = coverage.callback_events;
-        result_capture.trace = coverage.trace_events;
         for (const auto& report : coverage.reports) {
             result_capture.report += fsim::frontend::render_systemverilog_coverage_report(
                 report);
@@ -880,44 +876,8 @@ endmodule
                                 ? std::vector<std::uint64_t> { 1 }
                                 : std::vector<std::uint64_t> { 1, 1 });
                 }));
-            assert(run_capture->callbacks.size() == 18);
-            assert(run_capture->trace.size() == 18);
             assert(run_capture->report.find("100.00") != std::string::npos);
-            assert(std::ranges::count_if(
-                       run_capture->callbacks, [](const auto& event) {
-                           return event.trigger
-                               == fsim::frontend::SystemVerilogCoverageSampleTrigger::Procedural;
-                       })
-                == 6);
-            assert(std::ranges::count_if(
-                       run_capture->callbacks, [](const auto& event) {
-                           return event.trigger
-                               == fsim::frontend::SystemVerilogCoverageSampleTrigger::Explicit;
-                       })
-                == 6);
-            assert(std::ranges::count_if(
-                       run_capture->callbacks, [](const auto& event) {
-                           return event.trigger
-                               == fsim::frontend::SystemVerilogCoverageSampleTrigger::Event;
-                       })
-                == 6);
-            assert(std::ranges::any_of(
-                run_capture->trace, [](const auto& event) {
-                    return event.time == 3;
-                }));
         }
-        // Each sample is traced at the time of its sampling process: a
-        // clocking event's at the instant of the event (IEEE 1800-2023
-        // 19.3), also when a closed kernel runs its own time steps.
-        const auto trace_times = [](const CoverageExecutionCapture& capture) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> times;
-            for (const auto& event : capture.trace) {
-                times.emplace_back(event.time, event.delta);
-            }
-            return times;
-        };
-        assert(trace_times(interpreted) == trace_times(compiled_cold));
-        assert(trace_times(compiled_cold) == trace_times(compiled_warm));
         assert(interpreted.hits == compiled_cold.hits);
         assert(interpreted.report == compiled_cold.report);
         assert(compiled_cold.report == compiled_warm.report);
@@ -963,15 +923,12 @@ endmodule
                         ? std::vector<std::uint64_t> { 1 }
                         : std::vector<std::uint64_t> { 1, 1 });
         }));
-    assert(artifact_capture.callbacks.size() == 18);
-    assert(artifact_capture.trace.size() == 18);
 }
 
 struct AdvancedCoverageCapture {
     std::map<std::string, std::uint64_t> bin_hits;
     std::map<std::string, std::uint64_t> cross_hits;
     std::vector<std::string> cross_operands;
-    std::vector<fsim::frontend::SystemVerilogCoverageCallbackEvent> callbacks;
     std::size_t compiled_processes { };
 };
 
@@ -1049,7 +1006,6 @@ endmodule
                 cross.operand_bin_identities.begin(),
                 cross.operand_bin_identities.end());
         }
-        capture.callbacks = coverage.callback_events;
         return capture;
     };
     for (const auto optimization :
@@ -1067,8 +1023,6 @@ endmodule
         assert(compiled_cold.cross_hits == compiled_warm.cross_hits);
         assert(interpreted.cross_operands == compiled_cold.cross_operands);
         assert(compiled_cold.cross_operands == compiled_warm.cross_operands);
-        assert(interpreted.callbacks.size() == compiled_cold.callbacks.size());
-        assert(compiled_cold.callbacks.size() == compiled_warm.callbacks.size());
         assert(interpreted.bin_hits.size() == 4);
         assert(std::ranges::any_of(
             interpreted.bin_hits, [](const auto& hit) {
@@ -1096,7 +1050,6 @@ endmodule
                 return hit.second == 1;
             }));
         assert(interpreted.cross_operands.size() == 6);
-        assert(interpreted.callbacks.size() >= 16);
     }
 }
 

@@ -44,8 +44,8 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSemanticStateSchema == 10);
     static_assert(app::kDesignIrStateSchema == 31);
     static_assert(app::kCompiledHirBundleSchema == 16);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 69);
-    static_assert(app::kSystemVerilogCoverageStateSchema == 11);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 70);
+    static_assert(app::kSystemVerilogCoverageStateSchema == 12);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
     static_assert(app::kVhdlHirStateSchema == 43);
     static_assert(app::kSystemVerilogClassSpecializationStateSchema == 13);
@@ -1582,12 +1582,6 @@ end architecture;
     hit.at_least = 1;
     hit.covered = true;
     coverage_instance.bin_hits.push_back(hit);
-    frontend::SystemVerilogCoverageCallbackEvent callback;
-    callback.sequence = 9;
-    callback.kind = frontend::SystemVerilogCoverageCallbackKind::Hit;
-    callback.runtime_identity = coverage_instance.runtime_identity;
-    callback.bin_identity = hit.identity;
-    coverage_state.callback_events.push_back(callback);
     coverage_state.reports.clear();
     diagnostic::Engine coverage_codec_diagnostics;
     const auto coverage_bytes = app::serialize_systemverilog_coverage_state(
@@ -1603,8 +1597,6 @@ end architecture;
         == coverage_state.declarations.front().canonical_identity);
     assert(restored_coverage->instances.front().bin_hits.back().hit_count
         == 3);
-    assert(restored_coverage->callback_events.front().runtime_identity
-        == coverage_instance.runtime_identity);
     assert(!restored_coverage->reports.empty());
     const auto restored_bytes = app::serialize_systemverilog_coverage_state(
         *restored_coverage, coverage_checkpoint->systemverilog_hir,

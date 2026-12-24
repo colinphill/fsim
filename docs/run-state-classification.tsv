@@ -1746,10 +1746,7 @@ sim.impl	report_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	trusted_text_report_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	hdl_vcd	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
 sim.impl	concurrent_assertion_coverage	P+ids	application run state (S6)
-sim.impl	coverage_execution_state	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
-sim.impl	coverage_execution_mode	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
-sim.impl	stopped_covergroups	P+ids	application run state (S6)
-sim.impl	coverage_diagnostics	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
+sim.impl	functional_coverage	P+ids	application run state (S6): the callback sequence and the stopped covergroups, by position; its lookup tables are derived from the design tables and not saved
 sim.impl	coverage_database_path	D	artifact products and caches
 sim.impl	standard_coverage_history	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
 sim.impl	standard_coverage_run_identity	P	coverage accumulators; the VCD state restarts with a new trace file (owner decision 4)
@@ -2139,7 +2136,6 @@ foreign.vpi_live	system_value_sites_	D	VPI handle tables and model caches, rebui
 foreign.vpi_live	word_span_index_	D	VPI handle tables and model caches, rebuilt on demand; not saved
 foreign.vpi_live	word_spans_	D	VPI handle tables and model caches, rebuilt on demand; not saved
 foreign.vpi_live	word_writer_set_	D	VPI handle tables and model caches, rebuilt on demand; not saved
-sim.impl	coverage_maps	D	lookup map built on first use from the design tables (re-checked against table storage); derived, not saved
 sim.impl	run_lookup_maps	D	lookup map built on first use from the design tables (re-checked against table storage); derived, not saved
 foreign.vpi_live	process_by_runtime_index_	D	VPI handle tables and model caches, rebuilt on demand; not saved
 foreign.vpi_live	process_by_runtime_index_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
