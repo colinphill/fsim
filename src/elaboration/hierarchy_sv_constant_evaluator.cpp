@@ -820,9 +820,8 @@ private:
         // declarations (IEEE 1800-2023 12.6).
         std::map<std::uint32_t, Value> pattern_values;
         std::optional<Value> result;
-        // Of a class frame, once its parameters have their values: them, and
-        // the range bounds read with them.
-        SvRangeBoundTable::ClassValues class_values;
+        // Of a class frame: the range bounds read with the values its
+        // parameters have now. None until one is read (class_bounds).
         SvRangeBoundTable::Specialization* bounds { };
     };
     // Ends the innermost frame with its scope.
@@ -836,6 +835,30 @@ private:
     {
         return std::ranges::find_if(frames_.rbegin(), frames_.rend(),
             [](const Frame& frame) { return frame.class_owner != nullptr; });
+    }
+
+    /// The range bounds read with the values the parameters of the active
+    /// class have now: a parameter's default is read while the ones after it
+    /// have none. A type parameter's actual is not read here, so it is no
+    /// part of the key.
+    [[nodiscard]] SvRangeBoundTable::Specialization& class_bounds()
+    {
+        const auto active = active_class_frame();
+        if (active->bounds != nullptr) return *active->bounds;
+        // A nested class reads its enclosing class's parameters too: those
+        // of the innermost frame of each other class.
+        SvRangeBoundTable::Key key;
+        for (auto frame = active; frame != frames_.rend(); ++frame) {
+            if (frame->class_owner == nullptr
+                || std::ranges::find(key, frame->class_owner,
+                       &SvRangeBoundTable::ClassValues::owner) != key.end()) {
+                continue;
+            }
+            key.push_back(SvRangeBoundTable::ClassValues::of(
+                *frame->class_owner, frame->values, frame->arrays));
+        }
+        active->bounds = &range_bounds_.specialization(key);
+        return *active->bounds;
     }
 
     /// The bits of a type read here: inside a class its ranges read the
@@ -861,8 +884,7 @@ private:
         const semantic::ExpressionId bound)
     {
         const bool in_class = active_class_frame() != frames_.rend();
-        auto* const bounds
-            = in_class ? active_class_frame()->bounds : &outer_bounds_;
+        auto& bounds = in_class ? class_bounds() : outer_bounds_;
         // Every use reads what the bound's value was computed from.
         const auto use = [&](const SvRangeBoundTable::Bound& known) {
             hierarchy_reads_ += known.hierarchy ? 1U : 0U;
@@ -872,13 +894,11 @@ private:
             }
             return known.value;
         };
-        if (bounds != nullptr) {
-            if (const auto* const known = bounds->find_or_start(bound.value())) {
-                if (!known->value) {
-                    error_ = "recursive SystemVerilog constant expression";
-                }
-                return use(*known);
+        if (const auto* const known = bounds.find_or_start(bound.value())) {
+            if (!known->value) {
+                error_ = "recursive SystemVerilog constant expression";
             }
+            return use(*known);
         }
         const auto hierarchy_before = hierarchy_reads_;
         const auto frames_before = frame_reads_;
@@ -907,10 +927,10 @@ private:
         const SvRangeBoundTable::Bound read { result,
             std::exchange(hierarchy_reads_, hierarchy_before) != hierarchy_before,
             std::exchange(frame_reads_, frames_before) != frames_before };
-        if (bounds != nullptr && result) {
-            bounds->finish(bound.value(), read);
-        } else if (bounds != nullptr) {
-            bounds->abandon(bound.value());
+        if (result) {
+            bounds.finish(bound.value(), read);
+        } else {
+            bounds.abandon(bound.value());
         }
         return use(read);
     }
@@ -9366,6 +9386,7 @@ private:
             }
             frames_.back().values.insert_or_assign(
                 parameter.declaration, std::move(*value));
+            frames_.back().bounds = nullptr;
         }
         for (std::size_t index { }; index < bound.size(); ++index) {
             const auto& parameter = owner.parameters[index];
@@ -9390,6 +9411,7 @@ private:
                         assigned = element.has_value();
                         if (assigned) {
                             array.elements[item] = std::move(*element);
+                            frames_.back().bounds = nullptr;
                         }
                     }
                 } else if (parameter.default_value) {
@@ -9401,39 +9423,9 @@ private:
             if (!assigned) {
                 return without_value(parameter);
             }
+            frames_.back().bounds = nullptr;
         }
-        name_class_frame(owner);
         return true;
-    }
-
-    /// Finds the range bounds of the class frame just completed. A type
-    /// parameter's actual is not read here, so it is no part of the key.
-    void name_class_frame(const semantic::sv::ClassDeclaration& owner)
-    {
-        auto& frame = frames_.back();
-        frame.class_values.owner = &owner;
-        for (const auto& parameter : owner.parameters) {
-            auto& values = frame.class_values.values;
-            if (const auto value = frame.values.find(parameter.declaration);
-                value != frame.values.end()) {
-                values.push_back(value->second);
-            } else if (const auto array = frame.arrays.find(parameter.declaration);
-                array != frame.arrays.end()) {
-                values.insert(values.end(), array->second.elements.begin(),
-                    array->second.elements.end());
-            }
-        }
-        // A nested class reads its enclosing class's parameters too: those
-        // of the innermost frame of each other class.
-        SvRangeBoundTable::Key key { frame.class_values };
-        for (auto outer = std::next(frames_.rbegin()); outer != frames_.rend(); ++outer) {
-            if (outer->class_owner != nullptr
-                && std::ranges::find(key, outer->class_owner,
-                       &SvRangeBoundTable::ClassValues::owner) == key.end()) {
-                key.push_back(outer->class_values);
-            }
-        }
-        frame.bounds = &range_bounds_.specialization(key);
     }
 
     // True where `record` names a member of `owner` without a class or handle

@@ -49,11 +49,36 @@ public:
     };
 
     /// A class with the values of its parameters, an array's elements in
-    /// order. Array lengths follow from the values before them, so the
-    /// values of one class line up.
+    /// order, an empty one where a parameter has no value (a type, or not
+    /// yet). Array lengths follow from the values before them, so the values
+    /// of one class line up.
     struct ClassValues {
         const semantic::sv::ClassDeclaration* owner { };
         std::vector<HirSystemVerilogConstant> values;
+
+        /// Those of a class whose value and array parameters have the given
+        /// ones, by their declarations.
+        template <typename Values, typename Arrays>
+        [[nodiscard]] static ClassValues of(
+            const semantic::sv::ClassDeclaration& owner,
+            const Values& scalars, const Arrays& arrays)
+        {
+            ClassValues result { &owner, { } };
+            for (const auto& parameter : owner.parameters) {
+                if (const auto value = scalars.find(parameter.declaration);
+                    value != scalars.end()) {
+                    result.values.push_back(value->second);
+                } else if (const auto array = arrays.find(parameter.declaration);
+                    array != arrays.end()) {
+                    result.values.insert(result.values.end(),
+                        array->second.elements.begin(),
+                        array->second.elements.end());
+                } else {
+                    result.values.emplace_back();
+                }
+            }
+            return result;
+        }
 
         friend bool operator==(const ClassValues& left, const ClassValues& right)
         {

@@ -568,6 +568,11 @@ package range_cost_package;
     for (int i = 0; i < 20000; i++) r = (r * 5 + i) % 8191;
     return r * 0 + w;
   endfunction
+  function automatic int many(int k);
+    logic [steps(WIDTH)-1:0] v;
+    many = 0;
+    for (int i = 0; i < k; i++) begin v = i; many += v; end
+  endfunction
 endpackage
 
 class range_cost #(parameter int N = 3);
@@ -583,6 +588,19 @@ class range_cost #(parameter int N = 3);
   endfunction
 endclass
 
+// The default reads its ranges while the class has only some of its values.
+class range_default #(parameter int N = 1, parameter int M = range_cost_package::many(4000),
+    parameter int K = inner::bits(1));
+  class inner;
+    static function automatic int bits(int k);
+      logic [N-1:0] v;
+      v = '1;
+      return $countones(v);
+    endfunction
+  endclass
+  static function automatic int g(); return M + K; endfunction
+endclass
+
 module range_costs;
   function automatic int module_many(int k);
     logic [range_cost_package::steps(range_cost_package::WIDTH)-1:0] v;
@@ -596,10 +614,14 @@ module range_costs;
   localparam int IN_MODULE = module_many(4000);
   localparam int IN_CLASS = range_cost#()::many(4000);
   localparam int IN_CALLS = calls(4000);
+  localparam int IN_DEFAULT = range_default#(3)::g();
+  localparam int IN_OTHER_DEFAULT = range_default#(5)::g();
   initial begin
     `CK("module range with a package constant", IN_MODULE, 62000)
     `CK("class range with a package constant", IN_CLASS, 62000)
     `CK("range of a class named at each call", IN_CALLS, 30000)
+    `CK("range read by a class parameter's default", IN_DEFAULT, 62003)
+    `CK("the same of another specialization", IN_OTHER_DEFAULT, 62005)
   end
 endmodule
 
