@@ -15263,14 +15263,15 @@ std::optional<Lowerer::HirDataObjectPath> Lowerer::hir_data_object_path(
         }
     } else if (const auto& members = source.item_member; source.member_select
         && members && members->components.size() >= 2U
-        && members->components.front().name.selected
         && std::ranges::all_of(members->components,
             [](const semantic::sv::HierarchicalComponent& part) {
                 return part.indices.empty();
             })) {
         // `pkg::obj.m` (7.2, 26.3): the item analysis selected for the
-        // scoped name, then its members.
-        const auto item = *members->components.front().name.selected;
+        // scoped name, then its members; `K.m` of a constant kept as an
+        // object: the item analysis found in the scopes (6.20.2).
+        const auto item = members->components.front().name.selected.value_or(
+            members->declaration);
         if (const auto view = specialized_hir_unit_->find_declaration(item);
             view && object(*view)) {
             HirDataObjectPath path { item, { }, members->components };
@@ -17861,6 +17862,33 @@ Lowerer::hir_vhdl_qualified_integer_vector_subtype(
     return result;
 }
 
+// Whether a declaration of type `type` is a string: written `string`, by the
+// name of a typedef of it, or by a type parameter where the active
+// specialization binds `string` (IEEE 1800-2017 6.16, 6.18, 8.25).
+[[nodiscard]] static bool declared_string_type(
+    const semantic::CompiledDesignResolver& resolver,
+    const semantic::sv::TypeReference& type, const semantic::ScopeId scope)
+{
+    using Form = semantic::sv::TypeForm;
+    if (type.container_form) {
+        return false;
+    }
+    if (type.value_form == Form::string
+        || type.builtin == support::SystemVerilogBuiltinType::string) {
+        return true;
+    }
+    if (!type.names_type() || type.value_form == Form::class_handle
+        || type.value_form == Form::packed_structure
+        || type.value_form == Form::enumeration
+        || support::systemverilog_integral(type.builtin)
+        || support::systemverilog_real_family(type.builtin)
+        || type.builtin == support::SystemVerilogBuiltinType::event) {
+        return false;
+    }
+    const auto bound = resolver.effective_systemverilog_type(type, scope);
+    return bound && bound->value_form == Form::string && !bound->container_form;
+}
+
 std::optional<Lowerer::HirStringBinding>
 Lowerer::hir_string_binding(
     const semantic::DeclarationId declaration_id,
@@ -17977,32 +18005,8 @@ Lowerer::hir_string_binding(
         return std::nullopt;
     }
     const auto& source = *declaration->systemverilog;
-    // A declaration typed by a type parameter is a string where the active
-    // specialization binds `string` (IEEE 1800-2017 8.25).
-    const auto bound_string = [&] {
-        if (!source.type || !source.type->names_type()
-            || source.type->container_form
-            || source.type->value_form
-                == semantic::sv::TypeForm::class_handle
-            || source.type->value_form
-                == semantic::sv::TypeForm::packed_structure
-            || source.type->value_form == semantic::sv::TypeForm::enumeration) {
-            return false;
-        }
-        const auto builtin_kind = source.type->builtin;
-        if (support::systemverilog_integral(builtin_kind)
-            || support::systemverilog_real_family(builtin_kind)
-            || builtin_kind == support::SystemVerilogBuiltinType::event) {
-            return false;
-        }
-        const auto bound = hir_resolver().effective_systemverilog_type(
-            *source.type, source.scope);
-        return bound && bound->value_form == semantic::sv::TypeForm::string
-            && !bound->container_form;
-    };
     if (!source.type
-        || (source.type->value_form != semantic::sv::TypeForm::string
-            && !bound_string())) {
+        || !declared_string_type(hir_resolver(), *source.type, source.scope)) {
         return std::nullopt;
     }
     if (const auto storage = hir_static_storage(declaration_id);
@@ -19076,8 +19080,8 @@ bool Lowerer::hir_expression_is_string(
             && callable->systemverilog->form
                 == semantic::sv::DeclarationForm::function
             && callable->systemverilog->type
-            && callable->systemverilog->type->value_form
-                == semantic::sv::TypeForm::string) {
+            && declared_string_type(hir_resolver(),
+                *callable->systemverilog->type, callable->systemverilog->scope)) {
             return true;
         }
         if (!declaration) {
@@ -19104,10 +19108,8 @@ bool Lowerer::hir_expression_is_string(
         if (record && record->systemverilog != nullptr
             && record->systemverilog->type
             && !record->systemverilog->type->implicit) {
-            return record->systemverilog->type->builtin
-                    == support::SystemVerilogBuiltinType::string
-                || record->systemverilog->type->value_form
-                    == semantic::sv::TypeForm::string;
+            return declared_string_type(hir_resolver(),
+                *record->systemverilog->type, record->systemverilog->scope);
         }
         const auto initial = specialized_hir_unit_->find_expression(
             *initializer);
@@ -19126,9 +19128,8 @@ bool Lowerer::hir_expression_is_string(
             *declaration);
         record && record->systemverilog != nullptr
         && record->systemverilog->type
-        && record->systemverilog->type->value_form
-            == semantic::sv::TypeForm::string
-        && !record->systemverilog->type->container_form
+        && declared_string_type(hir_resolver(), *record->systemverilog->type,
+            record->systemverilog->scope)
         && (record->systemverilog->form
                 == semantic::sv::DeclarationForm::variable
             || record->systemverilog->form
@@ -24825,9 +24826,7 @@ Lowerer::hir_systemverilog_parameter_type(
         || !source.type
         || source.type->type_of_value()
         || source.type->container_form
-        || source.type->value_form == semantic::sv::TypeForm::string
-        || source.type->builtin
-            == support::SystemVerilogBuiltinType::string) {
+        || declared_string_type(hir_resolver(), *source.type, source.scope)) {
         return std::nullopt;
     }
     return *source.type;

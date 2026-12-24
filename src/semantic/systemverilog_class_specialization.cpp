@@ -2245,18 +2245,6 @@ private:
                      : std::nullopt;
     }
 
-    // Whether `type` is an unpacked array or structure (7.2, 7.4.2): its
-    // value is its items, not one number.
-    bool unpacked(const TypeReference& type) const
-    {
-        const auto* const named = systemverilog_type_definition(hir_, type);
-        return !type.unpacked_dimensions.empty() || type.container_form
-            || (named != nullptr
-                && (named->form == TypeForm::unpacked_structure
-                    || named->container
-                    || !named->base.unpacked_dimensions.empty()));
-    }
-
     // The value of `id` in `environment`; as the value of a parameter of
     // type `declared` it is converted to that type, so values equal after
     // conversion name one specialization (IEEE 1800-2023 6.20.2, 6.12.2,
@@ -2352,7 +2340,7 @@ private:
                         return constant_binding(hir_, *given);
                     }
                 }
-                if (!declaration->type || !unpacked(*declaration->type)) {
+                if (!declaration->type || !unpacked_type(hir_, *declaration->type)) {
                     if (auto computed
                         = computed_value(id, environment, nullptr)) {
                         return computed;

@@ -246,6 +246,7 @@ FunctionDeclaration VerilogParser::parse_function(
       function.return_type);
 
   const SystemVerilogDeclaredNames::Scope callable_names { declared_names_ };
+  declare_method_class_names(function.name_path);
   auto saved_names = std::move(current_procedural_names_);
   auto saved_types = std::move(current_procedural_types_);
   auto saved_arguments = std::move(current_function_arguments_);
@@ -1007,6 +1008,7 @@ TaskDeclaration VerilogParser::parse_task(
       task.name_path.scoped() };
 
   const SystemVerilogDeclaredNames::Scope callable_names { declared_names_ };
+  declare_method_class_names(task.name_path);
   auto saved_names = std::move(current_procedural_names_);
   auto saved_types = std::move(current_procedural_types_);
   const bool saved_in_task = in_task_;

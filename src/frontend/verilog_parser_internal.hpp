@@ -346,6 +346,9 @@ class VerilogParser final : private detail::ParserBase {
   // The identity of the class `written` names; empty for any other name.
   [[nodiscard]] std::string named_class_identity(
       const support::ScopedName& written) const;
+  // The names of class `C` and of the classes around it, in the scope of a
+  // method written outside its class (`function C::f`, 8.24, 23.9).
+  void declare_method_class_names(const support::ScopedName& method);
   // Discards the implicit-net references noted while it lives: names in a
   // class body or an out-of-block method (`C::m`) resolve to class members
   // (IEEE 1800-2017 6.10, 8.24).

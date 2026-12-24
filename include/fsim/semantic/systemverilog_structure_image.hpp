@@ -39,6 +39,10 @@ struct SystemVerilogEnumerationMember {
 [[nodiscard]] const TypeDefinition* systemverilog_type_definition(
     const Hir& hir, const TypeReference& type);
 
+/// Whether `type` is an unpacked array or structure (7.2, 7.4.2): its value
+/// is its items, not one number.
+[[nodiscard]] bool unpacked_type(const Hir& hir, const TypeReference& type);
+
 /// `type`, or, when it names a typedef of an unpacked array, dynamic array,
 /// queue or associative array (`arr_t m;`), that typedef's array type (IEEE
 /// 1800-2017 6.18).

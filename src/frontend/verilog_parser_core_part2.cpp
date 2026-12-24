@@ -587,6 +587,14 @@ std::string VerilogParser::named_class_identity(
   return {};
 }
 
+void VerilogParser::declare_method_class_names(
+    const support::ScopedName& method) {
+  if (!method.scoped()) return;
+  const auto owner = method.qualifier();
+  declare_method_class_names(owner);
+  declared_names_.inherit(named_class_identity(owner));
+}
+
 bool VerilogParser::names_constant(const support::ScopedName& written) const {
   if (written.empty()) return false;
   if (!written.scoped()) {

@@ -7,6 +7,7 @@
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/semantic/systemverilog_structure_image.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
@@ -2665,6 +2666,23 @@ public:
             if (type.container && type.container->associative_index)
                 bind_type(*type.container->associative_index, scope);
         }
+        std::unordered_set<std::uint32_t> item_scopes;
+        const auto add_regions = [&](const auto& self,
+                                     const std::vector<sv::GenerateRegion>& regions)
+            -> void {
+            for (const auto& region : regions) {
+                item_scopes.insert(region.scope.value());
+                self(self, region.nested);
+            }
+        };
+        for (const auto& unit : units) {
+            item_scopes.insert(unit.scope.value());
+            add_regions(add_regions, unit.generates);
+        }
+        for (const auto& declaration : classes)
+            item_scopes.insert(declaration.scope.value());
+        for (auto& declaration : declarations)
+            settle_constant_form(declaration, hir, item_scopes);
         for (auto& declaration : classes) {
             for (auto& parameter : declaration.parameters) {
                 if (parameter.type)
@@ -3620,6 +3638,32 @@ private:
         }
         for (auto& nested : owner.class_owner)
             bind_owner(nested, scope);
+    }
+
+    // A constant of an unpacked array type, or in a block or subprogram one
+    // of a structure with a member of no fixed size, is an object read by
+    // its elements and members (IEEE 1800-2023 6.20.2, 7.2, 7.4.2); any
+    // other structure is one value. A type written by its typedef's name
+    // (`localparam arr_t K = '{...}`) is known once the name is bound.
+    // `item_scopes` are the scopes of the units, generate blocks and classes.
+    static void settle_constant_form(sv::Declaration& declaration,
+        const sv::Hir& hir,
+        const std::unordered_set<std::uint32_t>& item_scopes)
+    {
+        if (declaration.form != sv::DeclarationForm::local_parameter
+            || !declaration.initializer || !declaration.type
+            || !sv::unpacked_type(hir, *declaration.type)) {
+            return;
+        }
+        const bool structure
+            = sv::systemverilog_structure_definition(hir, *declaration.type)
+            != nullptr;
+        if (!structure
+            || (!item_scopes.contains(declaration.scope.value())
+                && sv::systemverilog_boxed_aggregate(hir, *declaration.type))) {
+            declaration.form = sv::DeclarationForm::variable;
+            declaration.array_local_parameter = !structure;
+        }
     }
 
     // `[N]` with a constant N is an array size (IEEE 1800-2023 7.4.2). The

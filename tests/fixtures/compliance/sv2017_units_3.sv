@@ -1549,6 +1549,60 @@ module sv_array_size_names;
     int keyed [t];
   endclass
   Derived derived = new;
+  // A method written outside its class reads the class's names, inherited
+  // ones too (8.24, 23.9).
+  class Outside extends Base;
+    localparam int OWN = 4;
+    typedef enum { O0, O1, COUNT } o_t;
+    extern function int by_own(int a [OWN]);
+    extern function int by_inherited();
+    extern task by_literal(output int size);
+  endclass
+  function int Outside::by_own(int a [OWN]);
+    int v [OWN];
+    return $size(v) + $size(a) + a[1];
+  endfunction
+  function int Outside::by_inherited();
+    int v [N];
+    return $size(v);
+  endfunction
+  task Outside::by_literal(output int size);
+    int v [COUNT];
+    size = $size(v);
+  endtask
+  Outside outside = new;
+  int four [4] = '{10, 20, 30, 40};
+  int by_literal;
+  // Constants of a block whose types are typedefs of an unpacked array, a
+  // string and a structure with a string member (6.20.2, 7.2, 7.4.2).
+  typedef int three_t [3];
+  typedef string text_t;
+  typedef struct { int number; string text; } mixed_t;
+  int in_array, in_text, in_number, in_mixed;
+  initial begin : typed
+    localparam three_t A = '{5, 6, 7};
+    localparam text_t T = "hey";
+    localparam mixed_t M = '{8, "four"};
+    in_array = A[1];
+    in_text = T.len();
+    in_number = M.number;
+    in_mixed = M.text.len();
+  end
+  // A block's constant hides one around it from its own place on (6.21,
+  // 23.9).
+  localparam int HIDDEN = 9;
+  int before_hiding, after_hiding, by_own_name;
+  initial begin : hiding
+    localparam int BEFORE = HIDDEN;
+    localparam int HIDDEN = 2;
+    localparam int AFTER = HIDDEN;
+    before_hiding = BEFORE;
+    after_hiding = AFTER;
+  end
+  initial begin : own_name
+    localparam int HIDDEN = HIDDEN + 1;
+    by_own_name = HIDDEN;
+  end
   function automatic int constant_in_function();
     localparam int K = 3;
     int v [K];
@@ -1626,6 +1680,20 @@ module sv_array_size_names;
         sv_array_size_names.named.inner.C, 5);
     check("a function's constant by a hierarchical name", adds.F, 7);
     check("a signed member of a block's structure constant", named.S.low, -3);
+    check("a method outside its class, by its own constant",
+        outside.by_own(four), 28);
+    check("a method outside its class, by an inherited constant",
+        outside.by_inherited(), 3);
+    outside.by_literal(by_literal);
+    check("a method outside its class, by an enumeration literal",
+        by_literal, 2);
+    check("a block constant of an array typedef", in_array, 6);
+    check("a block constant of a string typedef", in_text, 3);
+    check("a block constant of a structure typedef", in_number, 8);
+    check("its string member", in_mixed, 4);
+    check("a constant before the block hides its name", before_hiding, 9);
+    check("a constant after the block hides its name", after_hiding, 2);
+    check("a constant of its own name's outer value", by_own_name, 10);
     if (failures == 0) $display("PASS");
   end
 endmodule

@@ -547,7 +547,9 @@ template <typename Input>
         parameter.default_value = *input.initializer;
         parameter.local = *form == sv::DeclarationForm::local_parameter;
         parameter.span = input.span;
-        return add_parameter(parameter, scope, parent);
+        const auto id = add_parameter(parameter, scope, parent);
+        declaration(id).declared_order = input.systemverilog_declared_order;
+        return id;
     }
     const auto id = add_object(
         input,

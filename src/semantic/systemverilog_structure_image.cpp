@@ -241,6 +241,16 @@ const TypeDefinition* systemverilog_type_definition(
     return definition;
 }
 
+bool unpacked_type(const Hir& hir, const TypeReference& type)
+{
+    const auto* const named = systemverilog_type_definition(hir, type);
+    return !type.unpacked_dimensions.empty() || type.container_form
+        || (named != nullptr
+            && (named->form == TypeForm::unpacked_structure
+                || named->container
+                || !named->base.unpacked_dimensions.empty()));
+}
+
 const TypeReference& systemverilog_array_alias_type(
     const Hir& hir, const TypeReference& type)
 {
