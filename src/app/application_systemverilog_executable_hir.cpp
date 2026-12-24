@@ -54,6 +54,22 @@ namespace {
             : model_(model)
             , hir_(hir)
             , type_builder_(type_builder)
+            , types_(systemverilog_hir_detail::SystemVerilogTypeProjectionContext {
+                  model_, hir_, model_symbols_, nullptr,
+                  [this](const auto type_scope, const auto& type_name,
+                      const auto order) {
+                      return find_type(type_scope, type_name, order);
+                  },
+                  [this](const auto& span) { return source(span); },
+                  [this](const auto span, const auto parent, const auto detail) {
+                      return origin(span, parent, detail);
+                  },
+                  [this](const auto& input, const auto scope, const auto parent) {
+                      return expression(input, scope, parent);
+                  },
+                  [this](const auto& operand, const auto scope, const auto parent) {
+                      return enclosing_class_type(operand, scope, parent);
+                  } })
         {
         }
 
@@ -1770,283 +1786,12 @@ namespace {
             const semantic::ScopeId scope,
             const semantic::OriginId parent)
         {
-            const auto spelling = input.named_type.empty()
-                ? input.spelling
-                : input.named_type;
-            sv::TypeReference output;
-            output.source_order = input.systemverilog_source_order;
-            // `C::t` in C names t as though written inside C (8.25.1).
-            const auto class_scoped_member = !input.named_type.empty()
-                    && input.systemverilog_class_parameter_actuals.empty()
-                    && !input.systemverilog_default_specialization
-                ? systemverilog_hir_detail::
-                      find_enclosing_systemverilog_class_type(model_, hir_,
-                          model_symbols_, scope, frontend::named_type_name(input))
-                : semantic::TypeId { };
-            output.target = {
-                input.named_type.empty() ? semantic::TypeId { }
-                    : class_scoped_member.valid()
-                    ? class_scoped_member
-                    : find_type(scope, frontend::named_type_name(input),
-                          input.systemverilog_source_order),
-                source(input.named_type.empty() ? fallback : input.named_type_span),
-                // Written inside C, `C::t` is the member t itself.
-                class_scoped_member.valid()
-                    ? frontend::named_type_name(input).last()
-                    : spelling
-            };
-            if (!class_scoped_member.valid()
-                && frontend::named_type_scoped(input)) {
-                output.target_components
-                    = frontend::named_type_name(input).components;
-            }
-            output.named = !input.named_type.empty();
-            output.through_typedef = input.systemverilog_through_typedef;
-            output.default_specialization
-                = input.systemverilog_default_specialization;
-            // A std package class is a named type (IEEE 1800-2023 9.7, 15.3,
-            // 15.4, 8.30); its kind travels whether or not the name is kept. A
-            // type or class of that name visible here hides the std package's
-            // wildcard import (26.7).
-            output.standard_class = output.target.target.valid()
-                    || !input.systemverilog_class_declaration.empty()
-                ? support::SystemVerilogStandardClass::none
-                : input.systemverilog_standard_class;
-            if (!output.named) {
-                output.builtin = input.systemverilog_builtin;
-                output.net_kind = input.systemverilog_net_kind;
-            }
-            // A procedural typedef cache can carry the cached frontend shape
-            // of an alias whose lexical spelling now resolves to a different
-            // visible declaration. Once the exact TypeId is known, its
-            // TypeDefinition supplies the packed shape and value category.
-            // Explicit inline types and packed arrays of simple typedefs keep
-            // an empty named_type and retain their use-site shape below.
-            const bool resolved_named_type = !input.named_type.empty()
-                && output.target.target.valid();
-            const auto type_form
-                = systemverilog_hir_detail::systemverilog_type_form(input);
-            output.value_form = resolved_named_type
-                ? std::optional<sv::TypeForm> { }
-                : std::optional<sv::TypeForm> { type_form };
-            if (!input.systemverilog_class_declaration.empty()) {
-                output.value_form = sv::TypeForm::class_handle;
-                output.class_identity = input.systemverilog_class_declaration;
-            }
-            // A nested class keeps the class it is selected from (8.23), and a type
-            // selected from the nested class passes it on (bind_qualifier).
-            if (input.systemverilog_class_enclosing_selection) {
-                output.class_owner.push_back(type_reference(
-                    *input.systemverilog_class_enclosing_selection, fallback,
-                    scope, parent));
-            }
-            output.virtual_interface = input.systemverilog_virtual_interface;
-            output.interface_type = input.systemverilog_interface_type;
-            output.interface_modport = input.systemverilog_interface_modport;
-            output.class_scope = class_scoped_member.valid()
-                ? std::string { }
-                : input.systemverilog_type_scope;
-            output.interface_parameter_actuals = systemverilog_hir_detail::
-                systemverilog_class_parameter_actuals(
-                    input, [&](const auto& span) { return source(span); },
-                    [&](const auto& type, const auto& span) {
-                        return type_reference(type, span, scope, parent);
-                    },
-                    [&](const auto& value) {
-                        return expression(value, scope, parent);
-                    });
-            output.systemverilog_net_type = input.systemverilog_net_type;
-            output.net_type_kind = input.systemverilog_net_type_kind;
-            output.systemverilog_interconnect
-                = input.systemverilog_interconnect;
-            output.systemverilog_resolution_function
-                = input.systemverilog_resolution_function;
-            output.signed_value = !resolved_named_type && input.is_signed;
-            output.executable_width = resolved_named_type
-                ? std::optional<std::uint64_t> { }
-                : input.width();
-            // A named type is 4-state when the type it names is (IEEE
-            // 1800-2023 6.18, 6.19).
-            output.four_state = resolved_named_type
-                ? sv::named_type_four_state(output, hir_)
-                : input.domain == frontend::ValueDomain::Logic4
-                    || input.domain == frontend::ValueDomain::Integer;
-            if (!resolved_named_type) {
-                if (input.packed_range) {
-                    output.packed_range = sv::PackedRange {
-                        input.packed_range->left,
-                        input.packed_range->right,
-                        std::nullopt,
-                        std::nullopt,
-                        input.packed_range->descending,
-                        source(fallback)
-                    };
-                } else if (input.packed_range_expression) {
-                    const auto& range = *input.packed_range_expression;
-                    output.packed_range = sv::PackedRange {
-                        std::nullopt,
-                        std::nullopt,
-                        expression(range.left, scope, parent),
-                        expression(range.right, scope, parent),
-                        range.descending.value_or(true),
-                        source(range.span)
-                    };
-                }
-                if (input.systemverilog_packed_dimensions.size() > 1U) {
-                    for (const auto& range :
-                        input.systemverilog_packed_dimensions) {
-                        output.packed_dimensions.push_back({
-                            std::nullopt,
-                            std::nullopt,
-                            expression(range.left, scope, parent),
-                            expression(range.right, scope, parent),
-                            range.descending.value_or(true),
-                            source(range.span)
-                        });
-                    }
-                }
-            }
-            for (const auto& range :
-                input.systemverilog_interface_array_dimensions) {
-                output.unpacked_dimensions.push_back({
-                    std::nullopt,
-                    std::nullopt,
-                    expression(range.left, scope, parent),
-                    expression(range.right, scope, parent),
-                    range.descending.value_or(true),
-                    source(range.span)
-                });
-            }
-            if (input.systemverilog_container) {
-                const auto& container = *input.systemverilog_container;
-                output.container_form = type_form;
-                output.queue_maximum = container.queue_maximum
-                    ? expression(*container.queue_maximum, scope, parent)
-                    : std::nullopt;
-                if (container.associative_index_type) {
-                    auto index_type = type_reference(
-                        *container.associative_index_type, container.span,
-                        scope, parent);
-                    systemverilog_hir_detail::inherit_named_systemverilog_type_shape(index_type, hir_);
-                    output.associative_index = index_type.target;
-                    output.associative_index_metadata
-                        = sv::make_associative_index_metadata(index_type);
-                }
-                for (const auto& range : container.static_range_expressions) {
-                    output.unpacked_dimensions.push_back({ std::nullopt,
-                        std::nullopt,
-                        expression(range.left, scope, parent),
-                        expression(range.right, scope, parent),
-                        range.descending.value_or(true),
-                        source(range.span) });
-                }
-                if (container.static_range_expressions.empty()
-                    && container.static_range) {
-                    output.unpacked_dimensions.push_back({ container.static_range->left,
-                        container.static_range->right,
-                        std::nullopt,
-                        std::nullopt,
-                        container.static_range->descending,
-                        source(container.span) });
-                }
-                for (const auto& element : container.element_types) {
-                    output.container_element_types.push_back(type_reference(
-                        element, container.span, scope, parent));
-                }
-            }
-            // An anonymous structure or union of a block-local declaration
-            // is a type of its own, as at module level (IEEE 1800-2017
-            // 7.2, 7.3); its members name its fields.
-            const auto aggregate_form = output.value_form.value_or(
-                sv::TypeForm::unresolved);
-            if (input.named_type.empty() && !input.packed_members.empty()
-                && !input.systemverilog_container
-                && (aggregate_form == sv::TypeForm::packed_structure
-                    || aggregate_form == sv::TypeForm::packed_union
-                    || aggregate_form == sv::TypeForm::tagged_union
-                    || aggregate_form == sv::TypeForm::unpacked_structure
-                    || aggregate_form == sv::TypeForm::unpacked_union)) {
-                const auto signature = systemverilog_hir_detail::
-                    anonymous_aggregate_signature(input, scope);
-                if (signature) {
-                    if (const auto existing
-                        = anonymous_aggregate_types_.find(*signature);
-                        existing != anonymous_aggregate_types_.end()) {
-                        output.target.target = existing->second;
-                        if (input.systemverilog_type_of) {
-                            output.type_of = expression(
-                                *input.systemverilog_type_of, scope, parent);
-                        }
-                        return output;
-                    }
-                }
-                const auto type_source = output.target.source;
-                const auto type_origin = origin(
-                    type_source, parent,
-                    "anonymous SystemVerilog aggregate type");
-                // An anonymous type has no name: it is an implicit type that
-                // is reached by its id only.
-                const auto base = output;
-                const auto type_id = model_.add_type(scope,
-                    semantic::TypeKind::implicit, std::string { },
-                    base.target,
-                    type_source, type_origin);
-                output.target.target = type_id;
-                sv::TypeDefinition definition;
-                definition.id = type_id;
-                definition.form = aggregate_form;
-                definition.base = base;
-                definition.source = type_source;
-                definition.origin = type_origin;
-                for (const auto& member : input.packed_members) {
-                    frontend::Type member_type;
-                    member_type.domain = member.domain;
-                    member_type.spelling = member.spelling;
-                    member_type.systemverilog_builtin
-                        = member.systemverilog_builtin;
-                    member_type.packed_range = member.packed_range;
-                    member_type.is_signed = member.is_signed;
-                    member_type.packed_range_expression
-                        = member.packed_range_expression;
-                    if (!member.nested_types.empty()) {
-                        member_type = member.nested_types.front();
-                    }
-                    auto converted = type_reference(
-                        member_type, member.span, scope, type_origin);
-                    if (!converted.target.target.valid()
-                        && member.nested_types.empty()) {
-                        converted.target.target = find_type(
-                            scope, support::scoped_name(member.spelling));
-                    }
-                    definition.members.push_back({ member.name,
-                        support::SymbolId { },
-                        std::move(converted),
-                        member.lsb_offset,
-                        source(member.span),
-                        member.initializer
-                            ? expression(
-                                  *member.initializer, scope, type_origin)
-                            : std::nullopt,
-                        member.random });
-                }
-                hir_.mutable_types().push_back(std::move(definition));
-                if (signature) {
-                    anonymous_aggregate_types_.emplace(*signature, type_id);
-                }
-            }
-            // `type(expression)` as a data type (IEEE 1800-2017 6.23).
-            if (input.systemverilog_type_of) {
-                output.type_of = expression(*input.systemverilog_type_of, scope, parent);
-                // `type(this)` is the enclosing class's current
-                // specialization; its operand stays in the HIR for the 8.11
-                // context check (SEM-483).
-                if (auto self = enclosing_class_type(
-                        *input.systemverilog_type_of, scope, parent)) {
-                    self->source_order = output.source_order;
-                    return std::move(*self);
-                }
-            }
-            return output;
+            // A procedural typedef cache can carry the shape of an alias whose
+            // spelling now resolves to a different visible declaration.
+            using Options
+                = systemverilog_hir_detail::SystemVerilogTypeProjectionOptions;
+            return types_.type_reference(input, fallback, scope, parent,
+                { Options::ResolvedName::of_object, true });
         }
 
         // `type(this)` in class C (IEEE 1800-2023 6.23, 8.11, 8.25): the
@@ -3726,8 +3471,7 @@ namespace {
         std::unordered_map<const frontend::SystemVerilogAssertionDeclaration*,
             semantic::ScopeId>
             expect_property_scopes_;
-        std::unordered_map<std::string, semantic::TypeId>
-            anonymous_aggregate_types_;
+        systemverilog_hir_detail::SystemVerilogTypeProjection types_;
         std::optional<std::map<semantic::ScopeId, support::SymbolId>> genvar_scopes_;
         std::set<std::uint32_t> claimed_expressions_;
         std::optional<ExpressionCandidateIndex> expression_identity_candidate_index_;

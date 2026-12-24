@@ -327,18 +327,13 @@ class Resolver final {
     }
   }
 
-  // Replaces each class-scoped declared type (`C #(...)::t`) by the
-  // specialized type it names.
+  // Names the class of each declared type. A type selected through a class
+  // (`C::t`, `C#(...)::t`) stays as it is written: analysis binds it.
   template <typename Declaration>
   void resolve_scoped_types(
       std::vector<Declaration>& declarations, const Scope& scope) const {
     release_hidden_standard_classes(declarations, scope);
     for (auto& declaration : declarations) {
-      if (auto scoped = resolve_class_scoped_type(declaration.type, scope)) {
-        declaration.type = std::move(*scoped);
-      } else {
-        resolve_class_scoped_members(declaration.type, scope);
-      }
       name_package_class_alias(declaration.type, scope);
     }
   }
@@ -451,9 +446,10 @@ class Resolver final {
   // The class type of a structure or union member holding a class handle.
   [[nodiscard]] std::optional<Type> structure_member_class_type(
       const Type& type, std::string_view member, const Scope& scope) const;
-  // A type actual named `name`: the class it names, else the name kept.
+  // A type actual named by a type name: the class it names, else the type as
+  // it is written.
   [[nodiscard]] Type named_type_actual(
-      const support::ScopedName& name, const Scope& scope) const;
+      Type retained, const Scope& scope) const;
   void resolve_class_owner_constants(
       Expression& expression, const Scope& scope, std::size_t depth);
   // Whether a scoped name was marked as a class constant (its result type
@@ -511,21 +507,16 @@ class Resolver final {
   // (`T::t`), or a typedef of either.
   [[nodiscard]] bool specialization_type(
       const Type& type, const Scope& scope) const;
-  [[nodiscard]] std::optional<Type> resolve_class_scoped_type(
-      const Type& type, const Scope& scope) const;
   // `parsed`: the actuals are as the parser read them, so built-in type
   // keywords still need their predefined types.
   void normalize_selection_actuals(ClassSelection& selection,
       const Scope& scope, bool parsed = false) const;
   void resolve_instance_overrides(
       std::vector<Instance>& instances, const Scope& scope);
-  [[nodiscard]] bool parameterized_class_member_type(
+  [[nodiscard]] bool class_member_type(
       const Type& type, const Scope& scope) const;
   [[nodiscard]] std::optional<Type> visible_class_typedef(
       const support::ScopedName& name, const Scope& scope) const;
-  // Resolves class-scoped member types of a packed aggregate
-  // (`struct packed { C#(1)::t f; }`) and re-lays it out.
-  void resolve_class_scoped_members(Type& type, const Scope& scope) const;
   // The method with its types canonical in `scope`; a parameterized
   // class's specialization types it in the semantic specializer.
   [[nodiscard]] SystemVerilogClassMethod canonical_selected_method(

@@ -3864,6 +3864,14 @@ enum class NamedPackedDimensions : std::uint8_t {
     not_packed,
 };
 
+/// The bits that packed dimensions with known bounds hold together (IEEE
+/// 1800-2023 7.4.1); none when a bound is open or the count exceeds a range.
+[[nodiscard]] std::optional<std::uint64_t> packed_dimensions_width(
+    const std::vector<PackedRange>& dimensions);
+
+/// Whether `type` only names another type rather than spelling a shape.
+[[nodiscard]] bool names_type_only(const TypeReference& type);
+
 /// Applies the dimensions of a reference marked packed_over_named_type (its
 /// packed_dimensions, with packed_range spanning them and the named type) to
 /// the shape its target selects: the declared dimensions come first, then

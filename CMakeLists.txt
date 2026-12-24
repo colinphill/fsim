@@ -789,6 +789,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/systemverilog_class_constant_evaluator.cpp
   src/semantic/systemverilog_class_instance_actuals.cpp
   src/semantic/systemverilog_constant_name.cpp
+  src/semantic/systemverilog_declarator.cpp
   src/semantic/systemverilog_enumeration_methods.cpp
   src/semantic/systemverilog_generated_class_identity.cpp
   src/semantic/systemverilog_saved_class_specializations.cpp

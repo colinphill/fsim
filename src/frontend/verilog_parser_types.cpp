@@ -496,6 +496,13 @@ std::optional<Type> VerilogParser::parse_named_packed_array_type()
     if (found == packed_typedef_types_.end()) {
         return std::nullopt;
     }
+    // Bounds that are expressions belong to the scope of the typedef that
+    // writes them: the use keeps the name and its own dimensions, which the
+    // binding composes (IEEE 1800-2023 6.18, 7.4.1).
+    if (found->second.packed_members.empty() && !found->second.packed_range
+        && found->second.packed_range_expression) {
+        return std::nullopt;
+    }
     // A packed array of an enumeration holds base-type elements.
     auto element = found->second;
     if (!element.enumeration_literals.empty() && element.named_type.empty()
@@ -757,7 +764,9 @@ void VerilogParser::parse_typedef(
         type = parse_named_type();
         // A typedef of a structure or union typedef of this unit takes the
         // aggregate's own description (IEEE 1800-2017 6.18).
-        if (!named_type_scoped(type)) {
+        // Dimensions written over the name stay with the use (7.4.1).
+        if (!named_type_scoped(type)
+            && type.systemverilog_named_type_dimensions.empty()) {
             const auto aliased = std::ranges::find(unit.type_aliases,
                 type.named_type, &TypeAliasDeclaration::name);
             if (aliased != unit.type_aliases.end()

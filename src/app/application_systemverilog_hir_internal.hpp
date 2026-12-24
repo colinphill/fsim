@@ -507,6 +507,9 @@ struct SystemVerilogTypeName {
     support::SymbolId whole;
     support::SymbolId qualifier;
     support::SymbolId simple;
+    // Whether the qualifier is one identifier, as a package's name is; the
+    // qualifier of `p::C::t` is not the package `\p::C ` (5.6.1, 26.3).
+    bool names_package { };
 };
 
 // The written type name `written` (`t`, `p::t`, `C::D::t`) interned: whole,
@@ -527,6 +530,7 @@ struct SystemVerilogTypeName {
     result.qualifier
         = support::systemverilog_symbol(support::spelled(written.qualifier()));
     result.simple = support::systemverilog_symbol(written.last());
+    result.names_package = written.size() == 2U;
     return result;
 }
 
@@ -1209,6 +1213,71 @@ systemverilog_scoped_item_spelling(const frontend::Expression& input)
                                                          : support::SymbolId { };
 }
 
+/// What a builder of the SystemVerilog HIR gives the projection of a type:
+/// its records, its lookup of a type name and its projection of expressions.
+struct SystemVerilogTypeProjectionContext {
+    semantic::Model& model;
+    sv::Hir& hir;
+    SystemVerilogModelSymbols& symbols;
+    /// The class whose body each scope is, while the classes are built.
+    const std::unordered_map<std::uint32_t, support::SymbolId>* class_bodies;
+    std::function<semantic::TypeId(
+        semantic::ScopeId, const support::ScopedName&, std::uint64_t order)>
+        find_type;
+    std::function<semantic::SourceSpanId(const frontend::SourceSpan&)> source;
+    std::function<semantic::OriginId(
+        semantic::SourceSpanId, semantic::OriginId, std::string_view)>
+        origin;
+    std::function<std::optional<semantic::ExpressionId>(
+        const frontend::Expression&, semantic::ScopeId, semantic::OriginId)>
+        expression;
+    /// The type `type(this)` denotes in a class (IEEE 1800-2023 6.23, 8.11);
+    /// may be empty.
+    std::function<std::optional<sv::TypeReference>(
+        const frontend::Expression&, semantic::ScopeId, semantic::OriginId)>
+        enclosing_class_type;
+};
+
+struct SystemVerilogTypeProjectionOptions {
+    /// What a reference that names a declared type keeps besides the name.
+    enum class ResolvedName : std::uint8_t {
+        with_shape, ///< The shape the frontend knew.
+        of_object, ///< Its value states only.
+        of_typedef, ///< Nothing: a typedef's own base.
+    };
+    ResolvedName name { ResolvedName::with_shape };
+    /// An anonymous enumeration refers to its hidden typedef.
+    bool hidden_enumeration { true };
+};
+
+/// The one projection of a parsed data type into the HIR (IEEE 1800-2023
+/// 6.18, 7.4, 8.25), for declarations, statements and expressions.
+class SystemVerilogTypeProjection final {
+public:
+    explicit SystemVerilogTypeProjection(
+        SystemVerilogTypeProjectionContext context);
+
+    [[nodiscard]] sv::TypeReference type_reference(const frontend::Type& input,
+        const frontend::SourceSpan& fallback, semantic::ScopeId scope,
+        semantic::OriginId parent, SystemVerilogTypeProjectionOptions options);
+    [[nodiscard]] sv::PackedRange packed_range(
+        const frontend::PackedRangeExpression& range, semantic::ScopeId scope,
+        semantic::OriginId parent);
+    void add_packed_members(const frontend::Type& input,
+        sv::TypeDefinition& output, semantic::ScopeId scope,
+        semantic::OriginId parent, SystemVerilogTypeProjectionOptions options);
+
+private:
+    using ResolvedName = SystemVerilogTypeProjectionOptions::ResolvedName;
+
+    void apply_named_type_dimensions(sv::TypeReference& output,
+        const frontend::Type& input, const frontend::SourceSpan& fallback,
+        semantic::ScopeId scope, semantic::OriginId parent);
+
+    SystemVerilogTypeProjectionContext context_;
+    std::unordered_map<std::string, semantic::TypeId> anonymous_types_;
+};
+
 class SystemVerilogHirBuilder final {
 public:
     SystemVerilogHirBuilder(semantic::Model& model, sv::Hir& hir);
@@ -1232,12 +1301,8 @@ public:
         semantic::ScopeId scope, support::SymbolId name) const;
 
 private:
-    // Keep anonymous enumerations from resolving to their hidden typedef
-    // while projecting the typedef base or an object using the enum.
-    bool suppress_hidden_anonymous_enum_typedef_ = false;
-    // Only a typedef declaration base discards cached named-type shape: the
-    // lexical TypeId is authoritative if that cache names another typedef.
-    bool projecting_typedef_declaration_base_ = false;
+    // How the type being projected is used (a typedef base, a parameter).
+    SystemVerilogTypeProjectionOptions type_options_;
     struct Pending {
         std::string_view physical_source;
         std::size_t offset { };
@@ -1340,11 +1405,6 @@ private:
         const frontend::SourceSpan& fallback,
         semantic::ScopeId scope,
         semantic::OriginId parent);
-    void apply_named_type_dimensions(sv::TypeReference& output,
-        const frontend::Type& input,
-        const frontend::SourceSpan& fallback,
-        semantic::ScopeId scope,
-        semantic::OriginId parent);
     [[nodiscard]] semantic::DeclarationId add_declaration_record(
         semantic::ScopeId scope,
         sv::DeclarationForm form,
@@ -1370,11 +1430,6 @@ private:
         semantic::OriginId declaration_origin);
     [[nodiscard]] semantic::DeclarationId add_type_declaration(
         const frontend::TypeAliasDeclaration& input,
-        semantic::ScopeId scope,
-        semantic::OriginId parent);
-    void add_packed_members(
-        const frontend::Type& input,
-        sv::TypeDefinition& output,
         semantic::ScopeId scope,
         semantic::OriginId parent);
     void add_type_payload(
@@ -1564,8 +1619,7 @@ private:
     std::unordered_map<std::uint32_t, support::SymbolId> class_body_symbols_;
     std::unordered_map<const frontend::Expression*, semantic::ExpressionId>
         expressions_;
-    std::unordered_map<std::string, semantic::TypeId>
-        anonymous_aggregate_types_;
+    SystemVerilogTypeProjection types_;
     // The scope of a class body -> the smallest canonical identity of the
     // class_scopes_ entries with that scope (the first of them in
     // class_scopes_ order).

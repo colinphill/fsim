@@ -3031,10 +3031,6 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     declare_typedef(alias, *declared_scope);
   }
   for (auto& declaration : statement.declarations) {
-    if (auto scoped = resolve_class_scoped_type(
-            declaration.type, *declared_scope)) {
-      declaration.type = std::move(*scoped);
-    }
     name_package_class_alias(declaration.type, *declared_scope);
     if (declaration.initializer) {
       resolve_typed_expression(

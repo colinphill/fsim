@@ -1,6 +1,6 @@
-// fsim: top=sv_package_scoped_class_names top=sv_package_timescale_and_returns top=sv_package_unknown_integral_constant_batch58 top=sv_packed_dimension_limits top=sv_packed_multidim top=sv_packed_nested_parts top=sv_packed_struct_mixed_state_init top=sv_packed_struct_mixed_state_read top=sv_parameter_types top=sv_parenthesized_size_cast_batch56 top=sv_pattern_default_nested_packed top=sv_pattern_initializers top=sv_patterns_and_aggregates top=sv_port_width_mismatch top=top top=sv_property_kinds_checked top=sv_queue_pop_result_type top=sv_randsequence top=top_c1 top=sv_real_to_time_assignment_batch58 std=2017
+// fsim: top=sv_package_scoped_class_names top=sv_package_timescale_and_returns top=sv_package_unknown_integral_constant_batch58 top=sv_packed_dimension_limits top=sv_packed_multidim top=sv_packed_nested_parts top=sv_packed_struct_mixed_state_init top=sv_packed_struct_mixed_state_read top=sv_parameter_types top=sv_parenthesized_size_cast_batch56 top=sv_pattern_default_nested_packed top=sv_pattern_initializers top=sv_patterns_and_aggregates top=sv_port_width_mismatch top=top top=sv_property_kinds_checked top=sv_queue_pop_result_type top=sv_randsequence top=top_c1 top=sv_real_to_time_assignment_batch58 top=sv_type_matching std=2017
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+// Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
 
 // ==== sv_package_scoped_class_names ====
 // IEEE 1800-2017 26.3, 8.25, 6.18, 8.7: classes, specializations and class
@@ -1245,4 +1245,71 @@ module sv_real_to_time_assignment_batch58;
     $display("PASS");
     $finish;
   end
+endmodule
+
+// ==== sv_type_matching ====
+// Which types match (IEEE 1800-2017 6.22.1): `type(a) == type(b)` and the
+// static variable of a class specialization, one for matching types (8.25).
+package sv_type_matching_pkg;
+  parameter int W = 8, P3 = 3;
+  class Pass #(type T = int); typedef T t; endclass
+  class Count #(type T = int);
+    static int count;
+    static function int inc(); count++; return count; endfunction
+  endclass
+  typedef struct packed { bit [3:0] a; } first_t;
+  typedef struct packed { bit [3:0] a; } second_t;
+  typedef first_t renamed_t;
+  typedef renamed_t [1:0] pair_t;
+  typedef logic [W-3:6] computed_t;
+  typedef int key_t;
+  typedef bit signed [31:W-8] wide_key_t;
+endpackage
+module sv_type_matching;
+  import sv_type_matching_pkg::*;
+  // A name of the module does not change the bounds a package wrote.
+  localparam int W = 100;
+  class Names;
+    typedef computed_t [P3+1:P3] in_class_t[];
+    typedef first_t in_class_struct_t;
+  endclass
+  typedef logic [4:3][5:6] bits_t;
+  typedef computed_t [4:3] named_t;
+  typedef bits_t dynamic_t[];
+  typedef byte plain_key_t[int];
+  typedef byte named_key_t[key_t];
+  typedef byte computed_key_t[wide_key_t];
+  int failures = 0;
+`define CT(what, ok) if (!(ok)) begin failures++; $display("FAIL %s", what); end
+  initial begin
+    `CT("a rename of a structure", type(first_t) == type(renamed_t))
+    `CT("two structures alike", type(first_t) != type(second_t))
+    `CT("dimensions over a type with computed bounds", type(named_t) == type(bits_t))
+    `CT("a dynamic array against its element", type(dynamic_t) != type(bits_t))
+    `CT("a renamed index type", type(plain_key_t) == type(named_key_t))
+    `CT("an index type with computed bounds", type(plain_key_t) == type(computed_key_t))
+    void'(Count#(int)::inc());
+    void'(Count#(bit signed [31:0])::inc());
+    void'(Count#(Pass#(key_t)::t)::inc());
+    `CT("int written three ways", Count#(int)::count == 3)
+    void'(Count#(bits_t)::inc());
+    void'(Count#(named_t)::inc());
+    void'(Count#(computed_t [4:3])::inc());
+    `CT("a packed array written three ways", Count#(bits_t)::count == 3)
+    void'(Count#(dynamic_t)::inc());
+    void'(Count#(Names::in_class_t)::inc());
+    `CT("a dynamic array named in a class", Count#(dynamic_t)::count == 2)
+    void'(Count#(first_t [1:0])::inc());
+    void'(Count#(pair_t)::inc());
+    void'(Count#(renamed_t [1:0])::inc());
+    void'(Count#(Names::in_class_struct_t [1:0])::inc());
+    `CT("a packed array of a structure", Count#(pair_t)::count == 4)
+    void'(Count#(second_t [1:0])::inc());
+    `CT("a packed array of another structure", Count#(second_t [1:0])::count == 1)
+    void'(Count#(plain_key_t)::inc());
+    void'(Count#(computed_key_t)::inc());
+    `CT("an associative array with a computed index type", Count#(plain_key_t)::count == 2)
+    if (failures == 0) $display("PASS");
+  end
+`undef CT
 endmodule

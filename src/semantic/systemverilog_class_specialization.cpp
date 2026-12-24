@@ -2,6 +2,7 @@
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "systemverilog_class_bindings.hpp"
 #include "systemverilog_class_constant_evaluator.hpp"
+#include "systemverilog_declarator.hpp"
 #include "systemverilog_generated_class_identity.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
@@ -10,7 +11,6 @@
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/semantic/systemverilog_type_state.hpp"
 #include "fsim/semantic/trace_location.hpp"
-#include "fsim/support/index_distance.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/systemverilog_real_text.hpp"
 
@@ -2631,142 +2631,112 @@ private:
         return found == classes_by_path_.end() ? nullptr : found->second;
     }
 
-    std::string type_identity(const TypeReference& type) const
+    // The identity of a type: types that match have one identity, so their
+    // actuals select one specialization (IEEE 1800-2023 6.22.1, 8.25). A
+    // class type is its class, or the specialization its actuals select; a
+    // structure, union or enumeration is its declaration, however a unit
+    // spells it. Its typedefs are followed in `environment`.
+    std::string type_identity(const TypeReference& type,
+        const Environment& environment, const std::string_view owner)
     {
-        std::ostringstream identity;
-        // A class type is its class, or the specialization its actuals
-        // select, however a unit spelled it and whatever handle width that
-        // unit recorded: an explicit class actual and the same class as a
-        // type parameter's default make one specialization (IEEE 1800-2023
-        // 6.22.1, 8.25), within a unit and across separately compiled ones.
-        if (type.value_form == TypeForm::class_handle
-            && !type.class_identity.empty() && !type.container_form
-            && type.unpacked_dimensions.empty()
-            && type.container_element_types.empty()
-            && !type.associative_index && !type.packed_range
-            && !type.virtual_interface && type.interface_type.empty()) {
-            const auto* target = class_for(type.class_identity);
-            identity << "class-type:"
-                     << encoded(target != nullptr
-                             ? class_declaration_identity(*target)
-                             : type.class_identity);
-            if (!type.class_specialization.empty()) {
-                identity << ":specialization="
-                         << encoded(type.class_specialization);
+        const auto described = describe(type, environment, owner);
+        if (!described) {
+            return "type:" + encoded(type.target.spelling);
+        }
+        return described->canonical(true);
+    }
+
+    // Whether `definition` declares a structure, union or enumeration, which
+    // matches only itself (6.22.1), rather than naming one, or an array of
+    // one (`typedef s_t [1:0] t;`), that another typedef declares.
+    bool declares_nominal_type(const TypeDefinition& definition) const
+    {
+        const auto* const base
+            = record_for(types_, definition.base.target.target);
+        return sv::has_nominal_type_identity(definition.form)
+            && !definition.base.composed_over.target.valid()
+            && (base == nullptr || base->name.empty());
+    }
+
+    std::optional<SystemVerilogTypeDescriptor> describe(
+        TypeReference current, const Environment& environment,
+        const std::string_view owner)
+    {
+        std::set<TypeId> visited;
+        while (current.target.target.valid()
+            && visited.insert(current.target.target).second) {
+            // Dimensions composed over a name already (7.4.1).
+            if (current.composed_over.target.valid()) {
+                break;
             }
-            for (const auto& actual : type.interface_parameter_actuals) {
-                identity << ":interface-actual="
-                         << encoded(actual.formal.value_or(std::string { }));
-                if (actual.expression) {
-                    identity << ":expression="
-                             << actual.expression->value();
-                } else if (actual.type) {
-                    identity << ":type="
-                             << encoded(type_identity(*actual.type));
-                } else {
-                    identity << ":default";
-                }
+            const auto* const definition
+                = record_for(types_, current.target.target);
+            // A structure, union or enumeration is its declaration, whether
+            // or not the use knows its form. A name for one (`typedef s_t
+            // t;`) has its members too.
+            if (definition == nullptr) {
+                break;
             }
-            return identity.str();
-        }
-        std::string target_identity = type.target.spelling;
-        // The HIR type record that identifies an anonymous type.
-        std::optional<std::uint32_t> anonymous_type;
-        if (type.target.target.valid()) {
-            const auto* definition = record_for(types_, type.target.target);
-            if (definition != nullptr) {
-                target_identity = declaration_identity(
-                    definition->declaration);
-                // An anonymous structure or union type (`struct {int a;}
-                // s;`) is identified by its HIR type record.
-                if (target_identity.empty()) {
-                    anonymous_type = type.target.target.value();
-                }
+            if (declares_nominal_type(*definition)) {
+                current.value_form = definition->form;
+                break;
             }
-        }
-        // Built-in packed integral types are identified by their semantic
-        // profile below, not by the source keyword which introduced them.
-        // In particular, `reg [N:0]` and `logic [N:0]` are the same
-        // four-state variable data type.  Net kind remains independently
-        // represented by systemverilog_net_type.
-        if (!type.target.target.valid()
-            && type.value_form == TypeForm::packed_integral
-            && type.class_identity.empty()
-            && type.interface_type.empty()
-            && !type.container_form) {
-            // The state of the type is part of the key below.
-            target_identity.clear();
-        }
-        identity << "type:" << encoded(target_identity) << ':';
-        // An anonymous type is keyed by its HIR record, as a field of its own
-        // beside the (empty) name.
-        if (anonymous_type) {
-            identity << "anonymous-record=" << *anonymous_type << ':';
-        }
-        if (type.value_form) {
-            identity << static_cast<unsigned>(*type.value_form);
-        } else {
-            identity << "none";
-        }
-        identity << ":class=" << encoded(type.class_identity)
-                 << ":virtual-interface=" << type.virtual_interface
-                 << ":interface=" << encoded(type.interface_type)
-                 << ":modport=" << encoded(type.interface_modport)
-                 << ":net=" << encoded(type.systemverilog_net_type)
-                 << ":resolution="
-                 << encoded(type.systemverilog_resolution_function)
-                 << ":signed=" << type.signed_value
-                 << ":four-state=" << type.four_state << ":width=";
-        if (type.executable_width) {
-            identity << *type.executable_width;
-        } else {
-            identity << "none";
-        }
-        for (const auto& actual : type.interface_parameter_actuals) {
-            identity << ":interface-actual="
-                     << encoded(actual.formal.value_or(std::string { }));
-            if (actual.expression) {
-                identity << ":expression="
-                         << actual.expression->value();
-            } else if (actual.type) {
-                identity << ":type="
-                         << encoded(type_identity(*actual.type));
-            } else {
-                identity << ":default";
+            const auto errors = result_.errors.size();
+            auto renamed = resolved_type(definition->base, environment,
+                owner, current.target.source);
+            discard_errors(errors);
+            if (!renamed) {
+                return std::nullopt;
             }
-        }
-        for (const auto& class_owner : type.class_owner) {
-            identity << ":class-owner=" << encoded(type_identity(class_owner));
-        }
-        const auto append_range = [&](const PackedRange& range) {
-            identity << ":range=";
-            if (range.left && range.right) {
-                identity << *range.left << ':' << *range.right << ':'
-                         << range.descending;
-            } else {
-                identity << "unresolved";
+            // What a name's use says of the named type itself is a copy made
+            // before the actuals of this environment were known; only the
+            // dimensions written over the name are the use's own.
+            current.signed_value = false;
+            current.four_state = false;
+            if (!current.packed_over_named_type) {
+                current.packed_range.reset();
+                current.packed_dimensions.clear();
             }
-        };
-        if (type.packed_range) {
-            append_range(*type.packed_range);
+            current = retain_systemverilog_declarator(
+                std::move(renamed->type), current);
         }
-        identity << ":container=";
-        if (type.container_form) {
-            identity << static_cast<unsigned>(*type.container_form);
-        } else {
-            identity << "none";
-        }
-        if (type.associative_index) {
-            identity << ":index="
-                     << encoded(type.associative_index->spelling);
-        }
-        for (const auto& dimension : type.unpacked_dimensions) {
-            append_range(dimension);
-        }
-        for (const auto& element : type.container_element_types) {
-            identity << ":element=" << encoded(type_identity(element));
-        }
-        return identity.str();
+        return describe_systemverilog_type_shape(current,
+            { [&](const TypeReference& part) {
+                 return describe(part, environment, owner);
+             },
+                [&](PackedRange range) {
+                    const auto errors = result_.errors.size();
+                    (void)resolve_range(
+                        range, environment, owner, range.source);
+                    discard_errors(errors);
+                    return SystemVerilogTypeDescriptor::Dimension {
+                        range.left, range.right, { }, { }, false,
+                        std::nullopt };
+                },
+                [&](const TypeReference& named,
+                    SystemVerilogTypeDescriptor& result) {
+                    if (result.kind
+                        == SystemVerilogTypeDescriptor::Kind::class_handle) {
+                        const auto* target = class_for(named.class_identity);
+                        result.nominal_name
+                            = !named.class_specialization.empty()
+                            ? named.class_specialization
+                            : target != nullptr
+                            ? class_declaration_identity(*target)
+                            : named.class_identity;
+                        return;
+                    }
+                    const auto* const definition
+                        = record_for(types_, named.target.target);
+                    result.nominal_name = definition != nullptr
+                        ? declaration_identity(definition->declaration)
+                        : named.target.spelling;
+                    // An anonymous structure or union type (`struct {int a;}
+                    // s;`) is its HIR type record.
+                    if (result.nominal_name.empty()) {
+                        result.nominal = named.target.target;
+                    }
+                } });
     }
 
     bool resolve_range(PackedRange& range, const Environment& environment,
@@ -3208,6 +3178,20 @@ private:
         const Environment& environment, const std::string_view owner,
         const SourceSpanId source)
     {
+        auto resolved
+            = resolved_type(std::move(input), environment, owner, source);
+        if (resolved && resolved->canonical.empty()) {
+            resolved->canonical
+                = type_identity(resolved->type, environment, owner);
+        }
+        return resolved;
+    }
+
+    // type() without the identity where nothing has made it yet.
+    std::optional<TypeBinding> resolved_type(TypeReference input,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
         // `type(name)` denotes the declared type of the named object
         // (IEEE 1800-2017 6.23).
         if (input.type_of && !input.target.target.valid()
@@ -3466,6 +3450,24 @@ private:
                     + input.target.spelling);
             return std::nullopt;
         }
+        // The range that spans packed dimensions over a named type is as wide
+        // as they are (7.4.1), whatever `$bits` expression it was given.
+        if (input.packed_range && !input.packed_dimensions.empty()
+            && !input.packed_over_named_type
+            && !(input.packed_range->left && input.packed_range->right)) {
+            for (auto& dimension : input.packed_dimensions) {
+                if (!resolve_range(dimension, environment, owner, source)) {
+                    return std::nullopt;
+                }
+            }
+            const auto width
+                = sv::packed_dimensions_width(input.packed_dimensions);
+            if (!width) {
+                return std::nullopt;
+            }
+            input.packed_range->left = static_cast<std::int64_t>(*width - 1U);
+            input.packed_range->right = 0;
+        }
         if (input.packed_range
             && !resolve_range(*input.packed_range,
                 environment, owner, source)) {
@@ -3484,13 +3486,10 @@ private:
         if (input.value_form == TypeForm::packed_integral
             && !input.target.target.valid() && input.class_identity.empty()
             && !input.container_form && !input.packed_over_named_type) {
-            if (input.packed_range && input.packed_range->left
-                && input.packed_range->right) {
-                const auto distance = support::index_distance(
-                    *input.packed_range->left, *input.packed_range->right);
-                if (distance < std::numeric_limits<std::uint64_t>::max()) {
-                    input.executable_width = distance + 1U;
-                }
+            if (const auto width = input.packed_range
+                    ? sv::packed_dimensions_width({ *input.packed_range })
+                    : std::nullopt) {
+                input.executable_width = width;
             } else if (!input.packed_range
                 && support::systemverilog_integral(input.builtin)) {
                 input.executable_width
@@ -3507,9 +3506,6 @@ private:
                 });
         }
         TypeBinding resolved { std::move(input), { } };
-        resolved.canonical = resolved.type.class_specialization.empty()
-            ? type_identity(resolved.type)
-            : "class{" + encoded(resolved.type.class_specialization) + "}";
         if (resolved.type.target.target.valid()) {
             const auto* definition = record_for(
                 types_, resolved.type.target.target);
@@ -3539,13 +3535,7 @@ private:
         }
         if (type.packed_range && type.packed_range->left
             && type.packed_range->right) {
-            const auto left = *type.packed_range->left;
-            const auto right = *type.packed_range->right;
-            const auto distance = support::index_distance(left, right);
-            if (distance >= std::numeric_limits<std::size_t>::max()) {
-                return std::nullopt;
-            }
-            return static_cast<std::size_t>(distance + 1U);
+            return sv::packed_dimensions_width({ *type.packed_range });
         }
         if (type.executable_width) {
             if (*type.executable_width
@@ -4562,11 +4552,12 @@ private:
             callable << static_cast<unsigned>(
                 record_for(declarations_, output.formals[index])->direction)
                      << ':' << encoded(type_identity(
-                            output.formal_types[index])) << ';';
+                            output.formal_types[index], environment, identity)) << ';';
         }
         callable << ")->";
         if (output.return_type) {
-            callable << encoded(type_identity(*output.return_type));
+            callable << encoded(type_identity(
+                *output.return_type, environment, identity));
         } else {
             callable << "task";
         }

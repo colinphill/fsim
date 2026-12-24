@@ -279,9 +279,6 @@ void Resolver::resolve_typedef_actuals(
 // A typedef of a procedural block or process (6.18), declared in `scope`:
 // its class-scoped type and its actuals resolved there, then visible by name.
 void Resolver::declare_typedef(TypeAliasDeclaration& alias, Scope& scope) {
-  if (auto scoped = resolve_class_scoped_type(alias.type, scope)) {
-    alias.type = std::move(*scoped);
-  }
   resolve_typedef_actuals(alias, scope, nullptr);
   scope.aliases.insert_or_assign(alias.name, &alias.type);
 }
@@ -439,8 +436,7 @@ void Resolver::run() {
           // A type the class declares (or inherits); through a parameterized
           // class, the specializer selects it.
           if (owners.size() == 1U
-              && (parameterized_class_member_type(type, scope)
-                  || resolve_class_scoped_type(type, scope))) {
+              && class_member_type(type, scope)) {
             type.systemverilog_type_scope = owners.front()->canonical_identity;
           }
         };
@@ -477,13 +473,6 @@ void Resolver::run() {
     for (auto& parameter : unit.parameters) {
       if (parameter.kind == ParameterKind::Value) {
         resolve_module_constant(parameter.default_value, scope);
-      } else if (parameter.default_type) {
-        // `localparam type t = C#(8)::t;` names the specialization's type
-        // (IEEE 1800-2017 8.25.1, 6.20.3).
-        if (auto scoped
-            = resolve_class_scoped_type(*parameter.default_type, scope)) {
-          parameter.default_type = std::move(*scoped);
-        }
       }
     }
     resolve_instance_overrides(unit.instances, scope);
@@ -915,18 +904,12 @@ void Resolver::resolve_instance_overrides(
         Type named;
         set_named_type(named, expression_scope_path(override_value.value));
         set_systemverilog_type_name(named, named.named_type);
-        if (auto scoped = resolve_class_scoped_type(named, scope)) {
-          override_value.type_value = std::move(*scoped);
-        } else if (parameterized_class_member_type(named, scope)) {
-          // Through a parameterized class or its typedef (`c8_t::t`):
-          // a type, as written, which analysis binds there.
+        if (class_member_type(named, scope)) {
+          // A type, as written, which analysis binds there.
           override_value.type_value = std::move(named);
         }
       } else if (override_value.type_value) {
-        if (auto scoped = resolve_class_scoped_type(
-                *override_value.type_value, scope)) {
-          override_value.type_value = std::move(*scoped);
-        } else if (auto value = class_value_name(*override_value.type_value,
+        if (auto value = class_value_name(*override_value.type_value,
                        override_value.span, scope)) {
           // `m #(C#(5)::p)` names a parameter of the specialization, a
           // value actual (IEEE 1800-2017 8.25.1).
@@ -1673,17 +1656,20 @@ std::optional<Type> Resolver::structure_value_member_type(
   }
   return result;
 }
+// A type actual named by a type name: the class it names, else the type as
+// it is written, with its dimensions and its qualifier's own actuals
+// (`C#(P#(A)::t)`, IEEE 1800-2023 8.23, 8.25.1).
 [[nodiscard]] Type Resolver::named_type_actual(
-    const support::ScopedName& name, const Scope& scope) const {
+    Type retained, const Scope& scope) const {
+  const auto name = named_type_name(retained);
   const auto classes = resolve_class_name(name, scope);
-  if (classes.size() == 1U
-      && (classes.front()->parameters.empty()
-          || names_class_itself(classes.front()->identity_path, name))) {
-    return class_type(*classes.front());
+  if (classes.size() == 1U && !retained.systemverilog_container
+      && names_class_itself(classes.front()->identity_path, name)) {
+    auto named = class_type(*classes.front());
+    named.systemverilog_class_parameter_actuals
+        = std::move(retained.systemverilog_class_parameter_actuals);
+    return named;
   }
-  Type retained;
-  set_systemverilog_type_name(retained, support::spelled(name));
-  set_named_type(retained, name);
   // A typedef of a parameterized class (`D #(u_t)`, u_t a `C #(W)`) denotes
   // the specialization its declaration selects (IEEE 1800-2023 6.18, 8.25),
   // never the class's default one: the actual keeps the typedef's name. One
@@ -1809,38 +1795,6 @@ Resolver::ClassConstantMark Resolver::mark_class_constant(
 
 void Resolver::resolve_class_scope_constants(
     Expression& expression, const Scope& scope, const std::size_t depth) {
-  // $bits of a class-scoped data type is its width (IEEE 1800-2017 20.6.2).
-  const auto* type_operand = expression.systemverilog_type_operand.get();
-  if (expression.kind == ExpressionKind::Call && expression.text == "$bits"
-      && ((type_operand != nullptr && named_type_scoped(*type_operand))
-          || (expression.operands.size() == 1U
-              && expression.operands.front().kind
-                  == ExpressionKind::Identifier
-              && expression_scoped(expression.operands.front())))) {
-    Type named;
-    if (type_operand != nullptr) {
-      named = *type_operand;
-    } else {
-      set_named_type(named,
-          expression_scope_path(expression.operands.front()));
-      set_systemverilog_type_name(named, named.named_type);
-      // `C#(6)::t` keeps its actuals (IEEE 1800-2017 8.25.1).
-      if (const auto& selection
-          = expression.operands.front().systemverilog_class_selection) {
-        named.systemverilog_class_parameter_actuals
-            = selection->systemverilog_class_parameter_actuals;
-      }
-    }
-    if (const auto scoped = resolve_class_scoped_type(named, scope);
-        scoped && !scoped->systemverilog_container) {
-      if (const auto width = scoped->width()) {
-        const auto span = expression.span;
-        expression = Expression{
-            ExpressionKind::IntegerLiteral, std::to_string(*width), {}, span};
-        return;
-      }
-    }
-  }
   // `C::p.a.b`: members of a packed structure class parameter (7.2.1):
   // the `::` part names the parameter, the members follow it.
   if (expression.kind == ExpressionKind::Identifier
@@ -2345,47 +2299,6 @@ Resolver::resolve_own_class_selection(
   // default specialization (8.25).
   return selection;
 }
-void Resolver::resolve_class_scoped_members(
-    Type& type, const Scope& scope) const {
-  bool changed{};
-  for (auto& member : type.packed_members) {
-    for (auto& nested : member.nested_types) {
-      if (auto scoped = resolve_class_scoped_type(nested, scope)) {
-        nested = std::move(*scoped);
-        member.domain = nested.domain;
-        member.is_signed = nested.is_signed;
-        changed = true;
-      } else if (!nested.packed_members.empty()) {
-        const auto before = nested.width();
-        resolve_class_scoped_members(nested, scope);
-        changed = changed || nested.width() != before;
-      }
-    }
-  }
-  if (!changed || type.packed_members.empty()
-      || !type.systemverilog_packed_dimensions.empty()) {
-    return;
-  }
-  const bool is_union = type.packed_aggregate == PackedAggregateKind::Union;
-  if (!is_union && type.packed_aggregate != PackedAggregateKind::Struct) {
-    return;
-  }
-  std::uint64_t total{};
-  for (const auto& member : type.packed_members) {
-    const auto width = member.width();
-    if (!width || *width == 0U) return;
-    total = is_union ? std::max(total, *width) : total + *width;
-  }
-  if (!is_union) {
-    auto offset = total;
-    for (auto& member : type.packed_members) {
-      offset -= *member.width();
-      member.lsb_offset = offset;
-    }
-  }
-  type.packed_range = PackedRange{
-      static_cast<std::int64_t>(total - 1U), 0, true};
-}
 [[nodiscard]] Type Resolver::canonicalize_selected_type(
     Type type, const Scope& scope) const {
   const auto outer_container = type.systemverilog_container;
@@ -2403,6 +2316,24 @@ void Resolver::resolve_class_scoped_members(
     }
   }
   return type;
+}
+// The type an actual names that the parser read as a value: a name (`C#(D)`),
+// under the packed dimensions it read as part-selects (`C#(t [3:0])`, 7.4.1).
+[[nodiscard]] static Type type_read_as_value(const Expression& value) {
+  Type written;
+  const auto* named = &value;
+  for (; named->kind == ExpressionKind::Slice && named->text == ":"
+         && named->operands.size() == 3U;
+       named = &named->operands.front()) {
+    written.systemverilog_named_type_dimensions.insert(
+        written.systemverilog_named_type_dimensions.begin(),
+        PackedRangeExpression{
+            named->operands[1], named->operands[2], named->span, {}});
+  }
+  const auto name = expression_scope_path(*named);
+  set_systemverilog_type_name(written, support::spelled(name));
+  set_named_type(written, name);
+  return written;
 }
 // A type parameter's actual named as an expression (`C#(D)`) denotes the
 // named type (IEEE 1800-2017 8.25).
@@ -2433,9 +2364,8 @@ void Resolver::normalize_selection_actuals(
     }
     if (formal.kind == ParameterKind::Type && !actual.type_actual
         && actual.value.valid()) {
-      // A name the parser read as a value names a type here (8.25).
       actual.type_actual = std::make_shared<Type>(
-          named_type_actual(expression_scope_path(actual.value), scope));
+          named_type_actual(type_read_as_value(actual.value), scope));
     } else if (actual.type_actual) {
       auto resolved = *actual.type_actual;
       // A virtual interface type (`C#(virtual I)`) names the interface,
@@ -2443,8 +2373,7 @@ void Resolver::normalize_selection_actuals(
       if (resolved.systemverilog_class_declaration.empty()
           && !resolved.named_type.empty()
           && !resolved.systemverilog_virtual_interface) {
-        resolved = named_type_actual(
-            named_type_name(*actual.type_actual), scope);
+        resolved = named_type_actual(std::move(resolved), scope);
       } else if (parsed && resolved.named_type.empty()
           && !resolved.packed_range_expression
           && resolved.systemverilog_packed_dimensions.empty()
@@ -2485,6 +2414,16 @@ void Resolver::normalize_selection_actuals(
             actual.type_actual->systemverilog_class_parameter_actuals;
         normalize_selection_actuals(inner, scope, parsed);
         resolved = std::move(inner.type);
+      } else if (const auto name = named_type_name(resolved); name.scoped()
+          && !resolved.systemverilog_class_parameter_actuals.empty()) {
+        // Of a type selected from a class (`P#(D#(3))::t`) the actuals are
+        // that class's.
+        const auto owners = resolve_class_name(name.qualifier(), scope);
+        if (owners.size() == 1U) {
+          ClassSelection inner{owners.front(), std::move(resolved)};
+          normalize_selection_actuals(inner, scope, parsed);
+          resolved = std::move(inner.type);
+        }
       }
       actual.type_actual = std::make_shared<Type>(std::move(resolved));
     }
@@ -2512,108 +2451,20 @@ void Resolver::normalize_selection_actuals(
   const auto* const imported = imported_class_alias(name.last(), scope);
   return imported == nullptr ? std::nullopt : std::optional{*imported};
 }
-// A class typedef `C::t` of a class with no parameters: the type it
-// renames, its declared dimensions holding elements of that type
-// (`C::t x[string]`).
-[[nodiscard]] static Type class_alias_type(
-    const Type& type, const Type& alias_type) {
-  auto resolved = alias_type;
-  if (type.systemverilog_container && !resolved.systemverilog_container) {
-    auto container = type.systemverilog_container;
-    for (auto& element : container->element_types) {
-      if (element.named_type == type.named_type) {
-        auto actuals = element.systemverilog_class_parameter_actuals;
-        element = resolved;
-        if (element.systemverilog_class_parameter_actuals.empty()) {
-          element.systemverilog_class_parameter_actuals = std::move(actuals);
-        }
-      }
-    }
-    resolved.systemverilog_container = std::move(container);
-  }
-  return resolved;
-}
 // Whether `type` is written `C::t`, `C#(...)::t` or `c_t::t` with C a
-// parameterized class that declares or inherits a type t (a typedef or a
+// class that declares or inherits a type t (a typedef or a
 // nested class): which type it is, the specializer decides for the
 // specialization selected (IEEE 1800-2023 8.23, 8.25.1).
-[[nodiscard]] bool Resolver::parameterized_class_member_type(
+[[nodiscard]] bool Resolver::class_member_type(
     const Type& type, const Scope& scope) const {
   const auto written = named_type_name(type);
   if (!written.scoped()) return false;
   const auto owners = resolve_class_name(written.qualifier(), scope);
-  if (owners.size() != 1U || owners.front()->parameters.empty()) return false;
+  if (owners.size() != 1U) return false;
   const support::ScopedName leaf{{written.last()}};
   return class_member_alias(owners.front()->identity_path, leaf, true)
       != nullptr
-      || find_class(owners.front()->identity_path.joined(leaf)) != nullptr;
-}
-[[nodiscard]] std::optional<Type> Resolver::resolve_class_scoped_type(
-    const Type& type, const Scope& scope) const {
-  // `C::t` or `C #(...)::t`: a type declared in a class, specialized by the
-  // selected class actuals (IEEE 1800-2017 8.25.1).
-  const auto written = named_type_name(type);
-  if (!written.scoped()) return std::nullopt;
-  const auto owners = resolve_class_name(written.qualifier(), scope);
-  if (owners.size() != 1U) return std::nullopt;
-  // A typedef selected through a parameterized class (`C#(8)::t`,
-  // `c8_t::t`, `C::t`) names the type in a specialization the semantic
-  // specializer decides (owner Q-m45-25: one specializer): the reference
-  // keeps the selection as written, which analysis binds; through a typedef
-  // (`c8_t::t`, IEEE 1800-2023 6.18, 8.25.1) the specializer takes the
-  // class and actuals from the typedef's declaration.
-  if (!owners.front()->parameters.empty()) return std::nullopt;
-  const auto& leaf = written.last();
-  const auto alias =
-      class_aliases_.find(owners.front()->identity_path.child(leaf));
-  if (alias == class_aliases_.end()) {
-    // A nested class, possibly inherited from a base (`Derived::Inner`).
-    if (find_class(owners.front()->identity_path.child(leaf))) {
-      return std::nullopt;
-    }
-    // A typedef a base class declares (IEEE 1800-2023 8.13); one a
-    // parameterized base declares is in the base specialization the
-    // extends clause selects, which the semantic resolver selects.
-    std::set<support::ScopedName> visited;
-    for (const auto* current = owners.front();
-         current->base && visited.insert(current->identity_path).second;) {
-      const auto* base = find_base_class(*current);
-      if (base == nullptr) break;
-      if (!base->parameters.empty()) return std::nullopt;
-      const auto base_alias =
-          class_aliases_.find(base->identity_path.child(leaf));
-      if (base_alias != class_aliases_.end()) {
-        return class_alias_type(type, *base_alias->second);
-      }
-      current = base;
-    }
-    const auto nested = resolve_class_name(written, scope);
-    if (nested.size() != 1U) return std::nullopt;
-    auto resolved = class_type(*nested.front());
-    resolved.systemverilog_container = type.systemverilog_container;
-    // `E::I`: the specialization of the class I is nested in is E's.
-    if (find_class(nested.front()->identity_path.qualifier()) != nullptr) {
-      resolved.systemverilog_class_enclosing_selection
-          = std::make_shared<const Type>(class_type(*owners.front()));
-    }
-    return resolved;
-  }
-  auto resolved = class_alias_type(type, *alias->second);
-  // An enumeration typedef selected from a class (`C::t`, `C#(8)::t`)
-  // denotes the type that class specialization declares (IEEE 1800-2023
-  // 8.23, 8.25.1, 6.18): it keeps its name and the specialization's
-  // actuals, so analysis selects the class's typedef and the value keeps
-  // its literals and methods (6.19.5), not an anonymous copy whose hidden
-  // typedef is visible only in the class (F-K-SV49).
-  if (resolved.named_type.empty() && !resolved.enumeration_literals.empty()) {
-    set_named_type(resolved, named_type_name(type));
-    resolved.named_type_span = type.named_type_span;
-    resolved.systemverilog_type_scope = type.systemverilog_type_scope;
-    resolved.systemverilog_source_order = type.systemverilog_source_order;
-    resolved.systemverilog_class_parameter_actuals =
-        type.systemverilog_class_parameter_actuals;
-  }
-  return resolved;
+      || resolve_class_name(written, scope).size() == 1U;
 }
 [[nodiscard]] SystemVerilogClassMethod Resolver::canonical_selected_method(
     SystemVerilogClassMethod method, const SystemVerilogClassDeclaration& owner,

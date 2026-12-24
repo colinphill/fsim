@@ -40,7 +40,8 @@ struct SystemVerilogTypeDescriptor {
     struct Dimension {
         std::optional<std::int64_t> left;
         std::optional<std::int64_t> right;
-        // A dynamic, queue or associative dimension has no bounds.
+        // A dynamic, queue or associative dimension has no bounds; the
+        // maximum index of a bounded queue is `right`.
         std::string container;
         // An associative dimension's index type, described, unless the
         // index is a wildcard (IEEE 1800-2023 7.8.1).
@@ -74,9 +75,31 @@ struct SystemVerilogTypeDescriptor {
     /// every fixed unpacked dimension; nullopt for a variable-size dimension.
     [[nodiscard]] std::optional<std::uint64_t> total_bits() const;
 
-    /// A deterministic spelling of the type's matching identity.
-    [[nodiscard]] std::string canonical() const;
+    /// A deterministic spelling of the type's matching identity. A queue's
+    /// bound is no part of it (6.22.1 f); `queue_bounds` adds it, for a use
+    /// that still differs by it.
+    [[nodiscard]] std::string canonical(bool queue_bounds = false) const;
 };
+
+/// How a context reads the parts of a resolved type: the type of an element
+/// or an index, a dimension's bounds, and the name of an enumeration,
+/// structure, union or class (`nominal`, `nominal_name`).
+struct SystemVerilogTypeShapeContext {
+    std::function<std::optional<SystemVerilogTypeDescriptor>(
+        const sv::TypeReference&)>
+        describe;
+    std::function<SystemVerilogTypeDescriptor::Dimension(
+        const sv::PackedRange&)>
+        dimension;
+    std::function<void(const sv::TypeReference&, SystemVerilogTypeDescriptor&)>
+        name;
+};
+
+/// Describe a type whose typedefs are followed already; `bits` is set for
+/// the types of predefined width only.
+[[nodiscard]] std::optional<SystemVerilogTypeDescriptor>
+describe_systemverilog_type_shape(const sv::TypeReference& resolved,
+    const SystemVerilogTypeShapeContext& context);
 
 /// Describe a type reference used in `scope` of a specialization; nullopt
 /// when it does not resolve.

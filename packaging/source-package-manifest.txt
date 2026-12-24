@@ -1521,6 +1521,8 @@ src/semantic/systemverilog_class_instance_actuals.cpp
 src/semantic/systemverilog_class_specialization.cpp
 src/semantic/systemverilog_constant_name.cpp
 src/semantic/systemverilog_constant_name.hpp
+src/semantic/systemverilog_declarator.cpp
+src/semantic/systemverilog_declarator.hpp
 src/semantic/systemverilog_enumeration_methods.cpp
 src/semantic/systemverilog_generated_class_identity.cpp
 src/semantic/systemverilog_generated_class_identity.hpp
@@ -4510,6 +4512,7 @@ tests/oracle/check_systemverilog_delays.py
 tests/oracle/check_systemverilog_nets.py
 tests/oracle/check_systemverilog_operands.py
 tests/oracle/check_systemverilog_strings.py
+tests/oracle/check_systemverilog_types.py
 tests/oracle/check_vhdl_waveforms.py
 tests/oracle/generated_designs.py
 tests/oracle/systemverilog_constant_model.py

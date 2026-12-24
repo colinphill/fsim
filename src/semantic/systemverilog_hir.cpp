@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/index_distance.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/systemverilog_literal.hpp"
 
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <concepts>
 #include <ranges>
 #include <type_traits>
@@ -1689,16 +1691,35 @@ bool packed_element_builtin(
 
 } // namespace
 
-namespace {
-
-// Whether `type` spells its own shape rather than naming another type's.
-bool own_packed_shape(const TypeReference& type)
+std::optional<std::uint64_t> packed_dimensions_width(
+    const std::vector<PackedRange>& dimensions)
 {
-    return type.value_form || type.packed_range
+    constexpr auto most = static_cast<std::uint64_t>(
+                              std::numeric_limits<std::int64_t>::max())
+        + 1U;
+    std::uint64_t width { 1U };
+    for (const auto& range : dimensions) {
+        if (!range.left || !range.right) {
+            return std::nullopt;
+        }
+        const auto distance = support::index_distance(*range.left, *range.right);
+        if (distance >= most || width > most / (distance + 1U)) {
+            return std::nullopt;
+        }
+        width *= distance + 1U;
+    }
+    return width;
+}
+
+bool names_type_only(const TypeReference& type)
+{
+    return !(type.value_form || type.packed_range
         || !type.packed_dimensions.empty() || type.executable_width
         || type.container_form || !type.class_identity.empty()
-        || !type.target.target.valid();
+        || !type.target.target.valid());
 }
+
+namespace {
 
 NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
     const TypeReference* shape, TypeForm form);
@@ -1717,7 +1738,7 @@ std::pair<const TypeReference*, TypeForm> named_packed_shape(
             return { nullptr, TypeForm::type_parameter };
         }
         const auto& base = definition->base;
-        if (own_packed_shape(base)) {
+        if (!names_type_only(base)) {
             return { &base, base.value_form.value_or(definition->form) };
         }
         target = base.target.target;
@@ -1773,7 +1794,7 @@ NamedPackedDimensions compose_packed_dimensions_over(
     TypeReference& reference, const TypeReference& bound,
     const std::function<const TypeDefinition*(TypeId)>& types)
 {
-    if (own_packed_shape(bound)) {
+    if (!names_type_only(bound)) {
         return compose_over_composed_shape(reference, &bound,
             bound.value_form.value_or(TypeForm::packed_integral), types);
     }
@@ -1786,16 +1807,6 @@ namespace {
 NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
     const TypeReference* const shape, const TypeForm form)
 {
-    const auto extent = [](const PackedRange& range)
-        -> std::optional<std::uint64_t> {
-        if (!range.left || !range.right) {
-            return std::nullopt;
-        }
-        return static_cast<std::uint64_t>(*range.left >= *range.right
-                       ? *range.left - *range.right
-                       : *range.right - *range.left)
-            + 1U;
-    };
     if (shape == nullptr || form == TypeForm::type_parameter
         || (form == TypeForm::unresolved && !shape->executable_width)) {
         return NamedPackedDimensions::deferred;
@@ -1830,12 +1841,7 @@ NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
     // array as a whole is unsigned.
     composed.back().element_signed = shape->signed_value;
     composed.insert(composed.end(), element.begin(), element.end());
-    std::optional<std::uint64_t> width { 1U };
-    for (const auto& dimension : composed) {
-        const auto size = extent(dimension);
-        width = size && width ? std::optional { *width * *size }
-                              : std::nullopt;
-    }
+    const auto width = packed_dimensions_width(composed);
     if (composed.size() == 1U) {
         reference.packed_range = composed.front();
         reference.packed_dimensions.clear();
@@ -1857,9 +1863,9 @@ NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
     reference.four_state = shape->four_state;
     // A composed array of bits names no type, so no later lookup of the
     // spelling composes it again.
+    reference.composed_over = reference.target;
+    reference.composed_over_components = reference.target_components;
     if (!aggregate) {
-        reference.composed_over = reference.target;
-        reference.composed_over_components = reference.target_components;
         reference.target.target = { };
         sv::set_builtin_type(reference,
             shape->four_state ? support::SystemVerilogBuiltinType::logic : support::SystemVerilogBuiltinType::bit);

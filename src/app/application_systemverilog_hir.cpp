@@ -291,8 +291,10 @@ namespace systemverilog_hir_detail {
             visible_scope = model.scopes()[visible_scope->value()].parent;
         }
         if (name.qualifier.valid()) {
-            return find_systemverilog_package_type(
-                model, hir, symbols, scope, name.qualifier, name.simple);
+            return name.names_package
+                ? find_systemverilog_package_type(
+                      model, hir, symbols, scope, name.qualifier, name.simple)
+                : semantic::TypeId { };
         }
         const auto* semantic_owner = systemverilog_scope_owner(model, scope);
         if (semantic_owner == nullptr) {
@@ -342,6 +344,20 @@ namespace systemverilog_hir_detail {
         semantic::Model& model, sv::Hir& hir)
         : model_(model)
         , hir_(hir)
+        , types_(SystemVerilogTypeProjectionContext {
+              model_, hir_, model_symbols_, &class_body_symbols_,
+              [this](const auto type_scope, const auto& type_name,
+                  const auto order) {
+                  return find_type(type_scope, type_name, std::nullopt, order);
+              },
+              [this](const auto& span) { return source(span); },
+              [this](const auto span, const auto parent, const auto detail) {
+                  return origin(span, parent, detail);
+              },
+              [this](const auto& input, const auto scope, const auto parent) {
+                  return expression(input, scope, parent);
+              },
+              { } })
     {
     }
 

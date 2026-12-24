@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <set>
 #include <string>
 #include <string_view>
@@ -140,7 +141,7 @@ std::optional<std::uint64_t> SystemVerilogTypeDescriptor::total_bits() const
     return total;
 }
 
-std::string SystemVerilogTypeDescriptor::canonical() const
+std::string SystemVerilogTypeDescriptor::canonical(const bool queue_bounds) const
 {
     std::string result;
     // An integer atom of predefined width matches the simple bit vector of
@@ -184,7 +185,8 @@ std::string SystemVerilogTypeDescriptor::canonical() const
     case Kind::interface:
     case Kind::other:
         result = "@" + std::to_string(static_cast<int>(kind)) + ":"
-            + (nominal ? std::to_string(nominal->value()) : nominal_name);
+            + (nominal && kind != Kind::class_handle
+                    ? std::to_string(nominal->value()) : nominal_name);
         break;
     }
     if (kind == Kind::integer_vector || kind == Kind::integer_atom) {
@@ -195,6 +197,14 @@ std::string SystemVerilogTypeDescriptor::canonical() const
             result += '[';
             if (!dimension.container.empty()) {
                 result += dimension.container;
+                // Associative arrays match with matching index types
+                // (6.22.1 f).
+                if (!dimension.index.empty()) {
+                    result += dimension.index.front().canonical(queue_bounds);
+                }
+                if (queue_bounds && dimension.right) {
+                    result += ':' + std::to_string(*dimension.right);
+                }
             } else {
                 result += dimension.left ? std::to_string(*dimension.left)
                                          : std::string { "?" };
@@ -312,64 +322,16 @@ bool systemverilog_types_match(const SystemVerilogTypeDescriptor& left,
     return left.canonical() == right.canonical();
 }
 
-std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
-    const SpecializedHirUnit& unit, const sv::TypeReference& type,
-    const ScopeId scope)
+std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type_shape(
+    const sv::TypeReference& resolved,
+    const SystemVerilogTypeShapeContext& context)
 {
-    // `type(expression)` as a data type (6.23).
-    if (type.type_of) {
-        return describe_systemverilog_expression_type(unit, *type.type_of);
-    }
-    const CompiledDesignResolver resolver { unit };
-    const auto resolved
-        = resolver.underlying_systemverilog_type(type, scope).value_or(type);
     SystemVerilogTypeDescriptor result;
     result.is_signed = resolved.signed_value;
     result.four_state = resolved.four_state;
-    const auto spelling = lowered(resolved.target.spelling);
     const auto form = resolved.value_form.value_or(sv::TypeForm::unresolved);
     for (const auto& range : resolved.unpacked_dimensions) {
-        result.unpacked.push_back(dimension(unit, range));
-    }
-    // An enumeration matches only itself (6.22.1), so the typedef chain is
-    // followed only as far as an enumeration declaration.
-    if (!resolved.container_form && !type.packed_range
-        && type.packed_dimensions.empty()) {
-        auto current = resolver.effective_systemverilog_type(type, scope)
-                           .value_or(type);
-        std::vector<TypeId> visited;
-        while (current.target.target.valid()
-            && std::ranges::find(visited, current.target.target)
-                == visited.end()
-            && current.unpacked_dimensions.empty()) {
-            visited.push_back(current.target.target);
-            const auto definition = unit.find_type(current.target.target);
-            if (!definition || definition->systemverilog == nullptr) {
-                break;
-            }
-            if (definition->systemverilog->form
-                == sv::TypeForm::enumeration) {
-                result.kind = Kind::enumeration;
-                result.nominal = current.target.target;
-                result.nominal_name = definition->systemverilog->name;
-                // The typedef's declared type repeats the enumeration's
-                // base range, which the nominal type already carries.
-                sv::TypeReference nominal;
-                nominal.target = current.target;
-                nominal.target_components = current.target_components;
-                if (const auto width
-                    = unit.evaluate_systemverilog_type_width(nominal)) {
-                    result.bits = *width;
-                }
-                return result;
-            }
-            if (definition->systemverilog->form != sv::TypeForm::alias) {
-                break;
-            }
-            const auto& base = definition->systemverilog->base;
-            current = resolver.effective_systemverilog_type(base, scope)
-                          .value_or(base);
-        }
+        result.unpacked.push_back(context.dimension(range));
     }
     if (resolved.container_form) {
         // A dynamic array, queue or associative array is an unpacked
@@ -383,30 +345,43 @@ std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
             container = "queue";
             break;
         case sv::TypeForm::associative_array:
-            container = "associative:"
-                + (resolved.associative_index
-                        ? lowered(resolved.associative_index->spelling)
-                        : std::string { "*" });
+            container = resolved.associative_index ? "associative:"
+                                                   : "associative:*";
             break;
         default:
             break;
         }
         if (!container.empty() && resolved.container_element_types.size() == 1U) {
-            auto element = describe_systemverilog_type(
-                unit, resolved.container_element_types.front(), scope);
+            auto element
+                = context.describe(resolved.container_element_types.front());
             if (!element) {
                 return std::nullopt;
             }
             SystemVerilogTypeDescriptor::Dimension dimension {
                 std::nullopt, std::nullopt, container, { }, false,
                 resolved.container_form };
+            if (resolved.queue_maximum) {
+                sv::PackedRange range;
+                range.right_expression = resolved.queue_maximum;
+                dimension.right = context.dimension(range).right;
+            }
             if (*resolved.container_form == sv::TypeForm::associative_array) {
                 dimension.wildcard_index = !resolved.associative_index;
                 if (resolved.associative_index_metadata) {
-                    if (auto index = describe_systemverilog_type(unit,
-                            sv::type_reference_from_associative_index_metadata(
-                                *resolved.associative_index_metadata),
-                            scope)) {
+                    auto written
+                        = sv::type_reference_from_associative_index_metadata(
+                            *resolved.associative_index_metadata);
+                    // A named index type is what its name denotes; the shape
+                    // beside the name is a copy.
+                    if (written.target.target.valid()) {
+                        sv::TypeReference named;
+                        named.target = written.target;
+                        named.target_components
+                            = std::move(written.target_components);
+                        named.named = true;
+                        written = std::move(named);
+                    }
+                    if (auto index = context.describe(written)) {
                         dimension.index.push_back(std::move(*index));
                     }
                 }
@@ -414,6 +389,17 @@ std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
             element->unpacked.insert(
                 element->unpacked.begin(), std::move(dimension));
             return element;
+        }
+        // A fixed-size array whose element type is an array itself, as it is
+        // written or through its name (`typedef bit u_t[2]; u_t x[3];`).
+        if (container.empty() && resolved.container_element_types.size() == 1U) {
+            auto element
+                = context.describe(resolved.container_element_types.front());
+            if (element && !element->unpacked.empty()) {
+                element->unpacked.insert(element->unpacked.begin(),
+                    result.unpacked.begin(), result.unpacked.end());
+                return element;
+            }
         }
     }
     const auto atom = std::ranges::find(
@@ -469,15 +455,32 @@ std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
                 || form == sv::TypeForm::unpacked_structure
             ? Kind::structure
             : Kind::union_type;
-        if (resolved.target.target.valid()) {
-            result.nominal = resolved.target.target;
-        }
         result.packed_aggregate = form == sv::TypeForm::packed_structure
             || form == sv::TypeForm::packed_union;
-        result.nominal_name = form == sv::TypeForm::class_handle
-                && !resolved.class_identity.empty()
-            ? resolved.class_identity
-            : spelling;
+        context.name(resolved, result);
+        // A packed array of a named structure or union (`s_t [1:0]`, 7.4.1):
+        // that type under the dimensions written over its name, without the
+        // range of its own bits.
+        if (result.packed_aggregate && resolved.composed_over.target.valid()
+            && !resolved.packed_dimensions.empty()) {
+            sv::TypeReference element;
+            element.target = resolved.composed_over;
+            element.target_components = resolved.composed_over_components;
+            element.named = true;
+            if (const auto named = context.describe(element);
+                named && named->kind == result.kind) {
+                result.nominal = named->nominal;
+                result.nominal_name = named->nominal_name;
+                for (auto range = resolved.packed_dimensions.begin();
+                    std::next(range) != resolved.packed_dimensions.end();
+                    ++range) {
+                    result.packed.push_back(context.dimension(*range));
+                }
+                result.packed.insert(result.packed.end(),
+                    named->packed.begin(), named->packed.end());
+                return result;
+            }
+        }
     } else if (!resolved.interface_type.empty()) {
         result.kind = Kind::interface;
         result.nominal_name = resolved.interface_type + "."
@@ -491,10 +494,96 @@ std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
     }
     if (!resolved.packed_dimensions.empty()) {
         for (const auto& range : resolved.packed_dimensions) {
-            result.packed.push_back(dimension(unit, range));
+            result.packed.push_back(context.dimension(range));
         }
     } else if (resolved.packed_range) {
-        result.packed.push_back(dimension(unit, *resolved.packed_range));
+        result.packed.push_back(context.dimension(*resolved.packed_range));
+    }
+    return result;
+}
+
+std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
+    const SpecializedHirUnit& unit, const sv::TypeReference& type,
+    const ScopeId scope)
+{
+    // `type(expression)` as a data type (6.23).
+    if (type.type_of) {
+        return describe_systemverilog_expression_type(unit, *type.type_of);
+    }
+    const CompiledDesignResolver resolver { unit };
+    const auto resolved
+        = resolver.underlying_systemverilog_type(type, scope).value_or(type);
+    SystemVerilogTypeDescriptor result;
+    result.is_signed = resolved.signed_value;
+    result.four_state = resolved.four_state;
+    // An enumeration matches only itself (6.22.1), so the typedef chain is
+    // followed only as far as an enumeration declaration.
+    if (!resolved.container_form && !type.packed_range
+        && type.packed_dimensions.empty()) {
+        auto current = resolver.effective_systemverilog_type(type, scope)
+                           .value_or(type);
+        std::vector<TypeId> visited;
+        while (current.target.target.valid()
+            && std::ranges::find(visited, current.target.target)
+                == visited.end()
+            && current.unpacked_dimensions.empty()) {
+            visited.push_back(current.target.target);
+            const auto definition = unit.find_type(current.target.target);
+            if (!definition || definition->systemverilog == nullptr) {
+                break;
+            }
+            if (definition->systemverilog->form
+                == sv::TypeForm::enumeration) {
+                result.kind = Kind::enumeration;
+                result.nominal = current.target.target;
+                result.nominal_name = definition->systemverilog->name;
+                // The typedef's declared type repeats the enumeration's
+                // base range, which the nominal type already carries.
+                sv::TypeReference nominal;
+                nominal.target = current.target;
+                nominal.target_components = current.target_components;
+                if (const auto width
+                    = unit.evaluate_systemverilog_type_width(nominal)) {
+                    result.bits = *width;
+                }
+                return result;
+            }
+            if (definition->systemverilog->form != sv::TypeForm::alias) {
+                break;
+            }
+            const auto& base = definition->systemverilog->base;
+            current = resolver.effective_systemverilog_type(base, scope)
+                          .value_or(base);
+        }
+    }
+    const SystemVerilogTypeShapeContext context {
+        [&](const sv::TypeReference& part) {
+            return describe_systemverilog_type(unit, part, scope);
+        },
+        [&](const sv::PackedRange& range) { return dimension(unit, range); },
+        [](const sv::TypeReference& named, SystemVerilogTypeDescriptor& named_type) {
+            if (named.target.target.valid()) {
+                named_type.nominal = named.target.target;
+            }
+            named_type.nominal_name = named_type.kind != Kind::class_handle
+                    || named.class_identity.empty()
+                ? lowered(named.target.spelling)
+                : named.class_specialization.empty()
+                ? named.class_identity
+                : named.class_specialization;
+        },
+    };
+    auto shape = describe_systemverilog_type_shape(resolved, context);
+    if (!shape || (!shape->unpacked.empty() && shape->bits)
+        || (resolved.container_form
+            && *resolved.container_form != sv::TypeForm::static_array)) {
+        return shape;
+    }
+    result = std::move(*shape);
+    if (result.kind != Kind::integer_vector && result.kind != Kind::structure
+        && result.kind != Kind::union_type && result.kind != Kind::enumeration
+        && result.kind != Kind::class_handle) {
+        return result;
     }
     // `bits` is the element width; unpacked dimensions are counted by
     // total_bits().
