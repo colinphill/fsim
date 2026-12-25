@@ -1,6 +1,6 @@
--- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) std=2008
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== be_r5_vhdl_generic_aggregate_actual_selection ====
 -- BE R5 (F-BE-R5-GENERIC-AGG-SELECT): a generic constant has the value of its
@@ -1217,4 +1217,161 @@ begin
     report "PASS";
     wait;
   end process;
+end architecture;
+
+
+-- ==== vhdl_generic_forwarded_values ====
+-- IEEE 1076-2008 6.5.6.2, 14.4.2.1: the actual of a generic is evaluated in
+-- the region that writes it, and the unit below has its value. A middle unit
+-- that passes its own generics on gives their values, not the lower unit's
+-- defaults, for every composite type and form of actual. An open formal has
+-- the index range of its actual or default, and the sign of its type. The
+-- relations of NUMERIC_STD in a generate condition compare numbers (16.8.5).
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+package vhdl_generic_forwarded_values_pkg is
+  type words is array (0 to 1) of std_logic_vector(3 downto 0);
+  type reals is array (0 to 1) of real;
+  type names is array (0 to 1) of string(1 to 2);
+  type pair is record
+    x : integer;
+    y : std_logic_vector(3 downto 0);
+  end record;
+  type pairs is array (0 to 1) of pair;
+  constant table : words := ("0110", "1010");
+  function same(v : std_logic_vector) return std_logic_vector;
+  function make(n : integer) return pair;
+end package;
+
+package body vhdl_generic_forwarded_values_pkg is
+  function same(v : std_logic_vector) return std_logic_vector is
+    variable r : std_logic_vector(v'range) := v;
+  begin
+    return r;
+  end function;
+  function make(n : integer) return pair is
+  begin
+    return (n, std_logic_vector(to_unsigned(n, 4)));
+  end function;
+end package body;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use work.vhdl_generic_forwarded_values_pkg.all;
+
+entity vhdl_generic_forwarded_values_leaf is
+  generic (lit, agg, cat, slc, elem, qual, func : std_logic_vector(3 downto 0) := "0001";
+    open_lit, open_elem : std_logic_vector := "0001";
+    bits : bit_vector(3 downto 0) := "0001";
+    num : unsigned(3 downto 0) := "0001";
+    text : string := "ab";
+    ws : words := ("0000", "0001");
+    rs : reals := (1.0, 2.0);
+    nms : names := ("ab", "cd");
+    rec, called : pair := (1, "0001");
+    recs : pairs := ((1, "0001"), (2, "0010"));
+    neg : signed := "1";
+    dflt : signed := "111";
+    dagg : signed := ('1', '1', '1'));
+end entity;
+
+architecture sim of vhdl_generic_forwarded_values_leaf is
+  signal branch : std_logic_vector(1 to 5) := (others => 'U');
+begin
+  c1 : if num > 4 generate branch(1) <= '1'; else generate branch(1) <= '0'; end generate;
+  c2 : if num = 10 generate branch(2) <= '1'; else generate branch(2) <= '0'; end generate;
+  c3 : if num < "01011" generate branch(3) <= '1'; else generate branch(3) <= '0'; end generate;
+  c4 : if neg < 0 generate branch(4) <= '1'; else generate branch(4) <= '0'; end generate;
+  c5 : if dflt = -1 generate branch(5) <= '1'; else generate branch(5) <= '0'; end generate;
+  process
+  begin
+    assert to_string(lit) = "1010" report "stored literal" severity failure;
+    assert to_string(agg) & to_string(cat) & to_string(slc) = "101010101010"
+      report "stored aggregate, concatenation and slice" severity failure;
+    assert to_string(bits) & text = "1010hello" report "stored bit_vector and string" severity failure;
+    assert lit = "1010" report "literal" severity failure;
+    assert agg = "1010" report "aggregate" severity failure;
+    assert cat = "1010" report "concatenation" severity failure;
+    assert slc = "1010" report "slice of a constant" severity failure;
+    assert elem = "1010" report "element of a constant" severity failure;
+    assert qual = "1010" and qual'left = 3 report "qualified expression" severity failure;
+    assert func = "1010" and func'left = 3 report "function result" severity failure;
+    assert open_lit = "10100" and open_lit'left = 0 and open_lit'right = 4
+      report "literal of an open formal" severity failure;
+    assert open_elem = "1010" and open_elem'left = 3 and open_elem'right = 0
+      report "element of an open formal" severity failure;
+    assert bits = "1010" report "bit_vector" severity failure;
+    assert num = 10 report "unsigned" severity failure;
+    assert text = "hello" report "string" severity failure;
+    assert ws(0) = "0110" and ws(1) = "1011" report "array of vectors" severity failure;
+    assert rs(0) = 3.5 and rs(1) = 4.5 report "array of reals" severity failure;
+    assert nms(0) = "wx" and nms(1) = "yz" report "array of strings" severity failure;
+    assert rec.x = 5 and rec.y = "1010" report "record" severity failure;
+    assert called.x = 6 and called.y = "0110" report "record a function returns" severity failure;
+    assert recs(1).x = 8 and recs(0).y = "1100" report "array of records" severity failure;
+    assert neg = -2 and neg < 4 report "open signed actual" severity failure;
+    assert dflt = -1 and dflt < 9 and to_integer(dflt) = -1
+      report "open signed default, a literal" severity failure;
+    assert dagg = -1 and dagg < 9 and to_integer(dagg) = -1
+      report "open signed default, an aggregate" severity failure;
+    wait for 1 ns;
+    assert branch(1) = '1' report "generate: unsigned > integer" severity failure;
+    assert branch(2) = '1' report "generate: unsigned = integer" severity failure;
+    assert branch(3) = '1' report "generate: unsigned < longer vector" severity failure;
+    assert branch(4) = '1' report "generate: signed < integer" severity failure;
+    assert branch(5) = '1' report "generate: signed default = integer" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use work.vhdl_generic_forwarded_values_pkg.all;
+
+entity vhdl_generic_forwarded_values_mid is
+  generic (lit, agg, cat, slc, elem, qual, func : std_logic_vector(3 downto 0) := "0001";
+    open_lit, open_elem : std_logic_vector := "0001";
+    bits : bit_vector(3 downto 0) := "0001";
+    num : unsigned(3 downto 0) := "0001";
+    text : string := "ab";
+    ws : words := ("0000", "0001");
+    rs : reals := (1.0, 2.0);
+    nms : names := ("ab", "cd");
+    rec, called : pair := (1, "0001");
+    recs : pairs := ((1, "0001"), (2, "0010"));
+    neg : signed := "1");
+end entity;
+
+architecture sim of vhdl_generic_forwarded_values_mid is
+begin
+  u : entity work.vhdl_generic_forwarded_values_leaf
+    generic map (lit => lit, agg => agg, cat => cat, slc => slc, elem => elem, qual => qual,
+      func => func, open_lit => open_lit, open_elem => open_elem, bits => bits, num => num,
+      text => text, ws => ws, rs => rs, nms => nms, rec => rec, called => called, recs => recs,
+      neg => neg);
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use work.vhdl_generic_forwarded_values_pkg.all;
+
+entity vhdl_generic_forwarded_values is end entity;
+
+architecture sim of vhdl_generic_forwarded_values is
+  constant k : std_logic_vector(7 downto 0) := "11010010";
+  constant c : std_logic_vector(3 downto 0) := "1010";
+begin
+  u : entity work.vhdl_generic_forwarded_values_mid
+    generic map (lit => "1010", agg => ('1', '0', '1', '0'), cat => "10" & "10",
+      slc => k(6 downto 3), elem => table(1), qual => std_logic_vector'(c), func => same(c),
+      open_lit => "10100", open_elem => table(1), bits => "1010", num => "1010",
+      text => "hello", ws => ("0110", "1011"), rs => (3.5, 4.5), nms => ("wx", "yz"),
+      rec => (5, "1010"), called => make(6), recs => ((7, "1100"), (8, "1101")),
+      neg => "1110");
 end architecture;

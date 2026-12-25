@@ -18653,6 +18653,23 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
     if (!expression) {
         return std::nullopt;
     }
+    // Loads this expression's folded value. A VHDL array keeps its own
+    // length, as a read of a variable does: an operator that needs more
+    // elements extends it by its type or package (IEEE 1076-2008 16.8.5.3).
+    const auto load_folded = [&](const std::int64_t value,
+                                 const std::size_t width) {
+        const auto own = expression->vhdl != nullptr
+                && hir_vhdl_array_valued(expression_id)
+            ? hir_expression_width(expression_id, hir_process_scope_)
+            : std::nullopt;
+        return load_constant(
+            unsigned_value(static_cast<std::uint64_t>(value),
+                own && *own != 0U ? std::min(*own, width) : width),
+            hir_expression_domain(expression_id, hir_process_scope_)
+                .value_or(language_ == frontend::Language::Vhdl2008
+                        ? frontend::ValueDomain::Integer
+                        : frontend::ValueDomain::Bit2));
+    };
     // A generic the class lowering defers (REPLAN R5 S3): the instance's
     // value, loaded by one instruction of its own register, which each
     // other instance's replay loads with its value. No evaluator of the
@@ -18676,11 +18693,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             if (!value || !width || *width == 0U) {
                 return std::nullopt;
             }
-            const auto domain = hir_expression_domain(
-                expression_id, hir_process_scope_)
-                                    .value_or(frontend::ValueDomain::Integer);
-            const auto destination = load_constant(unsigned_value(
-                    static_cast<std::uint64_t>(*value), *width), domain);
+            const auto destination = load_folded(*value, *width);
             hir_context_generic_loads_.push_back(
                 { destination, expression_id });
             hir_context_generic_registers_.insert(destination);
@@ -20099,15 +20112,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             return deferred;
         }();
         if (value && width && *width != 0U) {
-            const auto domain = hir_expression_domain(
-                expression_id, hir_process_scope_)
-                                    .value_or(
-                                        language_
-                                                == frontend::Language::Vhdl2008
-                                            ? frontend::ValueDomain::Integer
-                                            : frontend::ValueDomain::Bit2);
-            const auto destination = load_constant(unsigned_value(
-                    static_cast<std::uint64_t>(*value), *width), domain);
+            const auto destination = load_folded(*value, *width);
             record_folded_hir_dependencies(expression_id);
             return destination;
         }
@@ -27852,15 +27857,18 @@ report(
             } else {
                 result = destination;
             }
-        } else if (const auto initializer
-            = hir_constant_initializer(*declaration)) {
+        } else if (const auto constant
+            // An alias of a constant, with a subtype of its own or without
+            // one, has the constant's value (IEEE 1076-2019 6.6.2).
+            = hir_vhdl_alias_object(*declaration).value_or(*declaration);
+            const auto initializer = hir_constant_initializer(constant)) {
             const auto width = hir_expression_width(
                 expression_id, hir_process_scope_)
                                    .value_or(expected_width);
             // A real parameter holds its initializer converted to real
             // (IEEE 1800-2017 6.20.2, 6.12.2).
             const auto declared = specialized_hir_unit_->find_declaration(
-                *declaration);
+                constant);
             // A typedef of a real type is followed to it (IEEE 1800-2023
             // 6.18, 6.20.2).
             auto declared_kind = declared && declared->systemverilog != nullptr
@@ -27888,7 +27896,7 @@ report(
             if (declared_kind != frontend::SystemVerilogScalarKind::None) {
                 std::string error;
                 real_value = evaluate_hir_systemverilog_scalar_declaration(
-                    *specialized_hir_unit_, *declaration, error);
+                    *specialized_hir_unit_, constant, error);
                 if (real_value) {
                     real_value = frontend::convert_systemverilog_scalar_constant(
                         *real_value, declared_kind, error);
@@ -27903,14 +27911,9 @@ report(
                     = declared_kind == frontend::SystemVerilogScalarKind::ShortReal
                     ? 32U
                     : 64U;
-                const auto destination = allocate_register(
-                    real_width, frontend::ValueDomain::Bit2);
-                process_.operations.emplace_back(LoadConstant {
-                    destination,
-                    PackedLogic4::from_aval_bval(
-                        real_width, real_value->bits, 0U),
-                });
-                result = destination;
+                result = load_constant(PackedLogic4::from_aval_bval(
+                                           real_width, real_value->bits, 0U),
+                    frontend::ValueDomain::Bit2);
             } else if (constant_value) {
                 const auto result_width = expected_width != 0U
                     ? expected_width
@@ -27918,16 +27921,7 @@ report(
                 if (result_width == 0U) {
                     return std::nullopt;
                 }
-                const auto domain = hir_expression_domain(
-                    expression_id, hir_process_scope_)
-                                        .value_or(language_
-                                                    == frontend::Language::Vhdl2008
-                                                ? frontend::ValueDomain::Integer
-                                                : frontend::ValueDomain::Bit2);
-                const auto destination = load_constant(unsigned_value(
-                        static_cast<std::uint64_t>(*constant_value),
-                        result_width), domain);
-                result = destination;
+                result = load_folded(*constant_value, result_width);
             } else {
                 const auto initializer_expression
                     = specialized_hir_unit_->find_expression(*initializer);
@@ -28001,14 +27995,9 @@ report(
                 == frontend::SystemVerilogScalarKind::ShortReal
             ? 32U
             : 64U;
-        const auto destination = allocate_register(
-            width, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(LoadConstant {
-            destination,
-            PackedLogic4::from_aval_bval(
-                width, scalar_literal->bits, 0U),
-        });
-        result = destination;
+        result = load_constant(
+            PackedLogic4::from_aval_bval(width, scalar_literal->bits, 0U),
+            frontend::ValueDomain::Bit2);
     } else if (real_literal) {
         using ScalarKind = frontend::SystemVerilogScalarKind;
         const auto literal_kind

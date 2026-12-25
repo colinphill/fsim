@@ -24,6 +24,7 @@
 #include "resolution_memo.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
 #include "vhdl_index_subtype.hpp"
+#include "vhdl_numeric_relation.hpp"
 #include "vhdl_range_rules.hpp"
 #include "vhdl_generate_selection.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
@@ -1855,6 +1856,32 @@ std::optional<std::int64_t> evaluate_vhdl_unary(
     }
 }
 
+// The value of a predefined relation of two scalars (IEEE 1076-2019 9.2.3),
+// 1 for TRUE; none for any other operation.
+template <typename Value>
+std::optional<std::int64_t> evaluate_vhdl_relation(
+    const vhdl::PredefinedOperation operation, const Value left,
+    const Value right)
+{
+    using P = vhdl::PredefinedOperation;
+    switch (operation) {
+    case P::eq:
+        return left == right ? 1 : 0;
+    case P::ne:
+        return left != right ? 1 : 0;
+    case P::lt:
+        return left < right ? 1 : 0;
+    case P::le:
+        return left <= right ? 1 : 0;
+    case P::gt:
+        return left > right ? 1 : 0;
+    case P::ge:
+        return left >= right ? 1 : 0;
+    default:
+        return std::nullopt;
+    }
+}
+
 // The value of a predefined VHDL binary operation (IEEE 1076-2019 9.2.2,
 // 9.2.3, 9.2.5, 9.2.7) of two scalars this evaluator holds as integers
 // (evaluate_vhdl_unary): the integer and physical arithmetic (/ truncates,
@@ -1890,18 +1917,6 @@ std::optional<std::int64_t> evaluate_vhdl_integer_binary(
             ? remainder + right
             : remainder;
     }
-    case P::eq:
-        return left == right ? 1 : 0;
-    case P::ne:
-        return left != right ? 1 : 0;
-    case P::lt:
-        return left < right ? 1 : 0;
-    case P::le:
-        return left <= right ? 1 : 0;
-    case P::gt:
-        return left > right ? 1 : 0;
-    case P::ge:
-        return left >= right ? 1 : 0;
     case P::logical_and:
         return left != 0 && right != 0 ? 1 : 0;
     case P::logical_or:
@@ -1915,7 +1930,7 @@ std::optional<std::int64_t> evaluate_vhdl_integer_binary(
     case P::logical_xnor:
         return (left != 0) == (right != 0) ? 1 : 0;
     default:
-        return std::nullopt;
+        return evaluate_vhdl_relation(operation, left, right);
     }
 }
 
@@ -6117,11 +6132,9 @@ private:
     /// 9.3, 12.5); a type left unstored is no array here.
     /// The predefined relations of a scalar type (IEEE 1076-2008 9.2.3).
     [[nodiscard]] static bool vhdl_real_relation(
-        const vhdl::PredefinedOperation operation) noexcept
+        const vhdl::PredefinedOperation operation)
     {
-        using P = vhdl::PredefinedOperation;
-        return operation == P::eq || operation == P::ne || operation == P::lt
-            || operation == P::le || operation == P::gt || operation == P::ge;
+        return evaluate_vhdl_relation(operation, 0, 0).has_value();
     }
 
     /// Whether typing gave an operand a floating-point type (5.2.5).
@@ -6294,6 +6307,21 @@ private:
         if (operation == P::concatenate) {
             return evaluate_vhdl_concatenation(expression);
         }
+        // A relation of a numeric package compares numbers (16.8.5.1).
+        if (folded.native && evaluate_vhdl_relation(operation, 0, 0)) {
+            const auto function = unit_.find_declaration(*expression.resolved_declaration);
+            const auto operand = [](const VhdlConstantValue& value) {
+                return value.kind == VhdlConstantValue::Kind::packed
+                    ? VhdlNumericOperand { std::string_view { value.packed.bits } }
+                    : VhdlNumericOperand { value.integer };
+            };
+            const auto order = vhdl_numeric_order(
+                unit_, *function->vhdl, operand(*left), operand(*right));
+            const auto value = order
+                ? evaluate_vhdl_relation(operation, *order, 0)
+                : std::nullopt;
+            return value ? std::optional { vhdl_integer_value(*value) } : std::nullopt;
+        }
         if (left->kind != VhdlConstantValue::Kind::packed) {
             return std::nullopt;
         }
@@ -6358,12 +6386,22 @@ private:
                 || (!right->packed.bits.empty() && !vhdl_known_bits(right->packed.bits))) {
                 return std::nullopt;
             }
-            const auto order = left->packed.bits.compare(right->packed.bits);
-            return vhdl_integer_value(operation == P::lt ? order < 0
-                    : operation == P::le                ? order <= 0
-                    : operation == P::gt                ? order > 0
-                                                        : order >= 0);
+            return vhdl_integer_value(*evaluate_vhdl_relation(operation,
+                left->packed.bits.compare(right->packed.bits), 0));
         }
+        // A logical operator applied to each pair of matching elements,
+        // '0' or '1' each (9.2.2).
+        const auto element_wise = [&] {
+            auto bits = left->packed.bits;
+            for (std::size_t index { }; index < bits.size(); ++index) {
+                bits[index] = evaluate_vhdl_integer_binary(operation,
+                                  bits[index] - '0',
+                                  right->packed.bits[index] - '0') == 1
+                    ? '1'
+                    : '0';
+            }
+            return bits;
+        };
         const bool packed_bitwise_operation = operation == P::logical_and
             || operation == P::logical_or || operation == P::logical_nand
             || operation == P::logical_nor || operation == P::logical_xor
@@ -6390,24 +6428,7 @@ private:
                         left->packed.bits.size())) {
                     return std::nullopt;
                 }
-                auto bits = left->packed.bits;
-                for (std::size_t index { };
-                     index < bits.size(); ++index) {
-                    const bool left_bit = bits[index] == '1';
-                    const bool right_bit
-                        = right->packed.bits[index] == '1';
-                    const bool result = operation == P::logical_and
-                            || operation == P::logical_nand
-                        ? left_bit && right_bit
-                        : operation == P::logical_or
-                            || operation == P::logical_nor
-                        ? left_bit || right_bit
-                        : left_bit != right_bit;
-                    const bool inverted = operation == P::logical_nand
-                        || operation == P::logical_nor
-                        || operation == P::logical_xnor;
-                    bits[index] = result != inverted ? '1' : '0';
-                }
+                auto bits = element_wise();
                 if (left->packed.bits.empty()
                     || left->packed.bits.size()
                         > static_cast<std::size_t>(
@@ -6436,16 +6457,7 @@ private:
         if (!consume_constant_work_unit(left->packed.bits.size())) {
             return std::nullopt;
         }
-        auto bits = left->packed.bits;
-        for (std::size_t index { }; index < bits.size(); ++index) {
-            const auto a = left->packed.bits[index] == '1';
-            const auto b = right->packed.bits[index] == '1';
-            bits[index] = operation == P::logical_xor
-                ? (a != b ? '1' : '0')
-                : operation == P::logical_and
-                ? (a && b ? '1' : '0')
-                : (a || b ? '1' : '0');
-        }
+        auto bits = element_wise();
         // The left operand's index range (9.2.2).
         return vhdl_packed_value(std::move(bits), vhdl_packed_range(left->packed));
     }
@@ -12568,9 +12580,8 @@ private:
             if (folded.operation == vhdl::PredefinedOperation::none) {
                 return std::nullopt;
             }
-            const bool array_operands = !expression.resolved_declaration
-                && (vhdl_array_typed(expression.operands[0])
-                    || vhdl_array_typed(expression.operands[1]));
+            const bool array_operands = vhdl_array_typed(expression.operands[0])
+                || vhdl_array_typed(expression.operands[1]);
             if (array_operands) {
                 const auto typed = evaluate_vhdl_binary(
                     expression.id, expression);
@@ -12591,24 +12602,9 @@ private:
                 const auto right = left
                     ? vhdl_real_expression(expression.operands[1])
                     : std::nullopt;
-                if (!left || !right) {
-                    return std::nullopt;
-                }
-                using P = vhdl::PredefinedOperation;
-                switch (folded.operation) {
-                case P::eq:
-                    return *left == *right ? 1 : 0;
-                case P::ne:
-                    return *left != *right ? 1 : 0;
-                case P::lt:
-                    return *left < *right ? 1 : 0;
-                case P::le:
-                    return *left <= *right ? 1 : 0;
-                case P::gt:
-                    return *left > *right ? 1 : 0;
-                default:
-                    return *left >= *right ? 1 : 0;
-                }
+                return left && right
+                    ? evaluate_vhdl_relation(folded.operation, *left, *right)
+                    : std::nullopt;
             }
             const auto left = array_operands
                 ? std::nullopt
@@ -12625,8 +12621,6 @@ private:
                 && folded.operation != vhdl::PredefinedOperation::ne) {
                 return std::nullopt;
             }
-            const bool inequality
-                = folded.operation == vhdl::PredefinedOperation::ne;
             const auto left_string = evaluate_string(
                 expression.operands[0]);
             const auto right_string = evaluate_string(
@@ -12634,8 +12628,7 @@ private:
             if (!left_string || !right_string) {
                 return std::nullopt;
             }
-            const bool equal = *left_string == *right_string;
-            return inequality ? !equal : equal;
+            return evaluate_vhdl_relation(folded.operation, *left_string, *right_string);
         }
         if (const auto physical = evaluate_vhdl_physical(expression)) {
             return physical;

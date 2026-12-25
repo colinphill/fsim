@@ -1,4 +1,4 @@
--- fsim: top=d8_numeric_std_eq_width(tb) top=d8_numeric_std_rem_width(test) top=m40_numeric_std_integer_operand_widths(a) top=m45_numeric_dynamic_size(a) top=vhdl_numeric_std_function_result_shape_20261024(test) top=vhdl_numeric_std_size_conversion_bodyless_batch59(test) top=vhdl_numeric_std_user_to_signed_shadow_batch59(test) top=vhdl_object_subtype_attribute_mark(a) top=bf_vhdl_one_value_actual(sim) top=bf_vhdl_open_port_computed_actuals top=bf_vhdl_open_port_static_actuals top=bf_vhdl_open_rows_actuals top=e7_operators_2008(test) top=bf_others_assignment_constrained_target(t) top=bf_vhdl_out_formal_captured_range_initial_value(sim) top=bf_vhdl_out_formal_implicit_initial_value(sim) top=vhdl_out_port_partial_actual_driving_value_20261126(sim) top=vhdl_out_port_partial_actual_logic9_20261127(sim) top=vhdl_output_subelement_groups_nested_20261128(sim) top=vhdl_overloaded_operator_generic_batch57_cfg std=2008
+-- fsim: top=d8_numeric_std_eq_width(tb) top=d8_numeric_std_rem_width(test) top=m40_numeric_std_integer_operand_widths(a) top=unsigned_package_vectors(a) top=m45_numeric_dynamic_size(a) top=vhdl_numeric_std_function_result_shape_20261024(test) top=vhdl_numeric_std_size_conversion_bodyless_batch59(test) top=vhdl_numeric_std_user_to_signed_shadow_batch59(test) top=vhdl_object_subtype_attribute_mark(a) top=bf_vhdl_one_value_actual(sim) top=bf_vhdl_open_port_computed_actuals top=bf_vhdl_open_port_static_actuals top=bf_vhdl_open_rows_actuals top=e7_operators_2008(test) top=bf_others_assignment_constrained_target(t) top=bf_vhdl_out_formal_captured_range_initial_value(sim) top=bf_vhdl_out_formal_implicit_initial_value(sim) top=vhdl_out_port_partial_actual_driving_value_20261126(sim) top=vhdl_out_port_partial_actual_logic9_20261127(sim) top=vhdl_output_subelement_groups_nested_20261128(sim) top=vhdl_overloaded_operator_generic_batch57_cfg std=2008
 -- SPDX-License-Identifier: Apache-2.0
 -- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -107,7 +107,9 @@ end architecture;
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
-entity m40_numeric_std_integer_operand_widths is end;
+entity m40_numeric_std_integer_operand_widths is
+  generic (gen : unsigned(2 downto 0) := "110"; ten : unsigned(3 downto 0) := "1010");
+end;
 architecture a of m40_numeric_std_integer_operand_widths is
   signal u : unsigned(3 downto 0) := "0101";
   signal s : signed(3 downto 0) := "0101";
@@ -115,6 +117,15 @@ architecture a of m40_numeric_std_integer_operand_widths is
   signal w : unsigned(19 downto 0) := (others => '1');
   signal n1 : signed(9 downto 0) := (others => '1');
   signal p3 : signed(3 downto 0) := "0011";
+  signal u8 : unsigned(7 downto 0) := "00000101";
+  constant big : unsigned(7 downto 0) := x"C8";
+  constant neg : signed(7 downto 0) := x"C8";
+  constant six : unsigned(2 downto 0) := "110";
+  constant six5 : unsigned(4 downto 0) := "00110";
+  constant sum : unsigned := six + 1;
+  alias sum_alias : unsigned is sum;
+  constant long : signed(71 downto 0) := x"80_0000_0000_0000_0001";
+  alias long_alias : signed(0 to 71) is long;
 begin
   process
     variable ok : boolean := true;
@@ -148,7 +159,121 @@ begin
     check("resize(s+4,8)", to_string(resize(s + 4, 8)), "11111001");
     check("(u+12)=1", boolean'image((u + 12) = 1), "true");
     check("w+1", to_string(w + 1), "00000000000000000000");
+    -- A constant whose leftmost element is '1' keeps its value where the
+    -- operator needs more elements: UNSIGNED adds '0's, SIGNED its sign.
+    check("big*5", to_string(big * 5), "0000001111101000");
+    check("5*big", to_string(5 * big), "0000001111101000");
+    check("big*u8", to_string(big * u8), "0000001111101000");
+    check("big*big", to_string(big * big), "1001110001000000");
+    check("big/5", to_string(big / 5), "00101000");
+    check("big+9 bits", to_string(big + to_unsigned(1, 9)), "011001001");
+    check("big=200", boolean'image(big = 200), "true");
+    check("big=9 bits", boolean'image(big = to_unsigned(200, 9)), "true");
+    check("neg*5", to_string(neg * 5), "1111111011101000");
+    check("neg+9 bits", to_string(neg + to_signed(1, 9)), "111001001");
+    check("six*5", to_string(six * 5), "011110");
+    check("six/5", to_string(six / 5), "001");
+    -- So does a generic, whose elements are never read as an integer.
+    check("gen>=1", boolean'image(gen >= 1), "true");
+    check("ten<=gen", boolean'image(ten <= gen), "false");
+    check("gen=u8+1", boolean'image(gen = u8 + 1), "true");
+    check("gen=6 in 4 bits", boolean'image(gen = to_unsigned(6, 4)), "true");
+    check("gen/=six(5 bits)", boolean'image(gen /= six5), "false");
+    check("ten*gen", to_string(ten * gen), "0111100");
+    check("gen/4", to_string(gen / 4), "001");
+    check("gen mod 7", to_string(gen mod 7), "110");
+    check("u8+gen", to_string(u8 + gen), "00001011");
+    -- An alias of a constant has the constant's value, whatever computes it
+    -- and however long it is (6.6.2).
+    check("alias of a sum", to_string(sum_alias + u8), "00001100");
+    check("alias of 72 bits", to_string(long_alias(0 to 3)) & boolean'image(long_alias < 0), "1000true");
     if ok then
+      report "PASS";
+    end if;
+    wait;
+  end process;
+end;
+
+
+-- ==== unsigned_package_vectors ====
+-- NUMERIC_STD_UNSIGNED and NUMERIC_BIT_UNSIGNED (IEEE 1076-2008 16.8.5.1):
+-- constants with a leading '1' next to longer operands, and slices whose
+-- bounds only the run gives.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std_unsigned.all;
+entity unsigned_package_vectors_std is
+  generic (g : std_logic_vector(2 downto 0) := "111");
+  port (ok : out boolean := true);
+end;
+architecture a of unsigned_package_vectors_std is
+  constant c : std_logic_vector(2 downto 0) := "110";
+  type table is array (0 to 1) of std_logic_vector(2 downto 0);
+  constant t : table := ("001", "101");
+  signal s : std_logic_vector(7 downto 0) := x"5a";
+  signal one : std_logic_vector(0 downto 0) := "1";
+  signal at : integer := 4;
+begin
+  process
+    procedure check(what : string; got, want : string) is
+    begin
+      if got /= want then
+        ok <= false;
+        report what & " got " & got & " want " & want severity error;
+      end if;
+    end;
+  begin
+    check("s+c", to_string(s + c), "01100000");
+    check("c*s", to_string(c * s), "01000011100");
+    check("t(1)+s", to_string(t(1) + s), "01011111");
+    check("s mod c", to_string(s mod c), "000");
+    check("s>c", boolean'image(s > c), "true");
+    check("g>=1", boolean'image(g >= 1), "true");
+    check("s/g", to_string(s / g), "00001100");
+    check("moving -", to_string(s(at + 2 downto 3) - 1), "1010");
+    check("moving *", to_string(s(at downto 3) * s(at + 1 downto 3)), "01001");
+    check("moving relation",
+      boolean'image((one rem one) = std_logic_vector'(s(at downto 3))), "false");
+    wait;
+  end process;
+end;
+library ieee;
+use ieee.numeric_bit_unsigned.all;
+entity unsigned_package_vectors_bit is
+  port (ok : out boolean := true);
+end;
+architecture a of unsigned_package_vectors_bit is
+  constant c : bit_vector(2 downto 0) := "110";
+  signal s : bit_vector(7 downto 0) := x"5a";
+  signal at : integer := 4;
+begin
+  process
+    procedure check(what : string; got, want : string) is
+    begin
+      if got /= want then
+        ok <= false;
+        report what & " got " & got & " want " & want severity error;
+      end if;
+    end;
+  begin
+    check("s+c", to_string(s + c), "01100000");
+    check("moving mod", to_string(s mod s(at + 2 downto 3)), "0010");
+    check("moving + 1", to_string(s(at downto 3) + 1), "00");
+    wait;
+  end process;
+end;
+library ieee;
+use ieee.std_logic_1164.all;
+entity unsigned_package_vectors is end;
+architecture a of unsigned_package_vectors is
+  signal ok_std, ok_bit : boolean;
+begin
+  s : entity work.unsigned_package_vectors_std generic map (g => "111") port map (ok_std);
+  b : entity work.unsigned_package_vectors_bit port map (ok_bit);
+  process
+  begin
+    wait for 1 ns;
+    if ok_std and ok_bit then
       report "PASS";
     end if;
     wait;

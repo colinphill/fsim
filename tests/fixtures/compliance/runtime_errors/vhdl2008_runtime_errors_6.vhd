@@ -42,8 +42,10 @@
 -- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- fsim-expect-run: top=bf_vhdl_null_slice_direction_in_concatenation std=2008
 -- fsim-expect-text: VHDL slice direction differs
+-- fsim-expect-run: top=unsigned_package_zero_divisor std=2008
+-- fsim-expect-text: VHDL array index 4 is outside the index range 3 downto 0
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 22 run-time error designs, each run as its own case (run_runtime_error.cmake).
+-- Topic file: 23 run-time error designs, each run as its own case (run_runtime_error.cmake).
 
 -- ==== vhdl_access_qualified_allocator_dynamic_bounds_20261126 ====
 -- IEEE 1076-2008 9.3.5, 9.3.7, 5.4.1, 5.3.2.2: `new SD'(v)` creates an
@@ -653,3 +655,30 @@ begin
     wait;
   end process;
 end architecture;
+
+-- ==== unsigned_package_zero_divisor ====
+-- IEEE 1076-2008 16.8.5.1: "rem" of IEEE.NUMERIC_STD_UNSIGNED is
+-- NUMERIC_STD's of the same elements, whose DIVMOD reports a zero divisor
+-- (severity error) and then assigns QUOT(NUM'LENGTH), an index outside
+-- QUOT's range (8.4): an error that stops the run (it used to give 'X's
+-- without a report).
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std_unsigned.all;
+
+entity unsigned_package_zero_divisor is
+end entity;
+
+architecture t of unsigned_package_zero_divisor is
+  signal d : std_logic_vector(3 downto 0) := "0011";
+begin
+  process
+    variable a : std_logic_vector(3 downto 0) := "1001";
+  begin
+    report "first remainder " & to_string(a rem d);
+    d <= "0000";
+    wait for 1 ns;
+    report "after the division: " & to_string(a rem d);
+    wait;
+  end process;
+end architecture t;

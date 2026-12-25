@@ -801,6 +801,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/semantic/sva_plan.cpp
   src/semantic/vhdl_hir.cpp
   src/semantic/vhdl_index_subtype.cpp
+  src/semantic/vhdl_numeric_relation.cpp
   src/semantic/vhdl_standard_catalog.cpp
   src/semantic/vhdl_standard_declaration.cpp
   src/semantic/vhdl_native_identity.cpp

@@ -165,6 +165,7 @@ docs/changelog-v3.md
 docs/class-function-lowering-plan.md
 docs/cocotb.md
 docs/code-coverage.md
+docs/corrected-results.md
 docs/cross-language-semantics.md
 docs/design-specific-jit-scheduling.md
 docs/diagnostics.md
@@ -1554,6 +1555,8 @@ src/semantic/vhdl_index_subtype.hpp
 src/semantic/vhdl_interface_package_map.cpp
 src/semantic/vhdl_native_identity.cpp
 src/semantic/vhdl_native_intrinsic_stamp.cpp
+src/semantic/vhdl_numeric_relation.cpp
+src/semantic/vhdl_numeric_relation.hpp
 src/semantic/vhdl_range_rules.hpp
 src/semantic/vhdl_standard_catalog.cpp
 src/semantic/vhdl_standard_declaration.cpp

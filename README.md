@@ -34,6 +34,9 @@ The v3.0 release documentation is organized by its public additions:
 [v3 API/ABI reference](docs/v3-api.md), and
 [known v3.0 limitations](docs/known-issues-v3.md).
 
+Faults that made earlier builds give wrong results without a message are
+listed in [results to recheck](docs/corrected-results.md).
+
 Verilog and SystemVerilog bit strings and based-number literals have no
 implementation-selected language width limit. Source- and context-determined
 width, signedness, and `X`/`Z` planes remain exact through parsing, folding,

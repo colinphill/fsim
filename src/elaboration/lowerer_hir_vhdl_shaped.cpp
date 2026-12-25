@@ -37,6 +37,15 @@ bool shaped_rejected(const std::string_view reason)
     return false;
 }
 
+// The elements of `source` as one value of `width` bits.
+VhdlShaped shaped_to_packed(const ContainerRegisterId source,
+    const RegisterId value, const std::size_t width)
+{
+    return VhdlShaped { VhdlShapedOperation::to_packed, { }, source, value,
+        { }, { }, { }, 0U, VhdlShapedAttribute::length,
+        static_cast<std::uint32_t>(width), { } };
+}
+
 // The creation of a container of `type` with the index ranges `bounds` and
 // `directions` give, every element `fill`. An aggregate, so that what its
 // parts emit keeps the written order.
@@ -2726,19 +2735,8 @@ Lowerer::lower_hir_vhdl_shaped_expression(
         }
         const auto destination = allocate_register(
             expected_width, value->second.element_domain);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::to_packed,
-            { },
-            value->first,
-            destination,
-            { },
-            { },
-            { },
-            0U,
-            VhdlShapedAttribute::length,
-            static_cast<std::uint32_t>(expected_width),
-            { },
-        });
+        process_.operations.emplace_back(
+            shaped_to_packed(value->first, destination, expected_width));
         return std::optional { destination };
     }
     // The whole object, or an alias of all of it, in a context of known
@@ -2765,19 +2763,8 @@ Lowerer::lower_hir_vhdl_shaped_expression(
             }
         }
         const auto destination = allocate_register(expected_width, domain);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::to_packed,
-            { },
-            bound->local.container,
-            destination,
-            { },
-            { },
-            { },
-            0U,
-            VhdlShapedAttribute::length,
-            static_cast<std::uint32_t>(expected_width),
-            { },
-        });
+        process_.operations.emplace_back(
+            shaped_to_packed(bound->local.container, destination, expected_width));
         return std::optional { destination };
     }
     return std::nullopt;
@@ -8053,11 +8040,21 @@ bool shaped_numeric_relation(const VhdlShapedNumeric function)
     }
 }
 
-// The upper-case name of the package of a native declaration, as the
-// bodies' messages spell it (output text only).
+// The upper-case name of the package whose body does the work of a native
+// declaration, as its messages spell it (output text only): the _UNSIGNED
+// packages' bodies call NUMERIC_STD's and NUMERIC_BIT's (IEEE 1076-2008 16.8.5.4).
 std::string shaped_numeric_package_text(const semantic::VhdlNativeIntrinsic& native)
 {
-    std::string text { native.package };
+    using Package = semantic::VhdlNativePackage;
+    const auto name_of = [](const Package package) {
+        return std::ranges::find(semantic::vhdl_native_intrinsics(), package,
+            &semantic::VhdlNativeIntrinsic::package_id)->package;
+    };
+    static const auto numeric_std = name_of(Package::ieee_numeric_std);
+    static const auto numeric_bit = name_of(Package::ieee_numeric_bit);
+    std::string text { !semantic::vhdl_unsigned_vector_callee(&native) ? native.package
+            : native.package_id == Package::ieee_numeric_std_unsigned ? numeric_std
+                                                                      : numeric_bit };
     std::ranges::transform(text, text.begin(), [](const char value) {
         return static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
     });
@@ -8104,10 +8101,12 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
     }
     const auto& source = *expression->vhdl;
     const auto* native = hir_vhdl_native_callee(expression_id);
+    const bool unsigned_vectors = semantic::vhdl_unsigned_vector_callee(native);
     if (native == nullptr
         || (native->package_id != semantic::VhdlNativePackage::ieee_numeric_std
             && native->package_id
-                != semantic::VhdlNativePackage::ieee_numeric_bit)
+                != semantic::VhdlNativePackage::ieee_numeric_bit
+            && !unsigned_vectors)
         || native->kind != semantic::VhdlNativeKind::function) {
         return std::nullopt;
     }
@@ -8170,6 +8169,21 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
     }
     std::optional<semantic::vhdl::SubtypeIndication> vector_formal;
     bool shaped_operand { };
+    const auto vector_operand = [&](const semantic::vhdl::SubtypeIndication& subtype,
+                                    const semantic::ExpressionId operand) {
+        numeric.classes.push_back(HirVhdlNumericClass::vector);
+        if (!vector_formal) {
+            vector_formal = subtype;
+        }
+        // (Also the call of a function whose result has the bounds of
+        // the value it returns, 4.2.1: `resize(g(n), 8)`.)
+        if (!static_operands && hir_vhdl_runtime_range_profile(operand)) {
+            shaped_operand = true;
+            return true;
+        }
+        return hir_expression_width(operand, hir_process_scope_)
+            || hir_vhdl_null_value(operand);
+    };
     for (std::size_t index { }; index < formals.size(); ++index) {
         const auto formal = specialized_hir_unit_->find_declaration(formals[index]);
         if (!formal || formal->vhdl == nullptr || !formal->vhdl->subtype) {
@@ -8191,16 +8205,7 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
             [[fallthrough]];
         case semantic::vhdl::ProvidedType::numeric_std_unsigned:
         case semantic::vhdl::ProvidedType::numeric_bit_unsigned: {
-            numeric.classes.push_back(HirVhdlNumericClass::vector);
-            if (!vector_formal) {
-                vector_formal = subtype;
-            }
-            // (Also the call of a function whose result has the bounds of
-            // the value it returns, 4.2.1: `resize(g(n), 8)`.)
-            if (!static_operands && hir_vhdl_runtime_range_profile(operand)) {
-                shaped_operand = true;
-            } else if (!hir_expression_width(operand, hir_process_scope_)
-                && !hir_vhdl_null_value(operand)) {
+            if (!vector_operand(subtype, operand)) {
                 return std::nullopt;
             }
             break;
@@ -8212,23 +8217,16 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
             break;
         // NUMERIC_STD's STD_MATCH of STD_ULOGIC_VECTOR (and of
         // STD_LOGIC_VECTOR before 2008) compares elements the same way as
-        // its UNSIGNED and SIGNED forms (16.8.5).
+        // its UNSIGNED and SIGNED forms (16.8.5). The vectors of the two
+        // _UNSIGNED packages are numbers (16.8.5.1).
         case semantic::vhdl::ProvidedType::std_ulogic_vector:
         case semantic::vhdl::ProvidedType::std_logic_vector:
-            if (*function != VhdlShapedNumeric::std_match) {
+        case semantic::vhdl::ProvidedType::bit_vector:
+            if (*function != VhdlShapedNumeric::std_match && !unsigned_vectors) {
                 numeric.classes.push_back(HirVhdlNumericClass::integer);
                 break;
             }
-            numeric.classes.push_back(HirVhdlNumericClass::vector);
-            if (!vector_formal) {
-                vector_formal = subtype;
-            }
-            // (Also the call of a function whose result has the bounds of
-            // the value it returns, 4.2.1: `resize(g(n), 8)`.)
-            if (!static_operands && hir_vhdl_runtime_range_profile(operand)) {
-                shaped_operand = true;
-            } else if (!hir_expression_width(operand, hir_process_scope_)
-                && !hir_vhdl_null_value(operand)) {
+            if (!vector_operand(subtype, operand)) {
                 return std::nullopt;
             }
             break;
@@ -8285,21 +8283,26 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
         }
         break;
     }
-    if (numeric.relation) {
-        if ((!shaped_operand && !static_operands) || !vector_formal) {
-            return std::nullopt;
-        }
-        const auto effective = hir_effective_vhdl_subtype(*vector_formal);
-        auto profile = effective
-            ? hir_vhdl_shaped_open_profile(*effective, false)
-            : std::nullopt;
+    // The operation on one-dimensional arrays of one-bit elements.
+    const auto with_profile
+        = [&](const std::optional<semantic::vhdl::SubtypeIndication>& subtype)
+        -> std::optional<HirVhdlShapedNumeric> {
+        auto profile = subtype ? hir_vhdl_shaped_open_profile(*subtype, false)
+                               : std::nullopt;
         if (!profile || profile->constraints.size() != 1U
             || profile->outer_rank != 0U || !profile->members.empty()
             || profile->element_width != 1U) {
             return std::nullopt;
         }
         numeric.profile = std::move(*profile);
-        return numeric;
+        return std::move(numeric);
+    };
+    if (numeric.relation) {
+        if ((!shaped_operand && !static_operands) || !vector_formal) {
+            return std::nullopt;
+        }
+        const auto effective = hir_effective_vhdl_subtype(*vector_formal);
+        return with_profile(effective);
     }
     // An array result whose length a static evaluation knows stays on the
     // static path; one of run-time length comes from a run-time sized
@@ -8314,16 +8317,7 @@ std::optional<Lowerer::HirVhdlShapedNumeric> Lowerer::hir_vhdl_shaped_numeric(
     const auto declared = return_type
         ? hir_effective_vhdl_subtype(*return_type)
         : std::nullopt;
-    auto profile = declared
-        ? hir_vhdl_shaped_open_profile(*declared, false)
-        : std::nullopt;
-    if (!profile || profile->constraints.size() != 1U
-        || profile->outer_rank != 0U || !profile->members.empty()
-        || profile->element_width != 1U) {
-        return std::nullopt;
-    }
-    numeric.profile = std::move(*profile);
-    return numeric;
+    return with_profile(declared);
 }
 
 std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_operand(
@@ -8705,19 +8699,8 @@ std::optional<bool> Lowerer::lower_hir_vhdl_packed_dynamic_slice_assignment(
     }
     const auto packed = allocate_register(update->width,
         register_domain(update->captured));
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::to_packed,
-        { },
-        container,
-        packed,
-        { },
-        { },
-        { },
-        0U,
-        VhdlShapedAttribute::length,
-        static_cast<std::uint32_t>(update->width),
-        { },
-    });
+    process_.operations.emplace_back(
+        shaped_to_packed(container, packed, update->width));
     const bool written = write_hir_packed_update_target(*update, packed);
     if (!written) {
         refused("write back");
@@ -9177,19 +9160,8 @@ void Lowerer::lower_hir_vhdl_numeric_zero_divisor(
     process_.operations.emplace_back(std::move(operation));
     lower_hir_vhdl_numeric_division_errors(status, package, location);
     const auto value = allocate_register(result_length, register_domain(destination));
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::to_packed,
-        { },
-        result,
-        value,
-        { },
-        { },
-        { },
-        0U,
-        VhdlShapedAttribute::length,
-        static_cast<std::uint32_t>(result_length),
-        { },
-    });
+    process_.operations.emplace_back(
+        shaped_to_packed(result, value, result_length));
     process_.operations.emplace_back(CopyRegister { destination,
         register_width(destination) == result_length
             ? value
