@@ -619,6 +619,39 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_root_report_handle()
 runtime::SystemVerilogClassHandle Simulation::Impl::uvm_singleton(
     const std::string& identity)
 {
+    // The queues of the command line processor, as its constructor fills them
+    // (IEEE 1800.2-2020 G.1).
+    const auto fill_command_line = [this](const auto handle) {
+        const auto& specialization = class_specialization(
+            class_heap.object(handle).specialization_identity);
+        if (specialization.uvm_role != support::UvmRole::cmdline_processor) {
+            return;
+        }
+        for (const auto& property : specialization.properties) {
+            std::vector<std::string> arguments;
+            if (property.uvm_role == support::UvmRole::cmdline_arguments) {
+                arguments = uvm_command_line.get_args();
+            } else if (property.uvm_role
+                == support::UvmRole::cmdline_plus_arguments) {
+                arguments = uvm_command_line.get_plusargs();
+            } else if (property.uvm_role
+                == support::UvmRole::cmdline_uvm_arguments) {
+                arguments = uvm_command_line.get_uvm_args();
+            } else {
+                continue;
+            }
+            auto& queue = class_heap.property(
+                handle, property.canonical_identity).container;
+            if (!queue) {
+                queue.emplace();
+                queue->type.element_kind
+                    = runtime::simir::ContainerElementKind::String;
+                queue->type.element_width = 0U;
+                queue->type.queue = true;
+            }
+            queue->string_elements = std::move(arguments);
+        }
+    };
     auto found = uvm_singletons.find(identity);
     if (found == uvm_singletons.end()) {
         found = uvm_singletons.emplace(identity,
@@ -628,6 +661,7 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_singleton(
                 std::span<const runtime::PackedLogic4> { },
                 std::span<const std::string> { },
                 std::span<const std::string> { }, "$uvm-root")).first;
+        fill_command_line(found->second);
     }
     // uvm_root::m_uvm_get_root assigns uvm_top when it makes the root, and
     // uvm_cmdline_processor::get_inst assigns uvm_cmdline_proc

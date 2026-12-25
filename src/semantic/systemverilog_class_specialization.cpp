@@ -5285,18 +5285,15 @@ void ClassSpecializationIndex::index_from(const std::size_t first)
         }
     }
     if (first == 0U) {
-        for (const auto& [declaration, identity] :
-            result().declaration_specializations) {
-            if (const auto id = find(identity)) {
-                declarations_.emplace(declaration, *id);
+        const auto index_by = [&](const auto& specialized, auto& table) {
+            for (const auto& [entry, identity] : specialized) {
+                if (const auto id = find(identity)) {
+                    table.emplace(entry, *id);
+                }
             }
-        }
-        for (const auto& [expression, identity] :
-            result().expression_specializations) {
-            if (const auto id = find(identity)) {
-                expressions_.emplace(expression, *id);
-            }
-        }
+        };
+        index_by(result().declaration_specializations, declarations_);
+        index_by(result().expression_specializations, expressions_);
     }
     bases_.resize(count);
     derived_.resize(count);
@@ -5305,6 +5302,9 @@ void ClassSpecializationIndex::index_from(const std::size_t first)
         if (relation) {
             bases_[index] = find(relation->specialization_identity);
         }
+    }
+    // (A class can come before its base: every base is known here.)
+    for (std::size_t index { first }; index < count; ++index) {
         auto base = bases_[index];
         for (std::size_t depth { }; base && depth < count; ++depth) {
             derived_[*base].push_back(

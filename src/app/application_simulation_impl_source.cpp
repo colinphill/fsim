@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_simulation_internal.hpp"
+#include "application_uvm_report_methods.hpp"
 #include "fsim/support/uvm_api_methods.hpp"
 
 #include <algorithm>
@@ -242,6 +243,17 @@ namespace fsim::app {
                 ? static_cast<std::uint32_t>(policy.action)
                 : static_cast<std::uint32_t>(policy.verbosity),
             0U);
+    }
+    if (auto setting = invoke_uvm_report_setting(uvm_reports, method_name,
+            handle, actuals, string_actuals, interpreter->scheduler().now())) {
+        return std::move(*setting);
+    }
+    if (method_name == UvmRole::service_state) {
+        throw std::invalid_argument {
+            "UVM library method '" + std::string { canonical_identity }
+            + "' is not supported: the simulation's own UVM services hold "
+              "the state it uses"
+        };
     }
     const auto report_severity = method_name == UvmRole::report_info
         ? std::optional { runtime::SystemVerilogUvmReportSeverity::Info }
@@ -837,6 +849,14 @@ Simulation::Impl::invoke_source_static_function(
     // library constructor (the native services do the work, as for the root's
     // report object below); the package variables `uvm_top`, `uvm_cmdline_proc`,
     // `uvm_test_done` and `uvm_resources` hold it.
+    // A library method elaboration could not lower (the text says why).
+    if (constexpr std::string_view unsupported { "@uvm-unsupported:" };
+        canonical_identity.starts_with(unsupported)) {
+        throw std::invalid_argument {
+            "a called method of a UVM library class is not supported: "
+            + std::string { canonical_identity.substr(unsupported.size()) }
+        };
+    }
     if (constexpr std::string_view singleton { "@uvm-singleton:" };
         canonical_identity.starts_with(singleton)) {
         const std::string identity { canonical_identity.substr(singleton.size()) };

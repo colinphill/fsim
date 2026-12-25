@@ -179,12 +179,58 @@ enum class UvmRole : std::uint8_t {
     // uvm_port_base::size (IEEE 1800.2-2020 5.5.2.12), after the roles
     // above for the same reason.
     port_size,
+    // The report server's classes, and the settings and counts of reports,
+    // which the native report service holds (IEEE 1800.2-2020 6.3, 6.5.1).
+    report_server,
+    default_report_server,
+    report_get_max_verbosity_level,
+    report_get_file_handle,
+    report_set_verbosity_level,
+    report_set_id_verbosity,
+    report_set_severity_id_verbosity,
+    report_set_severity_action,
+    report_set_id_action,
+    report_set_severity_id_action,
+    report_set_default_file,
+    report_set_id_file,
+    report_set_severity_file,
+    report_set_severity_id_file,
+    report_set_severity_override,
+    report_set_severity_id_override,
+    report_set_verbosity_level_hier,
+    report_set_id_verbosity_hier,
+    report_set_severity_id_verbosity_hier,
+    report_set_severity_action_hier,
+    report_set_id_action_hier,
+    report_set_severity_id_action_hier,
+    report_set_default_file_hier,
+    report_set_id_file_hier,
+    report_set_severity_file_hier,
+    report_set_severity_id_file_hier,
+    report_set_max_quit_count,
+    server_get_max_quit_count,
+    server_set_max_quit_count,
+    server_get_quit_count,
+    server_set_quit_count,
+    server_get_severity_count,
+    server_set_severity_count,
+    server_get_id_count,
+    server_set_id_count,
+    // A method that reads or writes state the native services hold and has no
+    // service of its own: a call is an error, never the value of the library
+    // object's own unused copy.
+    service_state,
+    // The properties of the command line processor its constructor fills
+    // (IEEE 1800.2-2020 G.1).
+    cmdline_arguments,
+    cmdline_plus_arguments,
+    cmdline_uvm_arguments,
 };
 
 /// Whether `role` is a value of the enumeration (a decoded artifact field).
 [[nodiscard]] constexpr bool valid_uvm_role(const UvmRole role) noexcept
 {
-    return role <= UvmRole::port_size;
+    return role <= UvmRole::cmdline_uvm_arguments;
 }
 
 /// The role of a package-level declaration of the library package, by its
@@ -213,11 +259,13 @@ template <typename Roles, typename Name>
 
 /// Whether the simulation's native services answer a call of a library method
 /// with role `role`. Any other library method runs its own body, as a method
-/// of any class does.
+/// of any class does; so do `do_copy` and `get_type_name`, whose bodies use
+/// no state of the services.
 [[nodiscard]] constexpr bool uvm_service_method(const UvmRole role) noexcept
 {
     return uvm_library(role) && role != UvmRole::member
-        && role != UvmRole::object_do_copy;
+        && role != UvmRole::object_do_copy
+        && role != UvmRole::get_type_name;
 }
 
 /// Whether they answer a call of `identity`: a service of their own (`@...`)

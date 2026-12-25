@@ -7364,13 +7364,13 @@ private:
         std::string owner_identity;
         semantic::DeclarationId declaration;
         std::string identity;
-        // The generated scope's class specialization the override belongs
-        // to, when its class is declared in a loop generate (IEEE 1800-2017
-        // 27.4); `owner_identity` then names that specialization.
+        // The specialization of its class the override runs in (IEEE 1800-2023
+        // 8.25, 27.4); `owner_identity` names it when there are several.
         std::optional<std::uint32_t> specialization;
     };
     [[nodiscard]] std::vector<HirClassOverride> hir_class_method_overrides(
-        semantic::DeclarationId declaration) const;
+        semantic::DeclarationId declaration,
+        std::optional<std::uint32_t> specialization = std::nullopt) const;
     // randomize() with pre_randomize and post_randomize as generated code
     // (IEEE 1800-2023 18.6.1).
     [[nodiscard]] std::vector<HirClassOverride>

@@ -867,6 +867,8 @@ src/app/application_uvm_command_line.cpp
 src/app/application_uvm_inspection.cpp
 src/app/application_uvm_registry.cpp
 src/app/application_uvm_registry.hpp
+src/app/application_uvm_report_methods.cpp
+src/app/application_uvm_report_methods.hpp
 src/app/application_vhdl_analysis.cpp
 src/app/application_vhdl_debug.cpp
 src/app/application_vhdl_executable_hir.cpp

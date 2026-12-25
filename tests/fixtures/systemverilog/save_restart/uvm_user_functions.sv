@@ -27,6 +27,12 @@
 // type_id::get() in a static function of the class, derived_item's
 // type_id::get(), and the registry specialization itself, which is not
 // base_item's: "registry=111".
+// library_checks() prints only what is wrong: the library's own methods that
+// read state the simulation's UVM services hold (report counts and settings,
+// the quit limit; IEEE 1800.2-2020 6.3, 6.5.1) or the command line
+// (+FSIM_CHECK=7, G.1), copies of its containers
+// (5.3.8), and virtual methods called through handles of library classes,
+// where every override of the library is a candidate (IEEE 1800-2023 8.20).
 `timescale 1ns/1ns
 import uvm_pkg::*;
 `include "uvm_macros.svh"
@@ -104,6 +110,62 @@ class mytest extends uvm_test;
     super.build_phase(phase);
     t = counter::type_id::create("t", this);
   endfunction
+  function void expect_int(string what, int got, int want);
+    if (got != want) $display("FAIL %s: %0d, not %0d", what, got, want);
+  endfunction
+  function void expect_text(string what, string got, string want);
+    if (got != want) $display("FAIL %s: '%s', not '%s'", what, got, want);
+  endfunction
+  function void library_checks();
+    uvm_report_server server = uvm_report_server::get_server();
+    uvm_pool #(string, int) pool = new("pool"), pool_copy = new("pool_copy");
+    uvm_queue #(int) queue = new("queue"), queue_copy = new("queue_copy");
+    base_item item = new("item");
+    uvm_component component = this;
+    uvm_object object = item;
+    string value;
+    expect_int("get_arg_value", uvm_cmdline_processor::get_inst()
+      .get_arg_value("+FSIM_CHECK=", value), 1);
+    expect_text("the argument's value", value, "7");
+    set_report_max_quit_count(9);
+    expect_int("set_report_max_quit_count", server.get_max_quit_count(), 9);
+    set_report_severity_id_action(UVM_ERROR, "COUNTED", UVM_COUNT);
+    `uvm_error("COUNTED", "one")
+    `uvm_error("COUNTED", "two")
+    expect_int("get_severity_count", server.get_severity_count(UVM_ERROR), 2);
+    expect_int("get_id_count", server.get_id_count("COUNTED"), 2);
+    expect_int("get_quit_count", server.get_quit_count(), 2);
+    server.set_severity_count(UVM_ERROR, 5);
+    expect_int("set_severity_count", server.get_severity_count(UVM_ERROR), 5);
+    server.set_severity_count(UVM_ERROR, 0);
+    server.set_quit_count(0);
+    server.set_max_quit_count(0);
+    set_report_severity_action(UVM_INFO, UVM_NO_ACTION);
+    expect_int("set_report_severity_action", get_report_action(UVM_INFO, "x"),
+      UVM_NO_ACTION);
+    `uvm_info("HIDDEN", "FAIL an info without an action is shown", UVM_NONE)
+    set_report_severity_action(UVM_INFO, UVM_DISPLAY);
+    t.set_report_verbosity_level(UVM_LOW);
+    set_report_verbosity_level_hier(UVM_DEBUG);
+    expect_int("set_report_verbosity_level_hier",
+      t.get_report_verbosity_level(), UVM_DEBUG);
+    pool.add("a", 3);
+    pool_copy.copy(pool);
+    expect_int("uvm_pool::copy", pool_copy.num(), 1);
+    if (pool_copy.exists("a")) expect_int("its value", pool_copy.get("a"), 3);
+    queue.push_back(4);
+    queue_copy.copy(queue);
+    expect_int("uvm_queue::copy", queue_copy.size(), 1);
+    expect_text("get_type_name of a uvm_object", object.get_type_name(),
+      "base_item");
+    expect_text("get_type_name of a uvm_component", component.get_type_name(),
+      "mytest");
+    expect_text("get_type_name of a uvm_pool", pool.get_type_name(),
+      "uvm_pool");
+    expect_text("convert2string of a uvm_object", object.convert2string(), "");
+    object = object.create("made");
+    expect_text("create through a uvm_object", object.get_name(), "made");
+  endfunction
   function void report_phase(uvm_phase phase);
     base_item a = new("a");
     base_item b;
@@ -128,6 +190,7 @@ class mytest extends uvm_test;
     t.set_cfg(d);
     if ($cast(b, t.get_cfg()))
       $display("cfg v=%0d", b.v);
+    library_checks();
   endfunction
 endclass
 

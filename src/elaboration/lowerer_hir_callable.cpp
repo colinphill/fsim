@@ -8770,11 +8770,29 @@ bool Lowerer::lower_uvm_override_arms(
     hir_captured_update_indices_.insert_or_assign(
         placeholder.value(), actual_register);
     std::vector<InstructionIndex> arm_exits;
+    // copy() of null, and clone() of a component, which gives null, call no
+    // do_copy (IEEE 1800.2-2020 5.3.8.1, 13.1.2.2).
+    std::vector<std::pair<InstructionIndex, RegisterId>> null_branches;
+    if (method.uvm_role == support::UvmRole::object_do_copy) {
+        const auto none = load_constant(
+            unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
+        for (const auto handle : { receiver, actual_register }) {
+            const auto null = allocate_register(
+                1U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(
+                Binary { BinaryOperator::equal, null, handle, none });
+            null_branches.emplace_back(static_cast<InstructionIndex>(
+                process_.operations.size()), null);
+            process_.operations.emplace_back(Branch { });
+        }
+    }
     bool lowered { true };
     // The most derived override first (IEEE 1800-2023 8.20).
     for (const auto& item : hir_class_method_overrides(method.declaration)) {
-        // The library's own overrides run in the library's flow.
-        if (hir_uvm_library_identity(item.identity)) {
+        // The library's own overrides run in the library's flow, except that
+        // of do_copy: the services copy only the registered fields.
+        if (method.uvm_role != support::UvmRole::object_do_copy
+            && hir_uvm_library_identity(item.identity)) {
             continue;
         }
         const auto callable = specialized_hir_unit_->find_declaration(
@@ -8824,6 +8842,10 @@ bool Lowerer::lower_uvm_override_arms(
         process_.operations.size());
     for (const auto exit : arm_exits) {
         process_.operations[exit] = Jump { after };
+    }
+    for (const auto& [branch, null] : null_branches) {
+        process_.operations[branch] = Branch {
+            null, after, branch + 1U, UnknownBranchPolicy::when_false };
     }
     if (previous) {
         hir_captured_update_indices_.insert_or_assign(
@@ -9099,6 +9121,26 @@ bool Lowerer::lower_uvm_construct_drain()
     return true;
 }
 
+namespace {
+
+// The library's virtual `uvm_object::do_copy` (IEEE 1800.2-2020 5.3.8.2).
+[[nodiscard]] const semantic::sv::ClassMethod* uvm_do_copy_method(
+    const semantic::CompiledDesign& design)
+{
+    const auto* const library
+        = hir_class_with_role(design, support::UvmRole::object, false);
+    if (library == nullptr) {
+        return nullptr;
+    }
+    const auto method = std::ranges::find(library->methods,
+        support::UvmRole::object_do_copy, &semantic::sv::ClassMethod::uvm_role);
+    return method != library->methods.end() && method->virtual_method
+            && method->kind == semantic::sv::ClassMethodKind::function
+        ? &*method : nullptr;
+}
+
+} // namespace
+
 std::optional<RegisterId> Lowerer::lower_uvm_clone(const RegisterId receiver)
 {
     using namespace runtime::simir;
@@ -9118,16 +9160,11 @@ std::optional<RegisterId> Lowerer::lower_uvm_clone(const RegisterId receiver)
         { 0U, 0U }, { } });
     // copy() calls do_copy of the copy with the original as its argument
     // (IEEE 1800.2-2020 5.3.7).
-    const auto* const library = hir_class_with_role(
-        specialized_hir_unit_->design(), support::UvmRole::object, false);
-    if (library != nullptr) {
-        const auto method = std::ranges::find(library->methods,
-            support::UvmRole::object_do_copy, &semantic::sv::ClassMethod::uvm_role);
-        if (method != library->methods.end() && method->virtual_method
-            && method->kind == semantic::sv::ClassMethodKind::function
-            && !lower_uvm_override_arms(*method, copy, receiver, true)) {
-            return std::nullopt;
-        }
+    if (const auto* const method
+        = uvm_do_copy_method(specialized_hir_unit_->design());
+        method != nullptr
+        && !lower_uvm_override_arms(*method, copy, receiver, true)) {
+        return std::nullopt;
     }
     return copy;
 }
@@ -10659,7 +10696,8 @@ Lowerer::lower_hir_class_function_call(
         return std::nullopt;
     }
     auto overrides = profile.virtual_dispatch && receiver
-        ? hir_class_method_overrides(profile.declaration)
+        ? hir_class_method_overrides(
+              profile.declaration, profile.specialization)
         : std::vector<HirClassOverride> { };
     if (std::ranges::any_of(overrides, [&](const HirClassOverride& item) {
             return hir_uvm_method_runs_in_host(
@@ -10676,83 +10714,10 @@ Lowerer::lower_hir_class_function_call(
            }))) {
         return std::nullopt;
     }
-    // Each override runs in the one specialization of its class that
-    // derives from the receiver's (IEEE 1800-2017 8.20, 8.25). Several
-    // specializations of the override's class deriving from it are classes
-    // of their own (8.25): each gets its arm, selected by the object's
-    // specialization identity.
-    std::vector<std::optional<std::uint32_t>> override_specializations;
-    std::vector<HirClassOverride> expanded_overrides;
-    {
-        const auto& index = class_specializations();
-        const auto& design = specialized_hir_unit_->design();
-        auto base = profile.specialization;
-        if (!base) {
-            if (const auto owner = hir_method_owner_identity(
-                    design, profile.declaration)) {
-                base = index.default_for(*owner);
-            }
-        }
-        for (const auto& item : overrides) {
-            const auto owner = hir_method_owner_identity(
-                design, item.declaration);
-            if (item.specialization) {
-                expanded_overrides.push_back(item);
-                override_specializations.emplace_back(item.specialization);
-                continue;
-            }
-            std::set<std::uint32_t> candidates;
-            if (base && owner) {
-                for (const auto derived : index.derived(*base)) {
-                    if (const auto ancestor
-                        = index.ancestor(derived, *owner)) {
-                        candidates.insert(*ancestor);
-                    }
-                }
-            }
-            // Every specialization is materialized at elaboration (IEEE
-            // 1800-2017 8.25): when none of the override's class derives
-            // from the call's specialization, no object of the receiver
-            // can be of that class (uvm_object_string_pool #(T) derives
-            // from uvm_pool #(string, T), never from uvm_pool #(int, int)),
-            // and the override is not one of the call's.
-            if (profile.specialization && owner && candidates.empty()) {
-                continue;
-            }
-            const auto bound = std::ranges::count_if(candidates,
-                [&](const std::uint32_t candidate) {
-                    return index.parameterized(candidate);
-                });
-            if (bound == 0) {
-                expanded_overrides.push_back(item);
-                override_specializations.emplace_back();
-            } else if (candidates.size() == 1U) {
-                expanded_overrides.push_back(item);
-                override_specializations.emplace_back(*candidates.begin());
-            } else if (std::ranges::all_of(candidates,
-                           [&](const std::uint32_t candidate) {
-                               return semantic::sv::has_own_static_storage(
-                                   index.at(candidate));
-                           })) {
-                for (const auto candidate : candidates) {
-                    auto arm = item;
-                    arm.owner_identity
-                        = index.at(candidate).specialization_identity;
-                    arm.specialization = candidate;
-                    expanded_overrides.push_back(std::move(arm));
-                    override_specializations.emplace_back(candidate);
-                }
-            } else {
-                return std::nullopt;
-            }
-        }
-    }
-    overrides = std::move(expanded_overrides);
     // An object no override matched has one instance's class of the
     // method's own.
     for (const auto& item : instances) {
         overrides.push_back(item);
-        override_specializations.emplace_back(item.specialization);
     }
     {
         const auto callable_has_variable_dimension_query
@@ -11018,9 +10983,7 @@ Lowerer::lower_hir_class_function_call(
     };
     const auto source = record->systemverilog->source;
     std::vector<InstructionIndex> exits;
-    for (std::size_t override_index { };
-        override_index < overrides.size(); ++override_index) {
-        const auto& item = overrides[override_index];
+    for (const auto& item : overrides) {
         const auto selected = allocate_register(
             1U, frontend::ValueDomain::Logic4);
         process_.operations.emplace_back(ClassMethodCall {
@@ -11034,8 +10997,7 @@ Lowerer::lower_hir_class_function_call(
         auto override_call = call;
         override_call.declaration = item.declaration;
         override_call.identity = item.identity;
-        override_call.specialization
-            = override_specializations[override_index];
+        override_call.specialization = item.specialization;
         const auto value = lower_hir_class_callable_invocation(
             source, override_call, receiver, true);
         if (!value || !keep(*value)) {
@@ -12947,7 +12909,8 @@ bool Lowerer::lower_hir_class_task_call(
             std::vector<InstructionIndex> dispatched;
             if (delivery.virtual_method) {
                 for (const auto& override_item :
-                    hir_class_method_overrides(delivery.declaration)) {
+                    hir_class_method_overrides(delivery.declaration,
+                        delivery_profile.specialization)) {
                     if (hir_uvm_library_identity(override_item.identity)) {
                         continue;
                     }
@@ -12997,8 +12960,8 @@ bool Lowerer::lower_hir_class_task_call(
     std::vector<InstructionIndex> native_exits;
     if (native_uvm && receiver && !profile->static_method
         && !profile->base_method) {
-        for (const auto& item :
-            hir_class_method_overrides(profile->declaration)) {
+        for (const auto& item : hir_class_method_overrides(
+                 profile->declaration, profile->specialization)) {
             if (hir_uvm_library_identity(item.identity)) {
                 continue;
             }
@@ -13021,6 +12984,7 @@ bool Lowerer::lower_hir_class_task_call(
             auto override_profile = *profile;
             override_profile.declaration = item.declaration;
             override_profile.identity = item.identity;
+            override_profile.specialization = item.specialization;
             if (!lower_hir_class_task_invocation(
                     statement_id, override_profile, receiver)) {
                 return false;
@@ -13219,17 +13183,8 @@ bool Lowerer::lower_hir_class_task_call(
             && !actuals.empty() && actuals.size() <= 2U
             && actual_kinds.front() == 0U
             && register_width(actuals.front()) == 64U) {
-            const auto* const library = hir_class_with_role(
-                specialized_hir_unit_->design(), support::UvmRole::object,
-                false);
-            const auto method = library == nullptr
-                ? std::vector<semantic::sv::ClassMethod>::const_iterator { }
-                : std::ranges::find(library->methods,
-                      support::UvmRole::object_do_copy,
-                      &semantic::sv::ClassMethod::uvm_role);
-            if (library != nullptr && method != library->methods.end()
-                && method->virtual_method
-                && method->kind == semantic::sv::ClassMethodKind::function) {
+            if (const auto* const method
+                = uvm_do_copy_method(specialized_hir_unit_->design())) {
                 std::optional<InstructionIndex> copier_branch;
                 std::optional<RegisterId> copier_null;
                 if (actuals.size() == 2U) {
@@ -13270,7 +13225,6 @@ bool Lowerer::lower_hir_class_task_call(
             const auto* sequence_base = start_owner
                 ? hir_uvm_role_class(*start_owner)
                 : nullptr;
-            const auto resolver = hir_resolver();
             for (const auto callback : { support::UvmRole::sequence_pre_start,
                      support::UvmRole::sequence_pre_body,
                      support::UvmRole::sequence_body,
@@ -13285,51 +13239,9 @@ bool Lowerer::lower_hir_class_task_call(
                 if (declared == sequence_base->methods.end()) {
                     continue;
                 }
-                const auto* callback_method = resolver
-                    .resolve_systemverilog_class_method(
-                        declared->canonical_identity, false)
-                    .unique();
-                if (callback_method == nullptr) {
-                    continue;
-                }
-                std::vector<InstructionIndex> callback_exits;
-                for (const auto& item : hir_class_method_overrides(
-                         callback_method->declaration)) {
-                    if (hir_uvm_library_identity(item.identity)) {
-                        continue;
-                    }
-                    const auto selected = allocate_register(
-                        1U, frontend::ValueDomain::Logic4);
-                    process_.operations.emplace_back(ClassMethodCall {
-                        selected, *receiver,
-                        item.owner_identity,
-                        { }, { }, { }, 1U, false, { }, { }, ClassMethodHook::checked_cast });
-                    const auto branch = static_cast<InstructionIndex>(
-                        process_.operations.size());
-                    process_.operations.emplace_back(Branch {
-                        selected, branch + 1U, 0U,
-                        UnknownBranchPolicy::when_false });
-                    auto callback_profile = *profile;
-                    callback_profile.declaration = item.declaration;
-                    callback_profile.identity = item.identity;
-                    callback_profile.actuals.clear();
-                    if (!lower_hir_class_task_invocation(
-                            statement_id, callback_profile, receiver)) {
-                        return false;
-                    }
-                    callback_exits.push_back(static_cast<InstructionIndex>(
-                        process_.operations.size()));
-                    process_.operations.emplace_back(Jump { });
-                    process_.operations[branch] = Branch {
-                        selected, branch + 1U,
-                        static_cast<InstructionIndex>(
-                            process_.operations.size()),
-                        UnknownBranchPolicy::when_false };
-                }
-                for (const auto exit : callback_exits) {
-                    process_.operations[exit] = Jump {
-                        static_cast<InstructionIndex>(
-                            process_.operations.size()) };
+                if (!lower_uvm_override_arms(
+                        *declared, *receiver, *receiver, false)) {
+                    return false;
                 }
             }
         }
@@ -13346,7 +13258,8 @@ bool Lowerer::lower_hir_class_task_call(
     // runs the base class's method itself (8.15).
     if (receiver && !profile->static_method && !profile->base_method) {
         std::vector<InstructionIndex> exits;
-        auto candidates = hir_class_method_overrides(profile->declaration);
+        auto candidates = hir_class_method_overrides(
+            profile->declaration, profile->specialization);
         // An object no override matched has one instance's class of the
         // method's own (IEEE 1800-2023 6.22).
         for (auto& item : hir_class_instance_candidates(profile->declaration,
@@ -13486,7 +13399,8 @@ bool Lowerer::lower_hir_virtual_interface_dispatch(const RegisterId handle,
 }
 
 std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
-    const semantic::DeclarationId declaration) const
+    const semantic::DeclarationId declaration,
+    const std::optional<std::uint32_t> specialization) const
 {
     const auto& classes
         = specialized_hir_unit_->design().systemverilog_hir.classes();
@@ -13711,6 +13625,8 @@ std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
         ? hir_class_instance_path(owner_identity)
         : std::nullopt;
     bool every_instance { };
+    const auto base = specialization ? specialization
+                                     : index.default_for(owner_identity);
     for (auto& item : overrides) {
         // Each generated scope of a loop generate and each design element
         // instance has a class of its own (IEEE 1800-2023 6.22, 27.4): the
@@ -13738,7 +13654,40 @@ std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
             }
             continue;
         }
-        result.push_back(std::move(item.item));
+        // The override runs in the specialization of its class that derives
+        // from the receiver's (IEEE 1800-2023 8.20, 8.25). Several of them
+        // are classes of their own: each is an override, for the objects of
+        // its specialization.
+        std::set<std::uint32_t> candidates;
+        if (base) {
+            for (const auto derived : index.derived(*base)) {
+                if (const auto ancestor
+                    = index.ancestor(derived, item.declaration_identity)) {
+                    candidates.insert(*ancestor);
+                }
+            }
+        }
+        // Every specialization is known at elaboration (8.25): when none of
+        // the class derives from the call's specialization, no object of the
+        // receiver is of that class (uvm_object_string_pool #(T) derives
+        // from uvm_pool #(string, T), never from uvm_pool #(int, int)).
+        if (specialization && candidates.empty()) {
+            continue;
+        }
+        if (std::ranges::none_of(candidates, [&](const std::uint32_t id) {
+                return index.parameterized(id);
+            })) {
+            result.push_back(std::move(item.item));
+            continue;
+        }
+        for (const auto id : candidates) {
+            auto selected = item.item;
+            if (candidates.size() > 1U) {
+                selected.owner_identity = index.at(id).specialization_identity;
+            }
+            selected.specialization = id;
+            result.push_back(std::move(selected));
+        }
     }
     // The classes of the instances not yet elaborated are overrides too:
     // lower the call once every instance exists.
@@ -35001,8 +34950,46 @@ bool Lowerer::lower_pending_hir_callables()
         const auto body_start = body_stats
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point { };
+        const auto diagnostics_before = diagnostics_.size();
+        const auto frames_before = hir_callable_frames_.size();
+        const auto queued_before = pending_hir_callables_.size();
+        const auto missed_before = hierarchical_reference_missed_;
         lowered = lower_hir_callable_body(callable);
         ++hir_bodies_lowered_;
+        // A UVM library method that cannot be lowered is an error where it
+        // is called: a call through a base class handle reaches every
+        // override in the library, most of which the design never runs. (A
+        // package names no instance, IEEE 1800-2023 26.2: only a virtual
+        // call that instances not yet elaborated may override comes again.)
+        const auto failure = std::find_if(diagnostics_.begin()
+                + static_cast<std::ptrdiff_t>(diagnostics_before),
+            diagnostics_.end(), [](const Diagnostic& diagnostic) {
+                return diagnostic.severity == DiagnosticSeverity::error;
+            });
+        const auto owner = !lowered || failure != diagnostics_.end()
+            ? hir_method_owner_identity(specialized_hir_unit_->design(),
+                  hir_callable_frames_[callable].declaration)
+            : std::nullopt;
+        if (owner && hir_uvm_library_identity(*owner)
+            && !(hierarchical_reference_retry_
+                && hir_class_dispatch_deferred_)) {
+            hierarchical_reference_missed_ = missed_before;
+            auto identity = "@uvm-unsupported:" + *owner + ": "
+                + (failure == diagnostics_.end()
+                        ? std::string { "a method body" } : failure->message);
+            while (pending_hir_callables_.size() > queued_before) {
+                hir_callable_frames_[pending_hir_callables_.back()].queued
+                    = false;
+                pending_hir_callables_.pop_back();
+            }
+            rollback_hir_lowering(body_begin, frames_before);
+            diagnostics_.resize(diagnostics_before);
+            process_.operations.emplace_back(ClassStaticMethodCall {
+                allocate_register(1U, frontend::ValueDomain::Bit2),
+                std::move(identity), { }, { }, { }, 1U, { }, { } });
+            process_.operations.emplace_back(Return { });
+            lowered = true;
+        }
         if (body_stats) {
             const auto declaration = specialized_hir_unit_->find_declaration(
                 hir_callable_frames_[callable].declaration);

@@ -1,4 +1,4 @@
-// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_class_objects top=sv_covergroup_construction_options top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking top=sv_covergroup_sample_times
+// fsim: top=top top=top_c1 top=top_c2 top=top_c3 top=top_c4 top=top_c5 top=top_c6 top=sv_class_typed_constructor_specialization top=top_c7 top=top_c8 top=top_c9 top=top_c10 top=top_c11 top=sv_class_virtual_parameterized top=sv_covergroup_automatic_bins top=sv_covergroup_automatic_bins_edges top=sv_covergroup_class_objects top=sv_covergroup_construction_options top=sv_covergroup_expressions top=sv_covergroup_instance_per_occurrence top=sv_covergroup_instance_weight top=sv_covergroup_item_coverage top=sv_covergroup_option_function_value top=sv_covergroup_option_nonblocking top=sv_covergroup_sample_times
 // SPDX-License-Identifier: Apache-2.0
 // Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -1471,6 +1471,85 @@ module sv_covergroup_construction_options;
     check("the item reads the covergroup's at_least", two.c.option.at_least, 2.0);
     check("the item reads its own at_least", two.own.option.at_least, 1.0);
     #1 check("auto_bin_max of a parameter", by_parameter, 50.0);
+    if (failures == 0) $display("PASS");
+  end
+endmodule
+
+// ==== sv_class_virtual_parameterized ====
+// A virtual method called through a base class handle runs the override of
+// the object's class with that class's own parameter values, for a task as
+// for a function, for several specializations of one class, for a class whose
+// base is a specialization (declared before or after it is first needed) and
+// for `super` (IEEE 1800-2023 8.15, 8.20, 8.25).
+package sv_class_virtual_parameterized_classes;
+  string log;
+  virtual class root;
+    pure virtual task go(int k);
+    pure virtual function void fn();
+  endclass
+  class wide #(int W = 1, type T = byte) extends root;
+    T last;
+    virtual task go(int k);
+      last = k;
+      log = {log, $sformatf("W%0d:%0d ", W, last)};
+    endtask
+    virtual function void fn();
+      log = {log, $sformatf("w%0d:%0d ", W, $bits(T))};
+    endfunction
+  endclass
+  class derived #(int K = 1) extends wide #(K + 10, shortint);
+    virtual task go(int k);
+      log = {log, $sformatf("D%0d ", K)};
+    endtask
+    virtual function void fn();
+      log = {log, $sformatf("d%0d ", K)};
+    endfunction
+  endclass
+  class with_super #(int K = 1) extends wide #(K + 20, int);
+    virtual task go(int k);
+      super.go(k);
+      log = {log, $sformatf("S%0d ", K)};
+    endtask
+    virtual function void fn();
+      super.fn();
+      log = {log, $sformatf("s%0d ", K)};
+    endfunction
+  endclass
+  class plain extends wide #(7, int);
+    virtual task go(int k);
+      super.go(k + 1);
+    endtask
+  endclass
+endpackage
+module sv_class_virtual_parameterized;
+  import sv_class_virtual_parameterized_classes::*;
+  int failures;
+  task automatic check(string what, root object, string want);
+    log = "";
+    object.go(70000);
+    object.fn();
+    if (log != want) begin
+      failures++;
+      $display("FAIL %s: '%s', not '%s'", what, log, want);
+    end
+  endtask
+  initial begin
+    automatic wide #() w1 = new;
+    automatic wide #(2) w2 = new;
+    automatic wide #(3, int) w3 = new;
+    automatic derived #(3) d3 = new;
+    automatic derived #(4) d4 = new;
+    automatic with_super #(5) s5 = new;
+    automatic with_super #(6) s6 = new;
+    automatic plain p = new;
+    check("the default specialization", w1, "W1:112 w1:8 ");
+    check("a value parameter", w2, "W2:112 w2:8 ");
+    check("a type parameter", w3, "W3:70000 w3:32 ");
+    check("one of two classes with a specialization as base", d3, "D3 d3 ");
+    check("the other", d4, "D4 d4 ");
+    check("super of a parameterized class", s5, "W25:70000 S5 w25:32 s5 ");
+    check("super of its other specialization", s6, "W26:70000 S6 w26:32 s6 ");
+    check("a class without parameters of its own", p, "W7:70001 w7:32 ");
     if (failures == 0) $display("PASS");
   end
 endmodule

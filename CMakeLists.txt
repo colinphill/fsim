@@ -1721,6 +1721,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_simulation_scalar.cpp
       src/app/application_uvm_registry.cpp
       src/app/application_uvm_command_line.cpp
+      src/app/application_uvm_report_methods.cpp
       src/app/application_time.cpp
       src/app/application_tf.cpp
       src/app/application_acc_scheduler.cpp
