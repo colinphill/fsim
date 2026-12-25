@@ -311,8 +311,9 @@ namespace fsim::app {
                 || (actuals.size() == 2U
                     && actuals[1].low_word().aval == 0U
                     && actuals[1].low_word().bval == 0U))) {
-            uvm_objects.copy(handle, actuals.front().low_word().aval);
-            return runtime::PackedLogic4::from_aval_bval(1, 0, 0);
+            const bool copied = begin_uvm_copy(
+                handle, actuals.front().low_word().aval);
+            return runtime::PackedLogic4::from_aval_bval(1, copied ? 1U : 0U, 0);
         }
         if (method_name == UvmRole::object_compare && !actuals.empty()) {
             return runtime::PackedLogic4::from_aval_bval(
@@ -651,7 +652,15 @@ Simulation::Impl::invoke_source_static_function(
             const auto copy = actuals[0].low_word().aval;
             uvm_objects.set_name(copy,
                 std::string { uvm_objects.name(actuals[1].low_word().aval) });
-            uvm_objects.copy(copy, actuals[1].low_word().aval);
+            (void)begin_uvm_copy(copy, actuals[1].low_word().aval);
+        }
+        return runtime::PackedLogic4::from_aval_bval(1U, 1U, 0U);
+    }
+    if (canonical_identity == "@uvm-copy-done") {
+        // (A clone of a component, null, began no copy.)
+        if (actuals.size() == 1U && actuals[0].low_word().aval != 0U
+            && uvm_copies.depth != 0U && --uvm_copies.depth == 0U) {
+            uvm_copies.pairs.clear();
         }
         return runtime::PackedLogic4::from_aval_bval(1U, 1U, 0U);
     }

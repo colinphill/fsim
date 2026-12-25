@@ -225,12 +225,14 @@ enum class UvmRole : std::uint8_t {
     cmdline_arguments,
     cmdline_plus_arguments,
     cmdline_uvm_arguments,
+    // The method the field macros of UVM 1.2 declare in a user class.
+    object_field_automation,
 };
 
 /// Whether `role` is a value of the enumeration (a decoded artifact field).
 [[nodiscard]] constexpr bool valid_uvm_role(const UvmRole role) noexcept
 {
-    return role <= UvmRole::cmdline_uvm_arguments;
+    return role <= UvmRole::object_field_automation;
 }
 
 /// The role of a package-level declaration of the library package, by its
@@ -265,6 +267,7 @@ template <typename Roles, typename Name>
 {
     return uvm_library(role) && role != UvmRole::member
         && role != UvmRole::object_do_copy
+        && role != UvmRole::object_field_automation
         && role != UvmRole::get_type_name;
 }
 

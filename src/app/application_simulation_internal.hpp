@@ -668,6 +668,19 @@ struct Simulation::Impl {
         std::exception_ptr error;
     };
     UvmApiRequest uvm_api_request;
+    // The copies in progress and those they made, target and source (IEEE
+    // 1800.2-2020 5.3.8.1): a `super.copy(rhs)` in a do_copy, or a cycle of
+    // objects, comes to one of them again and copies nothing.
+    struct UvmCopies {
+        std::size_t depth { };
+        std::set<std::pair<runtime::SystemVerilogClassHandle,
+            runtime::SystemVerilogClassHandle>> pairs;
+    };
+    UvmCopies uvm_copies;
+    // Copies the registered fields of `source`, unless that copy is one of
+    // those: whether the caller goes on with do_copy and "@uvm-copy-done".
+    [[nodiscard]] bool begin_uvm_copy(runtime::SystemVerilogClassHandle target,
+        runtime::SystemVerilogClassHandle source);
     // The dispatch process has been started and primed (start_uvm_api_dispatch).
     bool uvm_api_primed { };
     // Runs the library virtual function `method` of `component` in the

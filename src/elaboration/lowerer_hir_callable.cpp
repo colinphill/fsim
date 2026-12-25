@@ -14,6 +14,7 @@
 #include "hierarchy_sv_parameters_internal.hpp"
 #include "hierarchy_sv_type_layout_internal.hpp"
 #include "lowerer_internal.hpp"
+#include "uvm_library_lookup.hpp"
 #include "../semantic/vhdl_index_subtype.hpp"
 #include "vhdl_hir_type_validation.hpp"
 #include "fsim/support/uvm_api_methods.hpp"
@@ -2761,36 +2762,6 @@ std::span<const semantic::DeclarationId> hir_declarations_in_scope(
     const auto result
         = found ? *found : std::span<const semantic::DeclarationId> { };
     return result;
-}
-
-// BD2 E1 R1: the first class (table order) with UVM role `role`, from the
-// design's role index; forward declarations are skipped unless `forward_too`.
-const semantic::sv::ClassDeclaration* hir_class_with_role(
-    const semantic::CompiledDesign& design, const support::UvmRole role,
-    const bool forward_too)
-{
-    const auto& classes = design.systemverilog_hir.classes();
-    return semantic::checked_find(
-        "lowerer_hir_callable.cpp:hir_class_with_role: first class with a UVM "
-        "role",
-        [&]() -> const semantic::sv::ClassDeclaration* {
-            for (const auto position :
-                design.systemverilog_classes_with_role(role)) {
-                if (forward_too || !classes[position].forward_declaration) {
-                    return &classes[position];
-                }
-            }
-            return nullptr;
-        },
-        [&]() -> const semantic::sv::ClassDeclaration* {
-            for (const auto& candidate : classes) {
-                if ((forward_too || !candidate.forward_declaration)
-                    && candidate.uvm_role == role) {
-                    return &candidate;
-                }
-            }
-            return nullptr;
-        });
 }
 
 // The identity of the class that declares method, property or value
@@ -9121,26 +9092,6 @@ bool Lowerer::lower_uvm_construct_drain()
     return true;
 }
 
-namespace {
-
-// The library's virtual `uvm_object::do_copy` (IEEE 1800.2-2020 5.3.8.2).
-[[nodiscard]] const semantic::sv::ClassMethod* uvm_do_copy_method(
-    const semantic::CompiledDesign& design)
-{
-    const auto* const library
-        = hir_class_with_role(design, support::UvmRole::object, false);
-    if (library == nullptr) {
-        return nullptr;
-    }
-    const auto method = std::ranges::find(library->methods,
-        support::UvmRole::object_do_copy, &semantic::sv::ClassMethod::uvm_role);
-    return method != library->methods.end() && method->virtual_method
-            && method->kind == semantic::sv::ClassMethodKind::function
-        ? &*method : nullptr;
-}
-
-} // namespace
-
 std::optional<RegisterId> Lowerer::lower_uvm_clone(const RegisterId receiver)
 {
     using namespace runtime::simir;
@@ -9166,6 +9117,8 @@ std::optional<RegisterId> Lowerer::lower_uvm_clone(const RegisterId receiver)
         && !lower_uvm_override_arms(*method, copy, receiver, true)) {
         return std::nullopt;
     }
+    process_.operations.emplace_back(uvm_copy_done(
+        allocate_register(1U, frontend::ValueDomain::Bit2), copy));
     return copy;
 }
 
@@ -13202,10 +13155,21 @@ bool Lowerer::lower_hir_class_task_call(
                         *copier_null, *copier_branch + 1U, 0U,
                         UnknownBranchPolicy::when_false });
                 }
+                // Not of a copy in progress (the call's result).
+                const auto repeated = static_cast<InstructionIndex>(
+                    process_.operations.size());
+                process_.operations.emplace_back(Branch { });
                 if (!lower_uvm_override_arms(
                         *method, *receiver, actuals.front(), true)) {
                     return false;
                 }
+                process_.operations.emplace_back(uvm_copy_done(
+                    allocate_register(1U, frontend::ValueDomain::Bit2),
+                    *receiver));
+                process_.operations[repeated] = Branch { destination,
+                    repeated + 1U,
+                    static_cast<InstructionIndex>(process_.operations.size()),
+                    UnknownBranchPolicy::when_false };
                 if (copier_branch) {
                     process_.operations[*copier_branch] = Branch {
                         *copier_null, *copier_branch + 1U,
@@ -34956,8 +34920,8 @@ bool Lowerer::lower_pending_hir_callables()
         const auto missed_before = hierarchical_reference_missed_;
         lowered = lower_hir_callable_body(callable);
         ++hir_bodies_lowered_;
-        // A UVM library method that cannot be lowered is an error where it
-        // is called: a call through a base class handle reaches every
+        // A body of the UVM library that cannot be lowered is an error where
+        // it is called: a call through a base class handle reaches every
         // override in the library, most of which the design never runs. (A
         // package names no instance, IEEE 1800-2023 26.2: only a virtual
         // call that instances not yet elaborated may override comes again.)
@@ -34967,10 +34931,10 @@ bool Lowerer::lower_pending_hir_callables()
                 return diagnostic.severity == DiagnosticSeverity::error;
             });
         const auto owner = !lowered || failure != diagnostics_.end()
-            ? hir_method_owner_identity(specialized_hir_unit_->design(),
+            ? uvm_library_body(specialized_hir_unit_->design(),
                   hir_callable_frames_[callable].declaration)
             : std::nullopt;
-        if (owner && hir_uvm_library_identity(*owner)
+        if (owner
             && !(hierarchical_reference_retry_
                 && hir_class_dispatch_deferred_)) {
             hierarchical_reference_missed_ = missed_before;

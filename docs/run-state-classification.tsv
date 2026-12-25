@@ -1569,6 +1569,7 @@ sim.impl	dpi_function_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	uvm_phase_objects	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_run_test	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_api_request	W	set by each UVM API call that dispatches a component's library function and cleared when the dispatch process finishes it, inside that call; dead at rest
+sim.impl	uvm_copies	W	the (target, source) pairs of the uvm_object copy in progress; cleared when the outermost copy ends, and copy is a function, which no simulation time passes in; dead at rest
 sim.impl	uvm_api_primed	D	set by the first UVM API phase call of this life of the run; a restored or reset run primes the dispatch process again on its first call
 sim.impl	uvm_tlm_owners	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_tlm_port_shapes	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services

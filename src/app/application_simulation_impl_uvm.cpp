@@ -415,7 +415,13 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
         const auto run = schedule->phase(Kind::Run);
         if (uvm_phases.snapshot(run).state
             == runtime::SystemVerilogUvmPhaseState::Executing) {
-            (void)uvm_phases.complete_task_phase(run, ignore_hook);
+            // A run a report ended (uvm_root::die, F.7.3.2) leaves the phase
+            // whatever still objects.
+            if (uvm_run_test.aborted) {
+                (void)uvm_phases.timeout_task_phase(run);
+            } else {
+                (void)uvm_phases.complete_task_phase(run, ignore_hook);
+            }
         }
     };
     if (identity == "@uvm-run-test-begin") {
@@ -594,6 +600,18 @@ std::optional<std::uint32_t> Simulation::Impl::uvm_object_get_object_type_slot()
 {
     static_cast<void>(uvm_method_role({ }));
     return uvm_object_type_slot;
+}
+
+bool Simulation::Impl::begin_uvm_copy(
+    const runtime::SystemVerilogClassHandle target,
+    const runtime::SystemVerilogClassHandle source)
+{
+    if (!uvm_copies.pairs.emplace(target, source).second) {
+        return false;
+    }
+    uvm_objects.copy(target, source);
+    ++uvm_copies.depth;
+    return true;
 }
 
 runtime::SystemVerilogClassHandle Simulation::Impl::uvm_root_report_handle()

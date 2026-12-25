@@ -31,8 +31,10 @@
 // read state the simulation's UVM services hold (report counts and settings,
 // the quit limit; IEEE 1800.2-2020 6.3, 6.5.1) or the command line
 // (+FSIM_CHECK=7, G.1), copies of its containers
-// (5.3.8), and virtual methods called through handles of library classes,
-// where every override of the library is a candidate (IEEE 1800-2023 8.20).
+// (5.3.8), a sprint() of an item with field macros that no report shows (a
+// library body without generated code is an error only when it runs), and
+// virtual methods called through handles of library classes, where every
+// override of the library is a candidate (IEEE 1800-2023 8.20).
 `timescale 1ns/1ns
 import uvm_pkg::*;
 `include "uvm_macros.svh"
@@ -66,6 +68,23 @@ class derived_item extends base_item;
   endfunction
   virtual function string describe();
     return $sformatf("derived v=%0d twice=%0d", v, twice());
+  endfunction
+endclass
+
+// Its field-macro method and the printer it would use are never run, and its
+// do_copy asks for the copy in progress again (IEEE 1800.2-2020 5.3.8.1).
+class field_item extends uvm_sequence_item;
+  int a, extra;
+  `uvm_object_utils_begin(field_item)
+    `uvm_field_int(a, UVM_ALL_ON)
+  `uvm_object_utils_end
+  function new(string name = "field_item");
+    super.new(name);
+  endfunction
+  virtual function void do_copy(uvm_object rhs);
+    field_item other;
+    super.copy(rhs);
+    if ($cast(other, rhs)) extra = other.extra + 1;
   endfunction
 endclass
 
@@ -121,6 +140,7 @@ class mytest extends uvm_test;
     uvm_pool #(string, int) pool = new("pool"), pool_copy = new("pool_copy");
     uvm_queue #(int) queue = new("queue"), queue_copy = new("queue_copy");
     base_item item = new("item");
+    field_item fields = new("fields"), fields_copy = new("fields_copy");
     uvm_component component = this;
     uvm_object object = item;
     string value;
@@ -156,6 +176,14 @@ class mytest extends uvm_test;
     queue.push_back(4);
     queue_copy.copy(queue);
     expect_int("uvm_queue::copy", queue_copy.size(), 1);
+    fields.a = 5;
+    fields.extra = 6;
+    `uvm_info("FIELDS", fields.sprint(), UVM_DEBUG + 1)
+    fields_copy.copy(fields);
+    expect_int("copy of a field", fields_copy.a, 5);
+    expect_int("a do_copy that calls super.copy", fields_copy.extra, 7);
+    if ($cast(fields_copy, fields.clone()))
+      expect_int("the same do_copy in clone", fields_copy.extra, 7);
     expect_text("get_type_name of a uvm_object", object.get_type_name(),
       "base_item");
     expect_text("get_type_name of a uvm_component", component.get_type_name(),

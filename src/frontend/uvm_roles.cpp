@@ -125,6 +125,7 @@ constexpr std::array method_roles {
     MemberRole { UvmRole::factory, "print", UvmRole::factory_print },
     MemberRole { UvmRole::object, "clone", UvmRole::object_clone },
     MemberRole { UvmRole::object, "do_copy", UvmRole::object_do_copy },
+    MemberRole { UvmRole::object, "__m_uvm_field_automation", UvmRole::object_field_automation },
     MemberRole { UvmRole::object, "get_inst_id", UvmRole::object_get_inst_id },
     MemberRole { UvmRole::object, "copy", UvmRole::object_copy },
     MemberRole { UvmRole::object, "compare", UvmRole::object_compare },

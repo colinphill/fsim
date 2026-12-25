@@ -1175,6 +1175,7 @@ endif()
       src/elaboration/vhdl_analysis_rules_physical.cpp
       src/elaboration/vhdl_analysis_rules_subprogram.cpp
       src/elaboration/vhdl_environment_types.cpp
+      src/elaboration/uvm_library_lookup.cpp
       src/elaboration/vhdl_hir_type_validation.cpp
   )
 add_library(fsim::elaboration ALIAS fsim_elaboration)
