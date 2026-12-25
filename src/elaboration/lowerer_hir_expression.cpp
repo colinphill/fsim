@@ -25478,10 +25478,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     }
                 }
             }
+            const auto value_expression
+                = hir_constant_initializer(selection->declaration);
             // A multidimensional constant of BIT or STD_ULOGIC elements
             // given by fully positional nested aggregates of character
             // literals, folded left element first.
-            if (declaration->vhdl->initializer
+            if (value_expression
                 && (selection->domain == frontend::ValueDomain::Bit2
                     || selection->domain == frontend::ValueDomain::Logic9)) {
                 std::string flat;
@@ -25516,7 +25518,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     }
                     valid = false;
                 };
-                fold(fold, *declaration->vhdl->initializer, 0U);
+                fold(fold, *value_expression, 0U);
                 if (valid && depth_reached > 1U
                     && flat.size() == selection->root_width) {
                     try {
@@ -25610,22 +25612,22 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     selection->declaration);
             const auto declared_subtype = hir_effective_vhdl_subtype(
                 *declaration->vhdl->subtype);
-            if (!array_value && declaration->vhdl->initializer) {
+            if (!array_value && value_expression) {
                 // A string literal initial value (9.3.2) is the constant's
                 // value, of the object's length (5.3.2.2; VHINIT-002
                 // otherwise), also where the packed evaluator does not
                 // represent its elements (a user character enumeration).
                 const auto initializer = specialized_hir_unit_->find_expression(
-                    *declaration->vhdl->initializer);
+                    *value_expression);
                 if (initializer && initializer->vhdl != nullptr
                     && initializer->vhdl->kind
                         == semantic::vhdl::ExpressionKind::string_literal
                     && initializer->vhdl->decoded_string
-                    && hir_expression_width(*declaration->vhdl->initializer,
+                    && hir_expression_width(*value_expression,
                            hir_process_scope_)
                         == selection->root_width) {
                     const auto literal = lower_hir_expression(
-                        *declaration->vhdl->initializer,
+                        *value_expression,
                         selection->root_width);
                     if (literal
                         && register_width(*literal) == selection->root_width) {
@@ -25643,7 +25645,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     || selection->domain == frontend::ValueDomain::Logic9) {
                     const auto folded_value = specialized_hir_unit_
                         ->evaluate_vhdl_constant_expression(
-                            *declaration->vhdl->initializer);
+                            *value_expression);
                     const auto* const packed = folded_value
                         ? std::get_if<semantic::SpecializedHirVhdlPackedValue>(
                               &*folded_value)
@@ -26122,15 +26124,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         if (integer_matrix_constant_candidate) {
             return integer_constant;
         }
-        const auto selected_declaration
-            = specialized_hir_unit_->find_declaration(
-                selection->declaration);
-        const bool constant_declaration = selected_declaration
-            && selected_declaration->vhdl != nullptr
-            && (selected_declaration->vhdl->form
-                    == semantic::vhdl::DeclarationForm::constant
-                || selected_declaration->vhdl->form
-                    == semantic::vhdl::DeclarationForm::generic_constant);
         std::optional<RegisterId> root;
         if (selection->root_expression) {
             const auto root_expression = specialized_hir_unit_->find_expression(
@@ -26155,9 +26148,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     *selection->root_expression, selection->root_width);
             }
         } else {
-            if (!binding || constant_declaration) {
-                root = constant_root();
-            }
+            root = constant_root();
             if (!root) {
                 root = bound_root();
             }

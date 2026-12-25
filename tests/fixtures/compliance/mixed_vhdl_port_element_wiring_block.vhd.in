@@ -13,6 +13,32 @@ begin
   y <= std_logic_vector(unsigned(a) + 1);
 end architecture;
 
+-- Generics given on to a SystemVerilog module: a vector is its elements, the
+-- leftmost one the most significant, and a SIGNED one is signed.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity mixed_vhdl_vector_parameters_mid is
+  generic (u : unsigned(7 downto 0) := x"02"; s : signed(3 downto 0) := "0001";
+           v : std_logic_vector(3 downto 0) := "0011"; b : bit_vector(0 to 4) := "00001";
+           w : unsigned(99 downto 0) := (others => '0');
+           open_v : std_logic_vector);
+end entity;
+
+architecture rtl of mixed_vhdl_vector_parameters_mid is
+  component mixed_vhdl_vector_parameters is
+    generic (u : unsigned(7 downto 0); s : signed(3 downto 0);
+             sw : signed(3 downto 0); v, nv, ov, lit : std_logic_vector(3 downto 0);
+             b : bit_vector(0 to 4); w : unsigned(99 downto 0);
+             t : string(1 to 2); i : integer);
+  end component;
+begin
+  m : mixed_vhdl_vector_parameters
+    generic map (u => u, s => s, sw => s, v => v, nv => not v, ov => open_v,
+                 lit => "1Z0X", b => b, w => w, t => "10", i => -5);
+end architecture;
+
 library ieee;
 use ieee.std_logic_1164.all;
 
@@ -31,6 +57,10 @@ begin
       port map (a => s(i), y => r(i));
   end generate;
   lane1 <= r(1);
+
+  parameters : entity work.mixed_vhdl_vector_parameters_mid
+    generic map (u => x"F1", s => "1010", v => "1100", b => "10110",
+                 w => (99 => '1', 3 => '1', others => '0'), open_v => "1H-L");
 
   check : process
   begin

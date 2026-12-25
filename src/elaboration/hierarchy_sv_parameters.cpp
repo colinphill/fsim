@@ -3,6 +3,8 @@
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "hierarchy_sv_parameters_internal.hpp"
 
+#include "../semantic/vhdl_numeric_relation.hpp"
+
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/trace.hpp"
@@ -107,6 +109,47 @@ std::string compiled_systemverilog_integral_identity(
         + std::to_string(static_cast<unsigned>(domain))
         + ":n=" + std::to_string(nominal_type.size()) + ':'
         + nominal_type + ":v=" + bits;
+}
+
+std::optional<std::pair<std::string, semantic::SpecializedHirActualForm>>
+systemverilog_value_of_vhdl_actual(
+    const semantic::SpecializedHirUnit& actual_scope,
+    const semantic::sv::Declaration& formal,
+    const semantic::ExpressionId actual)
+{
+    using Form = semantic::SpecializedHirActualForm;
+    if (compiled_systemverilog_string_declaration(formal)) {
+        if (const auto text = actual_scope.evaluate_string_expression(actual)) {
+            return std::pair { semantic::systemverilog_string_identity(*text), Form::value };
+        }
+    }
+    const auto expression = actual_scope.find_expression(actual);
+    if (!expression || expression->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto value = expression->vhdl->type.standard == support::StandardDeclaration::string
+        ? std::nullopt
+        : actual_scope.evaluate_vhdl_constant_expression(actual);
+    const auto* const vector = value
+        ? std::get_if<semantic::SpecializedHirVhdlPackedValue>(&*value)
+        : nullptr;
+    if (vector != nullptr && !vector->bits.empty()) {
+        HirSystemVerilogConstant constant;
+        constant.packed = runtime::collapse_to_logic4(
+            runtime::PackedLogic4::from_logic9_msb_string(vector->bits));
+        constant.width = static_cast<std::uint32_t>(vector->bits.size());
+        constant.signed_value = semantic::vhdl_signed_vector(
+            actual_scope, expression->vhdl->type.declared).value_or(false);
+        return std::pair { constant.canonical(), Form::value };
+    }
+    const auto integer = actual_scope.evaluate_integral_expression(actual);
+    if (!integer) {
+        return std::nullopt;
+    }
+    auto form = Form::other;
+    auto identity = compiled_systemverilog_integral_identity(
+        formal, std::to_string(*integer), form);
+    return std::pair { std::move(identity), form };
 }
 
 bool systemverilog_string_actual_incompatible(

@@ -3450,12 +3450,12 @@ std::optional<std::int64_t> Lowerer::hir_vhdl_logic9_position(
         : std::nullopt;
     if (!declaration || declaration->vhdl == nullptr
         || (declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
-            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::generic_constant)
-        || !declaration->vhdl->initializer
-        || *declaration->vhdl->initializer == expression_id) {
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::generic_constant)) {
         return std::nullopt;
     }
-    return hir_vhdl_logic9_position(*declaration->vhdl->initializer);
+    const auto value = hir_constant_initializer(*denoted);
+    return value && *value != expression_id ? hir_vhdl_logic9_position(*value)
+                                            : std::nullopt;
 }
 
 std::optional<std::int64_t> Lowerer::hir_constant_integer(
@@ -4159,16 +4159,10 @@ std::optional<semantic::ExpressionId> Lowerer::hir_constant_initializer(
             = specialized_hir_unit_->specialization().actual_identities;
         const auto actual = std::ranges::find(actuals, declaration_id,
             &semantic::SpecializedHirActualIdentity::declaration);
-        if (actual != actuals.end() && actual->actual_expression) {
-            return actual->actual_expression;
-        }
-        // An actual evaluated at elaboration is read from its signal.
-        if (actual != actuals.end() && actual->vhdl_elaborated_bits) {
-            return std::nullopt;
-        }
-    }
-    if (source.form == semantic::vhdl::DeclarationForm::generic_constant) {
-        return source.initializer;
+        // The default gives the value only without an actual (IEEE 1076-2019
+        // 6.5.6.2); an actual held by its value has no expression here.
+        return actual != actuals.end() ? actual->actual_expression
+                                       : source.initializer;
     }
     // An alias of a whole object without a subtype indication denotes that
     // object with its subtype (IEEE 1076-2008 6.6.2): an alias of a constant
@@ -17469,17 +17463,18 @@ bool Lowerer::hir_expression_is_string(
             && hir_string_binding(*selected, process_scope, true)) {
             return true;
         }
-        // An alias of a STRING constant denotes the constant's value.
+        // An alias of a STRING constant or generic denotes its value.
         if (const auto object = selected ? hir_vhdl_alias_object(*selected) : std::nullopt) {
             const auto constant = specialized_hir_unit_->find_declaration(*object);
             const auto subtype = constant && constant->vhdl != nullptr && constant->vhdl->subtype
                 ? hir_effective_vhdl_subtype(*constant->vhdl->subtype)
                 : std::nullopt;
             if (constant && constant->vhdl != nullptr
-                && constant->vhdl->form == semantic::vhdl::DeclarationForm::constant
-                && constant->vhdl->initializer && subtype
-                && subtype->domain == semantic::vhdl::ValueDomain::string) {
-                return hir_expression_is_string(*constant->vhdl->initializer, process_scope);
+                && (constant->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                    || constant->vhdl->form
+                        == semantic::vhdl::DeclarationForm::generic_constant)
+                && subtype && subtype->domain == semantic::vhdl::ValueDomain::string) {
+                return true;
             }
         }
     }
@@ -26357,11 +26352,12 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             // An unconstrained array constant has the length of its value
             // (IEEE 1076-2008 5.3.2.2).
             // A deferred constant takes its value from the package body.
-            const auto constant_value = declaration->vhdl->initializer
-                ? declaration->vhdl->initializer
-                : declaration->vhdl->form == semantic::vhdl::DeclarationForm::constant
+            const auto constant_value
+                = declaration->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                    || declaration->vhdl->form
+                        == semantic::vhdl::DeclarationForm::generic_constant
                 ? hir_constant_initializer(*selected)
-                : std::nullopt;
+                : declaration->vhdl->initializer;
             if (subtype && subtype->constraints.empty()
                 && (declaration->vhdl->form
                         == semantic::vhdl::DeclarationForm::constant

@@ -12,20 +12,54 @@
 /// The relations of the numeric packages for static operands.
 namespace fsim::semantic {
 
+/// Whether a vector of `type` is a SIGNED (true) or an UNSIGNED (false) of
+/// NUMERIC_STD, NUMERIC_BIT or STD_LOGIC_ARITH, their unresolved forms too;
+/// none for any other type.
+[[nodiscard]] std::optional<bool> vhdl_signed_vector(
+    const SpecializedHirUnit& unit, TypeId type);
+
 /// An operand of a relation: the elements of a vector, leftmost first, or an
 /// integer.
 using VhdlNumericOperand = std::variant<std::string_view, std::int64_t>;
 
-/// The order of the numbers two operands of `function` stand for, negative
-/// when `left` is the lesser and zero when they are equal. `function` is a
-/// relation declared by NUMERIC_STD, NUMERIC_BIT or one of their _UNSIGNED
-/// packages (IEEE 1076-2008 16.8.5.1, 16.8.6), or by STD_LOGIC_ARITH,
-/// STD_LOGIC_SIGNED or STD_LOGIC_UNSIGNED: vectors of different lengths and
-/// an integer compare by value. None for any other function, for a null
-/// vector or a metavalue, and for an integer the package's body rejects or
-/// cuts to the vector's length.
-[[nodiscard]] std::optional<int> vhdl_numeric_order(
+/// The value of a predefined relation of two scalars (IEEE 1076-2019 9.2.3),
+/// 1 for TRUE; none for any other operation.
+template <typename Value>
+[[nodiscard]] std::optional<std::int64_t> evaluate_vhdl_relation(
+    const vhdl::PredefinedOperation operation, const Value left,
+    const Value right)
+{
+    using P = vhdl::PredefinedOperation;
+    switch (operation) {
+    case P::eq:
+        return left == right ? 1 : 0;
+    case P::ne:
+        return left != right ? 1 : 0;
+    case P::lt:
+        return left < right ? 1 : 0;
+    case P::le:
+        return left <= right ? 1 : 0;
+    case P::gt:
+        return left > right ? 1 : 0;
+    case P::ge:
+        return left >= right ? 1 : 0;
+    default:
+        return std::nullopt;
+    }
+}
+
+/// The value of a relation of two numbers, 1 for TRUE. `function` is a relation
+/// declared by NUMERIC_STD, NUMERIC_BIT or one of their _UNSIGNED packages
+/// (IEEE 1076-2008 16.8.5.1, 16.8.6), or by STD_LOGIC_ARITH, STD_LOGIC_SIGNED
+/// or STD_LOGIC_UNSIGNED, and `operation` the predefined one of its symbol:
+/// vectors of different lengths and an integer compare by value. With a null
+/// vector or a metavalue every relation of an IEEE package is FALSE but "/=",
+/// which is TRUE. None for any other function, for such an operand of the
+/// other packages, and for an integer the package's body rejects or cuts to
+/// the vector's length.
+[[nodiscard]] std::optional<std::int64_t> vhdl_numeric_relation(
     const SpecializedHirUnit& unit, const vhdl::Declaration& function,
-    const VhdlNumericOperand& left, const VhdlNumericOperand& right);
+    vhdl::PredefinedOperation operation, const VhdlNumericOperand& left,
+    const VhdlNumericOperand& right);
 
 } // namespace fsim::semantic

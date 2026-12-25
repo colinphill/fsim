@@ -7704,8 +7704,13 @@ provided_type_of_stored_identity(
             if (declaration && declaration->vhdl != nullptr
                 && (declaration->vhdl->form
                         == semantic::vhdl::DeclarationForm::constant
-                    || declaration->vhdl->form
-                        == semantic::vhdl::DeclarationForm::generic_constant)
+                    // A generic has its default only without another actual
+                    // (IEEE 1076-2019 6.5.6.2).
+                    || (declaration->vhdl->form
+                            == semantic::vhdl::DeclarationForm::generic_constant
+                        && (actual == actuals.end()
+                            || actual->actual_expression
+                                == declaration->vhdl->initializer)))
                 && declaration->vhdl->initializer
                 && *declaration->vhdl->initializer != expression_id) {
                 return compiled_vhdl_static_port_value(
@@ -35200,28 +35205,10 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
             association.formal);
         if (formal && formal->systemverilog != nullptr
             && association.expression) {
-            const auto string_value = working_specialization
-                                          .evaluate_string_expression(
-                                              *association.expression);
-            if (compiled_systemverilog_string_declaration(
-                    *formal->systemverilog)
-                && string_value) {
-                identity_value
-                    = semantic::systemverilog_string_identity(
-                        *string_value);
-                identity_form = semantic::SpecializedHirActualForm::value;
-            } else {
-                // The parent is a VHDL unit, so the actual is VHDL.
-                if (const auto value
-                    = working_specialization
-                        .evaluate_integral_expression(
-                            *association.expression)) {
-                    identity_form = semantic::SpecializedHirActualForm::other;
-                    identity_value
-                        = compiled_systemverilog_integral_identity(
-                            *formal->systemverilog,
-                            std::to_string(*value), identity_form);
-                }
+            // The parent is a VHDL unit, so the actual is VHDL.
+            if (auto value = hierarchy_sv_parameters_detail::systemverilog_value_of_vhdl_actual(
+                    working_specialization, *formal->systemverilog, *association.expression)) {
+                std::tie(identity_value, identity_form) = std::move(*value);
             }
         }
         child_actuals.push_back({ association.formal,

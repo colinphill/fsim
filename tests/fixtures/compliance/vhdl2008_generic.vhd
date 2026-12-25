@@ -1275,18 +1275,27 @@ entity vhdl_generic_forwarded_values_leaf is
     recs : pairs := ((1, "0001"), (2, "0010"));
     neg : signed := "1";
     dflt : signed := "111";
-    dagg : signed := ('1', '1', '1'));
+    dagg : signed := ('1', '1', '1');
+    meta : unsigned(2 downto 0) := "1X0");
 end entity;
 
 architecture sim of vhdl_generic_forwarded_values_leaf is
-  signal branch : std_logic_vector(1 to 5) := (others => 'U');
+  signal branch : std_logic_vector(1 to 8) := (others => 'U');
+  signal from_num : unsigned(num'range) := num;
+  alias num_alias is num;
+  alias text_alias is text;
+  constant same_meta : boolean := meta = meta;
 begin
+  c6 : if meta = "100" generate branch(6) <= '1'; else generate branch(6) <= '0'; end generate;
+  c7 : if meta /= 4 generate branch(7) <= '1'; else generate branch(7) <= '0'; end generate;
+  c8 : if meta < 7 generate branch(8) <= '1'; else generate branch(8) <= '0'; end generate;
   c1 : if num > 4 generate branch(1) <= '1'; else generate branch(1) <= '0'; end generate;
   c2 : if num = 10 generate branch(2) <= '1'; else generate branch(2) <= '0'; end generate;
   c3 : if num < "01011" generate branch(3) <= '1'; else generate branch(3) <= '0'; end generate;
   c4 : if neg < 0 generate branch(4) <= '1'; else generate branch(4) <= '0'; end generate;
   c5 : if dflt = -1 generate branch(5) <= '1'; else generate branch(5) <= '0'; end generate;
   process
+    constant lit_bits : std_logic_vector(3 downto 0) := "1010";
   begin
     assert to_string(lit) = "1010" report "stored literal" severity failure;
     assert to_string(agg) & to_string(cat) & to_string(slc) = "101010101010"
@@ -1317,7 +1326,20 @@ begin
       report "open signed default, a literal" severity failure;
     assert dagg = -1 and dagg < 9 and to_integer(dagg) = -1
       report "open signed default, an aggregate" severity failure;
+    for i in 0 to 3 loop
+      assert lit(i) = lit_bits(i) and num(i) = lit_bits(i) and bits(i) = to_bit(lit_bits(i))
+        report "element of a generic at a run-time index" severity failure;
+      assert num_alias(i) = lit_bits(i)
+        report "element of an alias of a generic at a run-time index" severity failure;
+    end loop;
+    assert from_num = "1010" report "signal initialized by a generic" severity failure;
+    for i in text_alias'range loop
+      assert text_alias(i) = text(i) report "element of an alias of a string generic" severity failure;
+    end loop;
+    assert text_alias & "!" = "hello!" report "alias of a string generic" severity failure;
+    assert not same_meta report "NUMERIC_STD equality of equal metavalues" severity failure;
     wait for 1 ns;
+    assert branch(6 to 8) = "010" report "generate: relations of a metavalue" severity failure;
     assert branch(1) = '1' report "generate: unsigned > integer" severity failure;
     assert branch(2) = '1' report "generate: unsigned = integer" severity failure;
     assert branch(3) = '1' report "generate: unsigned < longer vector" severity failure;

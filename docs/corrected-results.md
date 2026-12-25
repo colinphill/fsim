@@ -69,6 +69,16 @@ vector (`g + 1 = 11`) is now an error.
 - **UVM, test class declared in a module.** `run_test` creates the test but
   runs none of its phases, and the log ends with 0 errors. Declare UVM classes
   in a package.
+- **VHDL, expression given to a Verilog parameter.** An expression over a
+  generic, such as `P => u + 1`, can be computed from the default value of the
+  generic. The generic by itself (`P => u`) is right.
+- **VHDL, alias of a constant without a subtype.** With `alias a is c;`,
+  `a * 2` of an UNSIGNED constant and any use of a SIGNED or negative INTEGER
+  one can be wrong. State the subtype: `alias a : signed(3 downto 0) is c;`.
+- **VHDL, configuration specification.** In `generic map (g => not gg)`, `gg`
+  is read as the default value of the component's generic.
+- **VHDL, generic of a block.** A generic with a range of its own has the
+  range of its actual.
 - **SDF, conditional delays.** An entry such as
   `(COND !s (IOPATH a y (7) (7)))` can set the delay of a path that the cell
   has under another condition. Check gate-level timing with conditional

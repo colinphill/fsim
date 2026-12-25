@@ -4,8 +4,10 @@
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace fsim::elaboration::hierarchy_sv_parameters_detail {
 
@@ -21,6 +23,17 @@ namespace fsim::elaboration::hierarchy_sv_parameters_detail {
 [[nodiscard]] std::string compiled_systemverilog_integral_identity(
     const semantic::sv::Declaration& declaration,
     std::string_view display, semantic::SpecializedHirActualForm& form);
+
+// The identity, and what it encodes, of the value the SystemVerilog parameter
+// `formal` gets from an expression of the VHDL unit `actual_scope`: the text
+// of a STRING, the integer of a scalar, or a vector of an array's elements,
+// the leftmost one the most significant and signed as a SIGNED. None for an
+// actual that is not static.
+[[nodiscard]] std::optional<std::pair<std::string, semantic::SpecializedHirActualForm>>
+systemverilog_value_of_vhdl_actual(
+    const semantic::SpecializedHirUnit& actual_scope,
+    const semantic::sv::Declaration& formal,
+    semantic::ExpressionId actual);
 
 // Whether a parameter actual cannot be assigned to its formal (IEEE
 // 1800-2017 6.16): a `string` formal needs a string value, and a value of

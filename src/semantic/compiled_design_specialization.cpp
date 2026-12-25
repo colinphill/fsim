@@ -1856,32 +1856,6 @@ std::optional<std::int64_t> evaluate_vhdl_unary(
     }
 }
 
-// The value of a predefined relation of two scalars (IEEE 1076-2019 9.2.3),
-// 1 for TRUE; none for any other operation.
-template <typename Value>
-std::optional<std::int64_t> evaluate_vhdl_relation(
-    const vhdl::PredefinedOperation operation, const Value left,
-    const Value right)
-{
-    using P = vhdl::PredefinedOperation;
-    switch (operation) {
-    case P::eq:
-        return left == right ? 1 : 0;
-    case P::ne:
-        return left != right ? 1 : 0;
-    case P::lt:
-        return left < right ? 1 : 0;
-    case P::le:
-        return left <= right ? 1 : 0;
-    case P::gt:
-        return left > right ? 1 : 0;
-    case P::ge:
-        return left >= right ? 1 : 0;
-    default:
-        return std::nullopt;
-    }
-}
-
 // The value of a predefined VHDL binary operation (IEEE 1076-2019 9.2.2,
 // 9.2.3, 9.2.5, 9.2.7) of two scalars this evaluator holds as integers
 // (evaluate_vhdl_unary): the integer and physical arithmetic (/ truncates,
@@ -6315,11 +6289,8 @@ private:
                     ? VhdlNumericOperand { std::string_view { value.packed.bits } }
                     : VhdlNumericOperand { value.integer };
             };
-            const auto order = vhdl_numeric_order(
-                unit_, *function->vhdl, operand(*left), operand(*right));
-            const auto value = order
-                ? evaluate_vhdl_relation(operation, *order, 0)
-                : std::nullopt;
+            const auto value = vhdl_numeric_relation(
+                unit_, *function->vhdl, operation, operand(*left), operand(*right));
             return value ? std::optional { vhdl_integer_value(*value) } : std::nullopt;
         }
         if (left->kind != VhdlConstantValue::Kind::packed) {
