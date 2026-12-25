@@ -19665,8 +19665,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     && declaration->vhdl != nullptr
                     ? declaration->vhdl->callable
                     : std::nullopt;
+            // (Its actuals' calls happen too, 9.3.4: none may be impure.)
             const bool eligible = callable && callable->function
-                && callable->pure && callable->defined;
+                && callable->pure && callable->defined
+                && !hir_vhdl_calls_user_function(expression_id, true);
             return eligible;
         }
         if ((source.kind != semantic::vhdl::ExpressionKind::index
@@ -31286,12 +31288,12 @@ report(
             && (vhdl_and_family || source.vhdl(VhdlOperator::or_)
                 || source.vhdl(VhdlOperator::nor))
             && lhs_boolean_domain && rhs_boolean_domain
+            && !hir_vhdl_array_valued(source.operands[0])
+            && !hir_vhdl_array_valued(source.operands[1])
             && ((*lhs_boolean_domain == frontend::ValueDomain::Boolean
                     && *rhs_boolean_domain == frontend::ValueDomain::Boolean)
                 || (*lhs_boolean_domain == frontend::ValueDomain::Bit2
                     && *rhs_boolean_domain == frontend::ValueDomain::Bit2
-                    && !hir_vhdl_array_valued(source.operands[0])
-                    && !hir_vhdl_array_valued(source.operands[1])
                     && hir_expression_width(source.operands[0], hir_process_scope_)
                         == std::optional<std::size_t> { 1U }
                     && hir_expression_width(source.operands[1], hir_process_scope_)

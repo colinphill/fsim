@@ -40,8 +40,10 @@
 -- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- fsim-expect-run: top=vhdl_slice_index_outside_slice_range std=2008
 -- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
+-- fsim-expect-run: top=bf_vhdl_null_slice_direction_in_concatenation std=2008
+-- fsim-expect-text: VHDL slice direction differs
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 19 run-time error designs, each run as its own case (run_runtime_error.cmake).
+-- Topic file: 22 run-time error designs, each run as its own case (run_runtime_error.cmake).
 
 -- ==== vhdl_access_qualified_allocator_dynamic_bounds_20261126 ====
 -- IEEE 1076-2008 9.3.5, 9.3.7, 5.4.1, 5.3.2.2: `new SD'(v)` creates an
@@ -625,6 +627,29 @@ begin
   begin
     wait for 1 ns;
     show(naturals(v));
+    wait;
+  end process;
+end architecture;
+
+-- ==== bf_vhdl_null_slice_direction_in_concatenation ====
+-- A slice of a call's result that runs against its prefix's direction is an
+-- error, a null one too (IEEE 1076-2008 8.5), also as an operand of `&`
+-- whose value has no elements.
+entity bf_vhdl_null_slice_direction_in_concatenation is
+end entity;
+
+architecture sim of bf_vhdl_null_slice_direction_in_concatenation is
+begin
+  process
+    function same(v : bit_vector) return bit_vector is
+    begin
+      return v;
+    end function;
+    variable v : bit_vector(5 downto 0) := "101011";
+    variable r : bit_vector(0 to 0);
+  begin
+    r := same(v)(2 to 1) & '1';
+    report "unexpected: no error";
     wait;
   end process;
 end architecture;

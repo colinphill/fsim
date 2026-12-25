@@ -1044,8 +1044,9 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         = source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
         || source->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal;
     if (const auto shape = contextual
+            // (Of a qualified one, the mark's context: 9.3.5.)
             ? hir_vhdl_contextual_shape(
-                  value, profile.subtype, source->vhdl->scope)
+                  value_id, profile.subtype, source->vhdl->scope)
             : hir_vhdl_shape(value);
         shape && shape->complete()
         && (profile.outer_rank != 0U

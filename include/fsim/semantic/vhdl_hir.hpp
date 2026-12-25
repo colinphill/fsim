@@ -1361,16 +1361,6 @@ struct TypeDefinition {
 /// "" (an array element step, 5.3.2.2) only names "".
 [[nodiscard]] bool same_element_step(std::string_view left, std::string_view right);
 
-/// The positions typing stored for the element suffixes of the selected
-/// name `name` (Name::element_positions; for an element-name choice of a
-/// record aggregate, its one position), read after typing by the reader
-/// `site`, which walks `suffixes` element suffixes. Verify mode
-/// (FSIM_VERIFY_LOOKUP_INDEXES=1): fewer stored positions than `suffixes`
-/// abort naming `site` -- a typing gap, or a copier (specialization,
-/// hierarchy, cache) that dropped them. Never a spelling lookup.
-[[nodiscard]] const std::vector<std::uint32_t>& stored_element_positions(
-    const Name& name, std::size_t suffixes, const char* site);
-
 /// The positions of the elements of record types by lexical identity
 /// (RecordElement::symbol): one table per record type, built on its first
 /// use, so a lookup is O(1). Keyed by TypeDefinition::id within one design;

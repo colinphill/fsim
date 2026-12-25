@@ -3298,9 +3298,10 @@ private:
     lower_hir_vhdl_fill_character(semantic::ExpressionId element);
     [[nodiscard]] runtime::simir::StringRegisterId emit_hir_vhdl_string_fill(
         runtime::simir::RegisterId length, runtime::simir::RegisterId character);
-    // Whether evaluating the expression calls a user-defined function.
+    // Whether evaluating the expression calls a user-defined function; with
+    // `impure`, one declared impure (4.3).
     [[nodiscard]] bool hir_vhdl_calls_user_function(
-        semantic::ExpressionId expression) const;
+        semantic::ExpressionId expression, bool impure = false) const;
     // `p(r) := v` for a predefined STRING slice (written, or `p(x'RANGE)`,
     // 8.5) whose length is known only at run time, of a packed part `p` of
     // an object (`v(i).s`, 8.3) that is not held as text: p's characters
@@ -11761,15 +11762,6 @@ struct HirVhdlStoredSuffix {
 /// a difference aborts naming `site`.
 void verify_hir_vhdl_stored_suffixes(
     const semantic::vhdl::Expression& source, const char* site);
-
-/// The position among `elements` of the element the first suffix of
-/// `suffixes` selects, `suffixes` being the trailing suffixes of the
-/// selected name `source` writes (the current one first, `all` included).
-/// None when typing stored no position for it.
-[[nodiscard]] std::optional<std::size_t> hir_vhdl_suffix_element(
-    const semantic::vhdl::Expression& source, std::string_view suffixes,
-    const std::vector<semantic::vhdl::RecordElement>& elements,
-    const char* site);
 
 /// The position among `elements` of the element the element-name choice
 /// `choice` of a record aggregate names; none when typing stored none.

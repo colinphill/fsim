@@ -287,19 +287,6 @@ bool same_element_step(const std::string_view left, const std::string_view right
     return support::vhdl_symbol(left) == support::vhdl_symbol(right);
 }
 
-const std::vector<std::uint32_t>& stored_element_positions(
-    const Name& name, const std::size_t suffixes, const char* const site)
-{
-    if (lookup_verify_enabled() && name.element_positions.size() < suffixes) {
-        std::fprintf(stderr,
-            "FSIM_VERIFY_LOOKUP_INDEXES: '%s': %zu element suffixes read, %zu "
-            "positions stored\n",
-            name.spelling.c_str(), suffixes, name.element_positions.size());
-        lookup_mismatch(site);
-    }
-    return name.element_positions;
-}
-
 std::optional<std::uint32_t> RecordElementIndex::position(
     const TypeDefinition& record, const support::SymbolId element) const
 {

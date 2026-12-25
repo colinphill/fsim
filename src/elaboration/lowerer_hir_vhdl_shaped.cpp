@@ -439,6 +439,9 @@ std::optional<std::size_t> Lowerer::hir_vhdl_vector_element_width(
                     vhdl_integer_standard()));
         case Builtin::std_standard_string:
             return 8U;
+        case Builtin::std_standard_real_vector:
+        case Builtin::std_standard_time_vector:
+            return 64U;
         default:
             break;
         }
@@ -8542,7 +8545,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_dynamic_slice(
 }
 
 bool Lowerer::hir_vhdl_calls_user_function(
-    const semantic::ExpressionId expression) const
+    const semantic::ExpressionId expression, const bool impure) const
 {
     std::vector<semantic::ExpressionId> pending { expression };
     while (!pending.empty()) {
@@ -8557,7 +8560,15 @@ bool Lowerer::hir_vhdl_calls_user_function(
             || (written.interpretation == semantic::vhdl::Interpretation::function_call
                 && written.predefined_operation == semantic::vhdl::PredefinedOperation::none
                 && written.resolved_standard == support::StandardDeclaration::none)) {
-            return true;
+            const auto called = written.resolved_declaration ? written.resolved_declaration
+                : written.referenced_name ? written.referenced_name->selected : std::nullopt;
+            const auto function = impure && called
+                ? specialized_hir_unit_->find_declaration(*called) : std::nullopt;
+            if (!impure
+                || (function && function->vhdl != nullptr && function->vhdl->callable
+                    && !function->vhdl->callable->pure)) {
+                return true;
+            }
         }
         pending.insert(pending.end(), written.operands.begin(),
             written.operands.end());

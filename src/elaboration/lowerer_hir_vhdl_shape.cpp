@@ -1108,17 +1108,26 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
 
     // What the expression's subtype declares.
     std::optional<HirVhdlShape> result;
-    const auto declared_subtype = hir_vhdl_expression_subtype(expression_id);
+    const auto* const native_function = hir_vhdl_native_callee(expression_id);
+    auto declared_subtype = semantic::vhdl_operator_value_subtype(
+        *specialized_hir_unit_, source, native_function);
     if (declared_subtype) {
-        result = hir_vhdl_subtype_shape(*declared_subtype, scope);
+        declared_subtype = hir_effective_vhdl_subtype(*declared_subtype)
+                               .value_or(*declared_subtype);
+    } else {
+        declared_subtype = hir_vhdl_expression_subtype(expression_id);
     }
-    // What the object and the selections from it supply.
-    std::optional<HirVhdlShape> facts;
     const bool concatenation
         = (source.kind == Kind::concatenation && source.operands.size() >= 2U)
         || (source.kind == Kind::binary
             && source.operator_symbol == support::VhdlOperator::concat
             && source.operands.size() == 2U);
+    // (A concatenation's operands give its elements' bounds, below.)
+    if (declared_subtype && !concatenation) {
+        result = hir_vhdl_subtype_shape(*declared_subtype, scope);
+    }
+    // What the object and the selections from it supply.
+    std::optional<HirVhdlShape> facts;
     // A function call, with or without actuals, has its result's shape
     // (IEEE 1076-2008 10.13).
     // An attribute name (16.2) is no function call: typing's record
@@ -1377,152 +1386,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                     }
                     return std::optional { std::move(member) };
                 };
-                // The written spelling split outside extended identifiers
-                // (`s.\A.b\` has two parts, `\s.t\` one; 15.4.3).
-                const auto written_segments = [&] {
-                    return support::split_vhdl_selected_name(
-                        source.referenced_name
-                                && !source.referenced_name->spelling.empty()
-                            ? std::string_view {
-                                  source.referenced_name->spelling }
-                            : std::string_view { source.text });
-                };
-                const auto by_text = [&]()
-                    -> std::optional<std::optional<HirVhdlShape>> {
-                    const auto segments = written_segments();
-                    const auto root = std::ranges::find_if(segments,
-                        [&](const std::string_view segment) {
-                            // An extended identifier by its decoded
-                            // identity, exactly (15.4.3).
-                            return support::is_extended_vhdl_identifier(
-                                       segment)
-                                ? support::decode_vhdl_identifier(segment)
-                                    == declared->vhdl->name
-                                : same_hir_identifier(
-                                    segment, declared->vhdl->name, true);
-                        });
-                    std::optional<HirVhdlShape> member;
-                    if (root != segments.end() && std::next(root) != segments.end()) {
-                        member = hir_vhdl_subtype_shape(
-                            *declared->vhdl->subtype, scope);
-                        if (member && facts) {
-                            complete_shape(*member, *facts);
-                        } else if (!member) {
-                            // An open subtype (a contextual result's) leaves
-                            // the shape to the object's facts.
-                            member = facts;
-                        }
-                        // The element each suffix selects: the position typing
-                        // stored (Name::element_positions, F-K-V111e; the
-                        // reserved word `all` has none), found among the
-                        // element constraints by the element's lexical
-                        // identifier (15.4.3), never by the suffix's spelling.
-                        const auto is_all = [](const std::string_view step) {
-                            return support::equal_ignoring_ascii_case(step, "all");
-                        };
-                        std::size_t suffixes { };
-                        for (auto step = std::next(root); step != segments.end();
-                             ++step) {
-                            suffixes += is_all(*step) ? 0U : 1U;
-                        }
-                        // Only an object of a record type has element suffixes
-                        // (8.3); the suffix of another object (a method of a
-                        // mirror object, 16.2.3, `v.image`) selects no element.
-                        const auto* const root_type
-                            = declared->vhdl->subtype->type_mark.target.valid()
-                            ? semantic::vhdl_base_type_definition(
-                                  *specialized_hir_unit_,
-                                  declared->vhdl->subtype->type_mark.target)
-                            : nullptr;
-                        const bool record_root = root_type != nullptr
-                            && root_type->form == semantic::vhdl::TypeForm::record;
-                        static const std::vector<std::uint32_t> no_positions;
-                        const auto& positions = source.referenced_name
-                                && record_root
-                            ? semantic::vhdl::stored_element_positions(
-                                  *source.referenced_name, suffixes,
-                                  "lowerer_hir_vhdl_shape.cpp: hir_vhdl_shape "
-                                  "record member walk")
-                            : no_positions;
-                        auto next_position = positions.size() >= suffixes
-                            ? positions.size() - suffixes
-                            : positions.size();
-                        const semantic::vhdl::SubtypeIndication* level
-                            = &*declared->vhdl->subtype;
-                        for (auto step = std::next(root);
-                            member && step != segments.end(); ++step) {
-                            const semantic::vhdl::RecordElement* selected { };
-                            if (!is_all(*step) && level != nullptr
-                                && next_position < positions.size()) {
-                                const auto* const record
-                                    = level->type_mark.target.valid()
-                                    ? semantic::vhdl_base_type_definition(
-                                          *specialized_hir_unit_,
-                                          level->type_mark.target)
-                                    : nullptr;
-                                const auto position = positions[next_position++];
-                                if (record != nullptr
-                                    && position < record->record_elements.size()) {
-                                    selected = &record->record_elements[position];
-                                }
-                            }
-                            level = selected != nullptr ? &selected->subtype
-                                                        : nullptr;
-                            HirVhdlShape element;
-                            for (const auto& constraint : selected == nullptr
-                                     ? std::vector<ElementConstraint> { }
-                                     : constraints_below(
-                                           member->element_constraints,
-                                           semantic::vhdl::
-                                               record_element_identifier(
-                                                   *selected))) {
-                                if (constraint.path.empty()) {
-                                    for (const auto& range :
-                                        constraint.constraints) {
-                                        if (range.kind == RangeKind::array_index
-                                            && range.left && range.right) {
-                                            element.ranges.push_back(
-                                                HirPackedRange { *range.left,
-                                                    *range.right,
-                                                    range.descending });
-                                        }
-                                    }
-                                } else {
-                                    element.element_constraints.push_back(
-                                        constraint);
-                                }
-                            }
-                            member = std::move(element);
-                        }
-                    }
-                    // The old route (verify only).
-                    if (root == segments.end()
-                        || std::next(root) != segments.end()) {
-                        return std::optional { std::move(member) };
-                    }
-                    return std::nullopt;
-                };
-                auto result_facts = keyed();
-                if (semantic::lookup_verify_enabled()) {
-                    const auto old = written_segments().size() > 1U
-                        ? by_text()
-                        : std::nullopt;
-                    const auto summary = [](const auto& value) {
-                        return !value ? -2
-                            : !*value ? -1
-                                      : static_cast<int>((*value)->ranges.size()
-                                            * 1000U
-                                            + (*value)->element_constraints.size());
-                    };
-                    if (summary(old) != summary(result_facts)) {
-                        std::fprintf(stderr,
-                            "hir_vhdl_shape member walk: '%s' keyed %d text %d\n",
-                            source.text.c_str(), summary(result_facts),
-                            summary(old));
-                        semantic::lookup_mismatch("hir_vhdl_shape member walk");
-                    }
-                }
-                if (result_facts) {
+                if (auto result_facts = keyed()) {
                     facts = std::move(*result_facts);
                 }
             }
@@ -1741,7 +1605,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                   || support::is_logical(source.operator_symbol)))
                 || (source.kind == Kind::unary
                     && source.operator_symbol == support::VhdlOperator::not_)
-            ? hir_vhdl_native_callee(expression_id) : nullptr;
+            ? native_function : nullptr;
         native != nullptr) {
         // A logical or shift function of a standard package: the range its
         // body declares for the array operand's length.
@@ -1765,6 +1629,17 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 form, { }, static_cast<std::int64_t>(*length));
             facts.emplace().ranges.push_back(
                 HirPackedRange { range.left, range.right, range.descending });
+        }
+    } else if (native_function != nullptr && source.kind == Kind::binary
+        && (native_function->package_id == semantic::VhdlNativePackage::ieee_numeric_std
+            || native_function->package_id == semantic::VhdlNativePackage::ieee_numeric_bit)
+        && (support::is_sign(source.operator_symbol)
+            || support::is_multiplying(source.operator_symbol))) {
+        // The arithmetic of NUMERIC_STD and NUMERIC_BIT gives SIZE-1 downto 0,
+        // NAU for a null operand (16.8.5.3).
+        if (const auto length = hir_expression_width(expression_id, hir_process_scope_)) {
+            facts.emplace().ranges.push_back(HirPackedRange {
+                static_cast<std::int64_t>(*length) - 1, 0, true });
         }
     } else if (concatenation && !result) {
         // The predefined "&" yields its array operands' type (9.2.5); the
@@ -1824,6 +1699,9 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 result.reset();
             }
         }
+    }
+    if (concatenation && !result && declared_subtype) {
+        result = hir_vhdl_subtype_shape(*declared_subtype, scope);
     }
     if (!result) {
         result = std::move(facts);

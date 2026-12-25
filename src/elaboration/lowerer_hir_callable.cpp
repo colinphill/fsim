@@ -25368,6 +25368,7 @@ bool Lowerer::lower_hir_vhdl_discarded_value(
             rollback_hir_lowering(mark, frames);
         }
     }
+    const bool wrong_direction = hir_vhdl_static_slice_direction_mismatch(expression_id);
     // The ids are copied: lowering a call reads other expressions.
     std::vector<semantic::ExpressionId> evaluated {
         expression->vhdl->operands.begin(), expression->vhdl->operands.end() };
@@ -25381,10 +25382,16 @@ bool Lowerer::lower_hir_vhdl_discarded_value(
             evaluated.push_back(association.value);
         }
     }
-    return std::ranges::all_of(evaluated,
+    const bool lowered = std::ranges::all_of(evaluated,
         [&](const semantic::ExpressionId operand) {
             return lower_hir_vhdl_discarded_value(operand);
         });
+    // A slice that runs the other way from its prefix is an error, a null
+    // one too (8.5).
+    if (lowered && wrong_direction) {
+        lower_hir_vhdl_slice_direction_failure(expression_id);
+    }
+    return lowered;
 }
 
 bool Lowerer::hir_vhdl_declared_function_call(

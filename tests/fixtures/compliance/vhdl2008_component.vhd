@@ -1483,4 +1483,77 @@ begin
     report "PASS";
     wait;
   end process;
+  -- Values of calls whose elements are INTEGER, REAL or BOOLEAN.
+  process
+    type color is (red, green, blue);
+    type colors is array (natural range <>) of color;
+    variable calls : integer := 0;
+    variable flags : boolean_vector(0 to 2) := (false, true, false);
+    variable reals : real_vector(4 to 6) := (1.0, 2.0, 3.0);
+    variable three : integer_vector(1 to 3);
+    variable number : integer;
+    constant pair : integer_vector := (1, 2);
+    constant two_reals : real_vector := (1.0, 2.0);
+    constant three_flags : boolean_vector := (true, false, true);
+    constant no_colors : colors(11 downto 10) := (red, red);
+    constant one_color : colors := no_colors(10 downto 10);
+    function same(x : real_vector) return real_vector is begin return x; end function;
+    function same(x : boolean_vector) return boolean_vector is begin return x; end function;
+    function same(x : colors) return colors is begin return x; end function;
+    impure function tick(k : integer) return integer is
+    begin
+      calls := calls + 1;
+      return k;
+    end function;
+    function first(p : bit_vector; q : integer) return bit_vector is begin return p; end function;
+    function first(p, q : integer) return integer is begin return p; end function;
+    function len(x : bit_vector) return integer is begin return x'length; end function;
+    procedure expect(name : string; got : integer_vector; l, r, last : integer) is
+    begin
+      assert got'left = l and got'right = r and got(got'right) = last
+        report name & integer'image(got'left) & " " & integer'image(got'right) severity failure;
+    end procedure;
+    procedure expect(name : string; got : ints; l, r, last : integer) is
+    begin
+      assert got'left = l and got'right = r and got(got'right) = last
+        report name & integer'image(got'left) & " " & integer'image(got'right) severity failure;
+    end procedure;
+    procedure expect(got : real_vector; l, r : integer; last : real) is
+    begin
+      assert got'left = l and got'right = r and got(got'right) = last
+        report "REAL element behind a call" severity failure;
+    end procedure;
+    procedure expect(got : colors; l, r : integer; last : color) is
+    begin
+      assert got'left = l and got'right = r and got(got'right) = last
+        report "MINIMUM of concatenations" severity failure;
+    end procedure;
+    procedure null_reals is
+      constant empty : real_vector := same(reals(5 to 4));
+      variable copy : empty'subtype := empty;
+      variable declared : real_vector(8 to 7);
+    begin
+      assert copy'left = 5 and copy'right = 4 and copy'length = 0
+        report "empty REAL_VECTOR of a constant's subtype" severity failure;
+      assert declared'left = 8 and declared'length = 0
+        report "empty REAL_VECTOR variable" severity failure;
+    end procedure;
+  begin
+    expect("concatenation of a qualified call: ", integer_vector'(same(pair)) & pair, 0, 3, 2);
+    three := integer_vector'(same(integer_vector'(1, 2, 3)));
+    assert three = (1, 2, 3) report "qualified call assigned" severity failure;
+    expect(same(two_reals) & 3.0, 0, 2, 3.0);
+    flags := same(three_flags) or flags;
+    assert flags = (true, true, true) report "logical operation of BOOLEAN_VECTOR" severity failure;
+    expect(minimum(one_color & blue, green & same(no_colors)), 0, 1, blue);
+    null_reals;
+    expect("converted literal: ", ints(integer_vector'(5, 7, 2)), 0, 2, 2);
+    expect("literal converted and back: ",
+      integer_vector(ints(integer_vector'(5, 7, 2))), 0, 2, 2);
+    number := len(first("101", tick(4)));
+    assert calls = 1 and number = 3 report "call in an unread actual" severity failure;
+    number := first(5, tick(4));
+    assert calls = 2 and number = 5 report "call in an unread scalar's actual" severity failure;
+    wait;
+  end process;
 end architecture;

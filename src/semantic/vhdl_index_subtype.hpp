@@ -41,4 +41,12 @@ using VhdlRangeEvaluator = std::function<std::optional<vhdl_range::ArrayRange>(
     const VhdlRangeEvaluator& evaluate,
     std::optional<std::size_t> dimension = std::nullopt);
 
+/// The subtype of the value an operator gives, its index range open: the
+/// base type typing stored for the node (IEEE 1076-2008 9.2, 12.5). None for
+/// a node that is no operator, that typing left undecided, or whose function
+/// the design declares (`native` null), which gives its own result subtype.
+[[nodiscard]] std::optional<vhdl::SubtypeIndication> vhdl_operator_value_subtype(
+    const SpecializedHirUnit& unit, const vhdl::Expression& expression,
+    const VhdlNativeIntrinsic* native);
+
 } // namespace fsim::semantic

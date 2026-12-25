@@ -241,6 +241,32 @@ vhdl_range::OperatorResultForm vhdl_operator_result_form(
     }
 }
 
+std::optional<vhdl::SubtypeIndication> vhdl_operator_value_subtype(
+    const SpecializedHirUnit& unit, const vhdl::Expression& expression,
+    const VhdlNativeIntrinsic* const native)
+{
+    using Kind = vhdl::TypeIdentity::Kind;
+    if ((expression.kind != vhdl::ExpressionKind::unary
+            && expression.kind != vhdl::ExpressionKind::binary)
+        || (native == nullptr
+            && vhdl::applied_operator(expression).application
+                != vhdl::OperatorApplication::predefined)) {
+        return std::nullopt;
+    }
+    if (expression.type.kind == Kind::standard) {
+        return vhdl::standard_subtype(expression.type.standard);
+    }
+    const auto type = expression.type.kind == Kind::declared
+        ? unit.find_type(expression.type.declared) : std::nullopt;
+    if (!type || type->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    vhdl::SubtypeIndication value;
+    value.type_mark.target = expression.type.declared;
+    value.type_mark.spelling = type->vhdl->name;
+    return value;
+}
+
 std::optional<ArrayRange> vhdl_stored_range(const vhdl::RangeConstraint& range)
 {
     return range.left && range.right && !range.direction_from_bounds
