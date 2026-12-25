@@ -606,7 +606,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
         bounds.push_back(*left);
         bounds.push_back(*right);
         const bool descending = range.direction_from_bounds
-            ? hir_vhdl_range_direction(range, hir_process_scope_)
+            ? hir_vhdl_range_direction(range)
                   .value_or(range.descending)
             : range.descending;
         directions.push_back(descending ? 1U : 0U);

@@ -2514,7 +2514,7 @@ bool Lowerer::initialize_hir_declarations(
                       typed_range->right,
                       typed_range->right_expression);
             const auto descending = typed_range->direction_from_bounds
-                ? hir_vhdl_range_direction(*typed_range, typed_range_scope)
+                ? hir_vhdl_range_direction(*typed_range)
                 : std::optional<bool> { typed_range->descending };
             if (bounds_are_static && descending) {
                 // No captured register is needed here: consumers continue to
@@ -2686,7 +2686,7 @@ bool Lowerer::initialize_hir_declarations(
         const auto range_span = hir_source_span(scalar_range->source);
         const auto range_scope = declaration.vhdl->scope;
         const auto descending = scalar_range->direction_from_bounds
-            ? hir_vhdl_range_direction(*scalar_range, range_scope)
+            ? hir_vhdl_range_direction(*scalar_range)
             : std::optional<bool> { scalar_range->descending };
         // `range a'range` (or 'REVERSE_RANGE) of an array whose bounds are
         // known only at run time has a's direction then (16.2.3): it is
@@ -2803,7 +2803,7 @@ bool Lowerer::initialize_hir_declarations(
             && constraint->direction_from_bounds && constraint->source.valid()
             && constraint->left_expression
             && hir_vhdl_captured_scalar_range(constraint->source) == nullptr
-            && !hir_vhdl_range_direction(*constraint, hir_process_scope_)) {
+            && !hir_vhdl_range_direction(*constraint)) {
             // `string(s'range)` (or 'REVERSE_RANGE) of a STRING `s` whose
             // direction only run time gives (an unconstrained formal's
             // actual's, 4.2.2.2): the direction is `s`'s, read when the
@@ -3692,7 +3692,7 @@ bool Lowerer::initialize_hir_declarations(
                                       // (Or X's own static STRING direction:
                                       // audit r20 R9, `k'reverse_range`.)
                                       const auto direction = hir_vhdl_range_direction(
-                                          range, hir_process_scope_);
+                                          range);
                                       return direction ? direction
                                                        : hir_vhdl_string_prefix_range_direction(range);
                                   }()

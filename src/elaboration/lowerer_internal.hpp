@@ -1761,15 +1761,11 @@ private:
         semantic::ScopeId type_scope,
         std::optional<std::size_t> literal_length,
         std::size_t range_width) const;
-    [[nodiscard]] std::optional<HirPackedRange>
-    hir_vhdl_unconstrained_constant_range(
-        const semantic::vhdl::Declaration& declaration, std::size_t width,
-        semantic::ScopeId process_scope,
-        std::size_t* proven_width = nullptr) const;
+    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_open_value_range(
+        semantic::ExpressionId value,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        semantic::ScopeId scope, std::size_t width) const;
     [[nodiscard]] std::optional<HirPackedRange> hir_expression_range(
-        semantic::ExpressionId expression,
-        semantic::ScopeId process_scope) const;
-    [[nodiscard]] std::optional<HirPackedRange> hir_expression_direct_range(
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope) const;
     // The smallest and largest choices of a named array aggregate without
@@ -2244,10 +2240,13 @@ private:
         const semantic::vhdl::Expression& aggregate) const;
     // `(a to b => e)` or `(a downto b => e)` of a one-dimensional array
     // type, its one choice a range known only at run time: the profile of a
-    // value whose index range is that range (IEEE 1076-2008 9.3.3.3).
+    // value whose index range is that range (IEEE 1076-2008 9.3.3.3); of the
+    // type `context` gives it (a qualified expression's mark), if any.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_range_aggregate_profile(
-        semantic::ExpressionId expression) const;
+        semantic::ExpressionId expression,
+        const std::optional<semantic::vhdl::SubtypeIndication>& context
+        = std::nullopt) const;
     // Whether `expression` is such an aggregate, whatever its context gives
     // its type; and the aggregate as a value of `profile`'s type.
     [[nodiscard]] bool hir_vhdl_shaped_range_aggregate(
@@ -2356,10 +2355,12 @@ private:
     // object of static length (8.5), as a concatenation operand: the
     // prefix's profile (F-K-V142 R4d). With `range_selectors`, also
     // `c(x'RANGE)` whose range only run time gives (KF-1217-61), which only
-    // lower_hir_vhdl_shaped_dynamic_slice lowers.
+    // lower_hir_vhdl_shaped_dynamic_slice lowers. With `static_length`, also
+    // one of known length (`c(i + 2 downto i)`), whose bounds a constant of
+    // an unconstrained subtype takes (6.4.2.2).
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
-        bool range_selectors = false) const;
+        bool range_selectors = false, bool static_length = false) const;
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
         const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span);
@@ -2716,7 +2717,6 @@ private:
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope,
         std::optional<semantic::DeclarationId> selected_body = std::nullopt) const;
-    // The body patterns hir_vhdl_function_result_shape proves first.
     // An integer element of a constant elaborated into a read-only signal.
     [[nodiscard]] std::optional<std::int64_t>
     hir_vhdl_elaborated_constant_element(
@@ -2729,14 +2729,6 @@ private:
     // parameter unit of the call's actuals (K4 B3: the formals have their
     // actuals' static values and index ranges, IEEE 1076-2008 5.3.2.2 e),
     // 14.6 b)), which hir_vhdl_parameter_proof enters.
-    [[nodiscard]] std::optional<HirVhdlFunctionResultShape>
-    hir_vhdl_function_result_proof(semantic::ExpressionId expression,
-        semantic::ScopeId process_scope,
-        std::optional<semantic::DeclarationId> selected_body) const;
-    [[nodiscard]] std::optional<HirVhdlFunctionResultShape>
-    compute_hir_vhdl_function_result_proof(semantic::ExpressionId expression,
-        semantic::ScopeId process_scope,
-        std::optional<semantic::DeclarationId> selected_body) const;
     // The one static shape every return value of the called function has.
     // A partially constrained record result is shaped only for
     // `record_result`; it has no index range.
@@ -2750,7 +2742,7 @@ private:
         semantic::ScopeId process_scope,
         std::optional<semantic::DeclarationId> selected_body,
         bool record_result) const;
-    // Runs `compute` (one of the two proofs above) in the derived parameter
+    // Runs `compute` (the proof above) in the derived parameter
     // unit of the call `expression` makes, memoized in that unit; in the
     // current unit when the call fixes no formal or the unit's budget is
     // spent (a proof there proves less, never another shape: 9.4.3).
@@ -2773,15 +2765,14 @@ private:
     [[nodiscard]] std::optional<bool> hir_vhdl_string_prefix_range_direction(
         const semantic::vhdl::RangeConstraint& range) const;
     [[nodiscard]] std::optional<bool> hir_vhdl_range_direction(
-        const semantic::vhdl::RangeConstraint& range,
-        semantic::ScopeId process_scope) const;
+        const semantic::vhdl::RangeConstraint& range) const;
     // A constraint's direction: its own, or its bounds' for a range written
     // with a range attribute (direction_from_bounds); nullopt if unknown.
     [[nodiscard]] std::optional<bool> hir_vhdl_constraint_descending(
         const semantic::vhdl::RangeConstraint& range) const
     {
         return range.direction_from_bounds
-            ? hir_vhdl_range_direction(range, hir_process_scope_)
+            ? hir_vhdl_range_direction(range)
             : std::optional<bool> { range.descending };
     }
     // The value and subtype of element `element` (LEFT, RIGHT or DIRECTION)
@@ -2796,8 +2787,7 @@ private:
         std::string_view element) const;
     // `range` with folded bounds, a resolved direction and its null flag.
     [[nodiscard]] std::optional<semantic::vhdl::RangeConstraint>
-    hir_vhdl_concrete_range(const semantic::vhdl::RangeConstraint& range,
-        semantic::ScopeId process_scope) const;
+    hir_vhdl_concrete_range(const semantic::vhdl::RangeConstraint& range) const;
     [[nodiscard]] std::optional<std::optional<HirPackedRange>>
     hir_vhdl_callable_formal_range(
         semantic::DeclarationId declaration,
@@ -2911,8 +2901,6 @@ private:
     // The expressions and element types whose shape is being taken.
     mutable support::ActiveSet<std::uint32_t> hir_vhdl_shape_active_;
     mutable support::ActiveSet<std::uint32_t> hir_vhdl_subtype_shape_active_;
-    // Expressions whose range is being taken from the shape service.
-    mutable std::unordered_set<std::uint32_t> hir_vhdl_range_shapes_;
     struct HirConstantSelection {
         std::size_t offset { };
         std::size_t width { };
@@ -3804,19 +3792,11 @@ private:
         const std::optional<semantic::vhdl::SubtypeIndication>& subtype) const;
     // Whether a VHDL STRING subtype resolves through aliases/subtypes to the
     // predefined STD.STANDARD.STRING declaration (or an unshadowed builtin).
-    // The 1 to N range a predefined STRING gives a string literal.
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_string_literal_range(
-        std::string_view value);
     // The index subtype of an array subtype's base type (5.3.2.1), with the
     // bounds this activation gives it: semantic::vhdl_array_index_subtype.
     [[nodiscard]] std::optional<semantic::vhdl_range::IndexSubtype>
     hir_vhdl_array_index_subtype(const semantic::vhdl::SubtypeIndication& subtype,
         std::optional<std::size_t> dimension = std::nullopt) const;
-    // The range a string literal actual gives an unconstrained one-dimensional
-    // array formal: from the index subtype's left bound in its direction.
-    [[nodiscard]] std::optional<HirPackedRange>
-    hir_vhdl_literal_actual_range(semantic::ExpressionId actual,
-        const semantic::vhdl::SubtypeIndication& formal) const;
     // The TO_UNSIGNED/TO_SIGNED truncation warning of NUMERIC_STD
     // arithmetic between a vector and an integer.
     void warn_hir_vhdl_numeric_integer_truncation(
@@ -3841,15 +3821,6 @@ private:
     [[nodiscard]] std::optional<HirVhdlNumericIntegerOperands>
     hir_vhdl_numeric_integer_operands(
         semantic::ExpressionId expression_id) const;
-    // The range of a subtype with exactly one array index constraint.
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_single_index_range(
-        const semantic::vhdl::SubtypeIndication& subtype,
-        semantic::ScopeId use_scope);
-    // A constant with an unconstrained predefined STRING subtype takes the
-    // exact bounds of a direct string-literal initializer; shape is not
-    // inferred through concatenations or function results.
-    [[nodiscard]] std::optional<HirPackedRange>
-    hir_vhdl_constant_string_literal_range(semantic::ExpressionId actual);
     [[nodiscard]] bool hir_vhdl_predefined_string_type(
         const semantic::vhdl::SubtypeIndication& subtype) const;
     // Whether an expression is T'VALUE(X) of STD.STANDARD STRING or a
@@ -6317,11 +6288,6 @@ private:
         const semantic::vhdl::SubtypeIndication& owner,
         const semantic::vhdl::TypeDefinition& definition,
         std::size_t position) const;
-    // The index range of a one-dimensional VHDL array value: its range, or
-    // its shape's where the range service gives none (a null range).
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_index_range(
-        semantic::ExpressionId expression,
-        semantic::ScopeId process_scope) const;
     // The position of the element a vhdl_member node's stored element
     // simple name (marker_argument, lexical form) names in `record`, by
     // lexical identity (IEEE 1076-2019 15.4.3; F-K-V111e).
@@ -8036,12 +8002,10 @@ private:
         semantic::DeclarationId body,
         const std::vector<semantic::DeclarationId>& formals,
         const std::vector<semantic::ExpressionId>& actuals) const;
-    // The static index range a STRING formal of unconstrained subtype
-    // `formal_subtype` takes from `actual` (IEEE 1076-2008 4.2.2.2): the
-    // actual's constraint, a function result's, or 1 to the length of a
-    // predefined concatenation or static value.
-    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_string_actual_range(
-        const semantic::vhdl::SubtypeIndication& formal_subtype,
+    // What `actual` gives a formal of `formal` that leaves index ranges or
+    // element bounds open (IEEE 1076-2008 4.2.2.2, 5.3.2.2), when static.
+    [[nodiscard]] std::optional<HirVhdlShape> hir_vhdl_actual_shape(
+        const semantic::vhdl::SubtypeIndication& formal,
         semantic::ScopeId formal_scope, semantic::ExpressionId actual) const;
     [[nodiscard]] std::optional<HirFunctionCallValue>
     lower_hir_function_call_value(
@@ -9651,7 +9615,7 @@ private:
         }
     };
     // A shape proof of a call lowered in a derived parameter unit
-    // (hir_vhdl_function_result_proof, hir_vhdl_returned_result_shape).
+    // (hir_vhdl_returned_result_shape).
     // Some proofs also read the call's actuals (a STRING actual's bounds, a
     // returned formal's actual), and a constrained formal's actual is not
     // in the unit's key: an entry is one call expression's, in one scope

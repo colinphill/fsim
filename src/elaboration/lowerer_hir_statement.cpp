@@ -7965,7 +7965,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             std::optional<bool> prefix_descending;
             if (prefix_range != nullptr) {
                 prefix_descending = prefix_range->direction_from_bounds
-                    ? hir_vhdl_range_direction(*prefix_range, slice.scope)
+                    ? hir_vhdl_range_direction(*prefix_range)
                     : std::optional { prefix_range->descending };
             }
             const auto target_subtype = hir_vhdl_expression_subtype(*target);
@@ -8007,7 +8007,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             const auto target_left = hir_range_left(target_range);
             const auto target_right = hir_range_right(target_range);
             const auto target_descending = target_range.direction_from_bounds
-                ? hir_vhdl_range_direction(target_range, slice.scope)
+                ? hir_vhdl_range_direction(target_range)
                 : std::optional { target_range.descending };
             if (target_range.kind
                     != semantic::vhdl::RangeKind::array_index
@@ -13245,7 +13245,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         // (KF-1217-4: `vk := (others => c)` of a
                         // `string(kk'range)` was taken as null and dropped).
                         const auto descending = constraint.direction_from_bounds
-                            ? hir_vhdl_range_direction(constraint, hir_process_scope_)
+                            ? hir_vhdl_range_direction(constraint)
                             : std::optional<bool> { constraint.descending };
                         return left && right && descending
                             && (*descending
@@ -23969,235 +23969,30 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (!vhdl_attribute_range
                     && !vhdl_runtime_attribute_bounds
                     && runtime_range_attribute && prefix_id) {
-                    const auto prefix_expression
-                        = specialized_hir_unit_->find_expression(*prefix_id);
+                    // Bounds of the prefix's subtype that only run time gives
+                    // and nothing changes while the loop runs.
                     const auto prefix_subtype
                         = hir_vhdl_expression_subtype(*prefix_id);
-                    const auto prefix_scope = prefix_expression
-                            && prefix_expression->vhdl != nullptr
-                            && prefix_expression->vhdl->scope.valid()
-                        ? prefix_expression->vhdl->scope
-                        : loop_statement.scope;
-                    if (prefix_subtype) {
-                        const auto find_array_definition = [&](
-                                                               semantic::TypeId type_id)
-                            -> const semantic::vhdl::TypeDefinition* {
-                            const auto* const definition
-                                = semantic::vhdl_base_type_definition(
-                                    *specialized_hir_unit_, type_id);
-                            return definition != nullptr
-                                    && definition->form == semantic::vhdl::TypeForm::array
-                                ? definition
-                                : nullptr;
-                        };
-                        auto type_id = prefix_subtype->type_mark.target;
-                        if (!type_id.valid()) {
-                            // The mark as analysis stored it (gate BD2
-                            // K3): a STANDARD row (16.3) has no model type.
-                            if (const auto stored
-                                = hir_resolver().stored_vhdl_type_identity(
-                                    *prefix_subtype, prefix_scope);
-                                stored && stored->type) {
-                                type_id = *stored->type;
-                            }
-                        }
-                        const auto* array_definition
-                            = find_array_definition(type_id);
-                        bool rank_one_array = array_definition != nullptr
-                            && array_definition->array_dimensions.size() == 1U;
-                        if (!rank_one_array && array_definition == nullptr
-                            && hir_vhdl_predefined_string_type(*prefix_subtype)) {
-                            rank_one_array = true;
-                        }
-                        if (!rank_one_array && array_definition == nullptr) {
-                            // STD.STANDARD.BIT_VECTOR is the type the mark
-                            // denotes where it is written (12.4); a type
-                            // that only spells like it is another type.
-                            rank_one_array = prefix_subtype->provided_type
-                                    == semantic::vhdl::ProvidedType::bit_vector
-                                && prefix_subtype->domain
-                                    == semantic::vhdl::ValueDomain::bit2;
-                        }
-                        if (rank_one_array) {
-                            bool range_resolved { };
-                            const auto apply_range = [&](HirPackedRange range) {
-                                if (reverse_range) {
-                                    std::swap(range.left, range.right);
-                                    range.descending = !range.descending;
-                                }
-                                vhdl_attribute_range = range;
-                                vhdl_attribute_descending = range.descending;
-                                range_resolved = true;
-                                const bool null_range = range.descending
-                                    ? range.left < range.right
-                                    : range.left > range.right;
-                                if (null_range) {
-                                    static_loop_iterations = 0U;
-                                    return;
-                                }
-                                const auto distance = index_distance(
-                                    range.left, range.right);
-                                if (distance
-                                    < maximum_runtime_vhdl_for_iterations) {
-                                    static_loop_iterations = std::optional {
-                                        static_cast<std::size_t>(distance + 1U)
-                                    };
-                                } else {
-                                    static_loop_iterations.reset();
-                                }
-                            };
-                            const auto concrete_range = [&](const auto& source)
-                                -> std::optional<HirPackedRange> {
-                                const auto left = hir_range_left(source);
-                                const auto right = hir_range_right(source);
-                                const auto descending
-                                    = source.direction_from_bounds
-                                    ? hir_vhdl_range_direction(
-                                          source, loop_statement.scope)
-                                    : std::optional<bool> { source.descending };
-                                if (!left || !right || !descending) {
-                                    return std::nullopt;
-                                }
-                                return HirPackedRange {
-                                    *left, *right, *descending
-                                };
-                            };
-                            const semantic::vhdl::RangeConstraint* selected_range
-                                = nullptr;
-                            for (const auto& constraint : prefix_subtype->constraints) {
-                                if (constraint.kind
-                                    == semantic::vhdl::RangeKind::array_index) {
-                                    selected_range = &constraint;
-                                    break;
-                                }
-                            }
-                            if (array_definition != nullptr
-                                && array_definition->array_dimensions.size() == 1U
-                                && array_definition->array_dimensions.front().constraint
-                                && (!selected_range
-                                    || (!selected_range->left
-                                        && !selected_range->right
-                                        && !selected_range->left_expression
-                                        && !selected_range->right_expression))) {
-                                selected_range = &*array_definition
-                                                       ->array_dimensions.front()
-                                                       .constraint;
-                            }
-                            if (selected_range != nullptr) {
-                                if (const auto range = concrete_range(*selected_range)) {
-                                    apply_range(*range);
-                                } else if (selected_range->left_expression
-                                    && selected_range->right_expression) {
-                                    const auto descending
-                                        = selected_range->direction_from_bounds
-                                        ? hir_vhdl_range_direction(
-                                              *selected_range,
-                                              loop_statement.scope)
-                                        : std::optional<bool> {
-                                              selected_range->descending
-                                          };
-                                    std::unordered_set<std::uint32_t> left_visiting;
-                                    std::unordered_set<std::uint32_t> right_visiting;
-                                    const auto left_expression = reverse_range
-                                        ? *selected_range->right_expression
-                                        : *selected_range->left_expression;
-                                    const auto right_expression = reverse_range
-                                        ? *selected_range->left_expression
-                                        : *selected_range->right_expression;
-                                    if (descending
-                                        && runtime_bound_is_stable(
-                                            runtime_bound_is_stable,
-                                            left_expression, 0U, left_visiting)
-                                        && runtime_bound_is_stable(
-                                            runtime_bound_is_stable,
-                                            right_expression, 0U, right_visiting)) {
-                                        vhdl_runtime_attribute_bounds = std::pair {
-                                            left_expression, right_expression
-                                        };
-                                        vhdl_attribute_descending = reverse_range
-                                            ? !*descending
-                                            : *descending;
-                                        static_loop_iterations.reset();
-                                        range_resolved = true;
-                                    }
-                                }
-                            }
-                            const auto prefix_declaration
-                                = hir_referenced_declaration(*prefix_id);
-                            if (!range_resolved && prefix_declaration) {
-                                const auto callable_range
-                                    = hir_vhdl_callable_formal_range(
-                                        *prefix_declaration);
-                                if (callable_range) {
-                                    range_resolved = true;
-                                    if (*callable_range) {
-                                        apply_range(**callable_range);
-                                    }
-                                } else {
-                                    const auto binding = hir_runtime_binding(
-                                        *prefix_declaration,
-                                        loop_statement.scope, false);
-                                    if (binding && binding->signal
-                                        && static_cast<std::size_t>(
-                                               hir_signal_info_id(*binding->signal))
-                                            < design_.signal_info_.size()) {
-                                        const auto& actual = design_.signal_info_[static_cast<std::size_t>(
-                                            hir_signal_info_id(*binding->signal))];
-                                        if (actual.vhdl_array
-                                            && actual.vhdl_array->dimensions.size()
-                                                == 1U) {
-                                            const auto& dimension
-                                                = actual.vhdl_array->dimensions.front();
-                                            if (dimension.range) {
-                                                apply_range(HirPackedRange {
-                                                    dimension.range->left,
-                                                    dimension.range->right,
-                                                    dimension.range->descending });
-                                            }
-                                        } else if (actual.packed_range) {
-                                            apply_range(HirPackedRange {
-                                                actual.packed_range->left,
-                                                actual.packed_range->right,
-                                                actual.packed_range->descending });
-                                        }
-                                    }
-                                }
-                            }
-                            if (!range_resolved && prefix_declaration) {
-                                const auto declaration
-                                    = specialized_hir_unit_->find_declaration(
-                                        *prefix_declaration);
-                                if (declaration && declaration->vhdl != nullptr
-                                    && declaration->vhdl->form
-                                        == semantic::vhdl::DeclarationForm::constant) {
-                                    auto value_declaration = *declaration->vhdl;
-                                    value_declaration.initializer
-                                        = hir_constant_initializer(
-                                            *prefix_declaration);
-                                    if (value_declaration.initializer) {
-                                        auto width = hir_expression_width(
-                                            *prefix_id, loop_statement.scope);
-                                        if (!width) {
-                                            width = hir_vhdl_expression_runtime_width(
-                                                *value_declaration.initializer,
-                                                loop_statement.scope);
-                                        }
-                                        const auto value_range
-                                            = hir_vhdl_unconstrained_constant_range(
-                                                value_declaration,
-                                                width.value_or(0U),
-                                                loop_statement.scope);
-                                        if (value_range) {
-                                            apply_range(*value_range);
-                                        }
-                                        // An unconstrained constant's range is the keyed
-                                        // hir_vhdl_unconstrained_constant_range above (an
-                                        // INTEGER index from INTEGER'LEFT, 5.3.2.2): the
-                                        // spelled `standard.integer` fallback that stood here
-                                        // never ran (gate BE H6 close-out, F-BE-STDNAME).
-                                    }
-                                }
-                            }
+                    const auto* const range = prefix_subtype
+                        ? hir_vhdl_indicated_index_constraint(*prefix_subtype)
+                        : nullptr;
+                    const auto descending = range != nullptr
+                        ? hir_vhdl_range_direction(*range) : std::nullopt;
+                    if (descending && range->left_expression
+                        && range->right_expression) {
+                        const auto left = reverse_range
+                            ? *range->right_expression : *range->left_expression;
+                        const auto right = reverse_range
+                            ? *range->left_expression : *range->right_expression;
+                        std::unordered_set<std::uint32_t> left_visiting;
+                        std::unordered_set<std::uint32_t> right_visiting;
+                        if (runtime_bound_is_stable(runtime_bound_is_stable,
+                                left, 0U, left_visiting)
+                            && runtime_bound_is_stable(runtime_bound_is_stable,
+                                right, 0U, right_visiting)) {
+                            vhdl_runtime_attribute_bounds = std::pair { left, right };
+                            vhdl_attribute_descending = reverse_range != *descending;
+                            static_loop_iterations.reset();
                         }
                     }
                 }

@@ -7142,7 +7142,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                     continue;
                 }
                 if (const auto concrete
-                    = hir_vhdl_concrete_range(range, hir_process_scope_)) {
+                    = hir_vhdl_concrete_range(range)) {
                     range = *concrete;
                     range.left_expression.reset();
                     range.right_expression.reset();
@@ -19888,7 +19888,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto left = hir_range_left(constraint);
             const auto right = hir_range_right(constraint);
             if (!left || !right
-                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(constraint, hir_process_scope_))) {
+                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(constraint))) {
                 return std::nullopt;
             }
             const auto distance = index_distance(*left, *right);
@@ -25436,11 +25436,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     && initializer->vhdl->kind
                         == semantic::vhdl::ExpressionKind::aggregate
                     && semantic::vhdl::positional_aggregate(*initializer->vhdl);
-                std::size_t proven_root_width { };
-                const auto occurrence_range
-                    = hir_vhdl_unconstrained_constant_range(
-                        *declaration->vhdl, selection->root_width,
-                        hir_process_scope_, &proven_root_width);
+                const auto shape = hir_vhdl_object_shape(
+                    selection->declaration, hir_process_scope_);
+                const auto occurrence_range = shape && shape->ranges.size() == 1U && !shape->null()
+                    ? shape->ranges.front() : std::nullopt;
                 // Integer-domain scalar arrays do not use the generic packed
                 // array evaluator's bit/logic projection. Validate every
                 // positional leaf here and keep only the root's storage
@@ -25461,9 +25460,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         || element->integer_storage_width == *width)
                     && selection->width == *width
                     && occurrence_range
-                    && proven_root_width == selection->root_width
+                    && (index_distance(occurrence_range->left,
+                            occurrence_range->right) + 1U) * *width
+                        == selection->root_width
                     && positional_aggregate
-                    && selection->root_width % *width == 0U
                     && selection->root_width
                         <= maximum_integer_array_bits) {
                     // The compiler-owned marker is nominal identity, not a
@@ -25945,7 +25945,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const auto left = hir_range_left(range);
                 const auto right = hir_range_right(range);
                 if (!left || !right || range.null
-                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range, hir_process_scope_))) {
+                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range))) {
                     return std::nullopt;
                 }
                 return std::pair { *left, *right };
@@ -26226,7 +26226,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const auto right = hir_range_right(range);
                 if (range.kind != semantic::vhdl::RangeKind::array_index
                     || range.null || !left || !right
-                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range, hir_process_scope_))) {
+                    || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(range))) {
                     return std::nullopt;
                 }
                 if (array->array_dimensions[dimension].constraint) {
@@ -26595,7 +26595,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 && *selected >= std::min(*left, *right)
                 && *selected <= std::max(*left, *right);
             if (!range || range->null || !in_range
-                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(*range, hir_process_scope_))) {
+                || semantic::vhdl_range::may_be_null(*left, *right, hir_vhdl_range_direction(*range))) {
                 return std::nullopt;
             }
             const auto ordinal = index_distance(*selected, *right);
@@ -28575,7 +28575,7 @@ report(
             && hir_expression_width(source.operands.front(), hir_process_scope_)
                     .value_or(0U)
                 == 0U) {
-            const auto prefix_range = hir_vhdl_index_range(
+            const auto prefix_range = hir_expression_range(
                 source.operands.front(), hir_process_scope_);
             const auto left_bound = hir_constant_integer(source.operands[1]);
             const auto right_bound = hir_constant_integer(source.operands[2]);
@@ -28623,7 +28623,7 @@ report(
             && hir_expression_width(source.operands.front(), hir_process_scope_)
                     .value_or(1U)
                 == 0U) {
-            const auto prefix_range = hir_vhdl_index_range(
+            const auto prefix_range = hir_expression_range(
                 source.operands.front(), hir_process_scope_);
             if (prefix_range
                 && (prefix_range->descending
@@ -28848,7 +28848,7 @@ report(
             && (!source_width || *source_width == 0U)
             && result_width && *result_width != 0U
             && *result_width <= std::numeric_limits<std::uint32_t>::max()) {
-            const auto prefix_range = hir_vhdl_index_range(
+            const auto prefix_range = hir_expression_range(
                 source.operands.front(), hir_process_scope_);
             if (prefix_range
                 && (prefix_range->descending
@@ -28878,7 +28878,7 @@ report(
         if (source.index && expression->vhdl != nullptr
             && source.operands.size() == 2U && source_width
             && *source_width == 0U) {
-            const auto prefix_range = hir_vhdl_index_range(
+            const auto prefix_range = hir_expression_range(
                 source.operands.front(), hir_process_scope_);
             if (prefix_range
                 && (prefix_range->descending
@@ -37915,7 +37915,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 const auto left = hir_range_left(range);
                 const auto right = hir_range_right(range);
                 // (A range written as a name: the named range's direction.)
-                const auto descending = hir_vhdl_range_direction(range, hir_process_scope_);
+                const auto descending = hir_vhdl_range_direction(range);
                 return left && right && descending
                     && (*descending ? *left < *right : *left > *right);
             }();
@@ -38002,7 +38002,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 if (!choice) {
                     return NullFit::no;
                 }
-                const auto choice_descending = hir_vhdl_range_direction(*choice, hir_process_scope_);
+                const auto choice_descending = hir_vhdl_range_direction(*choice);
                 if (!choice_descending) {
                     return NullFit::no;
                 }
@@ -41805,7 +41805,7 @@ bool Lowerer::hir_vhdl_null_array_index(
         || node->vhdl->operands.size() < 2U) {
         return false;
     }
-    const auto prefix_range = hir_vhdl_index_range(
+    const auto prefix_range = hir_expression_range(
         node->vhdl->operands.front(), hir_process_scope_);
     return prefix_range
         && (prefix_range->descending
@@ -41832,7 +41832,7 @@ std::optional<semantic::ExpressionId> Lowerer::hir_vhdl_actual_name_fails(
         } else if (expression.kind == semantic::vhdl::ExpressionKind::slice) {
             if (expression.operands.size() == 3U) {
                 const auto length = hir_vhdl_symbolic_slice_length(current);
-                const auto prefix_range = hir_vhdl_index_range(
+                const auto prefix_range = hir_expression_range(
                     expression.operands.front(), hir_process_scope_);
                 if (length && *length != 0U && prefix_range) {
                     const bool null_prefix = prefix_range->descending
@@ -42056,7 +42056,7 @@ bool Lowerer::lower_hir_packed_copy_out(
         const auto rightmost = selected.operands.back();
         const bool dynamic_bounds = !hir_constant_integer(rightmost)
             || (slice && !hir_constant_integer(selected.operands[1]));
-        const auto prefix_range = hir_vhdl_index_range(
+        const auto prefix_range = hir_expression_range(
             prefix, hir_process_scope_);
         const auto prefix_width = hir_expression_width(
             prefix, hir_process_scope_);
@@ -44212,14 +44212,14 @@ Lowerer::hir_vhdl_static_range_slice_outside(
         return std::nullopt;
     }
     // An alias whose subtype indication is absent or unconstrained has
-    // the aliased object's index range (6.6.2), which hir_vhdl_index_range
+    // the aliased object's index range (6.6.2), which hir_expression_range
     // does not give for its name (audit r38 N1: a placeholder 0 downto 0,
     // a false error); its slices are checked where they are lowered.
     if (hir_vhdl_unconstrained_alias_name(node->vhdl->operands.front())) {
         return std::nullopt;
     }
-    auto range = hir_vhdl_index_range(attribute->vhdl->operands.front(), hir_process_scope_);
-    const auto prefix = hir_vhdl_index_range(node->vhdl->operands.front(), hir_process_scope_);
+    auto range = hir_expression_range(attribute->vhdl->operands.front(), hir_process_scope_);
+    const auto prefix = hir_expression_range(node->vhdl->operands.front(), hir_process_scope_);
     if (!range || !prefix) {
         return std::nullopt;
     }
@@ -44296,7 +44296,7 @@ bool Lowerer::hir_vhdl_static_slice_direction_mismatch(
             || attribute->vhdl->operands.size() != 1U) {
             return false;
         }
-        auto range = hir_vhdl_index_range(attribute->vhdl->operands.front(), hir_process_scope_);
+        auto range = hir_expression_range(attribute->vhdl->operands.front(), hir_process_scope_);
         if (!range) {
             return false;
         }

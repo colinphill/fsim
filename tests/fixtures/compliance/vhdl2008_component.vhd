@@ -1,4 +1,4 @@
--- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) top=component_binding_one_base_type(sim) top=component_binding_local_defaults_by_name(sim) std=2008 top=component_binding_generic_map_ports(sim)
+-- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) top=component_binding_one_base_type(sim) top=component_binding_local_defaults_by_name(sim) std=2008 top=component_binding_generic_map_ports(sim) top=bf_vhdl_runtime_range_values(sim)
 -- SPDX-License-Identifier: Apache-2.0
 -- Topic file: 23 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -1368,6 +1368,83 @@ begin
     wait for 1 ns;
     assert q = 45 report "ports of a binding with only a generic map" severity failure;
     assert r = 8 report "port length by a generic, default binding" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_runtime_range_values ====
+-- Values whose index range only run time gives (IEEE 1076-2008): a constant
+-- of an open subtype takes the range of the slice that initializes it
+-- (6.4.2.2, 8.5); a concatenation of converted formals starts at the index
+-- subtype's 'LEFT with the length of both (9.2.5, 9.3.6).
+entity bf_vhdl_runtime_range_values is
+end entity;
+
+architecture sim of bf_vhdl_runtime_range_values is
+  type ints is array (integer range <>) of integer;
+  type posbits is array (positive range <>) of bit;
+  constant table : ints(9 downto 2) := (90, 80, 70, 60, 50, 40, 30, 20);
+  function join(x, y : bit_vector) return posbits is
+  begin
+    return posbits(x) & posbits(y);
+  end function;
+  function join_constant(x, y : bit_vector) return posbits is
+    constant r : posbits := posbits(x) & posbits(y);
+  begin
+    return r;
+  end function;
+begin
+  process
+    variable z : integer := 0;
+    variable v : bit_vector(12 downto 10) := "100";
+    variable w : bit_vector(4 to 6) := "110";
+    variable target : posbits(1 to 6);
+    impure function part return ints is
+      constant q : ints := table(6 + z downto 4 + z);
+    begin
+      assert q'left = 6 + z and q'right = 4 + z report "constant of a slice: range" severity failure;
+      return q;
+    end function;
+    impure function single return ints is
+      constant q : ints := table(6 + z downto 6 + z);
+    begin
+      return q;
+    end function;
+    procedure expect(got : ints; l, r, first : integer) is
+    begin
+      assert got'left = l and got'right = r and got'length = l - r + 1
+        and got(got'left) = first
+        report "run-time slice returned: " & integer'image(got'left) & " "
+          & integer'image(got'right) & " " & integer'image(got(got'left)) severity failure;
+    end procedure;
+    procedure expect_text(s : string; first : integer; text : string) is
+      constant q : string := s(2 + z to 3 + z);
+    begin
+      assert q'left = first and q'right = first + 1 and q = text
+        report "constant string of a run-time slice" severity failure;
+    end procedure;
+    procedure expect_joined(got : posbits; name : string) is
+    begin
+      assert got'left = 1 and got'right = 6 and got'ascending and got = "100110"
+        report name & integer'image(got'left) & integer'image(got'right) severity failure;
+    end procedure;
+  begin
+    for step in 0 to 1 loop
+      z := step;
+      expect(part, 6 + z, 4 + z, 60 + 10 * z);
+      expect(single, 6 + z, 6 + z, 60 + 10 * z);
+    end loop;
+    z := 0;
+    expect_text("abcdef", 2, "bc");
+    z := 1;
+    expect_text("abcdef", 3, "cd");
+    expect_joined(join(v, w), "concatenation of conversions returned:");
+    expect_joined(join_constant(v, w), "constant concatenation of conversions:");
+    target := join(v, w);
+    expect_joined(target, "assigned concatenation of conversions:");
+    assert join(v, w)'length = 6 report "length of a returned concatenation" severity failure;
     report "PASS";
     wait;
   end process;

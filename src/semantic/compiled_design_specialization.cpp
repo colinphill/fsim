@@ -11709,6 +11709,14 @@ private:
             // (IEEE 1076-2008 5.3.2.2, 6.5.6.2): a packed value holds its two bounds, a
             // null one the bounds its producer declares; an array value
             // (STRING, INTEGER_VECTOR, ...) its index bounds.
+            // (An element of open bounds has its own, not the array's: the
+            // elaborated shape gives them.)
+            if (open_index
+                && (prefix->vhdl->kind != vhdl::ExpressionKind::name
+                    || (prefix->vhdl->referenced_name
+                        && !prefix->vhdl->referenced_name->element_positions.empty()))) {
+                return std::nullopt;
+            }
             if (open_index) {
                 const auto bounds = vhdl_constant_index_range(*declaration->vhdl, *subtype);
                 const auto value = bounds ? vhdl_range_attribute(*bounds, attribute)
@@ -11721,63 +11729,13 @@ private:
                     return value;
                 }
             }
-            // A targetless implicit STD.STANDARD.BIT_VECTOR formal is the
-            // one packed representation here whose bit count is also its
-            // array-element count: every element has exactly one BIT. Keep
-            // this fallback scoped to a proven formal identity, and check
-            // retained actual bounds against the packed width before using
-            // that one-bit representation as a length.
-            const auto unconstrained_standard_bit_vector_formal = [&] {
-                if (!range && index == 0U
-                    && attribute == Attribute::length
-                    && declaration_id && declaration
-                    && declaration->vhdl != nullptr
-                    && std::ranges::any_of(
-                        call_frames_, [&](const CallFrame& frame) {
-                            const auto callable
-                                = unit_.find_declaration(frame.callable);
-                            return callable && callable->vhdl != nullptr
-                                && callable->vhdl->callable
-                                && std::ranges::find(
-                                       callable->vhdl->callable->formals,
-                                       *declaration_id)
-                                    != callable->vhdl->callable->formals.end();
-                        })
-                    && subtype != nullptr && subtype->unconstrained
-                    && subtype->constraints.empty()
-                    && subtype->domain == vhdl::ValueDomain::bit2
-                    && !subtype->type_mark.target.valid()) {
-                    // The mark's stored identity (12.3, 16.3): STANDARD's
-                    // BIT_VECTOR, not a declaration that hides it; a subtype
-                    // the front end made up records its predefined array
-                    // type as builtin_type.
-                    if (declaration->vhdl->scope.valid()) {
-                        if (const auto stored = CompiledDesignResolver { unit_ }
-                                .stored_vhdl_type_identity(
-                                    *subtype, declaration->vhdl->scope)) {
-                            return !stored->type
-                                && stored->builtin_type
-                                == vhdl::BuiltinTypeIdentity::
-                                    std_standard_bit_vector;
-                        }
-                    }
-                    return subtype->builtin_type
-                        == vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
-                }
-                return false;
-            }();
-            if (unconstrained_standard_bit_vector_formal) {
-                const auto actual = evaluate_vhdl_declaration(
-                    *declaration_id);
-                if (actual
-                    && actual->kind == VhdlConstantValue::Kind::packed) {
-                    const auto count = actual->packed.bits.size();
-                    if (vhdl_range::bounds_hold(actual->packed.left_bound,
-                            actual->packed.right_bound, count)
-                        && count <= static_cast<std::size_t>(
-                               std::numeric_limits<std::int64_t>::max())) {
-                        return static_cast<std::int64_t>(count);
-                    }
+            // A formal of the running call has its actual's elements (4.2.2.2).
+            if (open_index && attribute == Attribute::length
+                && declaration->vhdl->form == vhdl::DeclarationForm::port
+                && !call_frames_.empty()) {
+                if (const auto actual = vhdl_value_range(
+                        evaluate_vhdl_declaration(*declaration_id))) {
+                    return vhdl_range_attribute(*actual, attribute);
                 }
             }
             if (!range && definition != nullptr

@@ -347,7 +347,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             result.selected = true;
         }
         if (result.width != 1U) {
-            result.range = hir_vhdl_index_range(*expression, hir_process_scope_);
+            result.range = hir_expression_range(*expression, hir_process_scope_);
         }
         record_implicit_signal_dependency(*binding->signal);
         return result;
