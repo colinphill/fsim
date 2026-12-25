@@ -79,8 +79,10 @@ CLAUSES: dict[str, str | None] = {
 }
 _CLAUSE_CITE = r"(?<![\d.]){}(?![\d])"
 
+# A line that starts with && or & continues an expression: its name(...) is a
+# call, not the definition of a function returning a reference.
 _DEFINITION = re.compile(
-    r"^(?:template\s*<[^;{}]*>\s*)?"
+    r"^(?!\s*&)(?:template\s*<[^;{}]*>\s*)?"
     r"(?:(?:static|inline|constexpr|virtual|explicit|\[\[\w+\]\])\s+)*"
     r"[\w:<>,\s\*&]*?[\s\*&]"
     r"(?:[A-Za-z_]\w*::)*(?P<name>[A-Za-z_]\w*)\s*\(", re.M)
@@ -113,7 +115,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_packages.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:type-test": 1, "raw:range-kind-read": 34, "raw:sv-resolver": 71, "raw:verify-branch": 21},
     "src/elaboration/hierarchy_resolution.cpp": {"raw:sv-resolver": 2, "raw:verify-branch": 1},
     "src/elaboration/hierarchy_specify.cpp": {"raw:sv-resolver": 3},
-    "src/elaboration/hierarchy_sv_constant_evaluator.cpp": {"def:sv-layout": 2, "raw:sv-resolver": 25},
+    "src/elaboration/hierarchy_sv_constant_evaluator.cpp": {"def:sv-layout": 1, "raw:sv-resolver": 25},
     "src/elaboration/hierarchy_sv_declarations.cpp": {"raw:verify-branch": 1},
     "src/elaboration/hierarchy_sv_interface_ports.cpp": {"raw:verify-branch": 4},
     "src/elaboration/hierarchy_sv_parameters.cpp": {"raw:sv-resolver": 4, "raw:verify-branch": 1},
@@ -123,42 +125,39 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_vhdl_elaboration_evaluation.cpp": {"raw:range-kind-read": 1},
     "src/elaboration/hierarchy_vhdl_resolution.cpp": {"raw:verify-branch": 1},
     "src/elaboration/lowerer_body_cache.cpp": {"raw:verify-branch": 1},
-    "src/elaboration/lowerer_hir_callable.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 12, "raw:range-kind-read": 7, "raw:sv-resolver": 40, "raw:verify-branch": 30},
-    "src/elaboration/lowerer_hir_capability.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 6, "def:sv-layout": 7, "def:type-test": 1, "def:vhdl-range": 22, "raw:range-kind-read": 57, "raw:sv-resolver": 24, "raw:verify-branch": 51},
+    "src/elaboration/lowerer_hir_callable.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:vhdl-range": 8, "raw:range-kind-read": 6, "raw:sv-resolver": 40, "raw:verify-branch": 30},
+    "src/elaboration/lowerer_hir_capability.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 2, "def:sv-layout": 5, "def:type-test": 1, "def:vhdl-range": 17, "raw:range-kind-read": 47, "raw:sv-resolver": 24, "raw:verify-branch": 51},
     "src/elaboration/lowerer_hir_container.cpp": {"raw:sv-resolver": 3, "raw:verify-branch": 2},
-    "src/elaboration/lowerer_hir_expression.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 2, "def:sv-layout": 4, "def:vhdl-range": 14, "raw:range-kind-read": 38, "raw:sv-resolver": 3, "raw:verify-branch": 17},
+    "src/elaboration/lowerer_hir_expression.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 2, "def:vhdl-range": 7, "raw:range-kind-read": 38, "raw:sv-resolver": 3, "raw:verify-branch": 17},
     "src/elaboration/lowerer_hir_file.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 1, "raw:verify-branch": 2},
     "src/elaboration/lowerer_hir_file_image.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 1},
     "src/elaboration/lowerer_hir_let.cpp": {"raw:sv-resolver": 1},
-    "src/elaboration/lowerer_hir_process.cpp": {"clause:4.2.2.2": 1, "def:vhdl-range": 3, "raw:range-kind-read": 7, "raw:sv-resolver": 3, "raw:verify-branch": 3},
-    "src/elaboration/lowerer_hir_shared_subprogram.cpp": {"clause:4.2.2.2": 1, "def:constant-eval": 2},
-    "src/elaboration/lowerer_hir_statement.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 5, "def:sv-layout": 1, "def:vhdl-range": 7, "raw:range-kind-read": 22, "raw:sv-resolver": 12, "raw:verify-branch": 10},
+    "src/elaboration/lowerer_hir_process.cpp": {"clause:4.2.2.2": 1, "raw:range-kind-read": 7, "raw:sv-resolver": 3, "raw:verify-branch": 3},
+    "src/elaboration/lowerer_hir_shared_subprogram.cpp": {"clause:4.2.2.2": 1},
+    "src/elaboration/lowerer_hir_statement.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:vhdl-range": 2, "raw:range-kind-read": 17, "raw:sv-resolver": 12, "raw:verify-branch": 10},
     "src/elaboration/lowerer_hir_synchronization.cpp": {"raw:sv-resolver": 3},
     "src/elaboration/lowerer_hir_value_path.cpp": {"raw:sv-resolver": 1, "raw:verify-branch": 1},
-    "src/elaboration/lowerer_hir_vhdl_access.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 1, "def:vhdl-range": 9, "raw:range-kind-read": 22, "raw:verify-branch": 1},
+    "src/elaboration/lowerer_hir_vhdl_access.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 6, "raw:range-kind-read": 21, "raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_vhdl_fixed.cpp": {"clause:4.2.2.2": 1, "def:vhdl-range": 6, "raw:range-kind-read": 3},
-    "src/elaboration/lowerer_hir_vhdl_float.cpp": {"def:constant-eval": 2, "def:vhdl-range": 1, "raw:range-kind-read": 1},
+    "src/elaboration/lowerer_hir_vhdl_float.cpp": {"def:constant-eval": 1, "def:vhdl-range": 1, "raw:range-kind-read": 1},
     "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 8, "raw:range-kind-read": 14, "raw:verify-branch": 2},
-    "src/elaboration/lowerer_hir_vhdl_shaped.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 61, "raw:range-kind-read": 12, "raw:verify-branch": 1},
-    "src/elaboration/lowerer_hir_vhdl_shaped_record.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 10, "raw:range-kind-read": 3, "raw:verify-branch": 2},
-    "src/elaboration/lowerer_hir_vhdl_shaped_result.cpp": {"def:vhdl-range": 2},
+    "src/elaboration/lowerer_hir_vhdl_shaped.cpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 48, "raw:range-kind-read": 12, "raw:verify-branch": 1},
+    "src/elaboration/lowerer_hir_vhdl_shaped_record.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 8, "raw:range-kind-read": 3, "raw:verify-branch": 2},
+    "src/elaboration/lowerer_hir_vhdl_shaped_result.cpp": {"def:vhdl-range": 1},
     "src/elaboration/lowerer_hir_vhdl_special.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 1, "raw:sv-resolver": 1, "raw:verify-branch": 10},
-    "src/elaboration/lowerer_hir_vhdl_synopsys_misc.cpp": {"raw:range-kind-read": 1},
     "src/elaboration/lowerer_hir_vhdl_vital.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:vhdl-range": 1, "raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_vhdl_vital_state.cpp": {"raw:verify-branch": 1},
     "src/elaboration/lowerer_hir_vhdl_vital_timing.cpp": {"clause:4.2.2.2": 1},
     "src/elaboration/lowerer_internal.hpp": {"clause:4.2.2.2": 1, "clause:9.2.5": 1, "clause:9.3.3.3": 1, "raw:verify-branch": 1},
     "src/elaboration/systemverilog_template_bindings.hpp": {"raw:sv-resolver": 1},
     "src/elaboration/vhdl_analysis_rules_choice.cpp": {"clause:9.3.3.3": 1, "raw:range-kind-read": 2},
-    "src/elaboration/vhdl_hir_type_validation.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:sv-layout": 2, "def:type-test": 3, "raw:range-kind-read": 15, "raw:sv-resolver": 29, "raw:verify-branch": 4},
-    "src/frontend/class_expression_resolution_calls.cpp": {"def:type-test": 1},
+    "src/elaboration/vhdl_hir_type_validation.cpp": {"clause:4.2.2.2": 1, "clause:9.3.3.3": 1, "def:constant-eval": 1, "def:type-test": 3, "raw:range-kind-read": 15, "raw:sv-resolver": 29, "raw:verify-branch": 4},
     "src/frontend/class_expression_resolution_core.cpp": {"def:type-test": 1},
     "src/frontend/common.cpp": {"def:type-test": 2},
     "src/frontend/verilog_parser_coverage.cpp": {"def:constant-eval": 1},
     "src/runtime/acc_handle.cpp": {"def:type-test": 1},
     "src/runtime/acc_timing.cpp": {"def:type-test": 1},
     "src/runtime/fst_reader.cpp": {"def:type-test": 1},
-    "src/runtime/fst_value_encoder.cpp": {"def:sv-layout": 1},
     "src/runtime/simir_container_algorithms.cpp": {"def:constant-eval": 1},
     "src/runtime/simir_containers_shaped.cpp": {"clause:9.2.5": 1},
     "src/runtime/simir_process_program.cpp": {"clause:4.2.2.2": 1},
@@ -314,7 +313,8 @@ def self_test() -> int:
         "static int fold_add(int a, int b) { return a + b; }\n"
         "int types_match(int a) { return lookup_verify_enabled() ? 1 : 0; }\n"
         "void g() { CompiledDesignResolver {d, u}.resolve_systemverilog(n); }\n"
-        "/* 9.3.3.3 */ int unrelated(int a) { return a; }\n")
+        "/* 9.3.3.3 */ int unrelated(int a) { return a; }\n"
+        "void h() { if (a\n        && hir_vhdl_other_shape(b)) { c(); } }\n")
     counts, _ = count_file("src/elaboration/sample.cpp", sample)
     expected = {"def:vhdl-range": 1, "def:constant-eval": 1,
                 "def:type-test": 1, "raw:range-kind-read": 1,

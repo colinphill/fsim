@@ -274,42 +274,6 @@ VhdlShapedCode Lowerer::shaped_code()
         process_.container_register_types };
 }
 
-semantic::vhdl::SubtypeIndication Lowerer::hir_vhdl_chain_element_subtype(
-    const semantic::vhdl::SubtypeIndication& owner,
-    semantic::vhdl::SubtypeIndication element,
-    const std::string_view step) const
-{
-    std::vector<const semantic::vhdl::SubtypeIndication*> owners;
-    // A deque keeps the addresses `current` and `owners` hold.
-    std::deque<semantic::vhdl::SubtypeIndication> bases;
-    const semantic::vhdl::SubtypeIndication* current = &owner;
-    std::unordered_set<std::uint32_t> visited;
-    while (current != nullptr) {
-        if (!current->element_constraints.empty()) {
-            owners.push_back(current);
-        }
-        if (specialized_hir_unit_ == nullptr
-            || !current->type_mark.target.valid()
-            || !visited.insert(current->type_mark.target.value()).second) {
-            break;
-        }
-        const auto type = specialized_hir_unit_->find_type(
-            current->type_mark.target);
-        if (!type || type->vhdl == nullptr
-            || (type->vhdl->form != semantic::vhdl::TypeForm::subtype
-                && type->vhdl->form != semantic::vhdl::TypeForm::alias)) {
-            break;
-        }
-        bases.push_back(type->vhdl->base);
-        current = &bases.back();
-    }
-    for (auto next = owners.rbegin(); next != owners.rend(); ++next) {
-        element = semantic::vhdl::constrained_element_subtype(
-            **next, step, std::move(element));
-    }
-    return element;
-}
-
 std::optional<std::size_t> Lowerer::hir_vhdl_symbolic_slice_length(
     const semantic::ExpressionId slice_id) const
 {
@@ -461,8 +425,8 @@ std::optional<std::size_t> Lowerer::hir_vhdl_vector_element_width(
                 return std::nullopt;
             }
             const auto element = hir_effective_vhdl_subtype(
-                hir_vhdl_chain_element_subtype(
-                    subtype, *type->vhdl->element_subtype));
+                semantic::vhdl_constrained_member_subtype(
+                    *specialized_hir_unit_, subtype, *type->vhdl->element_subtype));
             return element && element->executable_width
                     && *element->executable_width != 0U
                 ? std::optional { static_cast<std::size_t>(
@@ -595,8 +559,8 @@ Lowerer::hir_vhdl_shaped_profile(
     // the object's shape is its own ranges then its element's.
     std::optional<semantic::vhdl::SubtypeIndication> runtime_element;
     if (!open_array && array != nullptr && array->element_subtype) {
-        auto declared_element = hir_vhdl_chain_element_subtype(
-            subtype, *array->element_subtype);
+        auto declared_element = semantic::vhdl_constrained_member_subtype(
+            *specialized_hir_unit_, subtype, *array->element_subtype);
         const auto element = hir_effective_vhdl_subtype(declared_element);
         if (element
             && std::ranges::any_of(element->constraints,
@@ -689,8 +653,8 @@ Lowerer::hir_vhdl_shaped_profile(
             : semantic::vhdl::ValueDomain::bit2;
         profile.element_subtype.signed_value = integer || time;
     } else {
-        const auto declared_element = hir_vhdl_chain_element_subtype(
-            subtype, *array->element_subtype);
+        const auto declared_element = semantic::vhdl_constrained_member_subtype(
+            *specialized_hir_unit_, subtype, *array->element_subtype);
         // An element of an unconstrained array type takes its index ranges
         // from each object as well (5.3.2.2): an object's shape is its own
         // ranges then its element's, and `v(i)(j)` names a leaf (8.4).
@@ -1991,8 +1955,8 @@ Lowerer::HirVhdlShapedProfile Lowerer::hir_vhdl_shaped_row_profile(
               *specialized_hir_unit_, profile.subtype.type_mark.target)
         : nullptr;
     if (array != nullptr && array->element_subtype) {
-        row.subtype = hir_vhdl_chain_element_subtype(
-            profile.subtype, *array->element_subtype);
+        row.subtype = semantic::vhdl_constrained_member_subtype(
+            *specialized_hir_unit_, profile.subtype, *array->element_subtype);
     }
     return row;
 }
@@ -5324,7 +5288,8 @@ Lowerer::hir_vhdl_runtime_range_profile(
         expression && expression->vhdl != nullptr
         && expression->vhdl->marker == support::ExpressionMarker::vhdl_qualified
         && expression->vhdl->operands.size() == 1U) {
-        const auto subtype = hir_vhdl_expression_subtype(expression_id);
+        const auto subtype = semantic::vhdl_marked_value_subtype(
+            *specialized_hir_unit_, hir_resolver(), expression_id);
         const auto effective = subtype
             ? hir_effective_vhdl_subtype(*subtype) : std::nullopt;
         if (effective && effective->unconstrained) {
@@ -6074,7 +6039,7 @@ Lowerer::hir_vhdl_shaped_extremum_profile(
         profile = hir_vhdl_runtime_range_profile(operands[1]);
     }
     if (!profile) {
-        // Two operands of the same static, not null range give it.
+        // Two operands of the same static, not null range and known width give it.
         const auto typed = hir_vhdl_array_valued(operands[0]) ? operands[0] : operands[1];
         const auto subtype = hir_vhdl_array_valued(typed)
             ? hir_vhdl_expression_subtype(typed)
@@ -6086,7 +6051,8 @@ Lowerer::hir_vhdl_shaped_extremum_profile(
         const auto left = hir_expression_range(operands[0], hir_process_scope_);
         const auto right = hir_expression_range(operands[1], hir_process_scope_);
         if (left && right && left->left == right->left && left->right == right->right
-            && left->descending == right->descending && !left->null_range()) {
+            && left->descending == right->descending && !left->null_range()
+            && hir_vhdl_min_max_shape(expression_id)) {
             return std::nullopt;
         }
         profile = hir_vhdl_shaped_open_profile(*effective, false);
@@ -6694,14 +6660,12 @@ Lowerer::hir_vhdl_shaped_logic_conversion(
     }
     HirVhdlShapedLogicConversion conversion;
     conversion.name = native->name;
-    conversion.ascending = native->name == Name::to_x01
-        || native->name == Name::to_x01z || native->name == Name::to_ux01;
-    const bool bit_result = native->name == Name::to_bitvector;
-    if (!conversion.ascending && !bit_result
-        && native->name != Name::to_stdulogicvector
-        && native->name != Name::to_stdlogicvector) {
+    const auto form = semantic::vhdl_function_result_form(*native);
+    if (!form || native->name == Name::to_01) {
         return std::nullopt;
     }
+    conversion.ascending = *form == semantic::vhdl_range::OperatorResultForm::one_up;
+    const bool bit_result = native->name == Name::to_bitvector;
     // The actuals in the formals' order (typing stored each one's formal):
     // the vector, and TO_BITVECTOR's XMAP.
     for (std::size_t index { }; index < source.operands.size(); ++index) {

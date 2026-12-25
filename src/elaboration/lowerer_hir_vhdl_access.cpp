@@ -415,12 +415,7 @@ void Lowerer::emit_hir_vhdl_access_subtype_check(
     if (!effective) {
         return;
     }
-    std::vector<const semantic::vhdl::RangeConstraint*> ranges;
-    for (const auto& constraint : effective->constraints) {
-        if (constraint.kind == semantic::vhdl::RangeKind::array_index) {
-            ranges.push_back(&constraint);
-        }
-    }
+    const auto ranges = semantic::vhdl::index_ranges(effective->constraints);
     if (ranges.empty()) {
         return;
     }
@@ -530,7 +525,11 @@ std::optional<semantic::vhdl::SubtypeIndication>
 Lowerer::hir_vhdl_designated_subtype(
     const semantic::vhdl::SubtypeIndication& access_subtype) const
 {
-    const auto* type = hir_vhdl_access_type_definition(access_subtype);
+    // (STD.TEXTIO.LINE designates a STRING too, 16.4, though no heap holds it.)
+    const auto* type = specialized_hir_unit_ != nullptr
+        ? hir_vhdl_named_type(*specialized_hir_unit_, access_subtype,
+              semantic::vhdl::TypeForm::access)
+        : nullptr;
     return type != nullptr ? hir_vhdl_access_shape_subtype(*type)
                            : std::nullopt;
 }

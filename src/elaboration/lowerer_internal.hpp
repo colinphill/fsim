@@ -1923,14 +1923,6 @@ private:
     [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
     hir_vhdl_array_index_enumeration_subtype(
         semantic::ExpressionId prefix, std::size_t dimension) const;
-    // `element` constrained by the element constraints along `owner`'s
-    // subtype chain (`t(open)(7 downto 0)`, IEEE 1076-2008 5.3.2.2), the
-    // outermost taking precedence.
-    [[nodiscard]] semantic::vhdl::SubtypeIndication
-    hir_vhdl_chain_element_subtype(
-        const semantic::vhdl::SubtypeIndication& owner,
-        semantic::vhdl::SubtypeIndication element,
-        std::string_view step = { }) const;
     // The length of a VHDL slice whose bounds differ by a constant
     // (`v(i*8+7 downto i*8)`), or nullopt.
     [[nodiscard]] std::optional<std::size_t> hir_vhdl_symbolic_slice_length(
@@ -3831,9 +3823,6 @@ private:
     [[nodiscard]] std::optional<semantic::ExpressionId>
     hir_vhdl_qualified_operand_value(
         semantic::ExpressionId expression_id, bool range_only = false) const;
-    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
-    hir_vhdl_qualified_integer_vector_subtype(
-        semantic::ExpressionId expression) const;
     [[nodiscard]] bool hir_vhdl_runtime_string_prefix(
         semantic::ExpressionId prefix) const;
     // A slice, with its direction written, of such a STRING (`s(2 to 4)`,
@@ -4321,13 +4310,10 @@ private:
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };
         bool signed_value { };
         std::optional<frontend::IntegerRange> integer_range;
-        // The mark of a STD.STANDARD array target, which has no declaration.
-        std::optional<semantic::vhdl::SubtypeIndication> standard_array { };
     };
     [[nodiscard]] std::optional<HirVhdlConversionProfile>
     hir_vhdl_conversion_profile(
-        semantic::ExpressionId expression,
-        std::optional<std::size_t> contextual_width = std::nullopt) const;
+        semantic::ExpressionId expression) const;
     enum class HirVhdlStandardFunctionKind : std::uint8_t {
         bit_conversion,
         logic_conversion,
@@ -5404,10 +5390,6 @@ private:
     hir_vhdl_numeric_array_element(
         const semantic::vhdl::SubtypeIndication& array,
         semantic::ScopeId scope) const;
-    // The subtype of a conversion's operand; a nested conversion to an array
-    // type of STANDARD has that type's mark (9.3.6).
-    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
-    hir_vhdl_conversion_operand_subtype(semantic::ExpressionId operand) const;
     // The width of an operand converted to `target`: elements of an integer
     // and a floating type differ in size, and the result has the operand's
     // element count (9.3.6).
@@ -11554,10 +11536,6 @@ private:
     // length).
     [[nodiscard]] std::optional<HirVhdlIntrinsicProfile>
     hir_vhdl_synopsys_misc_profile(semantic::ExpressionId expression) const;
-    // The constrained subtype (V'length-1 downto 0) of a vector result.
-    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
-    hir_vhdl_synopsys_misc_result_subtype(
-        semantic::ExpressionId expression) const;
     [[nodiscard]] HirVhdlIntrinsicAttempt
     lower_hir_vhdl_synopsys_misc_function(
         semantic::ExpressionId expression, std::size_t expected_width);

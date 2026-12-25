@@ -4968,10 +4968,7 @@ provided_type_of_stored_identity(
                         : frontend::ValueDomain::Logic9;
                     const auto provided
                         = semantic::vhdl_native_provided_type(*native_entry);
-                    result.is_signed
-                        = provided == semantic::vhdl::ProvidedType::numeric_std_signed
-                        || provided
-                            == semantic::vhdl::ProvidedType::numeric_bit_signed;
+                    result.is_signed = semantic::vhdl::is_signed_array(provided);
                 } else {
                     const auto identity = stored_subtype_type_identity(
                         type_resolver, subtype, owner_scope);

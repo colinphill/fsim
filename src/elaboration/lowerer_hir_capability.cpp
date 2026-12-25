@@ -643,29 +643,6 @@ first_class_with_declaration_identity(
             });
     }
 
-    // The native declaration a call's declaration denotes, through
-    // subprogram aliases (IEEE 1076-2019 6.6.3); null when none.
-    const semantic::vhdl::Declaration* native_callee_declaration(
-        const semantic::SpecializedHirUnit& specialization,
-        std::optional<semantic::DeclarationId> id)
-    {
-        for (std::size_t steps = 0; id && steps < 16U; ++steps) {
-            const auto declaration = specialization.find_declaration(*id);
-            if (!declaration || declaration->vhdl == nullptr) {
-                return nullptr;
-            }
-            if (semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
-                return declaration->vhdl;
-            }
-            const auto& target = declaration->vhdl->alias_target;
-            if (!target || !target->selected) {
-                return nullptr;
-            }
-            id = target->selected;
-        }
-        return nullptr;
-    }
-
     struct VhdlEnvironmentTimeRecordMember {
         semantic::vhdl::SubtypeIndication subtype;
         std::size_t offset { };
@@ -16855,69 +16832,6 @@ bool hir_vhdl_unshadowed_integer_vector(
             std_standard_integer_vector;
 }
 
-std::optional<semantic::vhdl::SubtypeIndication>
-Lowerer::hir_vhdl_qualified_integer_vector_subtype(
-    const semantic::ExpressionId expression_id) const
-{
-    if (specialized_hir_unit_ == nullptr
-        || vhdl_standard_ < frontend::VhdlStandard::Vhdl2008) {
-        return std::nullopt;
-    }
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (!expression || expression->vhdl == nullptr
-        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
-        || expression->vhdl->marker
-            != support::ExpressionMarker::vhdl_qualified
-        || expression->vhdl->operands.size() != 1U) {
-        return std::nullopt;
-    }
-
-    semantic::vhdl::SubtypeIndication result;
-    result.type_mark.spelling = expression->vhdl->marker_argument;
-    // The qualifying mark as the analysis stored it (9.3.5, 12.4).
-    result.written_type_mark = expression->vhdl->qualified_type_mark;
-    if (!hir_vhdl_unshadowed_integer_vector(
-            result, expression->vhdl->scope,
-            hir_resolver())) {
-        return std::nullopt;
-    }
-    const auto operand_id = expression->vhdl->operands.front();
-    const auto operand = specialized_hir_unit_->find_expression(operand_id);
-    if (!operand || operand->vhdl == nullptr
-        || operand->vhdl->kind
-            != semantic::vhdl::ExpressionKind::aggregate) {
-        return std::nullopt;
-    }
-    const auto width = hir_vhdl_positional_aggregate_width(
-        operand_id, result);
-    const auto element_width = static_cast<std::size_t>(
-        frontend::vhdl_predefined_integer_storage_width(vhdl_integer_standard()));
-    if (!width || *width == 0U || element_width == 0U
-        || *width % element_width != 0U) {
-        return std::nullopt;
-    }
-    const auto count = *width / element_width;
-    if (count == 0U
-        || static_cast<std::uint64_t>(count - 1U)
-            > static_cast<std::uint64_t>(
-                std::numeric_limits<std::int64_t>::max())) {
-        return std::nullopt;
-    }
-    result.domain = semantic::vhdl::ValueDomain::integer;
-    result.integer_storage_width = static_cast<std::uint8_t>(element_width);
-    result.executable_width = static_cast<std::uint64_t>(*width);
-    result.unconstrained = false;
-    semantic::vhdl::RangeConstraint index_range;
-    index_range.kind = semantic::vhdl::RangeKind::array_index;
-    index_range.left = 0;
-    index_range.right = static_cast<std::int64_t>(count - 1U);
-    index_range.descending = false;
-    index_range.source = expression->vhdl->source;
-    result.constraints.push_back(std::move(index_range));
-    return result;
-}
-
 // Whether a declaration of type `type` is a string: written `string`, by the
 // name of a typedef of it, or by a type parameter where the active
 // specialization binds `string` (IEEE 1800-2017 6.16, 6.18, 8.25).
@@ -17950,7 +17864,8 @@ bool Lowerer::hir_expression_is_string(
             // A CHARACTER operand concatenated with a STRING is an element
             // of the result (IEEE 1076-2008 9.2.5). Literals alone do not
             // fix the type ('0' & "01" may be a BIT_VECTOR), so one operand
-            // must be a STRING or CHARACTER value of known type.
+            // must be a STRING or CHARACTER value of known type, or the context
+            // gave the concatenation its type (`string'('a' & 'b')`, 12.5).
             bool literal_character { };
             bool typed { };
             const auto literal = [&](const semantic::ExpressionId operand,
@@ -17980,7 +17895,10 @@ bool Lowerer::hir_expression_is_string(
                         }
                         return true;
                     });
-            return all && (typed || !literal_character);
+            return all
+                && (typed || !literal_character
+                    || semantic::vhdl_standard_type_is(
+                        source.type, support::StandardDeclaration::string));
         }
         if (source.kind != semantic::vhdl::ExpressionKind::name) {
             return false;
@@ -22500,24 +22418,13 @@ Lowerer::hir_vhdl_numeric_array_element(
         : std::nullopt;
 }
 
-std::optional<semantic::vhdl::SubtypeIndication>
-Lowerer::hir_vhdl_conversion_operand_subtype(
-    const semantic::ExpressionId operand) const
-{
-    if (auto subtype = hir_vhdl_expression_subtype(operand)) {
-        return subtype;
-    }
-    const auto conversion = hir_vhdl_conversion_profile(operand, std::nullopt);
-    return conversion ? conversion->standard_array : std::nullopt;
-}
-
 std::size_t Lowerer::hir_vhdl_converted_array_width(
     const std::size_t operand_width, const semantic::ExpressionId operand,
     const semantic::vhdl::SubtypeIndication& target,
     const semantic::ScopeId scope) const
 {
     const auto to = hir_vhdl_numeric_array_element(target, scope);
-    const auto subtype = to ? hir_vhdl_conversion_operand_subtype(operand)
+    const auto subtype = to ? hir_vhdl_expression_subtype(operand)
                             : std::nullopt;
     const auto from = subtype
         ? hir_vhdl_numeric_array_element(*subtype, scope)
@@ -25736,8 +25643,6 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             return design_.signals_[*signal].initial_value.width();
         }
     }
-    // `T'(a, b)` of an unconstrained array type T has one element per
-    // positional association (IEEE 1076-2008 9.3.3.3, 9.3.5).
     if (const auto qualified = specialized_hir_unit_->find_expression(
             expression_id);
         qualified && qualified->vhdl != nullptr
@@ -25745,60 +25650,19 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         && qualified->vhdl->operands.size() == 1U
         && qualified->vhdl->marker
             == support::ExpressionMarker::vhdl_qualified) {
-        // `T'(aggregate)` of a record type T has the element bounds its
-        // values give (IEEE 1076-2008 9.3.5, 9.3.3.2), not its context's.
-        const auto operand = specialized_hir_unit_->find_expression(
-            qualified->vhdl->operands.front());
-        const auto root = hir_vhdl_composite_root_type(expression_id);
-        if (operand && operand->vhdl != nullptr
-            && operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
-            && root && root->first == semantic::vhdl::TypeForm::record) {
-            semantic::vhdl::SubtypeIndication record;
-            record.type_mark.target = root->second;
-            record.type_mark.spelling = qualified->vhdl->marker_argument;
-            record.written_type_mark = qualified->vhdl->qualified_type_mark;
-            if (const auto completed = hir_vhdl_initialized_object_subtype(
-                    qualified->vhdl->operands.front(), record,
-                    qualified->vhdl->scope.valid() ? qualified->vhdl->scope
-                                                   : process_scope)) {
-                if (const auto width = vhdl_subtype_width(*completed);
-                    width && *width != 0U) {
-                    return width;
-                }
-            }
-        }
         if (const auto value = hir_vhdl_qualified_operand_value(
                 expression_id)) {
             return hir_expression_width(*value, process_scope);
         }
+        // An aggregate or literal qualified by a composite mark has the
+        // bounds of its subtype (9.3.2, 9.3.3, 9.3.5).
         const auto subtype = hir_vhdl_expression_subtype(expression_id);
         const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
                                        : std::nullopt;
-        // A string literal qualified by an unconstrained one-dimensional
-        // array mark has the literal's length (9.3.2, 9.3.5):
-        // `std_logic_vector'("10XZ01UH")` is 8 elements (audit r37 L2: no
-        // width, so neither had a constant initialized by its
-        // concatenation, nor a slice of that constant).
-        if (operand && operand->vhdl != nullptr
-            && operand->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
-            && root && root->first == semantic::vhdl::TypeForm::array
-            && effective && effective->unconstrained
-            && effective->constraints.empty()
-            && effective->element_constraints.empty()) {
-            if (const auto width = hir_expression_width(
-                    qualified->vhdl->operands.front(), process_scope, &*effective);
+        if (effective && hir_vhdl_composite_root_type(expression_id)) {
+            if (const auto width = vhdl_subtype_width(*effective);
                 width && *width != 0U) {
                 return width;
-            }
-        }
-        if (effective && effective->unconstrained
-            && effective->constraints.empty()) {
-            if (const auto bits = hir_vhdl_positional_aggregate_bits(
-                    qualified->vhdl->operands.front(), *effective,
-                    qualified->vhdl->scope.valid() ? qualified->vhdl->scope
-                                                   : process_scope);
-                bits && *bits != 0U) {
-                return bits;
             }
         }
     }
@@ -28767,524 +28631,38 @@ Lowerer::hir_systemverilog_packed_pattern_operand(
 
 std::optional<Lowerer::HirVhdlConversionProfile>
 Lowerer::hir_vhdl_conversion_profile(
-    const semantic::ExpressionId expression_id,
-    const std::optional<std::size_t> contextual_width) const
+    const semantic::ExpressionId expression_id) const
 {
-    // Kept in the profile API for the expression-lowering call site, but the
-    // VHDL type conversion's intrinsic result shape is not context-sized.
-    static_cast<void>(contextual_width);
-    if (specialized_hir_unit_ == nullptr) {
+    // A type conversion or qualified expression (9.3.5, 9.3.6) is held as any
+    // value of its subtype is.
+    if (specialized_hir_unit_ == nullptr
+        || !semantic::vhdl_marked_value_subtype(
+            *specialized_hir_unit_, hir_resolver(), expression_id)) {
         return std::nullopt;
     }
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (!expression || expression->vhdl == nullptr) {
+    const auto value = hir_vhdl_expression_subtype(expression_id);
+    const auto subtype = value ? hir_effective_vhdl_subtype(*value) : std::nullopt;
+    if (!subtype) {
         return std::nullopt;
     }
-    const auto& source = *expression->vhdl;
-    if (source.kind != semantic::vhdl::ExpressionKind::call
-        || source.operands.size() != 1U) {
+    auto width = vhdl_subtype_width(*subtype);
+    if (!width) {
+        // An array whose range only the run knows, but not its length: the
+        // operand's (`T(v(i to i + 3))`).
+        const auto& source = *specialized_hir_unit_->find_expression(expression_id)->vhdl;
+        const auto operand = hir_expression_width(source.operands.front(), source.scope);
+        width = operand ? std::optional { hir_vhdl_converted_array_width(*operand,
+                              source.operands.front(), *subtype, source.scope) }
+                        : std::nullopt;
+    }
+    const auto domain = vhdl_value_domain(semantic::vhdl_array_value_domain(
+        *specialized_hir_unit_, hir_resolver(), *subtype).value_or(subtype->domain));
+    if (!width || *width == 0U || !scalar_domain(domain)) {
         return std::nullopt;
     }
-    // Only a type conversion or qualified expression names a type (9.3.5,
-    // 9.3.6): compile-time typing recorded what every other call node
-    // is (12.5), and its designator is no type mark (12.3).
-    {
-        using Interpretation = semantic::vhdl::Interpretation;
-        if (source.interpretation != Interpretation::none
-            && source.interpretation != Interpretation::conversion
-            && source.interpretation != Interpretation::qualified) {
-            return std::nullopt;
-        }
-    }
-    if (const auto inferred
-        = hir_vhdl_qualified_integer_vector_subtype(expression_id);
-        inferred && inferred->executable_width) {
-        return HirVhdlConversionProfile {
-            static_cast<std::size_t>(*inferred->executable_width),
-            frontend::ValueDomain::Integer,
-            false,
-            std::nullopt,
-        };
-    }
-    const auto type_name = source.marker
-            == support::ExpressionMarker::vhdl_qualified
-        ? std::string_view { source.marker_argument }
-        : std::string_view { source.text };
-    // The type mark as the analysis stored it (12.3, 12.4).
-    const semantic::vhdl::Name* const stored_type_mark = source.marker
-            == support::ExpressionMarker::vhdl_qualified
-        ? (source.qualified_type_mark ? &*source.qualified_type_mark : nullptr)
-        : (source.referenced_name ? &*source.referenced_name : nullptr);
-    // A designator name analysis resolved to a subprogram (a generic
-    // subprogram instance the typing leaves to BD2 V4, 4.4) or to overloads
-    // denotes no type: the call is no type conversion (9.3.6).
-    if (stored_type_mark && stored_type_mark->analyzed) {
-        using Form = semantic::vhdl::DeclarationForm;
-        if (stored_type_mark->selected) {
-            const auto declaration
-                = specialized_hir_unit_->find_declaration(*stored_type_mark->selected);
-            if (!declaration || declaration->vhdl == nullptr
-                || (declaration->vhdl->form != Form::type
-                    && declaration->vhdl->form != Form::subtype
-                    && declaration->vhdl->form != Form::generic_type
-                    && declaration->vhdl->form != Form::alias)) {
-                return std::nullopt;
-            }
-        } else if (!stored_type_mark->overloads.empty()
-            || (stored_type_mark->standard == support::StandardDeclaration::none
-                && stored_type_mark->served_member
-                    == support::VhdlReflectionMember::none)) {
-            // An analyzed name with no stored selection, overload, STANDARD
-            // row or served STD.REFLECTION member denotes only implicitly
-            // declared or STANDARD operations (TO_STRING, 5.7): no type.
-            return std::nullopt;
-        }
-    }
-    const auto selected = hir_vhdl_type_declaration(expression_id);
-    // The STD.STANDARD type or subtype (16.3) the mark denotes, as analysis
-    // stored it (12.3, 12.4): the row is the type's one identity.
-    using SD = support::StandardDeclaration;
-    const bool analyzed_mark = stored_type_mark && stored_type_mark->analyzed;
-    auto row = analyzed_mark ? stored_type_mark->standard : SD::none;
-    // STD.REFLECTION's INDEX types are integer ranges (IEEE 1076-2019
-    // 16.12.3.2): INDEX, NATURAL_INDEX, POSITIVE_INDEX and DIMENSION, the
-    // served member analysis stored on the mark (entity served).
-    if (!selected && stored_type_mark
-        && stored_type_mark->entity == semantic::vhdl::NameEntity::served) {
-        using Reflection = support::VhdlReflectionMember;
-        switch (stored_type_mark->served_member) {
-        case Reflection::index: row = SD::integer; break;
-        case Reflection::natural_index: row = SD::natural; break;
-        case Reflection::positive_index:
-        case Reflection::dimension:
-            row = SD::positive;
-            break;
-        default: break;
-        }
-        // TYPE_CLASS (16.12.2) is an enumeration type: its values are the
-        // literal positions, as the TYPE_CLASS attribute profile lays them.
-        if (support::vhdl_reflection_base_type(stored_type_mark->served_member)
-            == Reflection::type_class) {
-            const auto last = static_cast<std::uint64_t>(
-                support::vhdl_reflection_declaration(
-                    Reflection::class_protected)
-                    .position);
-            return HirVhdlConversionProfile {
-                static_cast<std::size_t>(std::bit_width(last)),
-                frontend::ValueDomain::Bit2, false, std::nullopt
-            };
-        }
-    }
-    if (row == SD::integer || row == SD::natural || row == SD::positive) {
-        const auto width = static_cast<std::size_t>(
-            vhdl_wide_integer_
-                ? 64U
-                : 32U);
-        const auto maximum = width == 64U
-            ? std::numeric_limits<std::int64_t>::max()
-            : static_cast<std::int64_t>(
-                  std::numeric_limits<std::int32_t>::max());
-        return HirVhdlConversionProfile {
-            width,
-            frontend::ValueDomain::Integer,
-            true,
-            row == SD::natural
-                ? std::optional { frontend::IntegerRange {
-                      0, maximum, false } }
-                : row == SD::positive
-                ? std::optional { frontend::IntegerRange {
-                      1, maximum, false } }
-                : std::nullopt,
-        };
-    }
-    if (row == SD::time) {
-        // Physical TIME operands use the simulator's 64-bit tick layout in
-        // every supported VHDL revision. A visible user type named TIME is
-        // resolved below from its own declaration instead.
-        return HirVhdlConversionProfile {
-            64U, frontend::ValueDomain::Integer, true, std::nullopt
-        };
-    }
-    if (row == SD::real) {
-        return HirVhdlConversionProfile {
-            64U, frontend::ValueDomain::Bit2, true, std::nullopt
-        };
-    }
-    if (row == SD::bit) {
-        return HirVhdlConversionProfile {
-            1U, frontend::ValueDomain::Bit2, false, std::nullopt
-        };
-    }
-    if (row == SD::character) {
-        return HirVhdlConversionProfile {
-            8U, frontend::ValueDomain::Bit2, false, std::nullopt
-        };
-    }
-    if (row == SD::boolean) {
-        return HirVhdlConversionProfile {
-            1U, frontend::ValueDomain::Boolean, false, std::nullopt
-        };
-    }
-    // The provided array type the mark's declaration is: the native
-    // 1164, NUMERIC_STD and NUMERIC_BIT vectors by identity (IEEE 1076-2019
-    // 16.7, 16.8), or a projected STD_LOGIC_ARITH array.
-    using Provided = semantic::vhdl::ProvidedType;
-    const auto marked_provided = [&] {
-        const auto declaration = selected
-            ? specialized_hir_unit_->find_declaration(*selected)
-            : std::nullopt;
-        return declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->declared_type
-            ? hir_resolver().vhdl_provided_type_of(
-                  *declaration->vhdl->declared_type)
-            : Provided::none;
-    }();
-    const auto predefined_array_domain = [&]()
-        -> std::optional<frontend::ValueDomain> {
-        switch (marked_provided) {
-        case Provided::std_logic_vector:
-        case Provided::std_ulogic_vector:
-        case Provided::numeric_std_signed:
-        case Provided::numeric_std_unsigned:
-        case Provided::std_logic_arith_signed:
-        case Provided::std_logic_arith_unsigned:
-            return frontend::ValueDomain::Logic9;
-        case Provided::numeric_bit_signed:
-        case Provided::numeric_bit_unsigned:
-            return frontend::ValueDomain::Bit2;
-        default: break;
-        }
-        semantic::vhdl::SubtypeIndication standard_array_mark;
-        standard_array_mark.type_mark.spelling = std::string { type_name };
-        if (stored_type_mark != nullptr) {
-            standard_array_mark.written_type_mark = *stored_type_mark;
-        }
-        const auto identity = hir_vhdl_standard_array_builtin_type(
-            standard_array_mark, source.scope,
-            hir_resolver());
-        return vhdl_standard_array_value_domain(identity);
-    }();
-    if (predefined_array_domain) {
-        const auto operand_width = hir_expression_width(
-            source.operands.front(), source.scope);
-        // VHDL conversions to unconstrained predefined array types preserve
-        // the operand's length; an enclosing comparison or assignment does
-        // not resize the converted value.
-        if (!operand_width || *operand_width == 0U) {
-            return std::nullopt;
-        }
-        semantic::vhdl::SubtypeIndication target_mark;
-        target_mark.type_mark.spelling = std::string { type_name };
-        if (stored_type_mark != nullptr) {
-            target_mark.written_type_mark = *stored_type_mark;
-        }
-        const auto width = hir_vhdl_converted_array_width(*operand_width,
-            source.operands.front(), target_mark, source.scope);
-        // A conversion to NUMERIC_BIT/NUMERIC_STD SIGNED yields a two's
-        // complement value, so TO_INTEGER and RESIZE of it extend and
-        // interpret the sign bit (IEEE 1076-2008 9.3.6, G.2).
-        const bool signed_array
-            = marked_provided == Provided::numeric_std_signed
-            || marked_provided == Provided::numeric_bit_signed
-            || marked_provided == Provided::std_logic_arith_signed;
-        return HirVhdlConversionProfile {
-            width, *predefined_array_domain, signed_array, std::nullopt,
-            std::move(target_mark)
-        };
-    }
-    // A type mark that denotes a generic type of a package instance
-    // (`pi.t'(1)`) has the subtype that instance binds (IEEE 1076-2008
-    // 6.5.7.2); one that denotes a type or subtype of STD.STANDARD or
-    // STD.REFLECTION, which has no declaration (2019 16.3, 16.12), the
-    // subtype its stored row gives, whether the mark is a simple or an
-    // expanded name (12.3, 12.4; gate BD2 K3: never by its spelling).
-    const auto marked = selected
-        ? specialized_hir_unit_->find_declaration(*selected)
-        : std::nullopt;
-    const bool provided_mark = !selected && stored_type_mark
-        && ((analyzed_mark && stored_type_mark->standard != SD::none)
-            || stored_type_mark->entity
-                == semantic::vhdl::NameEntity::served);
-    if ((marked && marked->vhdl != nullptr
-            && marked->vhdl->form
-                == semantic::vhdl::DeclarationForm::generic_type)
-        || provided_mark) {
-        semantic::vhdl::SubtypeIndication mark;
-        mark.type_mark.spelling = std::string { type_name };
-        mark.type_mark.source = source.source;
-        if (stored_type_mark != nullptr) {
-            mark.written_type_mark = *stored_type_mark;
-        }
-        const auto mark_subtype = hir_effective_vhdl_subtype(mark);
-        const auto mark_width = mark_subtype
-            ? vhdl_subtype_width(*mark_subtype)
-            : std::nullopt;
-        if (!mark_subtype || !mark_width || *mark_width == 0U
-            || !scalar_domain(vhdl_value_domain(mark_subtype->domain))) {
-            return std::nullopt;
-        }
-        return HirVhdlConversionProfile {
-            *mark_width,
-            vhdl_value_domain(mark_subtype->domain),
-            mark_subtype->signed_value
-                || mark_subtype->domain
-                    == semantic::vhdl::ValueDomain::integer,
-            vhdl_integer_range(*mark_subtype),
-        };
-    }
-    if (!selected) {
-        return std::nullopt;
-    }
-    const auto declaration = specialized_hir_unit_->find_declaration(
-        *selected);
-    if (!declaration || declaration->vhdl == nullptr
-        || (declaration->vhdl->form
-                != semantic::vhdl::DeclarationForm::type
-            && declaration->vhdl->form
-                != semantic::vhdl::DeclarationForm::subtype)) {
-        return std::nullopt;
-    }
-    auto declared_subtype = declaration->vhdl->subtype;
-    if (!declared_subtype && declaration->vhdl->declared_type) {
-        declared_subtype.emplace();
-        declared_subtype->type_mark.target
-            = *declaration->vhdl->declared_type;
-        declared_subtype->type_mark.spelling
-            = declaration->vhdl->name;
-    }
-    auto subtype = declared_subtype
-        ? hir_effective_vhdl_subtype(*declared_subtype)
-        : std::nullopt;
-    // A subtype declaration (6.3) has no type definition of its own: its
-    // type is the base type of the type mark of its subtype indication.
-    const auto* const definition = declaration->vhdl->declared_type
-        ? semantic::vhdl_base_type_definition(
-              *specialized_hir_unit_, *declaration->vhdl->declared_type)
-        : subtype && subtype->type_mark.target.valid()
-        ? semantic::vhdl_base_type_definition(
-              *specialized_hir_unit_, subtype->type_mark.target)
-        : nullptr;
-    const auto composite_definition = definition != nullptr
-            && (definition->form == semantic::vhdl::TypeForm::array
-                || definition->form == semantic::vhdl::TypeForm::record)
-        ? definition
-        : nullptr;
-    if (subtype && composite_definition != nullptr) {
-        // A composite declaration's nominal subtype can name its base rather
-        // than itself. Fill only missing executable layout fields from the
-        // declaration's own definition while preserving that nominal target.
-        if (subtype->domain == semantic::vhdl::ValueDomain::unknown) {
-            subtype->domain = composite_definition->base.domain;
-        }
-        if (!subtype->executable_width
-            || *subtype->executable_width == 0U) {
-            subtype->executable_width
-                = composite_definition->base.executable_width;
-        }
-    }
-    // A subtype of an unconstrained STANDARD array without a constraint
-    // (`subtype T is BIT_VECTOR`, 6.3) is unconstrained too: T'(v) is v
-    // (9.3.5) and T(v) has v's length (9.3.6), as for the STANDARD mark
-    // itself above (KF-1217-81: `'1' & T'("1011")` took T'(..) as one
-    // element).
-    if (subtype && declaration->vhdl->form == semantic::vhdl::DeclarationForm::subtype
-        && std::ranges::none_of(subtype->constraints,
-            [](const semantic::vhdl::RangeConstraint& constraint) {
-                return constraint.kind == semantic::vhdl::RangeKind::array_index;
-            })) {
-        using Identity = semantic::vhdl::BuiltinTypeIdentity;
-        const auto identity = hir_vhdl_standard_array_builtin_type(
-            *subtype, source.scope, hir_resolver());
-        if (identity != Identity::none && identity != Identity::std_standard_string) {
-            const auto operand_width = hir_expression_width(
-                source.operands.front(), source.scope);
-            if (!operand_width || *operand_width == 0U) {
-                return std::nullopt;
-            }
-            const auto domain = vhdl_standard_array_value_domain(identity)
-                                    .value_or(vhdl_value_domain(subtype->domain));
-            return HirVhdlConversionProfile {
-                hir_vhdl_converted_array_width(*operand_width,
-                    source.operands.front(), *subtype, source.scope),
-                domain, subtype->signed_value, std::nullopt };
-        }
-    }
-    auto width = subtype ? vhdl_subtype_width(*subtype)
-                         : std::nullopt;
-    // A constrained one-dimensional array of a named element type records
-    // its element count as its width; each element occupies the element
-    // subtype's width (`array (0 to 19) of character`, 5.3.2.2).
-    if (subtype && width && composite_definition != nullptr
-        && composite_definition->form == semantic::vhdl::TypeForm::array
-        && composite_definition->array_dimensions.size() == 1U) {
-        const auto& constraint
-            = composite_definition->array_dimensions.front().constraint;
-        auto element_width = hir_vhdl_vector_element_width(*subtype);
-        if (!element_width) {
-            if (const auto characters = hir_vhdl_character_enumeration_elements(
-                    *composite_definition)) {
-                element_width = characters->element_width;
-            }
-        }
-        if (!element_width && composite_definition->element_subtype) {
-            if (const auto element = hir_effective_vhdl_subtype(
-                    *composite_definition->element_subtype)) {
-                element_width = vhdl_subtype_width(*element);
-            }
-        }
-        if (constraint && constraint->left && constraint->right
-            && element_width && *element_width > 1U
-            && (constraint->descending
-                    ? *constraint->left >= *constraint->right
-                    : *constraint->left <= *constraint->right)
-            && support::index_distance(
-                   *constraint->left, *constraint->right)
-                    + 1U
-                == *width) {
-            *width *= *element_width;
-        }
-    }
-    // A conversion to an unconstrained array type keeps its operand's
-    // length (IEEE 1076-2008 9.3.6).
-    const bool unconstrained_target = subtype
-        && composite_definition != nullptr
-        && composite_definition->form == semantic::vhdl::TypeForm::array
-        && subtype->constraints.empty()
-        && std::ranges::any_of(composite_definition->array_dimensions,
-            [](const semantic::vhdl::ArrayDimension& dimension) {
-                return dimension.unconstrained && !dimension.constraint;
-            });
-    if (subtype && (!width || *width == 0U || unconstrained_target)
-        && composite_definition != nullptr
-        && composite_definition->form == semantic::vhdl::TypeForm::array
-        && source.marker != support::ExpressionMarker::vhdl_qualified) {
-        // Only an array operand supplies the index range; a scalar operand
-        // is not closely related and leaves the target indefinite (IEEE
-        // 1076-2019 9.3.6).
-        const auto operand_subtype
-            = hir_vhdl_expression_subtype(source.operands.front());
-        const auto* operand_base = operand_subtype
-                && operand_subtype->type_mark.target.valid()
-            ? semantic::vhdl_base_type_definition(
-                  *specialized_hir_unit_, operand_subtype->type_mark.target)
-            : nullptr;
-        const auto operand_scalar = operand_base != nullptr
-            ? operand_base->form != semantic::vhdl::TypeForm::array
-            : operand_subtype && operand_subtype->constraints.empty()
-                && [&] {
-                       const auto resolver = hir_resolver();
-                       // The scalar type the mark denotes where it is
-                       // written (12.3, 12.4): what the analysis stored.
-                       const auto identity
-                           = resolver.stored_vhdl_type_identity(
-                               *operand_subtype, source.scope);
-                       if (!identity) {
-                           semantic::note_vhdl_unstored_reference(
-                               "Lowerer::hir_vhdl_conversion_profile",
-                               operand_subtype->type_mark.spelling,
-                               source.scope);
-                       }
-                       return identity
-                           && identity->standard_scalar_type
-                               != semantic::CompiledVhdlStandardScalarIdentity::none;
-                   }();
-        if (operand_scalar) {
-            return std::nullopt;
-        }
-        width = hir_expression_width(source.operands.front(), source.scope);
-        if (width) {
-            width = hir_vhdl_converted_array_width(
-                *width, source.operands.front(), *subtype, source.scope);
-        }
-        // A qualified positional aggregate of an unconstrained array type,
-        // `t'(1, 2)`, has one element per association (9.3.3.3).
-        const auto qualified = width
-            ? std::nullopt
-            : specialized_hir_unit_->find_expression(source.operands.front());
-        const auto aggregate = qualified && qualified->vhdl != nullptr
-                && qualified->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::call
-                && qualified->vhdl->marker
-                    == support::ExpressionMarker::vhdl_qualified
-                && qualified->vhdl->operands.size() == 1U
-            ? specialized_hir_unit_->find_expression(
-                  qualified->vhdl->operands.front())
-            : std::nullopt;
-        const auto qualified_type = aggregate
-            ? hir_vhdl_type_declaration(source.operands.front())
-            : std::nullopt;
-        const auto qualified_declaration = qualified_type
-            ? specialized_hir_unit_->find_declaration(*qualified_type)
-            : std::nullopt;
-        const auto qualified_definition = qualified_declaration
-                && qualified_declaration->vhdl != nullptr
-                && qualified_declaration->vhdl->declared_type
-            ? specialized_hir_unit_->find_type(
-                  *qualified_declaration->vhdl->declared_type)
-            : std::nullopt;
-        if (aggregate && aggregate->vhdl != nullptr
-            && aggregate->vhdl->kind
-                == semantic::vhdl::ExpressionKind::aggregate
-            && !aggregate->vhdl->associations.empty()
-            && std::ranges::all_of(aggregate->vhdl->associations,
-                [](const auto& association) {
-                    return association.choices.empty();
-                })
-            && qualified_definition && qualified_definition->vhdl != nullptr
-            && qualified_definition->vhdl->form
-                == semantic::vhdl::TypeForm::array
-            && qualified_definition->vhdl->array_dimensions.size() == 1U
-            && qualified_definition->vhdl->element_subtype) {
-            const auto element = hir_effective_vhdl_subtype(
-                *qualified_definition->vhdl->element_subtype);
-            const auto element_width = element
-                ? vhdl_subtype_width(*element)
-                : std::nullopt;
-            if (element_width && *element_width != 0U) {
-                width = *element_width
-                    * aggregate->vhdl->associations.size();
-            }
-        }
-    }
-    // An array whose layout domain is not recorded has its elements'
-    // domain.
-    if (subtype && subtype->domain == semantic::vhdl::ValueDomain::unknown
-        && composite_definition != nullptr
-        && composite_definition->form == semantic::vhdl::TypeForm::array
-        && composite_definition->element_subtype) {
-        if (const auto element = hir_effective_vhdl_subtype(
-                *composite_definition->element_subtype)) {
-            subtype->domain = element->domain;
-        }
-    }
-    // A conversion to a record type has the target type, with the
-    // operand's index ranges for unconstrained elements (IEEE 1076-2019
-    // 9.3.6); its packed storage is Logic9 unless the subtype records one.
-    if (subtype && composite_definition != nullptr
-        && composite_definition->form == semantic::vhdl::TypeForm::record
-        && source.marker != support::ExpressionMarker::vhdl_qualified) {
-        if (!width || *width == 0U) {
-            if (const auto converted
-                = hir_vhdl_expression_subtype(expression_id)) {
-                width = vhdl_subtype_width(*converted);
-            }
-        }
-        if (subtype->domain == semantic::vhdl::ValueDomain::unknown) {
-            subtype->domain = semantic::vhdl::ValueDomain::logic9;
-        }
-    }
-    if (!subtype || !width || *width == 0U
-        || !scalar_domain(vhdl_value_domain(subtype->domain))) {
-        return std::nullopt;
-    }
-    return HirVhdlConversionProfile {
-        *width,
-        vhdl_value_domain(subtype->domain),
-        subtype->signed_value
-            || subtype->domain == semantic::vhdl::ValueDomain::integer,
-        vhdl_integer_range(*subtype),
-    };
+    return HirVhdlConversionProfile { *width, domain,
+        subtype->signed_value || domain == frontend::ValueDomain::Integer,
+        vhdl_integer_range(*subtype) };
 }
 
 std::optional<std::size_t>
@@ -29716,11 +29094,13 @@ Lowerer::hir_vhdl_standard_function_profile(
     // TO_01, TO_X01, TO_X01Z and TO_UX01, and TO_BITVECTOR,
     // TO_STDLOGICVECTOR and TO_STDULOGICVECTOR, of a null array are null
     // arrays (IEEE 1076-2008 16.7, 16.8.5.3; std_logic_1164-body: the
-    // result has the operand's length; fixed_generic_pkg-body :3218-3310).
+    // result has the operand's length; fixed_generic_pkg-body :3218-3310),
+    // and so are NUMERIC_STD's shifts and rotations (their bodies: NAU, NAS).
     const bool null_vector_conversion
         = native_is({ Name::to_bitvector, Name::to_stdlogicvector,
             Name::to_stdulogicvector });
-    const bool null_mapping = (logic_mapping || null_vector_conversion)
+    const bool null_mapping = (logic_mapping || null_vector_conversion
+                                  || (numeric_shift && !synopsys_shift))
         && operand_width && *operand_width == 0U;
     if (!operand_width
         || (*operand_width == 0U && !reduction && !null_mapping)) {
@@ -30540,234 +29920,21 @@ Lowerer::compute_hir_vhdl_expression_subtype(
     // A user-defined attribute name's value (7.2) is the qualified
     // expression of the attribute declaration's type mark that typing made
     // of it (9.3.5): its subtype is that of any qualified expression.
-    // A conversion to an unconstrained array type has the target type and
-    // the operand's index range (IEEE 1076-2008 9.3.6).
-    if (const auto conversion = specialized_hir_unit_->find_expression(
-            expression_id);
-        conversion && conversion->vhdl != nullptr
-        && conversion->vhdl->kind == semantic::vhdl::ExpressionKind::call
-        && conversion->vhdl->operands.size() == 1U
-        && conversion->vhdl->marker
-            != support::ExpressionMarker::vhdl_qualified) {
-        const auto selected = hir_vhdl_type_declaration(expression_id);
-        const auto declaration = selected
-            ? specialized_hir_unit_->find_declaration(*selected)
-            : std::nullopt;
-        const auto converted_operand = [&] {
-            auto operand = hir_vhdl_expression_subtype(
-                conversion->vhdl->operands.front());
-            if (operand) {
-                if (auto effective = hir_effective_vhdl_subtype(*operand)) {
-                    operand = std::move(effective);
-                }
-            }
-            return operand;
-        };
-        // The type mark denotes an array type or an unconstrained subtype
-        // of one, e.g. VHDL-2008 NUMERIC_STD's `subtype UNSIGNED is
-        // (resolved) UNRESOLVED_UNSIGNED` (16.8.5): a subtype that adds no
-        // index constraint leaves the operand's range (9.3.6).
-        const auto declared_type = [&]()
-            -> std::optional<semantic::CompiledTypeView> {
-            if (!declaration || declaration->vhdl == nullptr
-                || (declaration->vhdl->form
-                        != semantic::vhdl::DeclarationForm::type
-                    && declaration->vhdl->form
-                        != semantic::vhdl::DeclarationForm::subtype)
-                || !declaration->vhdl->declared_type) {
-                return std::nullopt;
-            }
-            auto type_id = *declaration->vhdl->declared_type;
-            std::unordered_set<std::uint32_t> visited;
-            while (type_id.valid() && visited.insert(type_id.value()).second) {
-                const auto type = specialized_hir_unit_->find_type(type_id);
-                if (!type || type->vhdl == nullptr) {
-                    return std::nullopt;
-                }
-                const auto& definition = *type->vhdl;
-                if (definition.form != semantic::vhdl::TypeForm::subtype
-                    && definition.form != semantic::vhdl::TypeForm::alias) {
-                    return type;
-                }
-                if (std::ranges::any_of(definition.base.constraints,
-                        [](const semantic::vhdl::RangeConstraint& range) {
-                            return range.kind
-                                == semantic::vhdl::RangeKind::array_index;
-                        })) {
-                    return std::nullopt;
-                }
-                type_id = definition.base.type_mark.target;
-            }
-            return std::nullopt;
-        }();
-        if (declared_type && declared_type->vhdl != nullptr
-            && declared_type->vhdl->form == semantic::vhdl::TypeForm::array
-            && declared_type->vhdl->array_dimensions.size() == 1U
-            && declared_type->vhdl->array_dimensions.front().unconstrained) {
-            const auto operand = converted_operand();
-            if (operand && operand->constraints.size() == 1U
-                && operand->executable_width) {
-                auto result = *operand;
-                result.type_mark.target = *declaration->vhdl->declared_type;
-                result.type_mark.spelling = declaration->vhdl->name;
-                result.written_type_mark.reset();
-                result.builtin_type = semantic::vhdl::BuiltinTypeIdentity::none;
-                return result;
+    // A conversion or qualified expression has the subtype its type mark
+    // denotes (9.3.5, 9.3.6), and an array or record value the index ranges
+    // that subtype leaves open as the shape rule gives them.
+    if (const auto marked = semantic::vhdl_marked_value_subtype(
+            *specialized_hir_unit_, hir_resolver(), expression_id)) {
+        auto subtype = hir_effective_vhdl_subtype(*marked).value_or(*marked);
+        const auto node = specialized_hir_unit_->find_expression(expression_id);
+        const auto declared = hir_vhdl_subtype_shape(subtype, node->vhdl->scope);
+        if ((declared && !declared->ranges.empty() && !declared->complete())
+            || hir_vhdl_partially_constrained_record(subtype)) {
+            if (const auto shape = hir_vhdl_shape(expression_id)) {
+                apply_hir_vhdl_shape(subtype, *shape, node->vhdl->scope);
             }
         }
-        // So has one to an array type of STD.STANDARD (16.3), whose mark
-        // analysis stored as that row rather than as a declaration
-        // (`integer_vector(p)`); the elements' representations are alike.
-        const auto& mark = conversion->vhdl->referenced_name;
-        const auto row = conversion->vhdl->type.standard;
-        if (!declaration && mark && mark->analyzed && mark->standard == row
-            && conversion->vhdl->type.kind
-                == semantic::vhdl::TypeIdentity::Kind::standard
-            && semantic::vhdl::standard_array_element(row)
-                != support::StandardDeclaration::none) {
-            const auto operand = converted_operand();
-            const auto element
-                = hir_effective_vhdl_subtype(semantic::vhdl::standard_subtype(
-                    semantic::vhdl::standard_array_element(row)));
-            const auto element_width
-                = element ? vhdl_subtype_width(*element) : std::nullopt;
-            if (operand && operand->constraints.size() == 1U
-                && operand->executable_width && element_width
-                && operand->constraints.front().left
-                && operand->constraints.front().right
-                && *operand->executable_width
-                    == (semantic::vhdl_range::is_null(
-                            *operand->constraints.front().left,
-                            *operand->constraints.front().right,
-                            operand->constraints.front().descending)
-                            ? 0U
-                            : *element_width
-                                * (index_distance(
-                                       *operand->constraints.front().left,
-                                       *operand->constraints.front().right)
-                                    + 1U))) {
-                auto result = semantic::vhdl::standard_subtype(row);
-                result.constraints = operand->constraints;
-                result.unconstrained = false;
-                result.executable_width = operand->executable_width;
-                return result;
-            }
-        }
-        // A conversion to a constrained array type or to a record type has
-        // the target type (IEEE 1076-2019 9.3.6). Closely related records
-        // have the same element names, so the operand's element constraints
-        // apply to the result.
-        // A constrained array type declaration may also be held as a
-        // subtype of an anonymous array base (5.3.2.1).
-        const auto* declared_base = declared_type
-                && declared_type->vhdl != nullptr
-                && declared_type->vhdl->form
-                    == semantic::vhdl::TypeForm::subtype
-            ? semantic::vhdl_base_type_definition(
-                  *specialized_hir_unit_, *declaration->vhdl->declared_type)
-            : nullptr;
-        const auto constrained_array = declared_type
-            && declared_type->vhdl != nullptr
-            && ((declared_type->vhdl->form == semantic::vhdl::TypeForm::array
-                    && !declared_type->vhdl->array_dimensions.empty()
-                    && std::ranges::none_of(
-                        declared_type->vhdl->array_dimensions,
-                        [](const auto& dimension) {
-                            return dimension.unconstrained;
-                        }))
-                || (declared_base != nullptr
-                    && declared_base->form
-                        == semantic::vhdl::TypeForm::array
-                    && !declared_type->vhdl->base.constraints.empty()));
-        const auto record = declared_type && declared_type->vhdl != nullptr
-            && declared_type->vhdl->form == semantic::vhdl::TypeForm::record;
-        if (constrained_array || record) {
-            semantic::vhdl::SubtypeIndication result;
-            result.type_mark.target = *declaration->vhdl->declared_type;
-            result.type_mark.spelling = declaration->vhdl->name;
-            if (record) {
-                const auto operand = converted_operand();
-                // An unconstrained array element takes the index range of
-                // the operand's element of the same name.
-                const auto* operand_record = operand
-                        && operand->type_mark.target.valid()
-                    ? semantic::vhdl_base_type_definition(
-                          *specialized_hir_unit_, operand->type_mark.target)
-                    : nullptr;
-                if (operand_record != nullptr
-                    && operand_record->form
-                        == semantic::vhdl::TypeForm::record) {
-                    const auto operand_symbols = hir_vhdl_element_symbols(
-                        operand_record->record_elements);
-                    for (const auto& element :
-                        declared_type->vhdl->record_elements) {
-                        const auto declared = hir_effective_vhdl_subtype(
-                            element.subtype);
-                        if (!declared || vhdl_subtype_width(*declared)) {
-                            continue;
-                        }
-                        const auto position = hir_vhdl_matching_element(
-                            operand_symbols, operand_record->record_elements,
-                            element,
-                            "lowerer_hir_capability.cpp: "
-                            "compute_hir_vhdl_expression_subtype conversion");
-                        if (!position) {
-                            continue;
-                        }
-                        const auto match
-                            = operand_record->record_elements.begin()
-                            + static_cast<std::ptrdiff_t>(*position);
-                        const auto actual = hir_effective_vhdl_subtype(
-                            semantic::vhdl::constrained_element_subtype(
-                                *operand, *match));
-                        if (actual && !actual->constraints.empty()) {
-                            result.element_constraints.push_back({
-                                { std::string { semantic::vhdl::record_element_identifier(
-                                    element) } },
-                                actual->constraints });
-                        }
-                    }
-                }
-            }
-            if (auto effective = hir_effective_vhdl_subtype(result)) {
-                return effective;
-            }
-        }
-    }
-    // Predefined MINIMUM(L, R) returns their type; MINIMUM(A) of an array
-    // returns its element type (IEEE 1076-2008 5.3.2.4).
-    if (const auto shape = hir_vhdl_min_max_shape(expression_id)) {
-        const auto expression = specialized_hir_unit_->find_expression(
-            expression_id);
-        const auto& operands = expression->vhdl->operands;
-        if (!shape->array && operands.size() == 2U) {
-            auto subtype = hir_vhdl_expression_subtype(operands[0]);
-            if (!subtype) {
-                subtype = hir_vhdl_expression_subtype(operands[1]);
-            }
-            // Of arrays, the operand that is less or greater gives the index
-            // range: known here only when both have the same.
-            return subtype && hir_vhdl_shaped_extremum_profile(expression_id)
-                ? semantic::vhdl::without_index_range(*subtype)
-                : subtype;
-        }
-        if (shape->array && operands.size() == 1U) {
-            auto array_subtype = hir_vhdl_expression_subtype(operands[0]);
-            if (array_subtype) {
-                if (auto effective = hir_effective_vhdl_subtype(
-                        *array_subtype)) {
-                    array_subtype = std::move(effective);
-                }
-            }
-            const auto* array = array_subtype
-                    && array_subtype->type_mark.target.valid()
-                ? vhdl_array_definition(*specialized_hir_unit_,
-                      array_subtype->type_mark.target)
-                : nullptr;
-            if (array != nullptr && array->element_subtype) {
-                return hir_effective_vhdl_subtype(*array->element_subtype);
-            }
-        }
+        return subtype;
     }
     // `T'HIGH`, `T'LOW`, `T'LEFT` and `T'RIGHT` of a scalar type T are
     // values of T (IEEE 1076-2008 16.2.2).
@@ -30807,21 +29974,10 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         if (!prefix) {
             prefix = hir_vhdl_type_actual(prefix_id);
         }
-        if (prefix) {
-            if (auto effective = hir_effective_vhdl_subtype(*prefix)) {
-                prefix = std::move(effective);
-            }
-        }
-        const auto* array = prefix && prefix->type_mark.target.valid()
-            ? vhdl_array_definition(
-                  *specialized_hir_unit_, prefix->type_mark.target)
-            : nullptr;
-        if (array == nullptr || !array->element_subtype) {
-            return std::nullopt;
-        }
-        return hir_effective_vhdl_subtype(
-            semantic::vhdl::constrained_element_subtype(
-                *prefix, "", *array->element_subtype));
+        const auto declared = prefix
+            ? semantic::vhdl_array_element_subtype(*specialized_hir_unit_, *prefix)
+            : std::nullopt;
+        return declared ? hir_effective_vhdl_subtype(*declared) : std::nullopt;
     }
     // STD.ENV TIME_TO_SECONDS returns REAL and SECONDS_TO_TIME returns
     // TIME (IEEE 1076-2019 16.5), which overload resolution of an
@@ -30843,141 +29999,6 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                     : support::StandardDeclaration::time);
             if (const auto resolved = hir_effective_vhdl_subtype(result)) {
                 return resolved;
-            }
-        }
-    }
-    if (const auto element = specialized_hir_unit_->find_expression(expression_id);
-        element && element->vhdl != nullptr
-        && element->vhdl->kind == semantic::vhdl::ExpressionKind::index
-        && element->vhdl->operands.size() == 2U) {
-        // An element of a STRING held as a runtime string (or of a slice of
-        // one), or of a string literal, is a CHARACTER.
-        const auto literal_prefix = specialized_hir_unit_->find_expression(
-            element->vhdl->operands[0]);
-        // `s(r'RANGE)` typing decided is a slice (8.5) is a STRING: the
-        // prefix's subtype with the range's bounds when they are static,
-        // else unconstrained (its bounds are lowered when it executes).
-        if (element->vhdl->interpretation
-                == semantic::vhdl::Interpretation::slice
-            && (hir_vhdl_runtime_string_prefix(element->vhdl->operands[0])
-                || hir_vhdl_runtime_string_slice(element->vhdl->operands[0]))) {
-            auto prefix = hir_vhdl_expression_subtype(element->vhdl->operands[0]);
-            if (!prefix) {
-                return std::nullopt;
-            }
-            const auto attribute = hir_vhdl_attribute_profile(
-                element->vhdl->operands[1], hir_process_scope_);
-            std::erase_if(prefix->constraints,
-                [&](semantic::vhdl::RangeConstraint& constraint) {
-                    if (constraint.kind
-                        != semantic::vhdl::RangeKind::array_index) {
-                        return false;
-                    }
-                    if (!attribute || !attribute->discrete_range) {
-                        return true;
-                    }
-                    const auto& range = *attribute->discrete_range;
-                    constraint.left = range.left;
-                    constraint.right = range.right;
-                    constraint.left_expression.reset();
-                    constraint.right_expression.reset();
-                    constraint.descending = range.descending;
-                    constraint.null = semantic::vhdl_range::is_null(
-                        range.left, range.right, range.descending);
-                    constraint.direction_from_bounds = false;
-                    return false;
-                });
-            if (prefix->constraints.empty()) {
-                prefix->unconstrained = true;
-            }
-            return prefix;
-        }
-        if (hir_vhdl_runtime_string_prefix(element->vhdl->operands[0])
-            || hir_vhdl_runtime_string_slice(element->vhdl->operands[0])
-            || (literal_prefix && literal_prefix->vhdl != nullptr
-                && literal_prefix->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::string_literal)) {
-            semantic::vhdl::SubtypeIndication character;
-            character.type_mark.spelling = "character";
-            semantic::vhdl::set_standard_mark(
-                character, support::StandardDeclaration::character);
-            character.domain = semantic::vhdl::ValueDomain::bit2;
-            character.executable_width = 8U;
-            return character;
-        }
-        // An element of a STD.STANDARD scalar vector (IEEE 1076-2008 16.3);
-        // a name typing decided is a slice (`v(v'range)`, 8.5) is none.
-        if (const auto prefix
-            = element->vhdl->interpretation
-                    != semantic::vhdl::Interpretation::slice
-                ? hir_vhdl_expression_subtype(element->vhdl->operands[0])
-                : std::nullopt) {
-            auto identity = hir_vhdl_standard_array_builtin_type(
-                *prefix, element->vhdl->scope,
-                hir_resolver());
-            auto target = prefix->type_mark.target;
-            std::unordered_set<std::uint32_t> visited;
-            while (target.valid() && visited.insert(target.value()).second) {
-                const auto type = specialized_hir_unit_->find_type(target);
-                if (!type || type->vhdl == nullptr
-                    || (type->vhdl->form != semantic::vhdl::TypeForm::subtype
-                        && type->vhdl->form
-                            != semantic::vhdl::TypeForm::alias)) {
-                    break;
-                }
-                const auto base_identity
-                    = hir_vhdl_standard_array_builtin_type(
-                        type->vhdl->base,
-                        element->vhdl->scope, hir_resolver());
-                if (base_identity
-                    != semantic::vhdl::BuiltinTypeIdentity::none) {
-                    identity = base_identity;
-                }
-                target = type->vhdl->base.type_mark.target;
-            }
-            // Every STANDARD array has its row's element (BIT of BIT_VECTOR,
-            // CHARACTER of STRING, ...), by the prefix's builtin identity.
-            const auto element_row = vhdl_builtin_vector_element_row(identity);
-            if (element_row != support::StandardDeclaration::none
-                && (!target.valid()
-                    || vhdl_array_definition(*specialized_hir_unit_, target)
-                        == nullptr)) {
-                auto scalar = semantic::vhdl::standard_subtype(element_row);
-                // A BIT element is a two-valued bit, as the element of a
-                // selected BIT_VECTOR (compute_hir_vhdl_array_selection).
-                if (element_row == support::StandardDeclaration::bit) {
-                    scalar.domain = semantic::vhdl::ValueDomain::bit2;
-                    scalar.executable_width = 1U;
-                    return scalar;
-                }
-                if (auto resolved = hir_effective_vhdl_subtype(scalar)) {
-                    return resolved;
-                }
-            }
-        }
-        // An element of an object alias (`a(i)` with `alias a is s.f`) has
-        // the element subtype of the alias's array subtype (IEEE 1076-2008
-        // 6.6.2, 8.4).
-        const auto aliased = hir_referenced_declaration(
-            element->vhdl->operands[0]);
-        const auto alias = aliased
-            ? specialized_hir_unit_->find_declaration(*aliased)
-            : std::nullopt;
-        if (alias && alias->vhdl != nullptr
-            && alias->vhdl->form == semantic::vhdl::DeclarationForm::alias) {
-            const auto prefix
-                = hir_vhdl_expression_subtype(element->vhdl->operands[0]);
-            const auto* array = prefix && prefix->type_mark.target.valid()
-                ? vhdl_array_definition(
-                      *specialized_hir_unit_, prefix->type_mark.target)
-                : nullptr;
-            if (array != nullptr && array->array_dimensions.size() == 1U
-                && array->element_subtype) {
-                if (auto selected = hir_effective_vhdl_subtype(
-                        semantic::vhdl::constrained_element_subtype(
-                            *prefix, "", *array->element_subtype))) {
-                    return selected;
-                }
             }
         }
     }
@@ -31060,208 +30081,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             return std::nullopt;
         }
     }
-    if (source.kind == semantic::vhdl::ExpressionKind::call
-        && source.operands.size() == 2U && source.referenced_name) {
-        // NUMERIC_STD and NUMERIC_BIT TO_UNSIGNED and TO_SIGNED (IEEE
-        // 1076-2019 numeric_std D.3-D.4, numeric_bit D.1-D.2) constrain each
-        // result to SIZE-1 downto 0.
-        const auto* native = hir_vhdl_native_callee(expression_id);
-        using Name = semantic::VhdlNativeName;
-        const bool numeric_conversion = native != nullptr
-            && native->kind == semantic::VhdlNativeKind::function
-            && (native->package_id
-                    == semantic::VhdlNativePackage::ieee_numeric_std
-                || native->package_id
-                    == semantic::VhdlNativePackage::ieee_numeric_bit)
-            && (native->name == Name::to_unsigned
-                || native->name == Name::to_signed);
-        if (numeric_conversion) {
-            const auto profile
-                = hir_vhdl_standard_function_profile(expression_id);
-            const auto callee = hir_referenced_declaration(expression_id);
-            const auto declaration = callee
-                ? specialized_hir_unit_->find_declaration(*callee)
-                : std::nullopt;
-            if (profile
-                && profile->kind
-                    == HirVhdlStandardFunctionKind::numeric_resize
-                && !profile->invalid_numeric_size && declaration
-                && declaration->vhdl != nullptr
-                && declaration->vhdl->callable
-                && declaration->vhdl->callable->return_type) {
-                const bool signed_conversion = native->name == Name::to_signed;
-                const bool bit_result = native->package_id
-                    == semantic::VhdlNativePackage::ieee_numeric_bit;
-                auto projected = *declaration->vhdl->callable->return_type;
-                projected.type_mark.source = source.source;
-                projected.domain = bit_result
-                    ? semantic::vhdl::ValueDomain::bit2
-                    : semantic::vhdl::ValueDomain::logic9;
-                projected.executable_width = profile->width;
-                projected.signed_value = signed_conversion;
-                projected.unconstrained = false;
-                projected.constraints.clear();
-                semantic::vhdl::RangeConstraint range;
-                range.kind = semantic::vhdl::RangeKind::array_index;
-                range.left = static_cast<std::int64_t>(profile->width) - 1;
-                range.right = 0;
-                range.descending = true;
-                range.null = profile->width == 0U;
-                range.direction_from_bounds = false;
-                range.source = source.source;
-                projected.constraints.push_back(std::move(range));
-                return projected;
-            }
-        }
-    }
-    if (source.kind == semantic::vhdl::ExpressionKind::call) {
-        // Synopsys STD_LOGIC_MISC vector results (V'length-1 downto 0).
-        if (auto misc = hir_vhdl_synopsys_misc_result_subtype(expression_id)) {
-            return misc;
-        }
-    }
-    if (source.kind == semantic::vhdl::ExpressionKind::call
-        && !source.operands.empty() && source.referenced_name) {
-        // NUMERIC_STD and NUMERIC_BIT functions whose result has the type of
-        // their first argument constrain it to WIDTH-1 downto 0 (IEEE
-        // 1076-2008 G.2: TO_01, RESIZE, SHIFT_*, ROTATE_*, MINIMUM, MAXIMUM).
-        const auto profile = hir_vhdl_standard_function_profile(expression_id);
-        // RESIZE (ARG, 0) and TO_01 of a null array are null arrays (IEEE
-        // 1076-2008 G.2).
-        const bool null_resize = profile
-            && ((profile->kind == HirVhdlStandardFunctionKind::numeric_resize
-                    && profile->name == semantic::VhdlNativeName::resize
-                    && (profile->invalid_numeric_size
-                            ? source.operands.size() == 2U
-                                && hir_constant_integer(source.operands[1])
-                                    == std::optional<std::int64_t> { 0 }
-                            : profile->width == 0U))
-                || (profile->kind == HirVhdlStandardFunctionKind::logic_mapping
-                    && !profile->invalid_numeric_size
-                    && profile->width == 0U));
-        const bool same_type_result = (null_resize
-            || (profile && profile->width != 0U
-            && !profile->invalid_numeric_size))
-            && (profile->kind == HirVhdlStandardFunctionKind::logic_mapping
-                || profile->kind == HirVhdlStandardFunctionKind::numeric_shift
-                || profile->kind
-                    == HirVhdlStandardFunctionKind::numeric_extremum
-                || (profile->kind
-                        == HirVhdlStandardFunctionKind::numeric_resize
-                    && profile->name == semantic::VhdlNativeName::resize));
-        auto argument = same_type_result
-            ? hir_vhdl_expression_subtype(source.operands.front())
-            : std::nullopt;
-        if (argument) {
-            using Name = semantic::VhdlNativeName;
-            const auto* argument_entry = argument->type_mark.resolved()
-                ? semantic::vhdl_native_type_of(
-                      *specialized_hir_unit_, argument->type_mark.target)
-                : nullptr;
-            const bool numeric_array
-                = (argument_entry != nullptr
-                      && (argument_entry->name == Name::signed_
-                          || argument_entry->name == Name::unsigned_
-                          || argument_entry->name == Name::unresolved_signed
-                          || argument_entry->name
-                              == Name::unresolved_unsigned))
-                || argument->provided_type
-                    == semantic::vhdl::ProvidedType::std_logic_arith_unsigned
-                || argument->provided_type
-                    == semantic::vhdl::ProvidedType::std_logic_arith_signed;
-            if (numeric_array) {
-                const auto width = null_resize ? std::size_t { }
-                                               : profile->width;
-                argument->executable_width = width;
-                argument->unconstrained = false;
-                argument->constraints.clear();
-                semantic::vhdl::RangeConstraint range;
-                range.kind = semantic::vhdl::RangeKind::array_index;
-                range.left = static_cast<std::int64_t>(width) - 1;
-                range.right = 0;
-                range.descending = true;
-                range.null = null_resize;
-                range.direction_from_bounds = false;
-                range.source = source.source;
-                argument->constraints.push_back(std::move(range));
-                return argument;
-            }
-        }
-        // STD_LOGIC_1164's vector conversions and mappings constrain their
-        // result to the argument's length: TO_BITVECTOR, TO_STDLOGICVECTOR,
-        // TO_STDULOGICVECTOR and TO_01 to LENGTH-1 downto 0, TO_X01, TO_X01Z
-        // and TO_UX01 to 1 to LENGTH (IEEE 1076-2019 16.7, the package
-        // body's result variables).
-        const bool logic_package_function = profile
-            && !profile->invalid_numeric_size
-            && (profile->kind == HirVhdlStandardFunctionKind::bit_conversion
-                || profile->kind
-                    == HirVhdlStandardFunctionKind::logic_conversion
-                || profile->kind
-                    == HirVhdlStandardFunctionKind::logic_mapping);
-        // A scalar argument has a scalar result; only an array argument of
-        // known subtype is projected.
-        const auto argument_subtype = logic_package_function
-            ? hir_vhdl_expression_subtype(source.operands.front())
-            : std::nullopt;
-        if (argument_subtype && hir_vhdl_array_type_family(*argument_subtype)) {
-            using Identity = semantic::vhdl::BuiltinTypeIdentity;
-            using Name = semantic::VhdlNativeName;
-            const auto name = profile->name;
-            const bool bit_result
-                = profile->kind == HirVhdlStandardFunctionKind::bit_conversion;
-            const bool logic_vector_result
-                = profile->kind
-                    == HirVhdlStandardFunctionKind::logic_conversion
-                && name == Name::to_stdlogicvector;
-            const bool ascending = name == Name::to_x01
-                || name == Name::to_x01z || name == Name::to_ux01;
-            semantic::vhdl::SubtypeIndication result;
-            if (bit_result) {
-                result.type_mark.spelling = "std.standard.bit_vector";
-                semantic::vhdl::set_standard_mark(
-                    result, support::StandardDeclaration::bit_vector);
-            } else {
-                // The vector type the native function declares as its result
-                // (IEEE 1076-2019 16.7), not a spelling.
-                const auto* const callee = native_callee_declaration(
-                    *specialized_hir_unit_,
-                    hir_referenced_declaration(expression_id));
-                if (callee == nullptr || !callee->callable
-                    || !callee->callable->return_type) {
-                    throw std::logic_error(
-                        "STD_LOGIC_1164 conversion has no stored result type");
-                }
-                result.type_mark = callee->callable->return_type->type_mark;
-            }
-            result.type_mark.source = source.source;
-            result.builtin_type = bit_result
-                ? Identity::std_standard_bit_vector
-                : logic_vector_result
-                ? Identity::ieee_std_logic_1164_std_logic_vector
-                : Identity::ieee_std_logic_1164_std_ulogic_vector;
-            result.domain = bit_result ? semantic::vhdl::ValueDomain::bit2
-                                       : semantic::vhdl::ValueDomain::logic9;
-            const auto width = static_cast<std::int64_t>(profile->width);
-            result.executable_width = profile->width;
-            semantic::vhdl::RangeConstraint range;
-            range.kind = semantic::vhdl::RangeKind::array_index;
-            range.left = ascending ? 1 : width - 1;
-            range.right = ascending ? width : 0;
-            range.descending = !ascending;
-            range.null = width == 0;
-            range.direction_from_bounds = false;
-            range.source = source.source;
-            result.constraints.push_back(std::move(range));
-            return result;
-        }
-    }
-    if (const auto qualified
-        = hir_vhdl_qualified_integer_vector_subtype(expression_id)) {
-        return qualified;
-    }
-    // An operator's value has the type typing stored, and an array value the
-    // index range the shape rule gives.
+    // An operator's value, or a standard package's conversion, has the type
+    // typing stored, and an array value the index range the shape rule gives.
     if (const auto value = semantic::vhdl_operator_value_subtype(
             *specialized_hir_unit_, source, hir_vhdl_native_callee(expression_id))) {
         auto subtype = hir_effective_vhdl_subtype(*value).value_or(*value);
@@ -31271,7 +30092,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             // (asked here, again at every level): hir_vhdl_shape gives it.
             // Its elements have the bounds of an operand's (9.2.5).
             if (semantic::vhdl::applied_operator(source).operation
-                == semantic::vhdl::PredefinedOperation::concatenate) {
+                    == semantic::vhdl::PredefinedOperation::concatenate
+                || semantic::vhdl_predefined_extremum(source)) {
                 for (const auto operand : source.operands) {
                     const auto part = hir_vhdl_expression_subtype_ref(operand);
                     if (part && part->type_mark.target == subtype.type_mark.target
@@ -31292,17 +30114,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         && source.operands.size() == 1U) {
         const auto prefix = hir_vhdl_expression_subtype(
             source.operands.front());
-        const auto* type = prefix
-            ? hir_vhdl_access_type_definition(*prefix)
-            : nullptr;
-        if (type == nullptr || !type->designated_subtype) {
-            return std::nullopt;
-        }
-        if (const auto shape = hir_vhdl_access_heaps_.find(type->id.value());
-            shape != hir_vhdl_access_heaps_.end()) {
-            return shape->second.designated_subtype;
-        }
-        return hir_effective_vhdl_subtype(*type->designated_subtype);
+        return prefix ? hir_vhdl_designated_subtype(*prefix) : std::nullopt;
     }
     if (source.kind == semantic::vhdl::ExpressionKind::name) {
         // A selected name typing read as an object (8.3): its object's
@@ -31357,6 +30169,71 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             return keyed;
         }
     }
+    if ((source.kind == semantic::vhdl::ExpressionKind::index
+            || source.kind == semantic::vhdl::ExpressionKind::slice)
+        && !source.operands.empty()) {
+        auto base = hir_vhdl_expression_subtype(source.operands.front());
+        // A prefix typing dereferences (implicit_dereferences bit 0, 8.1:
+        // `r.p(i)` indexes the array the access value r.p designates) has
+        // the designated subtype.
+        if (base && (source.implicit_dereferences & 1U) != 0U) {
+            if (auto designated = hir_vhdl_designated_subtype(*base)) {
+                base = std::move(designated);
+            }
+        }
+        if (!base) {
+            // A prefix without a subtype of its own (`T'IMAGE(x)`): the array
+            // type of STANDARD typing gave it.
+            const auto prefix = specialized_hir_unit_->find_expression(
+                source.operands.front());
+            if (!prefix || prefix->vhdl == nullptr
+                || semantic::vhdl::standard_array_element(prefix->vhdl->type.standard)
+                    == support::StandardDeclaration::none) {
+                return std::nullopt;
+            }
+            base = semantic::vhdl::standard_subtype(prefix->vhdl->type.standard);
+        }
+        // A slice, `c(r'RANGE)` too, is of the prefix's subtype with a range
+        // of its own (8.5): the shape rule's when its bounds are static.
+        if (semantic::vhdl::is_slice(source)) {
+            auto selected = semantic::vhdl_open_array_subtype(
+                *specialized_hir_unit_, *base);
+            if (const auto shape = hir_vhdl_shape(expression_id);
+                shape && shape->ranges.size() == 1U && shape->ranges.front()) {
+                apply_hir_vhdl_shape(selected, *shape, source.scope);
+            } else if (source.operands.size() == 3U
+                && source.range_direction
+                    != semantic::vhdl::WrittenRangeDirection::none) {
+                semantic::vhdl::RangeConstraint written;
+                written.kind = semantic::vhdl::RangeKind::array_index;
+                written.left_expression = source.operands[1];
+                written.right_expression = source.operands[2];
+                written.left = hir_constant_integer(source.operands[1]);
+                written.right = hir_constant_integer(source.operands[2]);
+                written.descending = source.range_direction
+                    == semantic::vhdl::WrittenRangeDirection::downto;
+                written.source = source.source;
+                selected.constraints.assign(1U, std::move(written));
+                selected.unconstrained = false;
+            }
+            return selected;
+        }
+        // Each selector consumes one dimension; the element subtype remains
+        // once every dimension is selected (IEEE 1076-2008 8.4).
+        const auto selectors = source.operands.size() - 1U;
+        if (base->constraints.size() > selectors) {
+            auto reduced = *base;
+            reduced.constraints.erase(reduced.constraints.begin(),
+                reduced.constraints.begin()
+                    + static_cast<std::ptrdiff_t>(selectors));
+            reduced.executable_width.reset();
+            reduced.unconstrained = false;
+            return hir_effective_vhdl_subtype(reduced);
+        }
+        const auto element = semantic::vhdl_array_element_subtype(
+            *specialized_hir_unit_, *base);
+        return element ? hir_effective_vhdl_subtype(*element) : std::nullopt;
+    }
     if (const auto selection = hir_vhdl_array_selection(expression_id)) {
         return selection->subtype;
     }
@@ -31364,15 +30241,9 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         if (!member->index) {
             return member->subtype;
         }
-        if (member->subtype.type_mark.target.valid()) {
-            const auto array = vhdl_array_definition(
-                *specialized_hir_unit_,
-                member->subtype.type_mark.target);
-            if (array != nullptr && array->element_subtype) {
-                return hir_effective_vhdl_subtype(
-                    semantic::vhdl::constrained_element_subtype(
-                        member->subtype, "", *array->element_subtype));
-            }
+        if (const auto element = semantic::vhdl_array_element_subtype(
+                *specialized_hir_unit_, member->subtype)) {
+            return hir_effective_vhdl_subtype(*element);
         }
         auto element = member->subtype;
         element.constraints.clear();
@@ -31411,193 +30282,6 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                         *prefix, record->record_elements[*position]));
             }
         }
-    }
-    if ((source.kind == semantic::vhdl::ExpressionKind::index
-            || source.kind == semantic::vhdl::ExpressionKind::slice)
-        && !source.operands.empty()) {
-        auto base = hir_vhdl_expression_subtype(source.operands.front());
-        // A prefix typing dereferences (implicit_dereferences bit 0, 8.1:
-        // `r.p(i)` indexes the array the access value r.p designates) has
-        // the designated subtype.
-        if (base && (source.implicit_dereferences & 1U) != 0U) {
-            if (auto designated = hir_vhdl_designated_subtype(*base)) {
-                base = std::move(designated);
-            }
-        }
-        if (!base) {
-            return std::nullopt;
-        }
-        // `c(r'RANGE)` typing decided is a slice (8.5) is of the prefix's
-        // subtype with the range's bounds when they are static, else
-        // unconstrained; never the element's (KF-1217-60: `c8(gb'RANGE)`,
-        // gb of another array type, was taken for a STD_ULOGIC element).
-        if (source.kind == semantic::vhdl::ExpressionKind::index
-            && source.interpretation == semantic::vhdl::Interpretation::slice
-            && source.operands.size() == 2U) {
-            auto selected = *base;
-            const auto found = std::ranges::find_if(selected.constraints,
-                [](const semantic::vhdl::RangeConstraint& constraint) {
-                    return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                });
-            // The element stride: the prefix's width over its length.
-            std::optional<std::size_t> stride;
-            if (found != selected.constraints.end() && found->left && found->right
-                && base->executable_width) {
-                const bool null = semantic::vhdl_range::is_null(
-                    *found->left, *found->right, found->descending);
-                const auto count = null ? std::uint64_t { 0U }
-                                        : index_distance(*found->left, *found->right) + 1U;
-                if (count != 0U && *base->executable_width % count == 0U) {
-                    stride = static_cast<std::size_t>(*base->executable_width / count);
-                }
-            }
-            // A prefix whose range only run time gives (`af(c24'RANGE)`,
-            // alias af : T(f'RANGE) of a formal): the element subtype's
-            // width (audit r36 F2: the slice took one element's width).
-            if (!stride) {
-                stride = hir_vhdl_vector_element_width(*base);
-            }
-            const auto attribute = hir_vhdl_attribute_profile(
-                source.operands[1], hir_process_scope_);
-            if (attribute && attribute->discrete_range) {
-                const auto& range = *attribute->discrete_range;
-                semantic::vhdl::RangeConstraint constraint;
-                constraint.kind = semantic::vhdl::RangeKind::array_index;
-                constraint.left = range.left;
-                constraint.right = range.right;
-                constraint.descending = range.descending;
-                constraint.null = semantic::vhdl_range::is_null(
-                    range.left, range.right, range.descending);
-                constraint.source = source.source;
-                if (found != selected.constraints.end()) {
-                    *found = constraint;
-                } else {
-                    selected.constraints.insert(selected.constraints.begin(), constraint);
-                }
-                selected.unconstrained = false;
-                const auto count = constraint.null
-                    ? std::uint64_t { 0U }
-                    : index_distance(range.left, range.right) + 1U;
-                if (constraint.null) {
-                    selected.executable_width = 0U;
-                } else if (stride) {
-                    selected.executable_width = count * *stride;
-                } else {
-                    selected.executable_width.reset();
-                }
-            } else {
-                std::erase_if(selected.constraints,
-                    [](const semantic::vhdl::RangeConstraint& constraint) {
-                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                    });
-                if (selected.constraints.empty()) {
-                    selected.unconstrained = true;
-                }
-                selected.executable_width.reset();
-            }
-            return selected;
-        }
-        const auto array = base->type_mark.target.valid()
-            ? vhdl_array_definition(
-                  *specialized_hir_unit_, base->type_mark.target)
-            : nullptr;
-        // A slice keeps its prefix's subtype with the slice's own range
-        // (IEEE 1076-2019 8.5), whether or not the prefix names an array
-        // type here.
-        if ((array == nullptr || !array->element_subtype)
-            && source.kind != semantic::vhdl::ExpressionKind::slice) {
-            return std::nullopt;
-        }
-        if (source.kind == semantic::vhdl::ExpressionKind::slice) {
-            if (source.operands.size() != 3U
-                || source.range_direction == semantic::vhdl::WrittenRangeDirection::none) {
-                return base;
-            }
-            auto selected = *base;
-            semantic::vhdl::RangeConstraint constraint;
-            constraint.kind = semantic::vhdl::RangeKind::array_index;
-            constraint.left_expression = source.operands[1];
-            constraint.right_expression = source.operands[2];
-            constraint.left = hir_constant_integer(source.operands[1]);
-            constraint.right = hir_constant_integer(source.operands[2]);
-            constraint.descending
-                = source.range_direction == semantic::vhdl::WrittenRangeDirection::downto;
-            constraint.source = source.source;
-            if (constraint.left && constraint.right) {
-                constraint.null = semantic::vhdl_range::is_null(
-                    *constraint.left, *constraint.right, constraint.descending);
-            }
-            if (selected.constraints.empty()) {
-                selected.constraints.push_back(constraint);
-            } else {
-                selected.constraints.front() = constraint;
-            }
-            if (constraint.null) {
-                selected.executable_width = 0U;
-            } else {
-                auto occurrence_range = hir_expression_range(
-                    source.operands.front(), hir_process_scope_);
-                auto occurrence_width = hir_expression_width(
-                    source.operands.front(), hir_process_scope_);
-                // A prefix that a dynamic index selects, such as
-                // `v(i)(1)(1 downto 0)`, has no static occurrence; its
-                // subtype still gives the element stride (IEEE 1076-2019
-                // 8.5).
-                if ((!occurrence_range || !occurrence_width)
-                    && !base->constraints.empty()
-                    && base->constraints.front().left
-                    && base->constraints.front().right
-                    && base->executable_width) {
-                    occurrence_range = HirPackedRange {
-                        *base->constraints.front().left,
-                        *base->constraints.front().right,
-                        base->constraints.front().descending,
-                    };
-                    occurrence_width = *base->executable_width;
-                } else if (!occurrence_range || !occurrence_width) {
-                    // The base's width is the prefix's, not the slice's.
-                    selected.executable_width.reset();
-                }
-                if (constraint.left && constraint.right
-                    && occurrence_range && occurrence_width) {
-                    const auto occurrence_count = index_distance(
-                                                      occurrence_range->left,
-                                                      occurrence_range->right)
-                        + 1U;
-                    const auto selected_count = index_distance(
-                                                    *constraint.left,
-                                                    *constraint.right)
-                        + 1U;
-                    const auto stride
-                        = *occurrence_width / occurrence_count;
-                    if (occurrence_count != 0U
-                        && *occurrence_width % occurrence_count == 0U
-                        && stride != 0U
-                        && selected_count
-                            <= std::numeric_limits<std::uint64_t>::max()
-                                / stride) {
-                        selected.executable_width = selected_count
-                            * stride;
-                    }
-                }
-            }
-            return selected;
-        }
-        // Each selector consumes one dimension; the element subtype remains
-        // once every dimension is selected (IEEE 1076-2008 8.4).
-        const auto selectors = source.operands.size() - 1U;
-        if (base->constraints.size() > selectors) {
-            auto reduced = *base;
-            reduced.constraints.erase(reduced.constraints.begin(),
-                reduced.constraints.begin()
-                    + static_cast<std::ptrdiff_t>(selectors));
-            reduced.executable_width.reset();
-            reduced.unconstrained = false;
-            return hir_effective_vhdl_subtype(reduced);
-        }
-        return hir_effective_vhdl_subtype(
-            semantic::vhdl::constrained_element_subtype(
-                *base, "", *array->element_subtype));
     }
     // T'VALUE of an unconstrained one-dimensional array type has the
     // elements a static parameter represents, indexed from the index
@@ -31685,51 +30369,6 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         && hir_attribute_is(source, Attribute::last_value,
             Attribute::driving_value, Attribute::delayed)) {
         return hir_vhdl_expression_subtype(source.operands.front());
-    }
-    if (source.kind == semantic::vhdl::ExpressionKind::call
-        && source.operands.size() == 1U) {
-        const semantic::CompiledDeclarationPredicate type_declaration
-            = semantic::is_vhdl_type_declaration;
-        auto resolver = hir_resolver();
-        // The type declaration the call names, as analysis and typing
-        // stored it (12.3, 12.5); nothing is looked up by its spelling
-        // (gate BD2 K3).
-        const auto resolved = resolver.resolve_expression_name(
-            expression_id, type_declaration);
-        if (const auto selected = resolved.unique()) {
-            const auto declaration
-                = specialized_hir_unit_->find_declaration(*selected);
-            if (declaration && declaration->vhdl != nullptr) {
-                semantic::vhdl::SubtypeIndication subtype;
-                if (declaration->vhdl->subtype) {
-                    subtype = *declaration->vhdl->subtype;
-                }
-                if (declaration->vhdl->declared_type) {
-                    subtype.type_mark.target
-                        = *declaration->vhdl->declared_type;
-                    subtype.type_mark.spelling
-                        = declaration->vhdl->name;
-                }
-                if (const auto effective
-                    = hir_effective_vhdl_subtype(subtype)) {
-                    return effective;
-                }
-            }
-        }
-        // A qualified expression whose mark denotes no declaration (a
-        // STANDARD type, 16.3): the mark as analysis stored it.
-        if (resolved.status
-                == semantic::CompiledResolutionStatus::not_found
-            && source.marker == support::ExpressionMarker::vhdl_qualified
-            && source.qualified_type_mark && !source.marker_argument.empty()) {
-            semantic::vhdl::SubtypeIndication predefined;
-            predefined.type_mark.spelling = source.marker_argument;
-            predefined.written_type_mark = source.qualified_type_mark;
-            if (const auto effective = resolver.effective_vhdl_subtype(
-                    predefined, source.scope)) {
-                return effective;
-            }
-        }
     }
     const auto named_function_declaration
         = source.kind == semantic::vhdl::ExpressionKind::name

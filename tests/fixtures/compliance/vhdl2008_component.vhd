@@ -1392,6 +1392,10 @@ begin
     severity failure;
 end architecture;
 
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
 entity bf_vhdl_runtime_range_values is
 end entity;
 
@@ -1554,6 +1558,146 @@ begin
     assert calls = 1 and number = 3 report "call in an unread actual" severity failure;
     number := first(5, tick(4));
     assert calls = 2 and number = 5 report "call in an unread scalar's actual" severity failure;
+    -- A loop's range is evaluated once, before the loop (10.10).
+    number := 0;
+    for k in first("101", tick(4))'range loop
+      number := number + 1;
+    end loop;
+    assert calls = 3 and number = 3 report "call in a loop's range" severity failure;
+    wait;
+  end process;
+  -- The index range of a package function's result is the one its body
+  -- gives it (NUMERIC_STD and STD_LOGIC_1164, 16.7, 16.8): 1 to N for the
+  -- strength strippers, N-1 downto 0 for the others, 0 downto 1 for
+  -- NUMERIC_STD's null arrays NAU and NAS.
+  process
+    variable u : unsigned(2 to 5) := "0101";
+    variable s : signed(5 downto 2) := "0101";
+    variable none : unsigned(3 downto 4);
+    type parts is record
+      z : integer;
+      digits : unsigned(9 downto 10);
+    end record;
+    variable part : parts := (7, "");
+    variable l : std_logic_vector(5 downto 2) := "01HL";
+    variable size : natural := 0;
+    procedure expect(name : string; got : unsigned; l, r, n : integer) is
+    begin
+      assert got'left = l and got'right = r and got'length = n
+        report name & integer'image(got'left) & " " & integer'image(got'right) severity failure;
+    end procedure;
+    procedure expect(name : string; got : signed; l, r, n : integer) is
+    begin
+      assert got'left = l and got'right = r and got'length = n
+        report name & integer'image(got'left) & " " & integer'image(got'right) severity failure;
+    end procedure;
+    procedure expect(name : string; got : std_ulogic_vector; l, r, n : integer) is
+    begin
+      assert got'left = l and got'right = r and got'length = n
+        report name & integer'image(got'left) & " " & integer'image(got'right) severity failure;
+    end procedure;
+  begin
+    expect("TO_X01 of UNSIGNED ", to_x01(u), 1, 4, 4);
+    expect("TO_UX01 of SIGNED ", to_ux01(s), 1, 4, 4);
+    expect("TO_X01Z ", to_x01z(l), 1, 4, 4);
+    expect("TO_01 of UNSIGNED ", to_01(u), 3, 0, 4);
+    expect("RESIZE ", resize(s, 7), 6, 0, 7);
+    expect("RESIZE to nothing ", resize(u, 0), 0, 1, 0);
+    expect("TO_01 of nothing ", to_01(none), 0, 1, 0);
+    expect("TO_X01 of nothing ", to_x01(none), 1, 0, 0);
+    expect("SHIFT_LEFT of nothing ", shift_left(none, 1), 0, 1, 0);
+    expect("SHIFT_LEFT ", shift_left(u, 1), 3, 0, 4);
+    expect("a sum ", u + 1, 3, 0, 4);
+    expect("a slice by a range ", u(l(4 downto 3)'reverse_range), 3, 4, 2);
+    expect("a negation ", -s, 3, 0, 4);
+    expect("an absolute value ", abs s, 3, 0, 4);
+    assert unsigned(s sll 1) + u = 15 report "a converted shift in a sum" severity failure;
+    assert (part.digits & u) + u = 10 report "a null record element in a sum" severity failure;
+    wait;
+  end process;
+  -- The Synopsys packages' sums are N-1 downto 0 (STD_LOGIC_UNSIGNED), a sum
+  -- with an integer has its vector's range; texts and extrema of calls.
+  process
+    use ieee.std_logic_unsigned."+";
+    type named is record
+      z : integer;
+      name : string(6 downto 7);
+    end record;
+    variable l : std_logic_vector(1 to 4) := "0101";
+    variable b : bit_vector(0 to 0) := "1";
+    variable s : bit_vector(4 downto 4) := "0";
+    variable nameless : named := (7, "");
+    function twice(v : std_logic_vector) return std_logic_vector is begin return v + v; end function;
+    function next_of(v : std_logic_vector) return std_logic_vector is begin return v + 1; end function;
+    function ends(v : std_logic_vector) return integer is begin return v'left * 10 + v'right; end function;
+    function last(v : std_logic_vector) return std_logic is begin return v(v'right); end function;
+    function text(n : integer) return string is begin return string'('a' & 'b'); end function;
+    impure function no_name return string is begin return nameless.name; end function;
+    function backward(x : bit_vector) return bit_vector is
+      variable r : bit_vector(x'reverse_range);
+    begin
+      r := x;
+      return r;
+    end function;
+    function len(x : bit_vector) return integer is begin return x'length; end function;
+  begin
+    assert ends(twice(l)) = 30 and last(twice(l)) = '0'
+      report "a returned sum of STD_LOGIC_VECTORs" severity failure;
+    assert ends(l + l) = 30 report "a sum of STD_LOGIC_VECTORs" severity failure;
+    assert ends(next_of(l)) = 14 report "a sum with an integer" severity failure;
+    assert text(43)'length = 2 report "two characters returned" severity failure;
+    assert no_name'length = 0 report "a null STRING element returned" severity failure;
+    assert len(maximum(b xor backward(s), b)) = 1
+      report "MAXIMUM of a logical operation with a call" severity failure;
+    wait;
+  end process;
+  -- Array types declared with their own bounds, constants whose rows are open,
+  -- and values qualified by or converted to arrays of integers and booleans.
+  process
+    use ieee.numeric_std.all;
+    type four is array (0 to 3) of integer;
+    type rows is array (natural range <>) of bit_vector;
+    type flags is array (natural range <>) of boolean;
+    type counts is array (natural range <>) of integer;
+    subtype three is counts(4 to 6);
+    constant k : rows(1 downto 0) := ("101", "011");
+    variable j : integer := 1;
+    variable q : four := (3, 4, 5, 6);
+    variable i : counts(1 to 3) := (7, 8, 9);
+    variable f : flags(2 downto 1) := (true, false);
+    variable u : ieee.numeric_std.unsigned(2 to 6) := "01111";
+    variable n : ieee.numeric_std.signed(2 to 6) := "01101";
+    impure function sum(x : counts) return integer is
+      variable r : integer := 0;
+    begin
+      for n in x'range loop
+        r := r + n * x(n);
+      end loop;
+      return r;
+    end function;
+    function only(x : flags) return integer is
+    begin
+      for n in x'range loop
+        if x(n) then return n; end if;
+      end loop;
+      return -1;
+    end function;
+  begin
+    assert q(j to j + 1)'length = 2 and q(j + 1 to 3)'left = 2
+      report "a slice of a type with its own bounds" severity failure;
+    assert k(1)'left = 0 and k(0)'length = 3
+      report "the bounds of a constant's rows" severity failure;
+    assert sum(counts'(i)) = 50 report "an open qualified array of integers" severity failure;
+    assert sum(three'(i(1 to 3))) = 122
+      report "a constrained qualified array of integers" severity failure;
+    assert sum(counts'(i) & 1) = 29 and sum(counts(integer_vector(i))) = 50
+      report "a converted array of integers" severity failure;
+    assert u(j + 3 to j + 5) + 1 = 0 and to_integer(5 - u(j + 3 to j + 5)) = 6
+      report "a moving slice in a sum with an integer" severity failure;
+    assert to_integer(n(j + 3 to j + 5) + 1) = -2 and u(j + 3 to j + 5) > 6
+      report "a moving SIGNED slice in a sum with an integer" severity failure;
+    assert only(flags'(f)) = 2 and only(flags(boolean_vector'(false, true))) = 1
+      report "a converted array of booleans" severity failure;
     wait;
   end process;
 end architecture;

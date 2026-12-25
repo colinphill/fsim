@@ -6,6 +6,8 @@
 // lowerer_hir_vhdl_shaped.cpp) for an open array or another such record.
 #include "lowerer_internal.hpp"
 
+#include "../semantic/vhdl_index_subtype.hpp"
+
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <cstdlib>
@@ -87,8 +89,8 @@ Lowerer::hir_vhdl_shaped_record_profile(
         HirVhdlShapedMember member;
         member.name = element.name;
         member.step = semantic::vhdl::record_element_identifier(element);
-        member.subtype = hir_vhdl_chain_element_subtype(
-            subtype, element.subtype, member.step);
+        member.subtype = semantic::vhdl_constrained_member_subtype(
+            *specialized_hir_unit_, subtype, element.subtype, member.step);
         const auto effective = hir_effective_vhdl_subtype(member.subtype);
         const auto width = effective ? vhdl_subtype_width(*effective)
                                      : std::nullopt;
@@ -519,8 +521,8 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
                 continue;
             }
             const auto nested = lower_hir_vhdl_shaped_create(*member.shaped,
-                hir_vhdl_chain_element_subtype(
-                    shape, member.subtype, member.step));
+                semantic::vhdl_constrained_member_subtype(
+                    *specialized_hir_unit_, shape, member.subtype, member.step));
             if (!nested) {
                 return std::nullopt;
             }
@@ -567,7 +569,8 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
                 std::optional<ContainerRegisterId> { });
         }
         const auto inner = index_ranges(
-            hir_vhdl_chain_element_subtype(shape, *array->element_subtype));
+            semantic::vhdl_constrained_member_subtype(
+                *specialized_hir_unit_, shape, *array->element_subtype));
         ranges.insert(ranges.end(), inner.begin(), inner.end());
     }
     if (ranges.size() != profile.constraints.size()) {
@@ -766,7 +769,8 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         && qualified->vhdl->operands.size() == 1U) {
         const auto operand_id = qualified->vhdl->operands.front();
         const auto operand = specialized_hir_unit_->find_expression(operand_id);
-        const auto declared = hir_vhdl_expression_subtype(value_id);
+        const auto declared = semantic::vhdl_marked_value_subtype(
+            *specialized_hir_unit_, hir_resolver(), value_id);
         const auto effective = declared ? hir_effective_vhdl_subtype(*declared)
                                         : std::nullopt;
         const auto mark = effective && !effective->unconstrained
@@ -1272,8 +1276,8 @@ Lowerer::hir_vhdl_shaped_record_object_profile(
             if (!member.shaped) {
                 continue;
             }
-            const auto element = hir_vhdl_chain_element_subtype(
-                shape, member.subtype, member.step);
+            const auto element = semantic::vhdl_constrained_member_subtype(
+                *specialized_hir_unit_, shape, member.subtype, member.step);
             if (!member.shaped->members.empty()) {
                 if (!self(self, *member.shaped, element)) {
                     return false;

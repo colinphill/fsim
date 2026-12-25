@@ -759,6 +759,16 @@ enum class ProvidedType : std::uint8_t {
     std_logic_arith_signed,
 };
 
+/// Whether `type` is a SIGNED (or UNRESOLVED_SIGNED) of NUMERIC_STD,
+/// NUMERIC_BIT or STD_LOGIC_ARITH: a two's-complement array (IEEE 1076-2019
+/// 16.8.5.1).
+[[nodiscard]] constexpr bool is_signed_array(const ProvidedType type) noexcept
+{
+    return type == ProvidedType::numeric_std_signed
+        || type == ProvidedType::numeric_bit_signed
+        || type == ProvidedType::std_logic_arith_signed;
+}
+
 struct RangeConstraint {
     RangeKind kind { RangeKind::discrete };
     std::optional<std::int64_t> left;
@@ -968,6 +978,16 @@ struct Expression {
     /// any other node.
     std::uint64_t implicit_dereferences { };
 };
+
+// Whether the node is a slice (8.5): one written with a range, or the indexed
+// form `a(b'range)` that typing read as one.
+[[nodiscard]] inline bool is_slice(const Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::slice
+        || (expression.kind == ExpressionKind::index
+            && expression.interpretation == Interpretation::slice
+            && expression.operands.size() == 2U);
+}
 
 struct DelayValue {
     std::uint64_t magnitude { };
@@ -1218,6 +1238,10 @@ struct AliasSignature {
 
 /// `array` with its index range left open.
 [[nodiscard]] SubtypeIndication without_index_range(SubtypeIndication array);
+
+/// `array` with `rank` index ranges that are not known.
+[[nodiscard]] SubtypeIndication with_unknown_index_ranges(
+    SubtypeIndication array, std::size_t rank);
 
 // Applies `owner`'s element constraints addressed to `step` ("" for its
 // array element, a record element's identifier in its lexical form

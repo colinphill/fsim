@@ -18314,13 +18314,11 @@ Lowerer::lower_hir_vhdl_string_actual_base(
                if (node->vhdl->marker != support::ExpressionMarker::vhdl_qualified) {
                    return true;
                }
-               const auto marked = hir_vhdl_expression_subtype(actual);
+               const auto marked = semantic::vhdl_marked_value_subtype(
+                   *specialized_hir_unit_, hir_resolver(), actual);
                const auto effective = marked ? hir_effective_vhdl_subtype(*marked) : std::nullopt;
                return effective
-                   && std::ranges::none_of(effective->constraints,
-                       [](const semantic::vhdl::RangeConstraint& constraint) {
-                           return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                       });
+                   && semantic::vhdl::index_ranges(effective->constraints).empty();
            }()) {
         return lower_hir_vhdl_string_actual_base(
             node->vhdl->operands.front(), slices_before);
@@ -28867,7 +28865,7 @@ bool Lowerer::lower_hir_callable_return(
         && qualified->vhdl->operands.size() == 1U
         && qualified->vhdl->marker
             == support::ExpressionMarker::vhdl_qualified
-        && (!hir_vhdl_conversion_profile(returned_value, type.width)
+        && (!hir_vhdl_conversion_profile(returned_value)
             || [&] {
                    const auto root
                        = hir_vhdl_composite_root_type(returned_value);

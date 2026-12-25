@@ -124,7 +124,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/lowerer_hir_value_path.cpp": {"split": 2, "literal_eq": 13},
     "src/elaboration/lowerer_hir_vhdl_access.cpp": {"string_keyed": 1},
     "src/elaboration/lowerer_hir_vhdl_float.cpp": {"prefix": 1},
-    "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"prefix": 1, "literal_eq": 5},
+    "src/elaboration/lowerer_hir_vhdl_shape.cpp": {"prefix": 1, "literal_eq": 4},
     "src/elaboration/lowerer_hir_vhdl_special.cpp": {"split": 6, "string_keyed": 1},
     "src/elaboration/lowerer_hir_vhdl_vital_memory.cpp": {"literal_eq": 10},
     "src/elaboration/lowerer_internal.hpp": {"split": 2, "by_text": 12, "string_keyed": 26},

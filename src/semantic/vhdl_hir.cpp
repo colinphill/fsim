@@ -329,9 +329,12 @@ SubtypeIndication constrained_element_subtype(
 
 namespace {
 
+    // The kind of the range an index constraint gives (5.3.2.2).
+    constexpr auto index_range_kind = RangeKind::array_index;
+
     bool is_index_range(const RangeConstraint& range)
     {
-        return range.kind == RangeKind::array_index;
+        return range.kind == index_range_kind;
     }
 
 } // namespace
@@ -353,6 +356,16 @@ SubtypeIndication without_index_range(SubtypeIndication array)
     std::erase_if(array.constraints, is_index_range);
     array.unconstrained = true;
     array.executable_width.reset();
+    return array;
+}
+
+SubtypeIndication with_unknown_index_ranges(SubtypeIndication array, const std::size_t rank)
+{
+    array = without_index_range(std::move(array));
+    RangeConstraint unknown;
+    unknown.kind = index_range_kind;
+    array.constraints.insert(array.constraints.begin(), rank, unknown);
+    array.unconstrained = false;
     return array;
 }
 

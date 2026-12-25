@@ -4838,12 +4838,7 @@ CompiledDesignResolver::effective_vhdl_subtype(
             && result->provided_type == vhdl::ProvidedType::textio_line) {
             result->domain = vhdl::ValueDomain::string;
         }
-        // NUMERIC_STD's and NUMERIC_BIT's SIGNED (and UNRESOLVED_SIGNED)
-        // are two's-complement arrays (IEEE 1076-2019 16.8.5.1).
-        if (result
-            && (result->provided_type == vhdl::ProvidedType::numeric_std_signed
-                || result->provided_type
-                    == vhdl::ProvidedType::numeric_bit_signed)) {
+        if (result && vhdl::is_signed_array(result->provided_type)) {
             result->signed_value = true;
         }
         return result;

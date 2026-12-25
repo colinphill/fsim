@@ -2860,6 +2860,14 @@ end architecture;
     bit_range.left = 0;
     bit_range.right = 0;
     bit_range.descending = true;
+    bit_range.kind = semantic::vhdl::RangeKind::array_index;
+    mutable_a->subtype->type_mark.spelling = "bit_vector";
+    semantic::vhdl::set_standard_mark(
+        *mutable_a->subtype, support::StandardDeclaration::bit_vector);
+    mutable_a->subtype->builtin_type
+        = semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
+    mutable_a->subtype->provided_type
+        = semantic::vhdl::ProvidedType::bit_vector;
     bit_range.source = mutable_a->source;
     mutable_a->subtype->constraints.push_back(bit_range);
     const auto source_expression = conditional_compiled.find_expression(value);

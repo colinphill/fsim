@@ -64,15 +64,15 @@ struct IndexSubtype {
     return range.null ? 0U : support::index_distance(range.left, range.right) + 1U;
 }
 
-/// Which index range the result of a logical or shift operator of
+/// Which index range the result of an operator or function of
 /// one-dimensional arrays has: that of its (left) array operand (the
-/// predefined ones, 9.2.2, 9.2.4), or the one a package's body declares for
-/// its RESULT (vhdl_operator_result_form).
+/// predefined operators, 9.2.2, 9.2.4), or the one a package's body declares
+/// for its RESULT (vhdl_operator_result_form, vhdl_function_result_form).
 enum class OperatorResultForm : std::uint8_t {
     operand,
     one_up, ///< `1 to L'LENGTH`
     zero_down, ///< `L'LENGTH - 1 downto 0`
-    shifted, ///< As zero_down; of a null operand NAU or NAS, `0 downto 1`
+    numeric, ///< As zero_down; without elements NAU or NAS, `0 downto 1`
 };
 
 /// The index range of such a result, of `length` elements.
@@ -82,7 +82,7 @@ enum class OperatorResultForm : std::uint8_t {
     switch (form) {
     case OperatorResultForm::one_up: return slice(1, length, false);
     case OperatorResultForm::zero_down: return slice(length - 1, 0, true);
-    case OperatorResultForm::shifted:
+    case OperatorResultForm::numeric:
         return length == 0 ? slice(0, 1, true) : slice(length - 1, 0, true);
     case OperatorResultForm::operand: break;
     }

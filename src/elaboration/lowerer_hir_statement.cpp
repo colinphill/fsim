@@ -14822,8 +14822,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         std::span<const semantic::ExpressionId> target_operands;
         std::string_view selection_operation;
-        semantic::vhdl::WrittenRangeDirection selection_direction
-            = semantic::vhdl::WrittenRangeDirection::none;
         bool index = false;
         bool slice = false;
         if (target_expression->systemverilog != nullptr) {
@@ -14842,7 +14840,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
         } else {
             const auto& selection_expression = *target_expression->vhdl;
             target_operands = selection_expression.operands;
-            selection_direction = selection_expression.range_direction;
             index = selection_expression.kind
                 == semantic::vhdl::ExpressionKind::index;
             slice = selection_expression.kind
@@ -17374,178 +17371,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
         }
         auto aggregate_context_subtype = target_subtype;
-        const auto projected_packed_slice_context = [&]()
-            -> std::optional<semantic::vhdl::SubtypeIndication> {
-            using Builtin = semantic::vhdl::BuiltinTypeIdentity;
-            using Kind = semantic::vhdl::ExpressionKind;
-            const auto aggregate_value
-                = value_expression && value_expression->vhdl != nullptr
-                && value_expression->vhdl->kind == Kind::aggregate
-                ? &*value_expression->vhdl
-                : nullptr;
-            const auto only_others = aggregate_value != nullptr
-                && aggregate_value->associations.size() == 1U
-                && aggregate_value->associations.front().choice_marker
-                    == support::ExpressionMarker::vhdl_others_choice;
-            if (!target_subtype || !only_others
-                || !slice || target_expression->vhdl == nullptr
-                || target_expression->vhdl->kind != Kind::slice
-                || target_operands.size() != 3U
-                || selection_direction
-                    == semantic::vhdl::WrittenRangeDirection::none
-                || !constant_selection
-                || constant_selection->width != *assignment_width) {
-                return std::nullopt;
-            }
-            const auto vector_type = target_subtype->builtin_type;
-            if ((vector_type != Builtin::ieee_std_logic_1164_std_logic_vector
-                    && vector_type
-                        != Builtin::ieee_std_logic_1164_std_ulogic_vector)
-                || target_subtype->domain
-                    != semantic::vhdl::ValueDomain::logic9
-                || target_subtype->constraints.size() != 1U) {
-                return std::nullopt;
-            }
-            const auto root_declaration
-                = hir_target_declaration(target_operands.front());
-            if (!root_declaration
-                || *root_declaration != binding->declaration) {
-                return std::nullopt;
-            }
-            const auto base_subtype = hir_vhdl_expression_subtype(
-                target_operands.front());
-            const auto base_width = hir_expression_width(
-                target_operands.front(), hir_process_scope_);
-            const auto base_range = hir_expression_range(
-                target_operands.front(), hir_process_scope_);
-            if (!base_subtype
-                || base_subtype->builtin_type != vector_type
-                || base_subtype->domain
-                    != semantic::vhdl::ValueDomain::logic9
-                || !base_width || *base_width != binding->width
-                || !base_range) {
-                return std::nullopt;
-            }
-            const auto range_length = [](const HirPackedRange& range)
-                -> std::optional<std::uint64_t> {
-                const auto distance = index_distance(
-                    range.left, range.right);
-                return distance == std::numeric_limits<std::uint64_t>::max()
-                    ? std::nullopt
-                    : std::optional { distance + 1U };
-            };
-            const auto base_count = range_length(*base_range);
-            if (!base_count || *base_count != *base_width
-                || (base_range->left != base_range->right
-                    && base_range->descending
-                        != (base_range->left > base_range->right))) {
-                return std::nullopt;
-            }
-            const auto& inherited = target_subtype->constraints.front();
-            const auto inherited_left = hir_range_left(inherited);
-            const auto inherited_right = hir_range_right(inherited);
-            if (inherited.kind != semantic::vhdl::RangeKind::array_index
-                || inherited.null
-                || !inherited_left || !inherited_right
-                || *inherited_left != base_range->left
-                || *inherited_right != base_range->right
-                || inherited.descending != base_range->descending) {
-                return std::nullopt;
-            }
-            const auto left = hir_constant_integer(target_operands[1]);
-            const auto right = hir_constant_integer(target_operands[2]);
-            const bool descending = selection_direction
-                == semantic::vhdl::WrittenRangeDirection::downto;
-            if (!left || !right
-                || descending != base_range->descending
-                || (descending && *left < *right)
-                || (!descending && *left > *right)) {
-                return std::nullopt;
-            }
-            const auto low = std::min(base_range->left, base_range->right);
-            const auto high = std::max(base_range->left, base_range->right);
-            if (*left < low || *left > high
-                || *right < low || *right > high) {
-                return std::nullopt;
-            }
-            const auto selected_count = index_distance(*left, *right);
-            if (selected_count
-                    == std::numeric_limits<std::uint64_t>::max()
-                || selected_count + 1U != *assignment_width) {
-                return std::nullopt;
-            }
-            semantic::vhdl::RangeConstraint selected_range;
-            selected_range.kind
-                = semantic::vhdl::RangeKind::array_index;
-            selected_range.left = *left;
-            selected_range.right = *right;
-            selected_range.left_expression = target_operands[1];
-            selected_range.right_expression = target_operands[2];
-            selected_range.descending = descending;
-            selected_range.source = target_expression->vhdl->source;
-            auto projected = *target_subtype;
-            projected.constraints.front() = std::move(selected_range);
-            projected.executable_width = *assignment_width;
-            projected.unconstrained = false;
-            projected.type_mark.target = semantic::TypeId { };
-            return projected;
-        }();
-        if (projected_packed_slice_context) {
-            aggregate_context_subtype = projected_packed_slice_context;
-        } else if (vhdl_range_index_selection
+        if (vhdl_range_index_selection
             && vhdl_range_index_selection->width == *assignment_width) {
             // The semantic selector already carries the exact selected outer
             // range. Its subtype preserves any nested element constraints.
             aggregate_context_subtype = vhdl_range_index_selection->subtype;
-        } else if (target_subtype && slice
-            && target_expression->vhdl != nullptr
-            && target_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::slice
-            && target_operands.size() == 3U
-            && selection_direction
-            != semantic::vhdl::WrittenRangeDirection::none
-            && value_expression && value_expression->vhdl != nullptr
-            && value_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::aggregate
-            && std::ranges::any_of(
-                target_subtype->constraints,
-                [](const semantic::vhdl::RangeConstraint& constraint) {
-                    return constraint.kind
-                        == semantic::vhdl::RangeKind::array_index;
-                })) {
-            // An aggregate assigned to a slice takes the slice's index range
-            // (IEEE 1076-2008 9.3.3.3).
-            const auto left = hir_constant_integer(target_operands[1]);
-            const auto right = hir_constant_integer(target_operands[2]);
-            const bool descending = selection_direction
-                == semantic::vhdl::WrittenRangeDirection::downto;
-            if (left && right
-                && (descending ? *left >= *right : *left <= *right)) {
-                semantic::vhdl::RangeConstraint selected_range;
-                selected_range.kind = semantic::vhdl::RangeKind::array_index;
-                selected_range.left = *left;
-                selected_range.right = *right;
-                selected_range.left_expression = target_operands[1];
-                selected_range.right_expression = target_operands[2];
-                selected_range.descending = descending;
-                selected_range.source = target_expression->vhdl->source;
-                auto projected = *target_subtype;
-                const auto outer_range = std::ranges::find_if(
-                    projected.constraints,
-                    [](const semantic::vhdl::RangeConstraint& constraint) {
-                        return constraint.kind
-                            == semantic::vhdl::RangeKind::array_index;
-                    });
-                if (outer_range == projected.constraints.end()) {
-                    return assignment_rejected(__LINE__);
-                }
-                *outer_range = std::move(selected_range);
-                projected.executable_width = assignment_width
-                    ? std::optional<std::size_t> { *assignment_width }
-                    : std::nullopt;
-                projected.unconstrained = false;
-                aggregate_context_subtype = std::move(projected);
-            }
         }
         const auto vhdl_aggregate
             = value_expression && value_expression->vhdl != nullptr
@@ -24009,6 +23839,17 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : std::nullopt;
             vhdl_first_static = initial;
             vhdl_last_static = limit;
+            // The discrete range is evaluated once, before the loop (10.10):
+            // an impure function a bound calls runs, its value known or not.
+            for (const auto& [bound, known] : {
+                     std::pair { loop_statement.loop_initial, initial.has_value() },
+                     std::pair { loop_statement.loop_limit, limit.has_value() } }) {
+                if (bound && known && hir_vhdl_calls_user_function(*bound, true)
+                    && !lower_hir_vhdl_discarded_value(*bound)) {
+                    restore_scope();
+                    return false;
+                }
+            }
             // A for loop declares exactly its parameter (IEEE 1076-2019
             // 10.10).
             if (declarations.size() != 1U) {

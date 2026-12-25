@@ -274,59 +274,6 @@ Lowerer::hir_vhdl_synopsys_misc_profile(
         false };
 }
 
-std::optional<semantic::vhdl::SubtypeIndication>
-Lowerer::hir_vhdl_synopsys_misc_result_subtype(
-    const semantic::ExpressionId expression_id) const
-{
-    if (!is_hir_vhdl_synopsys_misc_function(expression_id)) {
-        return std::nullopt;
-    }
-    const auto kind = *misc_kind(hir_vhdl_native_callee(expression_id));
-    if (!misc_vector_kind(kind)) {
-        return std::nullopt;
-    }
-    const auto profile = hir_vhdl_synopsys_misc_profile(expression_id);
-    const auto* const callee = misc_callee_declaration(
-        *specialized_hir_unit_, hir_referenced_declaration(expression_id));
-    if (!profile || callee == nullptr || !callee->callable
-        || !callee->callable->return_type) {
-        return std::nullopt;
-    }
-    // The result is constrained to V'LENGTH-1 downto 0 (the body's result
-    // variables and aliases, M:98-233, M:256-418), whatever the argument's
-    // bounds and direction.
-    auto result = *callee->callable->return_type;
-    const bool bit_result = kind == MiscKind::to_bit_vector;
-    if (bit_result) {
-        result.builtin_type
-            = semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
-    } else if (const auto* const type_entry = semantic::vhdl_native_type_of(
-                   *specialized_hir_unit_, result.type_mark.target)) {
-        result.builtin_type = semantic::vhdl_native_builtin_type(*type_entry);
-    }
-    result.domain = bit_result ? semantic::vhdl::ValueDomain::bit2
-                               : semantic::vhdl::ValueDomain::logic9;
-    const auto width = static_cast<std::int64_t>(profile->width);
-    result.executable_width = profile->width;
-    result.unconstrained = false;
-    result.constraints.clear();
-    semantic::vhdl::RangeConstraint range;
-    range.kind = semantic::vhdl::RangeKind::array_index;
-    range.left = width - 1;
-    range.right = 0;
-    range.descending = true;
-    range.null = width == 0;
-    range.direction_from_bounds = false;
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (expression && expression->vhdl != nullptr) {
-        result.type_mark.source = expression->vhdl->source;
-        range.source = expression->vhdl->source;
-    }
-    result.constraints.push_back(std::move(range));
-    return result;
-}
-
 Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_synopsys_misc_function(
     const semantic::ExpressionId expression_id,
     const std::size_t expected_width)
