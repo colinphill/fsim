@@ -1838,10 +1838,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
             return nullptr;
         }
         // STD.TEXTIO.LINE is reached through its access definition.
-        const auto* named = hir_vhdl_named_type(*specialized_hir_unit_,
+        return hir_vhdl_named_type(*specialized_hir_unit_,
             *subtype, semantic::vhdl::TypeForm::access);
-        return named != nullptr ? named
-                                : hir_vhdl_access_type_definition(*subtype);
     };
     const auto allocated_type = [&]()
         -> const semantic::vhdl::TypeDefinition* {
@@ -2633,26 +2631,19 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
               *type, span,
               source_access_subtype ? &*source_access_subtype : nullptr)
         : nullptr;
+    if (heap != nullptr
+        && heap->designated_subtype.domain
+            == semantic::vhdl::ValueDomain::string) {
+        // The characters of a STRING of a constrained subtype.
+        const auto characters = vhdl_subtype_width(heap->designated_subtype);
+        return characters
+            ? lower_hir_string_to_packed(expression_id, *characters) : std::nullopt;
+    }
     const auto handle = lower_hir_expression(
         source.operands.front(), 32U);
-    if (heap == nullptr || !handle) {
-        return std::nullopt;
-    }
-    emit_hir_vhdl_access_live_check(
-        *heap, *handle, span);
-    if (heap->designated_subtype.domain
-        == semantic::vhdl::ValueDomain::string) {
-        return std::nullopt;
-    }
-    const auto width = vhdl_subtype_width(heap->designated_subtype);
-    if (!width || *width == 0U) {
-        return std::nullopt;
-    }
-    const auto result = allocate_register(
-        *width, vhdl_value_domain(heap->designated_subtype.domain));
-    process_.operations.emplace_back(ContainerRead {
-        result, heap->objects, *handle, false });
-    return result;
+    return heap != nullptr && handle
+        ? lower_hir_vhdl_access_object(*handle, *source_access_subtype, span)
+        : std::nullopt;
 }
 
 void Lowerer::emit_hir_vhdl_access_reclamation(

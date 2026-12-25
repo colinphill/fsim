@@ -18095,28 +18095,14 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // UNSIGNED and SIGNED of IEEE.NUMERIC_STD / NUMERIC_BIT (and their
         // unresolved forms), identified by the native type declaration, and
         // the Synopsys IEEE.STD_LOGIC_ARITH UNSIGNED / SIGNED by
-        // the stamped provided type.
+        // the stamped provided type; the vectors a relation of
+        // NUMERIC_STD_UNSIGNED or NUMERIC_BIT_UNSIGNED converts to them.
+        const bool unsigned_vectors = semantic::vhdl_unsigned_vector_callee(
+            hir_vhdl_native_callee(expression_id));
         const auto native_numeric_vector = [&](const semantic::ExpressionId operand) {
             const auto subtype = hir_vhdl_expression_subtype(operand);
-            if (!subtype) {
-                return false;
-            }
-            const auto* entry = subtype->type_mark.target.valid()
-                ? semantic::vhdl_native_type_of(
-                      *specialized_hir_unit_, subtype->type_mark.target)
-                : nullptr;
-            switch (entry != nullptr ? semantic::vhdl_native_provided_type(*entry)
-                                     : subtype->provided_type) {
-            case semantic::vhdl::ProvidedType::numeric_std_unsigned:
-            case semantic::vhdl::ProvidedType::numeric_std_signed:
-            case semantic::vhdl::ProvidedType::numeric_bit_unsigned:
-            case semantic::vhdl::ProvidedType::numeric_bit_signed:
-            case semantic::vhdl::ProvidedType::std_logic_arith_unsigned:
-            case semantic::vhdl::ProvidedType::std_logic_arith_signed:
-                return true;
-            default:
-                return false;
-            }
+            return unsigned_vectors
+                || (subtype && semantic::vhdl_numeric_array(*specialized_hir_unit_, *subtype));
         };
         const auto numeric_operand = native_numeric_vector;
         // A relation the design declares itself decides its own result.
@@ -29763,6 +29749,31 @@ report(
             }
         }
     } else if (source.binary && source.operands.size() == 2U) {
+        // Whether an operand is an UNSIGNED or SIGNED of NUMERIC_STD or
+        // NUMERIC_BIT, by the native declaration of its type.
+        const auto numeric_vector = [&](const semantic::ExpressionId operand) {
+            const auto subtype = hir_vhdl_expression_subtype(operand);
+            const auto* entry = subtype && subtype->type_mark.target.valid()
+                ? semantic::vhdl_native_type_of(
+                      *specialized_hir_unit_, subtype->type_mark.target)
+                : nullptr;
+            switch (entry != nullptr
+                    ? semantic::vhdl_native_provided_type(*entry)
+                    : semantic::vhdl::ProvidedType::none) {
+            case semantic::vhdl::ProvidedType::numeric_std_unsigned:
+            case semantic::vhdl::ProvidedType::numeric_std_signed:
+            case semantic::vhdl::ProvidedType::numeric_bit_unsigned:
+            case semantic::vhdl::ProvidedType::numeric_bit_signed:
+                return true;
+            default:
+                return false;
+            }
+        };
+        // The relations NUMERIC_STD_UNSIGNED and NUMERIC_BIT_UNSIGNED
+        // declare compare numbers (16.8.6).
+        const bool unsigned_vectors = expression->vhdl != nullptr
+            && semantic::vhdl_unsigned_vector_callee(
+                hir_vhdl_native_callee(expression_id));
         if (language_ != frontend::Language::Vhdl2008
             && (source.text == "&&" || source.text == "||")) {
             const auto lhs_width = hir_expression_width(
@@ -30022,7 +30033,7 @@ report(
             // BIT_VECTOR operands of different lengths order
             // lexicographically, not as numbers (IEEE 1076-2008 9.2.3).
             if (array_relational && !lhs_composite && !rhs_composite
-                && expression->vhdl != nullptr
+                && expression->vhdl != nullptr && !unsigned_vectors
                 && hir_expression_width(source.operands[0], hir_process_scope_)
                     != hir_expression_width(
                         source.operands[1], hir_process_scope_)) {
@@ -30037,24 +30048,6 @@ report(
             // declare those of UNSIGNED and SIGNED (16.8.2): they compare
             // numbers. The numeric types are known by their native
             // declaration.
-            const auto numeric_vector = [&](const semantic::ExpressionId operand) {
-                const auto subtype = hir_vhdl_expression_subtype(operand);
-                const auto* entry = subtype && subtype->type_mark.target.valid()
-                    ? semantic::vhdl_native_type_of(
-                          *specialized_hir_unit_, subtype->type_mark.target)
-                    : nullptr;
-                switch (entry != nullptr
-                        ? semantic::vhdl_native_provided_type(*entry)
-                        : semantic::vhdl::ProvidedType::none) {
-                case semantic::vhdl::ProvidedType::numeric_std_unsigned:
-                case semantic::vhdl::ProvidedType::numeric_std_signed:
-                case semantic::vhdl::ProvidedType::numeric_bit_unsigned:
-                case semantic::vhdl::ProvidedType::numeric_bit_signed:
-                    return true;
-                default:
-                    return false;
-                }
-            };
             const auto numeric_relation = array_relational
                 && expression->vhdl != nullptr
                 && (((logic9_array(lhs_composite)
@@ -30062,6 +30055,7 @@ report(
                         && vhdl_synopsys_vector_signedness(
                                hir_vhdl_native_callee(expression_id))
                                .has_value())
+                    || unsigned_vectors
                     || numeric_vector(source.operands[0])
                     || numeric_vector(source.operands[1]));
             // INTEGER_VECTOR has no composite root but orders element by
@@ -31626,19 +31620,22 @@ report(
                 }
                 // A shorter operand is read at its own length, then extended: a
                 // SIGNED one by its sign (IEEE 1076.3 RESIZE), any other slice,
-                // whose bounds may move, with zeros.
-                const bool signed_array = language_ == frontend::Language::Vhdl2008
-                    && selected && selected->vhdl != nullptr
+                // whose bounds may move, or a qualified expression or
+                // conversion of one (9.3.5, 9.3.6), with zeros.
+                const bool vhdl_operand = language_ == frontend::Language::Vhdl2008
+                    && selected && selected->vhdl != nullptr;
+                const bool own_length = vhdl_operand
                     && (selected->vhdl->kind
                             == semantic::vhdl::ExpressionKind::slice
+                        || (semantic::vhdl_marked_value_subtype(
+                                *specialized_hir_unit_, hir_resolver(), operand)
+                            && hir_vhdl_array_valued(operand)));
+                const bool signed_array = vhdl_operand
+                    && (own_length
                         || selected->vhdl->kind
                             == semantic::vhdl::ExpressionKind::name)
                     && hir_vhdl_signed_array(operand);
-                if (signed_array
-                    || (language_ == frontend::Language::Vhdl2008 && selected
-                        && selected->vhdl != nullptr
-                        && selected->vhdl->kind
-                            == semantic::vhdl::ExpressionKind::slice)) {
+                if (signed_array || own_length) {
                     if (const auto self_width = hir_expression_width(
                             operand, hir_process_scope_);
                         self_width && *self_width != 0U
@@ -32244,31 +32241,15 @@ report(
                         // numeric_std's ordering operators are FALSE when
                         // an operand holds a metavalue (IEEE 1076-2019
                         // 16.8.5.3, numeric_std "<").
-                        const auto numeric_std_operand
-                            = [&](const semantic::ExpressionId operand) {
-                                  const auto subtype
-                                      = hir_vhdl_expression_subtype(operand);
-                                  if (!subtype) {
-                                      return false;
-                                  }
-                                  const auto provided
-                                      = vhdl_provided_type_of_subtype(
-                                          *specialized_hir_unit_, *subtype);
-                                  return provided
-                                          == semantic::vhdl::ProvidedType::
-                                              numeric_std_unsigned
-                                      || provided
-                                          == semantic::vhdl::ProvidedType::
-                                              numeric_std_signed;
-                              };
                         const auto vhdl_ordering
                             = language_ == frontend::Language::Vhdl2008
                             && vhdl_ordering_operator(source.vhdl_operator)
                             && (!is_two_state_domain(register_domain(*lhs))
                                 || !is_two_state_domain(
                                     register_domain(*rhs)))
-                            && (numeric_std_operand(source.operands[0])
-                                || numeric_std_operand(source.operands[1]));
+                            && (unsigned_vectors
+                                || numeric_vector(source.operands[0])
+                                || numeric_vector(source.operands[1]));
                         // STD_LOGIC_UNSIGNED and STD_LOGIC_SIGNED order
                         // STD_LOGIC_VECTOR operands through STD_LOGIC_ARITH:
                         // the relation is theirs when the overload
@@ -32303,9 +32284,8 @@ report(
                                             register_domain(*lhs))
                                         || !is_two_state_domain(
                                             register_domain(*rhs)))
-                                    && (numeric_std_operand(source.operands[0])
-                                        || numeric_std_operand(
-                                            source.operands[1]))));
+                                    && (numeric_vector(source.operands[0])
+                                        || numeric_vector(source.operands[1]))));
                         if (numeric_relation) {
                             for (auto* operand : { &lhs, &rhs }) {
                                 if (register_domain(**operand)
@@ -32356,6 +32336,16 @@ report(
                                 || *operation == BinaryOperator::modulo_unsigned)) {
                             lower_hir_vhdl_numeric_zero_divisor(
                                 expression_id, own_lhs, own_rhs, destination);
+                            // The quotient of two vectors has the left one's
+                            // length, a remainder the right one's, whichever
+                            // is longer (with an integer operand: below).
+                            if (const auto length = hir_expression_width(
+                                    expression_id, hir_process_scope_);
+                                !numeric_integer_sized && length && *length != 0U
+                                && *length < register_width(destination)) {
+                                destination = resize_register(
+                                    destination, *length, signed_operands);
+                            }
                         }
                         // numeric_std's relations warn when an operand holds
                         // a metavalue (IEEE 1076-2019 16.8.5.3).
@@ -43273,20 +43263,30 @@ Lowerer::hir_vhdl_numeric_integer_operands(
     const auto declaration = operator_selected
         ? specialized_hir_unit_->find_declaration(*operator_selected)
         : std::nullopt;
+    // NUMERIC_STD_UNSIGNED's and NUMERIC_BIT_UNSIGNED's operators convert the
+    // vector to UNSIGNED and call NUMERIC_STD's or NUMERIC_BIT's (16.8.6).
+    bool unsigned_vectors { };
     if (declaration && declaration->vhdl != nullptr
         && declaration->vhdl->scope.valid()) {
+        using Package = semantic::VhdlNativePackage;
         const auto* operator_entry
             = semantic::vhdl_native_of(*declaration->vhdl);
-        if (operator_entry == nullptr
-            || (operator_entry->package_id
-                    != semantic::VhdlNativePackage::ieee_numeric_std
-                && operator_entry->package_id
-                    != semantic::VhdlNativePackage::ieee_numeric_bit)) {
+        const auto of = [&](const Package package) {
+            return operator_entry != nullptr && operator_entry->package_id == package;
+        };
+        unsigned_vectors = semantic::vhdl_unsigned_vector_callee(operator_entry);
+        if (!unsigned_vectors && !of(Package::ieee_numeric_std)
+            && !of(Package::ieee_numeric_bit)) {
             return std::nullopt;
         }
     }
     const auto vector_mark = [&](const semantic::ExpressionId operand)
         -> std::optional<bool> {
+        if (unsigned_vectors) {
+            return hir_expression_domain(operand, hir_process_scope_)
+                    != frontend::ValueDomain::Integer
+                ? std::optional { false } : std::nullopt;
+        }
         const auto subtype = hir_vhdl_expression_subtype(operand);
         if (!subtype) {
             return std::nullopt;
@@ -43295,19 +43295,12 @@ Lowerer::hir_vhdl_numeric_integer_operands(
             ? semantic::vhdl_native_type_of(
                 *specialized_hir_unit_, subtype->type_mark.target)
             : nullptr;
-        if (entry == nullptr) {
+        if (entry == nullptr
+            || !semantic::vhdl_numeric_array(*specialized_hir_unit_, *subtype)) {
             return std::nullopt;
         }
-        switch (semantic::vhdl_native_provided_type(*entry)) {
-        case semantic::vhdl::ProvidedType::numeric_std_unsigned:
-        case semantic::vhdl::ProvidedType::numeric_bit_unsigned:
-            return false;
-        case semantic::vhdl::ProvidedType::numeric_std_signed:
-        case semantic::vhdl::ProvidedType::numeric_bit_signed:
-            return true;
-        default:
-            return std::nullopt;
-        }
+        return semantic::vhdl::is_signed_array(
+            semantic::vhdl_native_provided_type(*entry));
     };
     for (const std::size_t vector_side : { 0U, 1U }) {
         const auto vector = source.operands[vector_side];

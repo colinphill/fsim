@@ -3,6 +3,7 @@
 #include "vhdl_index_subtype.hpp"
 
 #include "fsim/semantic/compiled_design.hpp"
+#include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
@@ -282,8 +283,7 @@ std::optional<vhdl_range::OperatorResultForm> vhdl_function_result_form(
     // NUMERIC_BIT's functions.)
     const bool numeric = callee.package_id == Package::ieee_numeric_std
         || callee.package_id == Package::ieee_numeric_bit
-        || callee.package_id == Package::ieee_numeric_std_unsigned
-        || callee.package_id == Package::ieee_numeric_bit_unsigned;
+        || vhdl_unsigned_vector_callee(&callee);
     // STD_LOGIC_ARITH's results are LENGTH - 1 downto 0; those of
     // STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED have the range of their only
     // vector operand.
@@ -564,6 +564,31 @@ std::optional<vhdl::SubtypeIndication> vhdl_array_element_subtype(
     return element != StandardDeclaration::none
         ? std::optional { vhdl::standard_subtype(element) }
         : std::nullopt;
+}
+
+bool vhdl_unsigned_vector_callee(const VhdlNativeIntrinsic* const callee) noexcept
+{
+    return callee != nullptr
+        && (callee->package_id == VhdlNativePackage::ieee_numeric_std_unsigned
+            || callee->package_id == VhdlNativePackage::ieee_numeric_bit_unsigned);
+}
+
+bool vhdl_numeric_array(
+    const SpecializedHirUnit& unit, const vhdl::SubtypeIndication& subtype)
+{
+    const auto* const entry = subtype.type_mark.target.valid()
+        ? vhdl_native_type_of(unit, subtype.type_mark.target) : nullptr;
+    switch (entry != nullptr ? vhdl_native_provided_type(*entry) : subtype.provided_type) {
+    case vhdl::ProvidedType::numeric_std_unsigned:
+    case vhdl::ProvidedType::numeric_std_signed:
+    case vhdl::ProvidedType::numeric_bit_unsigned:
+    case vhdl::ProvidedType::numeric_bit_signed:
+    case vhdl::ProvidedType::std_logic_arith_unsigned:
+    case vhdl::ProvidedType::std_logic_arith_signed:
+        return true;
+    default:
+        return false;
+    }
 }
 
 std::optional<vhdl::ValueDomain> vhdl_array_value_domain(

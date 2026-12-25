@@ -23840,11 +23840,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
             vhdl_first_static = initial;
             vhdl_last_static = limit;
             // The discrete range is evaluated once, before the loop (10.10):
-            // an impure function a bound calls runs, its value known or not.
-            for (const auto& [bound, known] : {
-                     std::pair { loop_statement.loop_initial, initial.has_value() },
-                     std::pair { loop_statement.loop_limit, limit.has_value() } }) {
-                if (bound && known && hir_vhdl_calls_user_function(*bound, true)
+            // an impure function in a range of two known values runs here.
+            for (const auto bound : { loop_statement.loop_initial,
+                     loop_statement.loop_limit }) {
+                if (bound && initial && limit
+                    && hir_vhdl_calls_user_function(*bound, true)
                     && !lower_hir_vhdl_discarded_value(*bound)) {
                     restore_scope();
                     return false;

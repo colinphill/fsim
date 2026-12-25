@@ -1561,28 +1561,6 @@ first_class_with_declaration_identity(
             == support::VhdlIntrinsicEnumeration::character;
     }
 
-    // Whether the subtype is one of the array types of IEEE NUMERIC_STD or
-    // NUMERIC_BIT (UNSIGNED, SIGNED and their unresolved forms: native
-    // declarations) or of Synopsys STD_LOGIC_ARITH.
-    [[nodiscard]] bool numeric_std_array_subtype(
-        const semantic::SpecializedHirUnit& unit,
-        const semantic::vhdl::SubtypeIndication& subtype)
-    {
-        using Name = semantic::VhdlNativeName;
-        using Provided = semantic::vhdl::ProvidedType;
-        if (subtype.provided_type == Provided::std_logic_arith_unsigned
-            || subtype.provided_type == Provided::std_logic_arith_signed) {
-            return true;
-        }
-        const auto* entry = subtype.type_mark.resolved()
-            ? semantic::vhdl_native_type_of(unit, subtype.type_mark.target)
-            : nullptr;
-        return entry != nullptr
-            && (entry->name == Name::signed_ || entry->name == Name::unsigned_
-                || entry->name == Name::unresolved_signed
-                || entry->name == Name::unresolved_unsigned);
-    }
-
 } // namespace
 
 std::optional<frontend::IntegerRange> vhdl_integer_range(
@@ -26416,7 +26394,7 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                         || subtype->builtin_type
                             == semantic::vhdl::BuiltinTypeIdentity::
                                 ieee_std_logic_1164_std_ulogic_vector
-                        || numeric_std_array_subtype(
+                        || semantic::vhdl_numeric_array(
                             *specialized_hir_unit_, *subtype);
                 // A literal or a named array has its own length; an aggregate
                 // takes the element widths from this context.
@@ -26529,6 +26507,11 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                         && !hir_vhdl_callable_formal_range(*selected)) {
                         return std::nullopt;
                     }
+                } else if (subtype->unconstrained
+                    && expression->vhdl != nullptr
+                    && expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                    && semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
+                    // (A package's operator: its operands give the length, below.)
                 } else if (const auto width = vhdl_subtype_width(*subtype)) {
                     return width;
                 }
@@ -27442,24 +27425,8 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                         }
                         return false;
                     }
-                    using Name = semantic::VhdlNativeName;
-                    using Provided = semantic::vhdl::ProvidedType;
-                    if (subtype->provided_type
-                            == Provided::std_logic_arith_unsigned
-                        || subtype->provided_type
-                            == Provided::std_logic_arith_signed) {
-                        return true;
-                    }
-                    const auto* entry = subtype->type_mark.resolved()
-                        ? semantic::vhdl_native_type_of(
-                              *specialized_hir_unit_,
-                              subtype->type_mark.target)
-                        : nullptr;
-                    return entry != nullptr
-                        && (entry->name == Name::signed_
-                            || entry->name == Name::unsigned_
-                            || entry->name == Name::unresolved_signed
-                            || entry->name == Name::unresolved_unsigned);
+                    return semantic::vhdl_numeric_array(
+                        *specialized_hir_unit_, *subtype);
                 };
                 const auto operator_selected = source.referenced_name
                     ? source.referenced_name->selected
@@ -27480,12 +27447,23 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                         && node->vhdl->kind
                             == semantic::vhdl::ExpressionKind::string_literal;
                 };
-                const bool left_numeric = numeric(source.operands.front())
-                    || (literal(source.operands.front())
-                        && numeric(source.operands.back()));
-                const bool right_numeric = numeric(source.operands.back())
-                    || (literal(source.operands.back())
-                        && numeric(source.operands.front()));
+                // NUMERIC_STD_UNSIGNED's and NUMERIC_BIT_UNSIGNED's operators
+                // take the vectors themselves, with the lengths of
+                // NUMERIC_STD's (16.8.6).
+                const bool of_vectors = declaration && declaration->vhdl != nullptr
+                    && semantic::vhdl_unsigned_vector_callee(
+                        semantic::vhdl_native_of(*declaration->vhdl));
+                const auto numeric_operand = [&](const semantic::ExpressionId id,
+                                                 const semantic::ExpressionId other) {
+                    return of_vectors
+                        ? hir_expression_domain(id, process_scope)
+                            != frontend::ValueDomain::Integer
+                        : numeric(id) || (literal(id) && numeric(other));
+                };
+                const bool left_numeric = numeric_operand(
+                    source.operands.front(), source.operands.back());
+                const bool right_numeric = numeric_operand(
+                    source.operands.back(), source.operands.front());
                 if (!user_operator && (left_numeric || right_numeric)) {
                     const auto left = hir_expression_width(
                         source.operands.front(), process_scope);

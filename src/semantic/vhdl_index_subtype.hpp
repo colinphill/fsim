@@ -72,6 +72,16 @@ enum class VhdlOperatorOperands : std::uint8_t { arrays, one_array, unary };
 [[nodiscard]] std::optional<vhdl::SubtypeIndication> vhdl_array_element_subtype(
     const SpecializedHirUnit& unit, const vhdl::SubtypeIndication& array);
 
+/// Whether `callee`, null for a predefined operator, is declared by
+/// NUMERIC_STD_UNSIGNED or NUMERIC_BIT_UNSIGNED: it converts its vectors to
+/// UNSIGNED and calls NUMERIC_STD's or NUMERIC_BIT's operator (16.8.6).
+[[nodiscard]] bool vhdl_unsigned_vector_callee(const VhdlNativeIntrinsic* callee) noexcept;
+
+/// Whether `subtype` is an UNSIGNED or SIGNED of NUMERIC_STD or NUMERIC_BIT,
+/// their unresolved forms too, or of STD_LOGIC_ARITH.
+[[nodiscard]] bool vhdl_numeric_array(
+    const SpecializedHirUnit& unit, const vhdl::SubtypeIndication& subtype);
+
 /// The value domain of the elements of an array of subtype `array`, whose
 /// packed layout may be recorded as plain bits; none for any other type.
 [[nodiscard]] std::optional<vhdl::ValueDomain> vhdl_array_value_domain(

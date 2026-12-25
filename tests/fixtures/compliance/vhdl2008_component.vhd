@@ -1696,8 +1696,94 @@ begin
       report "a moving slice in a sum with an integer" severity failure;
     assert to_integer(n(j + 3 to j + 5) + 1) = -2 and u(j + 3 to j + 5) > 6
       report "a moving SIGNED slice in a sum with an integer" severity failure;
+    assert unsigned'(u(j + 3 to j + 5)) + 1 = 0 and to_integer(signed(u(j + 3 to j + 5)) - 1) = -2
+      report "a qualified and a converted moving slice in a sum" severity failure;
     assert only(flags'(f)) = 2 and only(flags(boolean_vector'(false, true))) = 1
       report "a converted array of booleans" severity failure;
+    wait;
+  end process;
+  -- NUMERIC_STD_UNSIGNED's operators have the lengths of NUMERIC_STD's (16.8.6);
+  -- a remainder has its right operand's length wherever it is used (16.8.5.3).
+  process
+    use ieee.numeric_std_unsigned.all;
+    variable w : std_logic_vector(4 downto 0) := "01101";
+    variable q : std_logic_vector(1 downto 0) := "11";
+    variable o : unsigned(5 downto 0) := "101011";
+    variable d : unsigned(1 downto 0) := "11";
+    function text(x : std_logic_vector) return string is
+    begin
+      return integer'image(x'left) & " " & integer'image(x'right) & " " & to_string(x);
+    end function;
+    function text(x : unsigned) return string is
+    begin
+      return integer'image(x'left) & " " & integer'image(x'right) & " " & to_string(x);
+    end function;
+  begin
+    assert text(w * q) = "6 0 0100111" report "a product: " & text(w * q) severity failure;
+    assert text(w / q) = "4 0 00100" report "a quotient: " & text(w / q) severity failure;
+    assert text(w mod q) = "1 0 01" report "a remainder: " & text(w mod q) severity failure;
+    assert text(q rem w) = "4 0 00011" report "a longer remainder: " & text(q rem w) severity failure;
+    assert text(w * 3) = "9 0 0000100111" report "a product with 3: " & text(w * 3) severity failure;
+    assert text(w mod 4) = "4 0 00001" report "a remainder by 4: " & text(w mod 4) severity failure;
+    -- Their relations compare numbers, whatever the lengths; FALSE for a null array.
+    assert (w * q) > w and not (w < q) and q <= w and not (w(0 downto 1) < w)
+      report "relations of vectors of unequal lengths" severity failure;
+    assert to_string(rotate_right(unsigned'(o mod d), 0) & "10") = "0110"
+      report "a qualified remainder rotated and joined" severity failure;
+    assert to_string(unsigned'(o mod d) & "10") = "0110"
+      report "a qualified remainder joined" severity failure;
+    wait;
+  end process;
+  -- The range of a slice whose bounds only the run gives has the slice's
+  -- direction (8.5); a loop evaluates its range once (10.10); the characters an
+  -- access value designates convert as an array (9.3.6).
+  process
+    type chars is array (positive range <>) of character;
+    subtype five is string(3 to 7);
+    type text is access five;
+    variable j, calls, turns : integer := 0;
+    variable object : bit_vector(1 to 6) := "010001";
+    variable falling : bit_vector(6 downto 1) := "010001";
+    variable name : text := new five'("abcde");
+    impure function tick(k : integer) return integer is
+    begin
+      calls := calls + 1;
+      return k;
+    end function;
+    function first(x : chars) return integer is
+    begin
+      assert x'length = 5 and x(x'left) = 'a' and x(x'right) = 'e'
+        report "the characters converted" severity failure;
+      return x'left;
+    end function;
+    procedure sliced is
+      variable up : bit_vector(object(j to 5)'range);
+      variable turned : bit_vector(object(j to 5)'reverse_range);
+      variable down : bit_vector(falling(5 downto j)'range);
+      variable empty : bit_vector(object(j to 1)'range);
+    begin
+      up := object(j to 5);
+      assert up'left = 2 and up'right = 5 and up = "1000" and up(2) = '1'
+        report "the range of a rising slice" severity failure;
+      assert turned'left = 5 and turned'right = 2 and not turned'ascending
+        report "the reversed range of a slice" severity failure;
+      assert down'left = 5 and down'right = 2 and not down'ascending
+        report "the range of a falling slice" severity failure;
+      assert empty'left = 2 and empty'right = 1 and empty'length = 0 and empty'ascending
+        report "the range of an empty slice" severity failure;
+    end procedure;
+  begin
+    j := 2;
+    sliced;
+    for k in tick(1) to j + 1 loop
+      turns := turns + 1;
+    end loop;
+    assert calls = 1 and turns = 3 report "a call in one bound of a loop" severity failure;
+    for k in j downto tick(1) loop
+      turns := turns + 1;
+    end loop;
+    assert calls = 2 and turns = 5 report "a call in the other bound of a loop" severity failure;
+    assert first(chars(name.all)) = 3 report "the range of converted characters" severity failure;
     wait;
   end process;
 end architecture;

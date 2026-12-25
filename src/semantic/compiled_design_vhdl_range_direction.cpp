@@ -231,6 +231,19 @@ private:
         const auto prefix = find_expression(*design_, effective_, prefix_id);
         const auto paired_prefix
             = find_expression(*design_, effective_, paired_prefix_id);
+        // A slice has the direction its range is written with (8.5).
+        const auto written_slice = [&](const auto& name) {
+            return name && name->vhdl != nullptr
+                    && name->vhdl->kind == vhdl::ExpressionKind::slice
+                ? vhdl::written_range_direction(*name->vhdl)
+                : vhdl::WrittenRangeDirection::none;
+        };
+        if (const auto written = written_slice(prefix);
+            written != vhdl::WrittenRangeDirection::none
+            && written == written_slice(paired_prefix)
+            && prefix_steps.empty() && dimension == 0U) {
+            return finish((written == vhdl::WrittenRangeDirection::downto) != reverse_range);
+        }
         if (!prefix || prefix->vhdl == nullptr
             || (prefix->vhdl->kind != vhdl::ExpressionKind::name
                 && !indexed_object_call(*prefix->vhdl))
