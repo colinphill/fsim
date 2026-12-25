@@ -37,6 +37,29 @@ bool shaped_rejected(const std::string_view reason)
     return false;
 }
 
+// The creation of a container of `type` with the index ranges `bounds` and
+// `directions` give, every element `fill`. An aggregate, so that what its
+// parts emit keeps the written order.
+struct ShapedCreation {
+    ContainerRegisterId target;
+    RegisterId fill;
+    std::vector<RegisterId> bounds;
+    std::vector<std::uint8_t> directions;
+    ContainerType type;
+
+    [[nodiscard]] VhdlShaped operation() &&
+    {
+        VhdlShaped creation;
+        creation.operation = VhdlShapedOperation::create;
+        creation.target = target;
+        creation.value = fill;
+        creation.operands = std::move(bounds);
+        creation.directions = std::move(directions);
+        creation.type = std::move(type);
+        return creation;
+    }
+};
+
 } // namespace
 
 // The predefined ordering or concatenation of a one-dimensional array type
@@ -916,19 +939,9 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
     local.container = allocate_container_register(profile->type);
     local.profile = std::move(*profile);
     const auto create = [&](std::vector<std::uint8_t> created) {
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            local.container,
-            { },
-            fill,
+        process_.operations.emplace_back(ShapedCreation { local.container, fill,
             bounds,
-            std::move(created),
-            local.profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            std::move(created), local.profile.type }.operation());
     };
     // Created ascending or descending in each such dimension, as the
     // directions read say.
@@ -2356,19 +2369,10 @@ Lowerer::lower_hir_vhdl_shaped_slice_aggregate(const VhdlShaped& slice,
         return std::nullopt;
     }
     const auto container = allocate_container_register(profile.type);
-    emplace_hir_vhdl_shaped_slice(VhdlShaped {
-        VhdlShapedOperation::create,
-        container,
-        { },
+    emplace_hir_vhdl_shaped_slice(ShapedCreation { container,
         load_hir_vhdl_shaped_element_default(profile),
         slice.operands,
-        slice.directions,
-        profile.type,
-        0U,
-        VhdlShapedAttribute::length,
-        0U,
-        { },
-    });
+        slice.directions, profile.type }.operation());
     if (!lower_hir_vhdl_shaped_whole_assignment(container, profile, value_id)) {
         return std::nullopt;
     }
@@ -2932,19 +2936,9 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
             element = resize_register(
                 *element, profile.element_width, profile.element_signed);
         }
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            target,
+        process_.operations.emplace_back(ShapedCreation { target, *element,
             { },
-            *element,
-            { },
-            { },
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { }, profile.type }.operation());
         return true;
     }
     // `(a to b => e)`: the aggregate has the choice's index range
@@ -2989,9 +2983,9 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
         if (!filler) {
             return false;
         }
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create, target, { }, *filler, { }, { },
-            profile.type, 0U, VhdlShapedAttribute::length, 0U, { } });
+        process_.operations.emplace_back(ShapedCreation { target, *filler,
+            { },
+            { }, profile.type }.operation());
         const auto width = static_cast<std::size_t>(
             frontend::vhdl_predefined_integer_storage_width(
                 vhdl_integer_standard()));
@@ -3154,19 +3148,9 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
                 element = resize_register(
                     *element, profile.element_width, profile.element_signed);
             }
-            process_.operations.emplace_back(VhdlShaped {
-                VhdlShapedOperation::create,
-                target,
+            process_.operations.emplace_back(ShapedCreation { target, *element,
                 { },
-                *element,
-                { },
-                { },
-                profile.type,
-                0U,
-                VhdlShapedAttribute::length,
-                0U,
-                { },
-            });
+                { }, profile.type }.operation());
             return true;
         }
     }
@@ -3641,11 +3625,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_value(
         if (!lower_hir_vhdl_discarded_value(value_id)) {
             return std::nullopt;
         }
-        return profile.element_domain == frontend::ValueDomain::Logic9
-            ? load_constant(PackedLogic4::from_logic9_msb_string(""),
-                  frontend::ValueDomain::Logic9)
-            : load_constant(PackedLogic4(0U, Logic4::zero),
-                  shaped_scalar_domain(profile.element_domain));
+        return load_constant(vhdl_null_array_value(profile.element_domain),
+            shaped_scalar_domain(profile.element_domain));
     }
     if (!width || *width == 0U || *width % profile.element_width != 0U) {
         return std::nullopt;
@@ -4003,19 +3984,9 @@ ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_text(
     const auto container = allocate_container_register(profile.type);
     const auto element_default = load_hir_vhdl_shaped_element_default(profile);
     const auto create = [&](const bool descending) {
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            container,
-            { },
-            element_default,
+        process_.operations.emplace_back(ShapedCreation { container, element_default,
             { left, right },
-            { descending ? std::uint8_t { 1U } : std::uint8_t { 0U } },
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { descending ? std::uint8_t { 1U } : std::uint8_t { 0U } }, profile.type }.operation());
     };
     auto step = load_integer(
         bounds.descending ? -1 : 1, 64U, ValueDomain::Integer);
@@ -4353,20 +4324,11 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
     // A null STRING of the given bounds: it has no characters.
     const auto null_string = [&](const HirPackedRange& range) {
         const auto container = allocate_container_register(profile.type);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            container,
-            { },
+        process_.operations.emplace_back(ShapedCreation { container,
             load_hir_vhdl_shaped_element_default(profile),
             { load_integer(range.left, 64U, ValueDomain::Integer),
                 load_integer(range.right, 64U, ValueDomain::Integer) },
-            { range.descending ? std::uint8_t { 1U } : std::uint8_t { 0U } },
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { range.descending ? std::uint8_t { 1U } : std::uint8_t { 0U } }, profile.type }.operation());
         return Result { container };
     };
     const bool named_aggregate
@@ -4450,19 +4412,10 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                     *element, profile.element_width, false);
             }
             const auto container = allocate_container_register(profile.type);
-            process_.operations.emplace_back(VhdlShaped {
-                VhdlShapedOperation::create,
-                container,
-                { },
+            process_.operations.emplace_back(ShapedCreation { container,
                 conform_hir_vhdl_shaped_domain(*element, profile.element_domain),
                 std::move(bounds),
-                { 0U },
-                profile.type,
-                0U,
-                VhdlShapedAttribute::length,
-                0U,
-                { },
-            });
+                { 0U }, profile.type }.operation());
             check_hir_vhdl_shaped_string_bounds(container, span);
             return Result { container };
         }
@@ -4621,13 +4574,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_open_rows(
     const auto result = allocate_container_register(profile.type);
     // The row's direction is known only at run time: one creation for each.
     const auto create = [&](const bool descending) {
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create, result, { }, fill,
+        process_.operations.emplace_back(ShapedCreation { result, fill,
             std::vector<RegisterId> { outer[0], outer[1], row_left, row_right },
             std::vector<std::uint8_t> {
                 static_cast<std::uint8_t>(outer_descending ? 1U : 0U),
-                static_cast<std::uint8_t>(descending ? 1U : 0U) },
-            profile.type, 0U, VhdlShapedAttribute::length, 0U, { } });
+                static_cast<std::uint8_t>(descending ? 1U : 0U) }, profile.type }.operation());
     };
     const auto direction_branch
         = static_cast<InstructionIndex>(process_.operations.size());
@@ -4846,11 +4797,10 @@ ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_open_packed_rows(
     const auto result = allocate_container_register(profile.type);
     // The outer direction is known only at run time: one creation for each.
     const auto create = [&](const bool descending) {
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create, result, { }, fill, bounds,
+        process_.operations.emplace_back(ShapedCreation { result, fill,
+            bounds,
             { static_cast<std::uint8_t>(descending ? 1U : 0U),
-                static_cast<std::uint8_t>(inner.descending ? 1U : 0U) },
-            profile.type, 0U, VhdlShapedAttribute::length, 0U, { } });
+                static_cast<std::uint8_t>(inner.descending ? 1U : 0U) }, profile.type }.operation());
     };
     const auto branch = static_cast<InstructionIndex>(process_.operations.size());
     process_.operations.emplace_back(Branch { });
@@ -5628,6 +5578,32 @@ Lowerer::lower_hir_vhdl_shaped_container(
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
+    // A value known to be null (a null slice, a call that returns one, a
+    // conversion or `not` of it) has its range and no elements; its calls
+    // still run (5.3.2.2, 9.3.4).
+    if (hir_vhdl_null_value(expression_id)) {
+        const auto shape = hir_vhdl_shape(expression_id);
+        const auto subtype = hir_vhdl_expression_subtype(expression_id);
+        const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
+                                       : std::nullopt;
+        auto profile = shape && shape->ranges.size() == 1U && shape->null() && effective
+            ? hir_vhdl_shaped_open_profile(
+                  semantic::vhdl::without_index_range(*effective))
+            : std::nullopt;
+        if (profile && profile->constraints.size() == 1U && profile->outer_rank == 0U) {
+            if (!lower_hir_vhdl_discarded_value(expression_id)) {
+                return std::nullopt;
+            }
+            const auto& range = *shape->ranges.front();
+            const auto result = allocate_container_register(profile->type);
+            process_.operations.emplace_back(ShapedCreation { result,
+                load_hir_vhdl_shaped_element_default(*profile),
+                { load_integer(range.left, 64U, frontend::ValueDomain::Integer),
+                    load_integer(range.right, 64U, frontend::ValueDomain::Integer) },
+                { static_cast<std::uint8_t>(range.descending ? 1U : 0U) }, profile->type }.operation());
+            return std::pair { result, std::move(*profile) };
+        }
+    }
     if (source.kind == semantic::vhdl::ExpressionKind::call
         && source.marker == support::ExpressionMarker::vhdl_qualified
         && source.operands.size() == 1U) {
@@ -5803,19 +5779,11 @@ Lowerer::lower_hir_vhdl_shaped_container(
                 profile->element_signed);
         }
         const auto result = allocate_container_register(profile->type);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            result,
-            { },
+        process_.operations.emplace_back(ShapedCreation { result,
             conform_hir_vhdl_shaped_domain(*element, profile->element_domain),
             std::move(bounds),
-            { static_cast<std::uint8_t>(choice->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::downto ? 1U : 0U) },
-            profile->type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { static_cast<std::uint8_t>(choice->vhdl->range_direction
+                            == semantic::vhdl::WrittenRangeDirection::downto ? 1U : 0U) }, profile->type }.operation());
         return std::pair { result, std::move(*profile) };
     }
     auto profile = hir_vhdl_shaped_value_profile(expression_id);
@@ -5926,20 +5894,10 @@ Lowerer::lower_hir_vhdl_shaped_container(
             return std::nullopt;
         }
         const auto fill = load_hir_vhdl_shaped_element_default(*profile);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            result,
-            { },
-            fill,
+        process_.operations.emplace_back(ShapedCreation { result, fill,
             { load_integer(range->left, 64U, frontend::ValueDomain::Integer),
                 load_integer(range->right, 64U, frontend::ValueDomain::Integer) },
-            { static_cast<std::uint8_t>(range->descending ? 1U : 0U) },
-            profile->type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { static_cast<std::uint8_t>(range->descending ? 1U : 0U) }, profile->type }.operation());
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::from_packed,
             result,
@@ -6018,19 +5976,10 @@ Lowerer::lower_hir_vhdl_shaped_container(
             index->minimum, index->maximum,
             runtime::simir::RunTimeCheck::index_range });
         const auto rebased = allocate_container_register(profile->type);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            rebased,
-            { },
+        process_.operations.emplace_back(ShapedCreation { rebased,
             load_hir_vhdl_shaped_element_default(*profile),
             { left, right },
-            { static_cast<std::uint8_t>(index->descending ? 1U : 0U) },
-            profile->type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { static_cast<std::uint8_t>(index->descending ? 1U : 0U) }, profile->type }.operation());
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::assign, rebased, result, { }, { }, { },
             profile->type, 0U, VhdlShapedAttribute::length, 0U, { } });
@@ -6273,21 +6222,12 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         const auto last = allocate_register(64U, Domain::Integer);
         process_.operations.emplace_back(Binary { BinaryOperator::subtract_signed,
             last, count, load_integer(1, 64U, Domain::Integer) });
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            result,
-            { },
+        process_.operations.emplace_back(ShapedCreation { result,
             load_hir_vhdl_shaped_element_default(profile),
             form == ResultForm::one_up
                 ? std::vector<RegisterId> { load_integer(1, 64U, Domain::Integer), count }
                 : std::vector<RegisterId> { last, load_integer(0, 64U, Domain::Integer) },
-            { static_cast<std::uint8_t>(form == ResultForm::zero_down ? 1U : 0U) },
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { static_cast<std::uint8_t>(form == ResultForm::zero_down ? 1U : 0U) }, profile.type }.operation());
     } else {
         process_.operations.emplace_back(
             CopyContainerRegister { result, left.container });
@@ -6534,20 +6474,10 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
             index_descending = range != index->constraints.end() && range->descending;
         }
         const auto create_range = [&](const RegisterId low, const RegisterId high) {
-            process_.operations.emplace_back(VhdlShaped {
-                VhdlShapedOperation::create,
-                container,
-                { },
-                *element,
+            process_.operations.emplace_back(ShapedCreation { container, *element,
                 index_descending ? std::vector<RegisterId> { high, low }
                                  : std::vector<RegisterId> { low, high },
-                { static_cast<std::uint8_t>(index_descending ? 1U : 0U) },
-                profile.type,
-                0U,
-                VhdlShapedAttribute::length,
-                0U,
-                { },
-            });
+                { static_cast<std::uint8_t>(index_descending ? 1U : 0U) }, profile.type }.operation());
         };
         const auto branch = static_cast<InstructionIndex>(process_.operations.size());
         process_.operations.emplace_back(Jump { });
@@ -6582,22 +6512,12 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
             *element, profile.element_width, profile.element_signed);
     }
     const auto container = allocate_container_register(profile.type);
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::create,
-        container,
-        { },
-        *element,
+    process_.operations.emplace_back(ShapedCreation { container, *element,
         std::move(bounds),
         { static_cast<std::uint8_t>(choice.range_direction
                 == semantic::vhdl::WrittenRangeDirection::downto
             ? 1U
-            : 0U) },
-        profile.type,
-        0U,
-        VhdlShapedAttribute::length,
-        0U,
-        { },
-    });
+            : 0U) }, profile.type }.operation());
     return container;
 }
 
@@ -6915,20 +6835,11 @@ Lowerer::lower_hir_vhdl_shaped_logic_conversion(
     const auto last = binary(BinaryOperator::subtract_signed, length, one,
         64U, Domain::Integer);
     const auto result = allocate_container_register(profile.type);
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::create,
-        result,
-        { },
+    process_.operations.emplace_back(ShapedCreation { result,
         element_constant(profile.element_domain, Logic9::zero),
         conversion.ascending ? std::vector { one, length }
                              : std::vector { last, zero },
-        { static_cast<std::uint8_t>(conversion.ascending ? 0U : 1U) },
-        profile.type,
-        0U,
-        VhdlShapedAttribute::length,
-        0U,
-        { },
-    });
+        { static_cast<std::uint8_t>(conversion.ascending ? 0U : 1U) }, profile.type }.operation());
     // The element at each position, from the leftmost of each.
     const auto position = allocate_register(64U, Domain::Integer);
     process_.operations.emplace_back(CopyRegister { position, zero });
@@ -7702,19 +7613,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
     const auto fill = load_hir_vhdl_shaped_element_default(profile);
     const auto create = [&](std::vector<RegisterId> bounds,
                             std::vector<std::uint8_t> directions) {
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            container,
-            { },
-            fill,
+        process_.operations.emplace_back(ShapedCreation { container, fill,
             std::move(bounds),
-            std::move(directions),
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            std::move(directions), profile.type }.operation());
     };
     const auto bound_register = [&](const std::optional<std::int64_t> constant,
                                     const std::optional<semantic::ExpressionId> source)
@@ -8477,20 +8378,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_operand(
     const auto count = static_cast<std::int64_t>(
         register_width(*lowered) / profile.element_width);
     const auto container = allocate_container_register(profile.type);
-    process_.operations.emplace_back(VhdlShaped {
-        VhdlShapedOperation::create,
-        container,
-        { },
+    process_.operations.emplace_back(ShapedCreation { container,
         load_hir_vhdl_shaped_element_default(profile),
         { load_integer(count - 1, 64U, frontend::ValueDomain::Integer),
             load_integer(0, 64U, frontend::ValueDomain::Integer) },
-        { std::uint8_t { 1U } },
-        profile.type,
-        0U,
-        VhdlShapedAttribute::length,
-        0U,
-        { },
-    });
+        { std::uint8_t { 1U } }, profile.type }.operation());
     if (count != 0) {
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::from_packed,
@@ -8750,20 +8642,11 @@ std::optional<bool> Lowerer::lower_hir_vhdl_packed_dynamic_slice_assignment(
         }
         // p as a shaped value of its own index range, so the slice's bounds are
         // checked against it (8.5).
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::create,
-            container,
-            { },
+        process_.operations.emplace_back(ShapedCreation { container,
             load_hir_vhdl_shaped_element_default(*profile),
             { load_integer(range->left, 64U, frontend::ValueDomain::Integer),
                 load_integer(range->right, 64U, frontend::ValueDomain::Integer) },
-            { static_cast<std::uint8_t>(range->descending ? 1U : 0U) },
-            profile->type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+            { static_cast<std::uint8_t>(range->descending ? 1U : 0U) }, profile->type }.operation());
         if (update->width != 0U) {
             process_.operations.emplace_back(VhdlShaped {
                 VhdlShapedOperation::from_packed,

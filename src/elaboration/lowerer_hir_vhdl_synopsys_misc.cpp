@@ -541,9 +541,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_synopsys_misc_function(
         return TableIndex { *value, true, positions };
     };
     const auto null_result = [&](const Domain domain) {
-        return domain == Domain::Logic9
-            ? load_constant(PackedLogic4::from_logic9_msb_string(""), domain)
-            : load_constant(PackedLogic4(0U, Logic4::zero), domain);
+        return load_constant(vhdl_null_array_value(domain), domain);
     };
     const auto assemble = [&](std::vector<RegisterId> bits, const Domain domain)
         -> RegisterId {

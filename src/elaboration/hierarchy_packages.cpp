@@ -110,8 +110,7 @@ namespace {
         const bool open = range.direction_from_bounds;
         range.descending = *descending;
         range.direction_from_bounds = false;
-        range.null = *descending ? *range.left < *range.right
-                                 : *range.left > *range.right;
+        range.null = semantic::vhdl_range::is_null(*range.left, *range.right, *descending);
         return open;
     }
 
@@ -2316,9 +2315,7 @@ provided_type_of_stored_identity(
                 range.right = *right;
                 range.left_expression.reset();
                 range.right_expression.reset();
-                range.null = range.descending
-                    ? *left < *right
-                    : *left > *right;
+                range.null = semantic::vhdl_range::is_null(*left, *right, range.descending);
                 result.push_back(std::move(range));
             }
             return result;
@@ -4772,9 +4769,7 @@ provided_type_of_stored_identity(
             }
             const auto range = concrete_range(constraint);
             if (!range
-                || (range->descending
-                    ? range->left < range->right
-                    : range->left > range->right)) {
+                || semantic::vhdl_range::is_null(range->left, range->right, range->descending)) {
                 return std::nullopt;
             }
             const auto distance = index_distance(
@@ -5512,11 +5507,8 @@ provided_type_of_stored_identity(
                             *constraint, source.index_subtype);
                         dimension.null = constraint->null
                             || (dimension.range
-                                && (dimension.range->descending
-                                        ? dimension.range->left
-                                            < dimension.range->right
-                                        : dimension.range->left
-                                            > dimension.range->right));
+                                && semantic::vhdl_range::is_null(
+                                    dimension.range->left, dimension.range->right, dimension.range->descending));
                     }
                     dimensions.push_back(std::move(dimension));
                 }
@@ -24082,8 +24074,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 || !bound(range.right, range.right_expression)) {
                 return false;
             }
-            range.null = range.descending ? *range.left < *range.right
-                                          : *range.left > *range.right;
+            range.null = semantic::vhdl_range::is_null(*range.left, *range.right, range.descending);
             return true;
         };
         for (auto& range : folded.constraints) {
@@ -25045,11 +25036,8 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                             });
                 const bool valid_index_base_range
                     = index_base_range
-                    && !(index_base_range->descending
-                            ? index_base_range->left
-                                < index_base_range->right
-                            : index_base_range->left
-                                > index_base_range->right);
+                    && !semantic::vhdl_range::is_null(
+                        index_base_range->left, index_base_range->right, index_base_range->descending);
 
                 struct FormalIndexInterval {
                     std::int64_t low { };
@@ -26564,17 +26552,19 @@ HierarchyBuilder::compiled_vhdl_open_object(
     auto subtype = compiled_vhdl_initialized_object_subtype(specialization,
         initializer, declared, scope, signals, read_only_signals, container_objects);
     // A null literal or slice (9.3.2, 8.5) has no elements to evaluate; a
-    // function's call runs whatever length its result has.
-    if (subtype && !vhdl_expression_calls_function(specialization, initializer)
+    // function's call runs whatever length its result has, below when the
+    // result has no elements for a signal to hold.
+    const bool null_value = subtype
         && std::ranges::any_of(subtype->constraints,
             [](const semantic::vhdl::RangeConstraint& range) {
                 return range.kind == semantic::vhdl::RangeKind::array_index
                     && range.left && range.right
                     && semantic::vhdl_range::is_null(*range.left, *range.right, range.descending);
-            })) {
+            });
+    if (null_value && !vhdl_expression_calls_function(specialization, initializer)) {
         return std::pair { std::move(*subtype), std::optional { PackedLogic4 { 0U } } };
     }
-    if (subtype && !subtype->unconstrained
+    if (subtype && !null_value && !subtype->unconstrained
         && compiled_vhdl_named_signal_layout(specialization, *subtype, scope)) {
         return std::pair { std::move(*subtype), std::optional<PackedLogic4> { } };
     }
@@ -30439,9 +30429,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             if (!left || !right || scalar_range->null
                 || (scalar_range->direction_from_bounds
                     ? *left != *right
-                    : (scalar_range->descending
-                        ? *left < *right
-                        : *left > *right))) {
+                    : semantic::vhdl_range::is_null(*left, *right, scalar_range->descending))) {
                 return std::nullopt;
             }
             return IndexSubtypeBounds {

@@ -1361,7 +1361,7 @@ first_class_with_declaration_identity(
                     ? semantic::vhdl_range_descending(unit, range)
                     : std::nullopt;
                 return descending
-                    && (*descending ? *left < *right : *left > *right);
+                    && semantic::vhdl_range::is_null(*left, *right, *descending);
             };
         // A null element constraint (`t(0 to 3)(6 to 5)`) makes the whole
         // array null too (IEEE 1076-2008 5.3.2.1).
@@ -2884,7 +2884,7 @@ Lowerer::hir_vhdl_discrete_subtype_choice(
         return std::nullopt;
     }
     if (constraint.null
-        || (constraint.descending ? *left < *right : *left > *right)) {
+        || semantic::vhdl_range::is_null(*left, *right, constraint.descending)) {
         return std::pair<std::int64_t, std::int64_t> { 1, 0 };
     }
     return std::pair { std::min(*left, *right), std::max(*left, *right) };
@@ -4699,8 +4699,7 @@ Lowerer::hir_vhdl_concrete_range(const semantic::vhdl::RangeConstraint& range) c
         result.descending = *direction;
         result.direction_from_bounds = false;
     }
-    result.null = result.descending ? *result.left < *result.right
-                                    : *result.left > *result.right;
+    result.null = semantic::vhdl_range::is_null(*result.left, *result.right, result.descending);
     return result;
 }
 
@@ -5240,8 +5239,7 @@ Lowerer::hir_constant_element_selection(
                 if (left && right && in_range(*left) && in_range(*right)
                     && selected_descending == range->descending) {
                     const auto null = explicit_direction
-                        && (selected_descending ? *left < *right
-                                               : *left > *right);
+                        && semantic::vhdl_range::is_null(*left, *right, selected_descending);
                     const auto count = null
                         ? std::uint64_t { }
                         : index_distance(*left, *right) + 1U;
@@ -5352,7 +5350,7 @@ Lowerer::hir_constant_element_selection(
             return std::nullopt;
         }
         const auto null = explicit_direction
-            && (selected_descending ? left < right : left > right);
+            && semantic::vhdl_range::is_null(left, right, selected_descending);
         width = null ? 0U : index_distance(left, right) + 1U;
     }
     if (!in_range(left) || !in_range(right)
@@ -5697,7 +5695,7 @@ bool Lowerer::hir_vhdl_static_index_outside(
     }
     const bool descending = expression->vhdl->range_direction
         == semantic::vhdl::WrittenRangeDirection::downto;
-    if (descending ? *left < *right : *left > *right) {
+    if (semantic::vhdl_range::is_null(*left, *right, descending)) {
         return false;
     }
     return outside(*range, *left) || outside(*range, *right);
@@ -13486,9 +13484,8 @@ Lowerer::hir_runtime_binding(
                                 = hir_vhdl_range_direction(
                                     constraint)) {
                                 constraint.descending = *descending;
-                                constraint.null = *descending
-                                    ? *constraint.left < *constraint.right
-                                    : *constraint.left > *constraint.right;
+                                constraint.null = semantic::vhdl_range::is_null(
+                                    *constraint.left, *constraint.right, *descending);
                                 constraint.direction_from_bounds = false;
                             }
                         }
@@ -17356,9 +17353,8 @@ bool Lowerer::hir_vhdl_local_vector_constant(
                     constraint.left = range.left;
                     constraint.right = range.right;
                     constraint.descending = range.descending;
-                    constraint.null = range.descending
-                        ? range.left < range.right
-                        : range.left > range.right;
+                    constraint.null = semantic::vhdl_range::is_null(
+                        range.left, range.right, range.descending);
                     constraint.direction_from_bounds = false;
                 }
                 ++dimension;
@@ -18499,7 +18495,7 @@ bool Lowerer::can_lower_hir_string_expression(
             const auto descending = hir_vhdl_range_direction(range);
             if ((width && *width == 0U)
                 || (left && right && descending
-                    && (*descending ? *left < *right : *left > *right))) {
+                    && semantic::vhdl_range::is_null(*left, *right, *descending))) {
                 return true;
             }
         }
@@ -22348,19 +22344,19 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
             if (vhdl_comparison_operator(source.operator_symbol)) {
                 return frontend::ValueDomain::Boolean;
             }
-            const auto left = hir_expression_domain(
-                source.operands.front(), process_scope);
-            // A left operand whose type comes from context, such as the
-            // null literal of `x"" & b` (9.3.2), has no domain of its own;
-            // the concatenation has the type the analysis typed it with
-            // (9.2.5).
-            if (!left && source.operator_symbol == VhdlOp::concat) {
+            // A concatenation has the type the analysis typed it with
+            // (9.2.5), whatever its left operand (the null literal of
+            // `x"" & b`, a call that returns a null array).
+            if (source.operator_symbol == VhdlOp::concat) {
                 if (const auto subtype = hir_vhdl_expression_subtype(
                         expression_id);
-                    subtype && hir_vhdl_array_type_family(*subtype)) {
+                    subtype && hir_vhdl_array_type_family(*subtype)
+                    && scalar_domain(vhdl_value_domain(subtype->domain))) {
                     return vhdl_value_domain(subtype->domain);
                 }
             }
+            const auto left = hir_expression_domain(
+                source.operands.front(), process_scope);
             // NATURAL + UNSIGNED and the like take the vector's type.
             if (left == frontend::ValueDomain::Integer) {
                 if (const auto subtype = hir_vhdl_expression_subtype(
@@ -27354,9 +27350,8 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                             const bool descending
                                 = choice_expression->vhdl->range_direction
                                 == semantic::vhdl::WrittenRangeDirection::downto;
-                            const bool null_range = descending
-                                ? *left < *right
-                                : *left > *right;
+                            const bool null_range = semantic::vhdl_range::is_null(
+                                *left, *right, descending);
                             if (null_range) {
                                 choice_count = 0U;
                             } else {
@@ -27391,8 +27386,8 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                             return std::nullopt;
                         }
                         const auto& bounds = *attribute->discrete_range;
-                        if (bounds.descending ? bounds.left < bounds.right
-                                              : bounds.left > bounds.right) {
+                        if (semantic::vhdl_range::is_null(
+                            bounds.left, bounds.right, bounds.descending)) {
                             choice_count = 0U;
                         } else {
                             const auto distance
@@ -30671,6 +30666,16 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         const auto declaration = selected
             ? specialized_hir_unit_->find_declaration(*selected)
             : std::nullopt;
+        const auto converted_operand = [&] {
+            auto operand = hir_vhdl_expression_subtype(
+                conversion->vhdl->operands.front());
+            if (operand) {
+                if (auto effective = hir_effective_vhdl_subtype(*operand)) {
+                    operand = std::move(effective);
+                }
+            }
+            return operand;
+        };
         // The type mark denotes an array type or an unconstrained subtype
         // of one, e.g. VHDL-2008 NUMERIC_STD's `subtype UNSIGNED is
         // (resolved) UNRESOLVED_UNSIGNED` (16.8.5): a subtype that adds no
@@ -30712,13 +30717,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             && declared_type->vhdl->form == semantic::vhdl::TypeForm::array
             && declared_type->vhdl->array_dimensions.size() == 1U
             && declared_type->vhdl->array_dimensions.front().unconstrained) {
-            auto operand = hir_vhdl_expression_subtype(
-                conversion->vhdl->operands.front());
-            if (operand) {
-                if (auto effective = hir_effective_vhdl_subtype(*operand)) {
-                    operand = std::move(effective);
-                }
-            }
+            const auto operand = converted_operand();
             if (operand && operand->constraints.size() == 1U
                 && operand->executable_width) {
                 auto result = *operand;
@@ -30739,26 +30738,27 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 == semantic::vhdl::TypeIdentity::Kind::standard
             && semantic::vhdl::standard_array_element(row)
                 != support::StandardDeclaration::none) {
-            auto operand = hir_vhdl_expression_subtype(
-                conversion->vhdl->operands.front());
-            if (operand) {
-                if (auto effective = hir_effective_vhdl_subtype(*operand)) {
-                    operand = std::move(effective);
-                }
-            }
-            const auto element_width
-                = vhdl_subtype_width(semantic::vhdl::standard_subtype(
+            const auto operand = converted_operand();
+            const auto element
+                = hir_effective_vhdl_subtype(semantic::vhdl::standard_subtype(
                     semantic::vhdl::standard_array_element(row)));
+            const auto element_width
+                = element ? vhdl_subtype_width(*element) : std::nullopt;
             if (operand && operand->constraints.size() == 1U
                 && operand->executable_width && element_width
                 && operand->constraints.front().left
                 && operand->constraints.front().right
-                && !operand->constraints.front().null
                 && *operand->executable_width
-                    == *element_width
-                        * (index_distance(*operand->constraints.front().left,
-                               *operand->constraints.front().right)
-                            + 1U)) {
+                    == (semantic::vhdl_range::is_null(
+                            *operand->constraints.front().left,
+                            *operand->constraints.front().right,
+                            operand->constraints.front().descending)
+                            ? 0U
+                            : *element_width
+                                * (index_distance(
+                                       *operand->constraints.front().left,
+                                       *operand->constraints.front().right)
+                                    + 1U))) {
                 auto result = semantic::vhdl::standard_subtype(row);
                 result.constraints = operand->constraints;
                 result.unconstrained = false;
@@ -30799,13 +30799,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             result.type_mark.target = *declaration->vhdl->declared_type;
             result.type_mark.spelling = declaration->vhdl->name;
             if (record) {
-                auto operand = hir_vhdl_expression_subtype(
-                    conversion->vhdl->operands.front());
-                if (operand) {
-                    if (auto effective = hir_effective_vhdl_subtype(*operand)) {
-                        operand = std::move(effective);
-                    }
-                }
+                const auto operand = converted_operand();
                 // An unconstrained array element takes the index range of
                 // the operand's element of the same name.
                 const auto* operand_record = operand
@@ -31001,9 +30995,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                     constraint.left_expression.reset();
                     constraint.right_expression.reset();
                     constraint.descending = range.descending;
-                    constraint.null = range.descending
-                        ? range.left < range.right
-                        : range.left > range.right;
+                    constraint.null = semantic::vhdl_range::is_null(
+                        range.left, range.right, range.descending);
                     constraint.direction_from_bounds = false;
                     return false;
                 });
@@ -31920,8 +31913,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             std::optional<std::size_t> stride;
             if (found != selected.constraints.end() && found->left && found->right
                 && base->executable_width) {
-                const bool null = found->descending ? *found->left < *found->right
-                                                    : *found->left > *found->right;
+                const bool null = semantic::vhdl_range::is_null(
+                    *found->left, *found->right, found->descending);
                 const auto count = null ? std::uint64_t { 0U }
                                         : index_distance(*found->left, *found->right) + 1U;
                 if (count != 0U && *base->executable_width % count == 0U) {
@@ -31943,8 +31936,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 constraint.left = range.left;
                 constraint.right = range.right;
                 constraint.descending = range.descending;
-                constraint.null = range.descending ? range.left < range.right
-                                                   : range.left > range.right;
+                constraint.null = semantic::vhdl_range::is_null(
+                    range.left, range.right, range.descending);
                 constraint.source = source.source;
                 if (found != selected.constraints.end()) {
                     *found = constraint;
@@ -32001,9 +31994,8 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 = source.range_direction == semantic::vhdl::WrittenRangeDirection::downto;
             constraint.source = source.source;
             if (constraint.left && constraint.right) {
-                constraint.null = constraint.descending
-                    ? *constraint.left < *constraint.right
-                    : *constraint.left > *constraint.right;
+                constraint.null = semantic::vhdl_range::is_null(
+                    *constraint.left, *constraint.right, constraint.descending);
             }
             if (selected.constraints.empty()) {
                 selected.constraints.push_back(constraint);
@@ -32406,26 +32398,29 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             return result;
         }
     }
-    // A predefined concatenation (9.2.5) whose operands give no nominal
-    // array type (a bit-string literal operand takes its type from the
-    // context, 9.3.2): the result has the type typing stored for it (12.5),
-    // never re-derived from its operands. Typing decides that the operator
-    // is the predefined one and no declared "&" (no fallback is taken).
-    if (source.kind == semantic::vhdl::ExpressionKind::binary
-        && semantic::vhdl::applied_operator(source).operation
-            == semantic::vhdl::PredefinedOperation::concatenate
+    // A predefined operator whose result is an array of STD.STANDARD (a
+    // concatenation, 9.2.5; a logical or shift operator, 9.2.2, 9.2.4) has
+    // the type typing stored for it (12.5), never re-derived from its
+    // operands: a bit-string literal takes its type from the context
+    // (9.3.2), a call's result may have no elements. A STRING is text,
+    // which has rules of its own.
+    if ((source.kind == semantic::vhdl::ExpressionKind::binary
+            || source.kind == semantic::vhdl::ExpressionKind::unary)
+        && semantic::vhdl::applied_operator(source).application
+            == semantic::vhdl::OperatorApplication::predefined
         && source.builtin_operator
             == semantic::vhdl::BuiltinOperatorIdentity::none
         && source.nominal_type.empty()
-        && semantic::vhdl_standard_type_is(
-            source.type, support::StandardDeclaration::bit_vector)) {
-        semantic::vhdl::SubtypeIndication result;
-        result.type_mark.spelling = "std.standard.bit_vector";
-        semantic::vhdl::set_standard_mark(
-            result, support::StandardDeclaration::bit_vector);
-        result.domain = semantic::vhdl::ValueDomain::bit2;
-        result.unconstrained = true;
-        return result;
+        && source.type.kind == semantic::vhdl::TypeIdentity::Kind::standard
+        && source.type.standard != support::StandardDeclaration::string
+        && semantic::vhdl::standard_array_element(source.type.standard)
+            != support::StandardDeclaration::none) {
+        auto subtype = semantic::vhdl::standard_subtype(source.type.standard);
+        if (auto effective = hir_effective_vhdl_subtype(subtype)) {
+            subtype = std::move(*effective);
+        }
+        subtype.unconstrained = true;
+        return subtype;
     }
 
     // The predefined matching operators return the element type of their
@@ -32754,7 +32749,7 @@ Lowerer::hir_vhdl_constant_array_shape(
     const auto descending = hir_vhdl_range_direction(*outer_range);
     if (!left || !right || !descending
         || (*left != *right && *descending != (*left > *right))
-        || (*descending ? *left < *right : *left > *right)) {
+        || semantic::vhdl_range::is_null(*left, *right, *descending)) {
         return std::nullopt;
     }
     const auto outer_distance = index_distance(*left, *right);
@@ -34041,9 +34036,7 @@ Lowerer::compute_hir_vhdl_array_selection(
             const auto selected_count = index_distance(
                 *selected_left, *selected_right) + 1U;
             const bool null_attribute_range = attribute_range
-                && (selected_descending
-                    ? *selected_left < *selected_right
-                    : *selected_left > *selected_right);
+                && semantic::vhdl_range::is_null(*selected_left, *selected_right, selected_descending);
             if (null_attribute_range
                 || selected_count
                 > std::numeric_limits<std::size_t>::max()

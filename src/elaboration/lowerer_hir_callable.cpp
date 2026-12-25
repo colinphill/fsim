@@ -19583,16 +19583,8 @@ Lowerer::compute_hir_vhdl_returned_result_shape(
         HirVhdlFunctionResultShape result { 0U, type->domain, range };
         result.element_constraints = shape->element_constraints;
         result.null_range = true;
-        if (const auto* array = semantic::vhdl_base_type_definition(
-                *specialized_hir_unit_, return_subtype->type_mark.target);
-            array != nullptr && array->element_subtype) {
-            if (const auto element = hir_effective_vhdl_subtype(
-                    semantic::vhdl::constrained_element_subtype(
-                        *return_subtype, "", *array->element_subtype))) {
-                result.element_width
-                    = vhdl_subtype_width(*element).value_or(0U);
-            }
-        }
+        result.element_width
+            = hir_vhdl_vector_element_width(*return_subtype).value_or(0U);
         return result;
     }
     if (!width || *width == 0U || *width % length != 0U) {

@@ -1379,6 +1379,19 @@ end architecture;
 -- of an open subtype takes the range of the slice that initializes it
 -- (6.4.2.2, 8.5); a concatenation of converted formals starts at the index
 -- subtype's 'LEFT with the length of both (9.2.5, 9.3.6).
+-- A value known to be empty (a null slice through a function, 5.3.2.2, 8.5)
+-- keeps its range as a generic's actual, relates by its length and adds
+-- nothing to a concatenation.
+entity bf_vhdl_runtime_range_values_generic is
+  generic (g : bit_vector; l, r : integer);
+end entity;
+architecture sim of bf_vhdl_runtime_range_values_generic is
+begin
+  assert g'left = l and g'right = r and g'length = 0
+    report "empty generic value: " & integer'image(g'left) & " " & integer'image(g'right)
+    severity failure;
+end architecture;
+
 entity bf_vhdl_runtime_range_values is
 end entity;
 
@@ -1386,6 +1399,10 @@ architecture sim of bf_vhdl_runtime_range_values is
   type ints is array (integer range <>) of integer;
   type posbits is array (positive range <>) of bit;
   constant table : ints(9 downto 2) := (90, 80, 70, 60, 50, 40, 30, 20);
+  constant ca : bit_vector(9 downto 4) := "101100";
+  constant ia : integer_vector(9 downto 4) := (1, 2, 3, 4, 5, 6);
+  function same(x : bit_vector) return bit_vector is begin return x; end function;
+  function same(x : integer_vector) return integer_vector is begin return x; end function;
   function join(x, y : bit_vector) return posbits is
   begin
     return posbits(x) & posbits(y);
@@ -1396,11 +1413,22 @@ architecture sim of bf_vhdl_runtime_range_values is
     return r;
   end function;
 begin
+  converted : entity work.bf_vhdl_runtime_range_values_generic
+    generic map (bit_vector(same(ca(6 downto 9))), 6, 9);
+  inverted : entity work.bf_vhdl_runtime_range_values_generic
+    generic map (not same(ca(5 downto 8)), 5, 8);
+  qualified : entity work.bf_vhdl_runtime_range_values_generic
+    generic map (same(bit_vector'(ca(4 downto 7))), 4, 7);
   process
     variable z : integer := 0;
     variable v : bit_vector(12 downto 10) := "100";
     variable w : bit_vector(4 to 6) := "110";
     variable target : posbits(1 to 6);
+    constant none : bit_vector(6 downto 9) := (others => '1');
+    constant behind_empty : integer_vector
+      := integer_vector'(same(ia(6 downto 9)) & ia(8));
+    constant behind_slice : integer_vector
+      := integer_vector'(same(ia(7 downto 6)) & ia(4));
     impure function part return ints is
       constant q : ints := table(6 + z downto 4 + z);
     begin
@@ -1445,6 +1473,13 @@ begin
     target := join(v, w);
     expect_joined(target, "assigned concatenation of conversions:");
     assert join(v, w)'length = 6 report "length of a returned concatenation" severity failure;
+    assert not ("100" < same(ca)(none'range)) and same(ca)(none'range) < "100"
+      and same(ca)(none'range) = none
+      report "relation with an empty slice of a call" severity failure;
+    assert behind_empty'left = 0 and behind_empty'length = 1 and behind_empty(0) = 2
+      report "element behind an empty call" severity failure;
+    assert behind_slice = (3, 4, 6)
+      report "element behind the slice a call returns" severity failure;
     report "PASS";
     wait;
   end process;

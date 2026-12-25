@@ -437,6 +437,14 @@ template <typename Map>
 }
 
 // The runtime value domain of a VHDL value domain.
+/// The value of a null array (IEEE 1076-2008 5.3.2.2) of elements of `domain`.
+[[nodiscard]] inline PackedLogic4 vhdl_null_array_value(const frontend::ValueDomain domain)
+{
+    return domain == frontend::ValueDomain::Logic9
+        ? PackedLogic4::from_logic9_msb_string("")
+        : PackedLogic4(0U, Logic4::zero);
+}
+
 [[nodiscard]] constexpr frontend::ValueDomain vhdl_value_domain(
     const semantic::vhdl::ValueDomain domain) noexcept
 {

@@ -12582,10 +12582,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
     // argument, returning NAU or NAS (IEEE 1076-2008 16.8.5.3, the
     // numeric_std body's TO_01).
     const auto null_result = [&] {
-        return profile.domain == frontend::ValueDomain::Logic9
-            ? load_constant(
-                  PackedLogic4::from_logic9_msb_string(""), profile.domain)
-            : load_constant(PackedLogic4(0U, Logic4::zero), profile.domain);
+        return load_constant(vhdl_null_array_value(profile.domain), profile.domain);
     };
     if ((profile.kind == HirVhdlStandardFunctionKind::numeric_resize
             && profile.width == 0U)
@@ -14420,11 +14417,24 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
             && hir_vhdl_array_valued(expression_id)
             && !(hir_vhdl_declared_function_call(expression_id)
                 && hir_vhdl_native_callee(expression_id) == nullptr);
-        const bool null_array = static_null_width
+        // A slice written with a range attribute (`f(x)(n'range)`, 8.5) that
+        // is null: its prefix is evaluated.
+        const bool null_slice = kind == semantic::vhdl::ExpressionKind::index
+            && record->vhdl->interpretation == semantic::vhdl::Interpretation::slice
+            && record->vhdl->operands.size() == 2U && [&] {
+                   const auto slice = hir_vhdl_shape(expression_id);
+                   const auto prefix = hir_vhdl_shape(record->vhdl->operands.front());
+                   return slice && slice->ranges.size() == 1U && slice->null()
+                       && prefix && prefix->ranges.size() == 1U && prefix->ranges.front()
+                       && prefix->ranges.front()->descending
+                           == slice->ranges.front()->descending;
+               }();
+        const bool null_array = static_null_width || null_slice
             || (expected_width == 0U
                 && kind == semantic::vhdl::ExpressionKind::string_literal
                 && hir_vhdl_null_value(expression_id));
-        if (null_array && kind == semantic::vhdl::ExpressionKind::binary) {
+        if (null_array
+            && (null_slice || kind == semantic::vhdl::ExpressionKind::binary)) {
             const std::vector<semantic::ExpressionId> operands {
                 record->vhdl->operands.begin(), record->vhdl->operands.end() };
             if (!std::ranges::all_of(operands,
@@ -14438,10 +14448,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
             const auto domain = hir_expression_domain(
                 expression_id, hir_process_scope_)
                                     .value_or(frontend::ValueDomain::Logic9);
-            return domain == frontend::ValueDomain::Logic9
-                ? load_constant(
-                      PackedLogic4::from_logic9_msb_string(""), domain)
-                : load_constant(PackedLogic4(0U, Logic4::zero), domain);
+            return load_constant(vhdl_null_array_value(domain), domain);
         }
     }
     if (const auto constant = hir_vhdl_lazy_global_constant(expression_id)) {
@@ -18089,26 +18096,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         const auto relation = hir_vhdl_operator(*comparison->vhdl);
         const auto equality = relation == VhdlOperator::eq
             || relation == VhdlOperator::ne;
-        const auto null_array = [&](const semantic::ExpressionId operand) {
-            const auto value = specialized_hir_unit_->find_expression(operand);
-            if (value && value->vhdl != nullptr
-                && value->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::string_literal
-                && value->vhdl->text == "\"\"") {
-                return true;
-            }
-            if (hir_vhdl_null_value(operand)) {
-                return true;
-            }
-            const auto subtype = hir_vhdl_expression_subtype(operand);
-            if (!subtype || subtype->unconstrained) {
-                return false;
-            }
-            const auto width = hir_expression_width(
-                operand, hir_process_scope_);
-            return (width && *width == 0U)
-                || vhdl_subtype_width(*subtype).value_or(1U) == 0U;
-        };
         // UNSIGNED and SIGNED of IEEE.NUMERIC_STD / NUMERIC_BIT (and their
         // unresolved forms), identified by the native type declaration, and
         // the Synopsys IEEE.STD_LOGIC_ARITH UNSIGNED / SIGNED by
@@ -18151,9 +18138,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             && !design.vhdl_scope_in_standard_package(
                 operator_declaration->vhdl->scope);
         const bool left_null = !user_operator
-            && null_array(comparison->vhdl->operands[0]);
+            && hir_vhdl_null_value(comparison->vhdl->operands[0]);
         const bool right_null = !user_operator
-            && null_array(comparison->vhdl->operands[1]);
+            && hir_vhdl_null_value(comparison->vhdl->operands[1]);
         // A relation whose result the operands' lengths decide still
         // evaluates its operands, left to right, so their function calls
         // run (9.2.3, 9.3.4, F-K-V125).
@@ -19092,9 +19079,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const auto domain
                     = hir_expression_domain(expression_id, hir_process_scope_)
                           .value_or(frontend::ValueDomain::Logic9);
-                return domain == frontend::ValueDomain::Logic9
-                    ? load_constant(PackedLogic4::from_logic9_msb_string(""), domain)
-                    : load_constant(PackedLogic4(0U, Logic4::zero), domain);
+                return load_constant(vhdl_null_array_value(domain), domain);
             }
         }
         const std::string_view type_name {
@@ -19265,6 +19250,14 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                             != frontend::ValueDomain::Unknown
                         && *operand_domain != qualified_profile->domain);
         if (nominal_mismatch || layout_mismatch) {
+            if (elaboration_detail::trace_lowering_failures()) {
+                std::cerr << "[fsim-hir-lower] vhdl-qualified-rejected nominal="
+                          << nominal_mismatch << " width="
+                          << (operand_width ? static_cast<long long>(*operand_width) : -1LL)
+                          << '/' << qualified_profile->width << " domain="
+                          << (operand_domain ? static_cast<int>(*operand_domain) : -1)
+                          << '/' << static_cast<int>(qualified_profile->domain) << '\n';
+            }
             report(
                 "FSIM-ELAB-VHQUAL-003",
                 "VHDL qualified expression operand is not compatible "
@@ -27895,9 +27888,7 @@ report(
             }
             const auto domain = hir_expression_domain(expression_id, hir_process_scope_)
                                     .value_or(frontend::ValueDomain::Logic9);
-            return domain == frontend::ValueDomain::Logic9
-                ? load_constant(PackedLogic4::from_logic9_msb_string(""), domain)
-                : load_constant(PackedLogic4(0U, Logic4::zero), domain);
+            return load_constant(vhdl_null_array_value(domain), domain);
         }
         report(
             indefinite
