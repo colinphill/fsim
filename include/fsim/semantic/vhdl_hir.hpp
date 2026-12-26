@@ -979,6 +979,23 @@ struct Expression {
     std::uint64_t implicit_dereferences { };
 };
 
+/// Whether an expression names a part of an object (`r.f`): its name's
+/// `selected` is then the object, not what the name denotes (8.3).
+[[nodiscard]] inline bool names_part_of_object(const Expression& expression)
+{
+    return expression.referenced_name
+        && expression.referenced_name->selected_parts != 0U;
+}
+/// The declaration an expression that is a name denotes as a whole.
+[[nodiscard]] inline std::optional<DeclarationId> whole_declaration_named(
+    const Expression& expression)
+{
+    return expression.kind == ExpressionKind::name && expression.referenced_name
+            && !names_part_of_object(expression)
+        ? expression.referenced_name->selected
+        : std::nullopt;
+}
+
 // Whether the node is a slice (8.5): one written with a range, or the indexed
 // form `a(b'range)` that typing read as one.
 [[nodiscard]] inline bool is_slice(const Expression& expression) noexcept

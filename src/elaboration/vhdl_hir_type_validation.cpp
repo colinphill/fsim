@@ -8646,9 +8646,7 @@ private:
             || !declaration->vhdl->subtype || !dynamically_elaborated(*declaration->vhdl)) {
             return false;
         }
-        const auto effective = semantic::CompiledDesignResolver { specialization_ }
-                                   .effective_vhdl_subtype(
-                                       *declaration->vhdl->subtype, declaration->vhdl->scope);
+        const auto effective = semantic::vhdl_declared_subtype(specialization_, *declaration->vhdl);
         return !effective || effective->unconstrained;
     }
 

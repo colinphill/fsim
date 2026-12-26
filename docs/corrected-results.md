@@ -71,6 +71,26 @@ constants and values with too many elements could be accepted as well. A literal
 such as `"1111"` for `unsigned(7 downto 0)` was read as 255. All of these are
 now errors.
 
+### VHDL: a constant copied to the other index direction was reversed
+
+```vhdl
+constant k : integer_vector(0 to 3) := (0 => 10, 1 => 20, 2 => 30, 3 => 40);
+constant z : integer_vector(3 downto 0) := k;
+```
+
+`z(3)` was 40 and is now 10: the elements keep their order from left to right.
+This affected constants and signals of an architecture whose initial value is
+the name of such a constant, for arrays of integers, reals, times, Booleans,
+enumerations, records and vectors. Constants of a package were right, and so
+were `bit_vector` and `std_logic_vector`.
+
+### VHDL: a generic given a field of a record constant
+
+`generic map (n => c.count)` with `c` a record constant gave a scalar generic
+the bits of the whole record. This affected Boolean and enumeration generics of
+entities and components, and integer, Boolean, enumeration and time generics of
+blocks.
+
 ### VHDL: a vector generic passed to a Verilog parameter
 
 When a VHDL unit passed its own generic to a parameter of a Verilog module, the
@@ -94,6 +114,25 @@ vector (`g + 1 = 11`) is now an error.
   instance, `g(i)` in a generate condition or in a constant of the package can
   read another element when the index range of the generic's value is not the
   one its declaration gives. The same read in a process is right.
+- **VHDL, arrays with an INTEGER index range.** With
+  `type ints is array (integer range <>) of integer`, a constant whose value is
+  the name of another constant with other bounds, such as
+  `constant z : ints(1 to 2) := k` with `k` of range `2 to 3`, can have wrong
+  elements. Arrays indexed by NATURAL or POSITIVE of package STANDARD's types
+  (`integer_vector` and others) are right.
+- **VHDL, generate condition on an element of a block's generic.** When the
+  generic map of a block gives a vector element by element
+  (`g(0) => '1', g(1) => '1'`) and the range of the generic names an earlier
+  generic, `if g(1) = '1' generate` can take the wrong branch. The same read in
+  a process is right.
+- **VHDL, default value of a block's output port.** When the port of a block is
+  associated with a slice of a signal, the port's default value is lost.
+- **SystemVerilog, unknown values in a structure held by a class.** When a
+  class has a property of an unpacked structure type whose members are all
+  integral, such as `typedef struct { logic [7:0] a; int b; } t; t u;`, the
+  `logic` members store x and z as 0, and start at 0 instead of x. So
+  `u.a === 'x` is false. Packed structures, structures with a string member,
+  arrays and queues of structures, and structures outside classes are right.
 - **SystemVerilog, class property of another class's type.** A property such as
   `C #(16)::pair_t p`, with `pair_t` a structure whose size depends on the
   parameter of `C`, has the size that the default value gives.

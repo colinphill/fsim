@@ -7,6 +7,7 @@
 #include "hierarchy_builder_internal.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
+#include "fsim/support/stack_growth.hpp"
 #include "../runtime/simir_operation_list_sharing.hpp"
 
 #include <algorithm>
@@ -417,6 +418,95 @@ bool HierarchyBuilder::issue_compiled_vhdl_value_reports(
             });
     return (value_used || stops)
         && issue_compiled_vhdl_elaboration_reports(reports);
+}
+
+std::optional<SignalId> HierarchyBuilder::compiled_vhdl_held_generic_signal(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::vhdl::Declaration& declaration,
+    const semantic::SpecializedHirActualIdentity& actual,
+    const semantic::vhdl::SubtypeIndication& subtype, const std::string& path,
+    const std::optional<OccurrenceId> owner, SignalMap& signals,
+    ReadOnlySignalSet& read_only_signals, ContainerMap& container_objects)
+{
+    const auto key = std::pair { path, declaration.id };
+    if (const auto found = vhdl_held_generic_signals_.find(key);
+        found != vhdl_held_generic_signals_.end()) {
+        return found->second;
+    }
+    const auto name = path + "."
+        + support::vhdl_path_simple_name(
+            declaration.name, declaration.spelling);
+    const auto& bits = *actual.vhdl_elaborated_bits;
+    const auto id = add_compiled_vhdl_composite_value_signal(specialization,
+        subtype, declaration.scope, declaration.source, name, owner,
+        // Nine-state digits keep their STD_ULOGIC value.
+        bits.find_first_not_of("01xzXZ") == std::string::npos
+            ? PackedLogic4::from_msb_string(bits)
+            : PackedLogic4::from_logic9_msb_string(bits),
+        std::nullopt, path, signals, read_only_signals, container_objects);
+    if (id) {
+        design_.signal_by_name_.emplace(name, *id);
+        vhdl_held_generic_signals_.emplace(key, *id);
+    }
+    return id;
+}
+
+std::optional<PackedLogic4>
+HierarchyBuilder::evaluate_compiled_vhdl_port_default(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression, const SignalId destination,
+    const std::optional<semantic::vhdl::SubtypeIndication>& subtype,
+    const std::string& path, const std::optional<OccurrenceId> owner,
+    const SignalMap& signals, const ReadOnlySignalSet& read_only_signals,
+    ContainerMap& container_objects, VhdlElaborationReports& reports)
+{
+    auto visible = signals;
+    auto read_only = read_only_signals;
+    const auto publish = [&](const semantic::DeclarationId id) {
+        const auto* const actual
+            = specialization.specialization().actual_identities.find(id);
+        const auto generic = actual != nullptr && actual->vhdl_elaborated_bits
+                && !actual->vhdl_elaborated_bits->empty()
+            ? specialization.find_declaration(id)
+            : std::nullopt;
+        if (!generic || generic->vhdl == nullptr) {
+            return;
+        }
+        const auto declared = semantic::vhdl_declared_subtype(specialization, *generic->vhdl);
+        // A STRING generic is read as a string, not from a signal.
+        if (!declared
+            || declared->domain == semantic::vhdl::ValueDomain::string) {
+            return;
+        }
+        if (const auto signal = compiled_vhdl_held_generic_signal(
+                specialization, *generic->vhdl, *actual, *declared, path, owner,
+                visible, read_only, container_objects)) {
+            visible.assign_storage(vhdl_object_key(id), *signal);
+            read_only.insert(*signal);
+        }
+    };
+    const auto read = [&](const auto& self,
+                          const semantic::ExpressionId id) -> void {
+        const auto source = specialization.find_expression(id);
+        if (!source || source->vhdl == nullptr) {
+            return;
+        }
+        if (source->vhdl->referenced_name
+            && source->vhdl->referenced_name->selected) {
+            publish(*source->vhdl->referenced_name->selected);
+        }
+        for (const auto operand : source->vhdl->operands) {
+            support::with_stack([&] { self(self, operand); });
+        }
+        for (const auto& association : source->vhdl->associations) {
+            if (association.value.valid()) {
+                support::with_stack([&] { self(self, association.value); });
+            }
+        }
+    };
+    read(read, expression);
+    return evaluate_compiled_vhdl_value(specialization, expression, destination,
+        subtype, path, visible, read_only, container_objects, &reports);
 }
 
 std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
@@ -843,9 +933,11 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     info.id = scratch;
     info.name = path + ".@elaboration-integer";
     info.width = width;
-    info.type_name = boolean ? "boolean" : "integer";
+    // BOOLEAN and BIT values are the positions 0 and 1.
+    const bool position = domain != frontend::ValueDomain::Integer;
+    info.type_name = boolean ? "boolean" : position ? "bit" : "integer";
     info.source_domain = domain;
-    info.is_signed = !boolean;
+    info.is_signed = !position;
     // Kept, it is bookkeeping storage of the evaluation: no declaration,
     // no hierarchy scope (gate BE H5).
     info.origin = support::GeneratedObjectOrigin::vhdl_support_storage;
@@ -877,9 +969,9 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     if (!value || value->width() != width) {
         return std::nullopt;
     }
-    const auto bits = boolean ? value->known_unsigned_value()
-                              : std::optional<std::uint64_t> { };
-    const auto result = !boolean ? value->known_signed_value()
+    const auto bits = position ? value->known_unsigned_value()
+                               : std::optional<std::uint64_t> { };
+    const auto result = !position ? value->known_signed_value()
         : bits ? std::optional { static_cast<std::int64_t>(*bits) }
                : std::nullopt;
     if (!result) {

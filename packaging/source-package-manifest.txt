@@ -1119,6 +1119,7 @@ src/elaboration/vhdl_shaped_code.cpp
 src/elaboration/vhdl_shaped_code.hpp
 src/elaboration/vhdl_string_bounds.cpp
 src/elaboration/vhdl_string_bounds.hpp
+src/elaboration/vhdl_value_index_ranges.hpp
 src/elaboration/virtual_interface_definition.cpp
 src/elaboration/virtual_interface_definition.hpp
 src/elaboration/vital_wire_sources.cpp

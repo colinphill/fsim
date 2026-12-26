@@ -960,4 +960,16 @@ private:
 [[nodiscard]] std::optional<bool> vhdl_range_descending(
     const CompiledDesign&, const vhdl::RangeConstraint&);
 
+/// The effective subtype a VHDL object declaration gives its object, in the
+/// scope that declares it.
+[[nodiscard]] inline std::optional<vhdl::SubtypeIndication>
+vhdl_declared_subtype(const SpecializedHirUnit& specialization,
+    const vhdl::Declaration& declaration)
+{
+    return declaration.subtype
+        ? CompiledDesignResolver { specialization }.effective_vhdl_subtype(
+              *declaration.subtype, declaration.scope)
+        : std::nullopt;
+}
+
 } // namespace fsim::semantic

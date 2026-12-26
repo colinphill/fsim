@@ -7320,30 +7320,13 @@ private:
             if (!effective || !effective->type_mark.target.valid()) {
                 return std::nullopt;
             }
-            auto type_id = std::optional { effective->type_mark.target };
-            std::set<TypeId> visited;
-            while (type_id && visited.insert(*type_id).second) {
-                const auto type = unit_.find_type(*type_id);
-                if (!type || type->vhdl == nullptr) {
-                    return std::nullopt;
-                }
-                const auto& definition = *type->vhdl;
-                if (definition.form == vhdl::TypeForm::array
-                    && definition.element_subtype) {
-                    return CompiledDesignResolver { unit_ }
-                        .effective_vhdl_subtype(
-                            *definition.element_subtype,
-                            expression->vhdl->scope);
-                }
-                if (definition.form != vhdl::TypeForm::subtype
-                    && definition.form != vhdl::TypeForm::alias) {
-                    return std::nullopt;
-                }
-                type_id = definition.base.type_mark.target.valid()
-                    ? std::optional { definition.base.type_mark.target }
-                    : std::nullopt;
-            }
-            return std::nullopt;
+            const auto* const array
+                = vhdl_base_type_definition(unit_, effective->type_mark.target);
+            return array != nullptr && array->form == vhdl::TypeForm::array
+                    && array->element_subtype
+                ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                      *array->element_subtype, expression->vhdl->scope)
+                : std::nullopt;
         }
         if (!expression->vhdl->referenced_name) {
             return std::nullopt;
@@ -7358,6 +7341,18 @@ private:
             return std::nullopt;
         }
         const auto& record = *declaration->vhdl;
+        // `r.f` has the subtype of the element it selects (8.3).
+        if (vhdl::names_part_of_object(*expression->vhdl)) {
+            auto part = record.subtype;
+            for (const auto position : name.element_positions) {
+                const auto* const type = part
+                    ? vhdl_base_type_definition(unit_, part->type_mark.target) : nullptr;
+                part = type != nullptr && position < type->record_elements.size()
+                    ? std::optional { type->record_elements[position].subtype }
+                    : std::nullopt;
+            }
+            return name.element_positions.empty() ? std::nullopt : part;
+        }
         if (record.subtype) {
             return record.subtype;
         }
@@ -10623,12 +10618,11 @@ private:
         // (5.3.2.2).
         const auto object_range = [&](const vhdl::Expression& expression)
             -> std::optional<vhdl_range::ArrayRange> {
-            if (expression.kind != vhdl::ExpressionKind::name || !expression.referenced_name
-                || !expression.referenced_name->selected
-                || expression.referenced_name->selected_parts != 0U) {
+            const auto object = vhdl::whole_declaration_named(expression);
+            if (!object) {
                 return std::nullopt;
             }
-            const auto declaration = unit_.find_declaration(*expression.referenced_name->selected);
+            const auto declaration = unit_.find_declaration(*object);
             if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
                 || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
                 return std::nullopt;
@@ -10695,12 +10689,12 @@ private:
         const ExpressionId actual, const VhdlFrameScalarRange& formal)
     {
         const auto view = unit_.find_expression(actual);
-        if (!view || view->vhdl == nullptr || view->vhdl->kind != vhdl::ExpressionKind::name
-            || !view->vhdl->referenced_name || !view->vhdl->referenced_name->selected
-            || view->vhdl->referenced_name->selected_parts != 0U) {
+        const auto object = view && view->vhdl != nullptr
+            ? vhdl::whole_declaration_named(*view->vhdl) : std::nullopt;
+        if (!object) {
             return false;
         }
-        const auto id = *view->vhdl->referenced_name->selected;
+        const auto id = *object;
         const auto declaration = unit_.find_declaration(id);
         if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
             || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
@@ -11073,11 +11067,9 @@ private:
                 ? vhdl_range::leading(*index, static_cast<std::uint64_t>(*length))
                 : std::nullopt;
         }
-        const auto declaration = value.kind == vhdl::ExpressionKind::name
-                && value.operands.empty() && value.referenced_name
-                && value.referenced_name->selected
-                && value.referenced_name->selected_parts == 0U
-            ? unit_.find_declaration(*value.referenced_name->selected)
+        const auto object = vhdl::whole_declaration_named(value);
+        const auto declaration = object && value.operands.empty()
+            ? unit_.find_declaration(*object)
             : std::nullopt;
         if (!declaration || declaration->vhdl == nullptr
             || declaration->vhdl->form != vhdl::DeclarationForm::constant
@@ -13170,7 +13162,7 @@ private:
             // An object or alias names its declared subtype (6.4.2, 6.6).
             if (declaration && declaration->vhdl != nullptr
                 && declaration->vhdl->subtype && source.operands.empty()
-                && source.kind == vhdl::ExpressionKind::name) {
+                && vhdl::whole_declaration_named(source)) {
                 return vhdl_subtype_intrinsic(*declaration->vhdl->subtype,
                            declaration->vhdl->scope)
                     == Intrinsic::std_ulogic;
@@ -16945,6 +16937,11 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 formal.declaration);
             const auto expression = design.find_expression(
                 *actual.expression);
+            // `r.f` is not the object `r` (IEEE 1076-2019 8.3).
+            if (surface == SpecializedHirAssociationSurface::parameters && expression
+                && expression->vhdl != nullptr && vhdl::names_part_of_object(*expression->vhdl)) {
+                binding.actual_declaration.reset();
+            }
             if (formal_declaration
                 && formal_declaration->vhdl != nullptr
                 && formal_declaration->vhdl->form

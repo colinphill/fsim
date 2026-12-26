@@ -1149,6 +1149,34 @@ private:
         ContainerMap& container_objects,
         VhdlElaborationReports* reports = nullptr,
         VhdlElaborationResult* result = nullptr);
+    // The read-only signal holding the value elaboration gave `declaration`,
+    // a composite generic of the instance at `path` whose actual is held by
+    // its value (IEEE 1076-2019 14.4.2.1), made on its first use.
+    std::optional<SignalId> compiled_vhdl_held_generic_signal(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::Declaration& declaration,
+        const semantic::SpecializedHirActualIdentity& actual,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const std::string& path,
+        std::optional<OccurrenceId> owner,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
+    // The default of a port of the instance at `path`, evaluated while its
+    // parent, whose objects `signals` holds, is elaborated. The generic
+    // clause is elaborated before the port clause (IEEE 1076-2019 14.3.2):
+    // the default reads the instance's generics.
+    std::optional<PackedLogic4> evaluate_compiled_vhdl_port_default(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::ExpressionId expression,
+        SignalId destination,
+        const std::optional<semantic::vhdl::SubtypeIndication>& subtype,
+        const std::string& path,
+        std::optional<OccurrenceId> owner,
+        const SignalMap& signals,
+        const ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects,
+        VhdlElaborationReports& reports);
     // An INTEGER-valued expression (an index bound) folded, or else run at
     // elaboration in a scratch signal of `width` bits.
     std::optional<std::int64_t> evaluate_compiled_vhdl_integer(
@@ -3609,6 +3637,10 @@ private:
     std::unordered_set<SignalId> static_callable_signals_;
     std::unordered_map<std::uint32_t, std::optional<SignalId>>
         vhdl_package_constant_signals_;
+    // The signals of compiled_vhdl_held_generic_signal, by instance path and
+    // generic.
+    std::map<std::pair<std::string, semantic::DeclarationId>, SignalId>
+        vhdl_held_generic_signals_;
     std::unordered_map<std::uint32_t, std::optional<SignalId>>
         systemverilog_package_variable_signals_;
     std::vector<semantic::UnitId> systemverilog_package_units_;

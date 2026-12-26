@@ -1411,18 +1411,18 @@ CompiledDesignResolver::actual_declaration(
                 // was written in the instantiating parent's scope and names
                 // a formal this specialization does not bind (IEEE
                 // 1800-2017 6.20.3).
-                // A function call actual is a value, not a name of the
-                // callee (IEEE 1800-2023 23.10).
+                // A function call actual is a value, not a name of the callee
+                // (IEEE 1800-2023 23.10); so is `r.f` (IEEE 1076-2019 8.3).
                 const auto expression = actual->actual_expression
                     ? find_expression(
                           *design_, effective_, *actual->actual_expression)
                     : std::nullopt;
                 const bool call_value = expression
-                    && expression->systemverilog != nullptr
-                    && expression->systemverilog->kind
-                        == sv::ExpressionKind::call
-                    && expression->systemverilog->marker
-                        == support::ExpressionMarker::none;
+                    && (expression->systemverilog != nullptr
+                            ? expression->systemverilog->kind == sv::ExpressionKind::call
+                                && expression->systemverilog->marker
+                                    == support::ExpressionMarker::none
+                            : vhdl::names_part_of_object(*expression->vhdl));
                 if (!next && actual->actual_expression
                     && !actual->systemverilog_type && !call_value) {
                     const auto resolved = resolve_expression_name(

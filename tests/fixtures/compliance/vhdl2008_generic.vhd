@@ -1,4 +1,4 @@
--- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008 top=vhdl_generic_map_order(sim)
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008 top=vhdl_generic_map_order(sim) top=vhdl_generic_evaluated_actuals(sim)
 -- SPDX-License-Identifier: Apache-2.0
 -- Topic file: 23 self-checking designs, each run as its own top (run_compliance.cmake).
 
@@ -1682,6 +1682,119 @@ begin
   end block;
   process
   begin
+    wait for 1 ns;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_generic_evaluated_actuals ====
+-- A generic map's actual is evaluated when its region is elaborated, and a
+-- port's default expression reads the instance's generics (IEEE 1076-2019
+-- 14.3, 14.4.2.1). A constant's elements lie in the constant's own index range
+-- and convert from left to right (9.3.6, 14.4.2.2). `r.f` is a part of `r`
+-- (8.3): its value is not that of the record.
+library ieee;
+use ieee.std_logic_1164.all;
+package vhdl_generic_evaluated_actuals_p is
+  type level is (low, middle, high);
+  type rec is record
+    number : integer;
+    bits : bit_vector(1 to 3);
+    state : std_logic;
+    flag : boolean;
+    rank : level;
+    span : time;
+  end record;
+  type levels is array (natural range <>) of level;
+  function inverted (x : bit_vector) return bit_vector;
+  constant one : rec := (13, "101", 'H', true, middle, 3 ns);
+  constant rising : integer_vector(0 to 3) := (0 => 10, 1 => 20, 2 => 30, 3 => 40);
+  constant falling : integer_vector(3 downto 0) := rising;
+  constant ranks : levels(0 to 2) := (0 => high, 1 => middle, 2 => low);
+  constant turned : levels(2 downto 0) := ranks;
+end package;
+package body vhdl_generic_evaluated_actuals_p is
+  function inverted (x : bit_vector) return bit_vector is
+    variable r : bit_vector(x'range);
+  begin
+    for i in x'range loop
+      r(i) := not x(i);
+    end loop;
+    return r;
+  end function;
+end package body;
+
+package vhdl_generic_evaluated_actuals_g is
+  generic (g : integer_vector(3 downto 0));
+  constant first : integer := g(3);
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+entity vhdl_generic_evaluated_actuals_leaf is
+  generic (init : std_logic_vector; w : positive := 4;
+    reset : bit_vector(w - 1 downto 0) := (others => '1');
+    b : bit; s : std_logic);
+  port (q : out std_logic_vector(init'length - 1 downto 0) := init;
+    r : out bit_vector(w - 1 downto 0) := reset;
+    c : out bit := b; d : out std_logic := s);
+end entity;
+architecture sim of vhdl_generic_evaluated_actuals_leaf is
+begin
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vhdl_generic_evaluated_actuals_p.all;
+entity vhdl_generic_evaluated_actuals is
+end entity;
+architecture sim of vhdl_generic_evaluated_actuals is
+  constant evaluated : bit_vector(1 to 2) := inverted("01");
+  constant local : integer_vector(3 downto 0) := rising;
+  package turned_package is new work.vhdl_generic_evaluated_actuals_g
+    generic map (rising);
+  signal q : std_logic_vector(2 downto 0);
+  signal r : bit_vector(3 downto 0);
+  signal c : bit;
+  signal d : std_logic;
+begin
+  leaf : entity work.vhdl_generic_evaluated_actuals_leaf
+    generic map (init => "1H0", reset => "0110", b => evaluated(1), s => one.state)
+    port map (q, r, c, d);
+  part : block
+    generic (n : integer; b : bit; e : bit; s : std_logic; f : boolean; k : level; t : time);
+    generic map (one.number, evaluated(1), one.bits(2), one.state, one.flag, one.rank, one.span);
+  begin
+    process
+    begin
+      assert n = 13 and integer'image(n) = "13"
+        report "an integer field of a record as a generic" severity failure;
+      assert b = '1' and e = '0'
+        report "an element of an evaluated constant as a BIT generic" severity failure;
+      assert s = 'H' report "a STD_LOGIC field as a generic" severity failure;
+      assert f and boolean'image(f) = "true"
+        report "a BOOLEAN field as a generic" severity failure;
+      assert k = middle and level'image(k) = "middle"
+        report "an enumeration field as a generic" severity failure;
+      assert t = 3 ns report "a TIME field as a generic" severity failure;
+      wait;
+    end process;
+  end block;
+  process
+  begin
+    assert q = "1H0" report "a port default that is a generic" severity failure;
+    assert r = "0110" report "a port default as long as an earlier generic" severity failure;
+    assert c = '1' and d = 'H' report "scalar port defaults that are generics" severity failure;
+    assert falling(3) = 10 and falling(0) = 40
+      report "a package constant in the other direction" severity failure;
+    assert local(3) = 10 and local(0) = 40
+      report "an architecture constant in the other direction" severity failure;
+    assert turned(2) = high and turned(0) = low
+      report "an array of an enumeration in the other direction" severity failure;
+    assert turned_package.first = 10
+      report "a package generic in the other direction" severity failure;
     wait for 1 ns;
     report "PASS";
     wait;
