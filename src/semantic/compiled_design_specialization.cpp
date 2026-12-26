@@ -17623,14 +17623,10 @@ SpecializedHirAssociationResult
 resolve_specialized_hir_vhdl_component_associations(
     const CompiledDesign& design,
     const vhdl::Instance& instance,
-    const vhdl::Declaration& component,
+    const std::span<const DeclarationId> generics,
     const SpecializedHirUnit& parent)
 {
-    return resolve_vhdl_local_generic_map(design,
-        component.component
-            ? std::span<const DeclarationId> { component.component->generics }
-            : std::span<const DeclarationId> { },
-        instance, parent);
+    return resolve_vhdl_local_generic_map(design, generics, instance, parent);
 }
 
 SpecializedHirAssociationResult

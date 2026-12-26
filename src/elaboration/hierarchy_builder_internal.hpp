@@ -6,6 +6,7 @@
 #include "scoped_bindings.hpp"
 #include "virtual_interface_definition.hpp"
 #include "systemverilog_template_bindings.hpp"
+#include "vhdl_actual_values.hpp"
 #include "vhdl_lowering_index.hpp"
 #include "../runtime/simir_process_program.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
@@ -1186,6 +1187,7 @@ private:
         const std::string& child_path,
         std::string_view parent_path,
         ContainerMap& container_objects,
+        VhdlActualValues& values,
         CompiledVhdlComponentScope& scope);
     // The default of a port of the instance at `path`, evaluated while its
     // parent, whose objects `signals` holds, is elaborated. The generic
@@ -1777,6 +1779,8 @@ private:
         const SignalMap* signals { };
         const ReadOnlySignalSet* read_only_signals { };
         const ContainerMap* container_objects { };
+        // The values of the same instance's actuals.
+        VhdlActualValues& values;
     };
     CompiledVhdlGenericActualResult
     materialize_compiled_vhdl_generic_actuals(

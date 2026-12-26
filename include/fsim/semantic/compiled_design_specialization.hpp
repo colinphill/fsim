@@ -1209,14 +1209,14 @@ resolve_specialized_hir_vhdl_block_associations(
     const vhdl::GenerateRegion& block,
     const SpecializedHirUnit& parent);
 
-/// Resolve a component instantiation's generic map against the component's
-/// generic clause, which a binding indication's generic map reads (IEEE
-/// 1076-2019 7.3.2, 14.5.4).
+/// Resolve a component instantiation's generic map against `generics` of the
+/// component's generic clause, which a binding indication's generic map reads
+/// (IEEE 1076-2019 7.3.2, 14.5.4).
 [[nodiscard]] SpecializedHirAssociationResult
 resolve_specialized_hir_vhdl_component_associations(
     const CompiledDesign& design,
     const vhdl::Instance& instance,
-    const vhdl::Declaration& component,
+    std::span<const DeclarationId> generics,
     const SpecializedHirUnit& parent);
 
 /// Resolve a VHDL package instantiation's generic map against the generic

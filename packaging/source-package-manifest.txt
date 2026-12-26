@@ -1103,6 +1103,8 @@ src/elaboration/sv_range_bound_table.hpp
 src/elaboration/systemverilog_template_bindings.hpp
 src/elaboration/uvm_library_lookup.cpp
 src/elaboration/uvm_library_lookup.hpp
+src/elaboration/vhdl_actual_values.cpp
+src/elaboration/vhdl_actual_values.hpp
 src/elaboration/vhdl_analysis_rules.hpp
 src/elaboration/vhdl_analysis_rules_choice.cpp
 src/elaboration/vhdl_analysis_rules_physical.cpp

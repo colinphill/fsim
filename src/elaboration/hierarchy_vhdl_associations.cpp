@@ -996,29 +996,73 @@ bool HierarchyBuilder::elaborate_compiled_vhdl_component_generics(
     const semantic::vhdl::Instance& record,
     const semantic::vhdl::Declaration& component,
     const std::string& child_path, const std::string_view parent_path,
-    ContainerMap& container_objects, CompiledVhdlComponentScope& scope)
+    ContainerMap& container_objects, VhdlActualValues& values,
+    CompiledVhdlComponentScope& scope)
 {
     auto& [specialization, signals, read_only_signals] = scope;
-    const auto bindings
-        = semantic::resolve_specialized_hir_vhdl_component_associations(
-            *compiled_, record, component, specialization);
-    const CompiledVhdlGenericEvaluationScope evaluation {
-        parent_path, &signals, &read_only_signals, &container_objects,
-    };
-    auto result = materialize_compiled_vhdl_generic_actuals(
-        record, bindings, specialization, &evaluation);
-    if (result.status != CompiledVhdlGenericActualResult::Status::ready) {
-        return false;
-    }
-    specialization
-        = specialization.with_local_actual_identities(result.actuals);
     // Under a reserved word, which no declaration of the entity has as its
     // name (15.10).
     const auto path = child_path + ".component";
-    for (const auto& actual : result.actuals) {
-        publish_compiled_vhdl_held_generic(specialization, actual.declaration,
-            path, std::nullopt, signals, read_only_signals,
-            container_objects);
+    const auto associate = [&](const semantic::vhdl::Instance& map,
+                               const std::span<const semantic::DeclarationId>
+                                   generics) {
+        const auto bindings
+            = semantic::resolve_specialized_hir_vhdl_component_associations(
+                *compiled_, map, generics, specialization);
+        const CompiledVhdlGenericEvaluationScope evaluation {
+            parent_path, &signals, &read_only_signals, &container_objects,
+            values,
+        };
+        auto result = materialize_compiled_vhdl_generic_actuals(
+            map, bindings, specialization, &evaluation);
+        if (result.status != CompiledVhdlGenericActualResult::Status::ready) {
+            return false;
+        }
+        specialization
+            = specialization.with_local_actual_identities(result.actuals);
+        for (const auto& actual : result.actuals) {
+            publish_compiled_vhdl_held_generic(specialization,
+                actual.declaration, path, std::nullopt, signals,
+                read_only_signals, container_objects);
+        }
+        return true;
+    };
+    const auto& generics = component.component->generics;
+    if (!associate(record, generics)) {
+        return false;
+    }
+    // A generic without an actual has its default as the actual (IEEE
+    // 1076-2019 14.3.3.1), which may read the generics before it. One that
+    // folds reads the same wherever it is read.
+    for (const auto& id : generics) {
+        const auto generic = specialization.find_declaration(id);
+        if (!generic || generic->vhdl == nullptr
+            || generic->vhdl->form
+                != semantic::vhdl::DeclarationForm::generic_constant
+            || !generic->vhdl->initializer
+            || specialization.specialization().actual_identities.find(id)
+                != nullptr
+            || specialization.evaluate_integral_expression(
+                *generic->vhdl->initializer)
+            || specialization.evaluate_vhdl_packed_value_declaration(id)
+            || specialization.evaluate_string_expression(
+                *generic->vhdl->initializer)) {
+            continue;
+        }
+        semantic::vhdl::Instance map;
+        map.name = record.name;
+        map.scope = record.scope;
+        map.source = generic->vhdl->source;
+        map.component = record.component;
+        map.generic_map.push_back(semantic::vhdl::Association {
+            semantic::vhdl::Name { generic->vhdl->name, generic->vhdl->name,
+                generic->vhdl->source, id, { } },
+            semantic::vhdl::AssociationKind::expression,
+            generic->vhdl->initializer, std::nullopt, generic->vhdl->source,
+            false, { } });
+        if (!associate(map, std::span { &id, 1U })) {
+            return false;
+        }
     }
     return true;
 }

@@ -1172,6 +1172,7 @@ endif()
       src/elaboration/operation_signal_remap.cpp
       src/elaboration/sdf_net_delay_dual_write.cpp
       src/elaboration/sdf_net_delay_split.cpp
+      src/elaboration/vhdl_actual_values.cpp
       src/elaboration/vhdl_analysis_rules_choice.cpp
       src/elaboration/vhdl_analysis_rules_physical.cpp
       src/elaboration/vhdl_analysis_rules_subprogram.cpp

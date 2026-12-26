@@ -99,6 +99,17 @@ signal s : integer_vector(2 downto 0) := integer_vector'(0 => 11, 1 => 22, 2 => 
 elements keep their order from left to right. This affected initial values of
 constants and signals, and generics. Assignments in a process were right.
 
+### VHDL: array generics with an index range of the other direction
+
+- `generic map (p => (1 => 'Z', 3 => '1', 2 => '0'))` for a generic of a
+  component, bound to an entity whose generic has the other direction, reversed
+  the value.
+- A `bit_vector` or `std_logic_vector` generic whose default names a constant
+  of a package body with the other direction
+  (`generic (g : bit_vector(0 to 3) := k)`, `k` of range `3 downto 0`) was
+  reversed. A loop over the range of such a generic (`for i in g'range`) could
+  use the constant's range.
+
 ### VHDL: generics of a component read by its binding or its port defaults
 
 This affected instances of components:
@@ -147,6 +158,16 @@ vector (`g + 1 = 11`) is now an error.
   (`g(0) => '1', g(1) => '1'`) and the range of the generic names an earlier
   generic, `if g(1) = '1' generate` can take the wrong branch. The same read in
   a process is right.
+- **VHDL, output port of a component associated in part.** With
+  `port map (z => o(1 downto 0))` in a configuration specification, the other
+  elements of the component's port `o` are `'U'`, not the port's default value.
+- **VHDL, port without an index range below a component.** An entity port
+  `q : in bit_vector` associated with a component port that has the range
+  `5 to 7` reads its range as `0 to 2` when the component's port is left out of
+  the port map. The elements are right.
+- **VHDL, constant of an else branch.** In `else generate`, a constant whose
+  value names an outer constant reads a constant of the same name declared later
+  in that branch.
 - **VHDL, default value of a block's output port.** When the port of a block is
   associated with a slice of a signal, the port's default value is lost.
 - **SystemVerilog, unknown values in a structure held by a class.** When a

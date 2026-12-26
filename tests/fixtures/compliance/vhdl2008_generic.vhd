@@ -1820,9 +1820,29 @@ package vhdl_component_generic_scope_p is
   type counts is array (natural range <>) of integer;
   constant rising : counts(0 to 2) := (2 => 33, 0 => 11, 1 => 22);
   constant deferred : counts(0 to 2);
+  constant later : item;
+  constant high_nibble : bit_vector(7 downto 4) := (7 => '1', 4 => '0', 5 => '0', 6 => '1');
+  impure function new_number return integer;
 end package;
 package body vhdl_component_generic_scope_p is
   constant deferred : counts(0 to 2) := (2 => 33, 0 => 11, 1 => 22);
+  constant later : item := (4, green, '1', 'm', 3 ns, "0100");
+  type counter is protected
+    impure function following return integer;
+  end protected;
+  type counter is protected body
+    variable count : integer := 0;
+    impure function following return integer is
+    begin
+      count := count + 1;
+      return count;
+    end function;
+  end protected body;
+  shared variable calls : counter;
+  impure function new_number return integer is
+  begin
+    return calls.following;
+  end function;
 end package body;
 
 library ieee;
@@ -1863,6 +1883,25 @@ begin
   high <= g(g'right);
 end architecture;
 
+-- The defaults of its generics name constants of other index ranges.
+use work.vhdl_component_generic_scope_p.all;
+entity vhdl_component_generic_scope_defaults is
+  generic (number : integer := 0; nibble : bit_vector(1 to 4) := high_nibble;
+    list : counts(5 downto 3) := deferred; pair : bit_vector(1 to 2) := "00");
+  port (given : in integer := 0; swapped : in bit_vector(1 to 2) := "00";
+    own, seen, left_count, right_count : out integer;
+    ends, both : out bit_vector(1 to 2));
+end entity;
+architecture sim of vhdl_component_generic_scope_defaults is
+begin
+  own <= number;
+  seen <= given;
+  ends <= nibble(nibble'left) & nibble(nibble'right);
+  left_count <= list(list'left);
+  right_count <= list(list'right);
+  both <= swapped;
+end architecture;
+
 library ieee;
 use ieee.std_logic_1164.all;
 use work.vhdl_component_generic_scope_p.all;
@@ -1895,6 +1934,16 @@ architecture sim of vhdl_component_generic_scope is
   end component;
   for all : unbounded use entity work.vhdl_component_generic_scope_open(sim)
     generic map (g => h);
+  component vhdl_component_generic_scope_defaults is
+    generic (number : integer := new_number;
+      pair : bit_vector(1 to 2) := ('0', later.bits(2)));
+    port (given : in integer := number;
+      swapped : in bit_vector(1 to 2) := (pair(2), pair(1));
+      own, seen, left_count, right_count : out integer;
+      ends, both : out bit_vector(1 to 2));
+  end component;
+  signal own1, seen1, own2, seen2, left1, right1, block_number : integer;
+  signal ends1, both1 : bit_vector(1 to 2);
   constant flags : boolean_vector(1 to 4) := (true, false, true, true);
   signal f1, f2, f3, n1, n2, n3 : integer;
   signal h1, h2, h3 : boolean;
@@ -1910,6 +1959,18 @@ architecture sim of vhdl_component_generic_scope is
   constant from_deferred : counts(2 downto 0) := deferred;
   signal qualified : integer_vector(2 downto 0) := integer_vector'(0 => 11, 1 => 22, 2 => 33);
 begin
+  numbered : vhdl_component_generic_scope_defaults generic map (number => new_number)
+    port map (own => own1, seen => seen1, left_count => left1, right_count => right1,
+      ends => ends1, both => both1);
+  defaulted : vhdl_component_generic_scope_defaults port map (own => own2, seen => seen2);
+  record_block : block is
+    generic (settings : item);
+    generic map (settings => later);
+    constant same : boolean := settings.number = 4;
+    constant twice : integer := settings.number * 2;
+  begin
+    block_number <= twice when same else -1;
+  end block;
   by_default : vhdl_component_generic_scope_leaf
     generic map (b => 20, a => 30) port map (x => reordered);
   fields : mapped generic map (r => one, n => open)
@@ -1929,6 +1990,17 @@ begin
   process
   begin
     wait for 1 ns;
+    assert own1 + own2 = 3 and seen1 = own1 and seen2 = own2
+      report "an impure function as a generic's value is called once an instance"
+      severity failure;
+    assert both1 = "10"
+      report "a component port's default reads a generic left at its default" severity failure;
+    assert ends1 = "10"
+      report "a generic's default names a constant of another range" severity failure;
+    assert left1 = 11 and right1 = 33
+      report "a generic's default names a deferred constant of another range" severity failure;
+    assert block_number = 8
+      report "a block's constants read fields of its record generic" severity failure;
     assert f1 = 2 and n1 = 3 and h1
       report "an entity's unconstrained generic takes a slice's range" severity failure;
     assert f2 = 2 and n2 = 3 and h2

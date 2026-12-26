@@ -32652,11 +32652,12 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             return std::nullopt;
         }
         auto [signals, read_only, containers] = object_maps();
-        const auto value = evaluate_compiled_vhdl_integer(
-            working_specialization, *binding.expression, layout->width,
-            std::string { evaluation->path }, signals, read_only,
-            containers, layout->domain);
-        return value;
+        return evaluate_vhdl_actual_once(evaluation->values.scalars, *binding.expression, [&] {
+            return evaluate_compiled_vhdl_integer(
+                working_specialization, *binding.expression, layout->width,
+                std::string { evaluation->path }, signals, read_only,
+                containers, layout->domain);
+        });
     };
     // A composite actual (an array or record given by a function call or
     // an elaborated constant) is evaluated the same way, into bits the
@@ -32723,13 +32724,18 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                     *subtype, formal->vhdl->scope))) {
             return std::nullopt;
         }
-        auto value = elaborated_constant_value(binding);
-        if (!value) {
-            value = evaluate_compiled_vhdl_composite_actual(
-                working_specialization, *binding.expression, *subtype,
-                formal->vhdl->scope, std::string { evaluation->path },
-                signals, read_only, containers);
-        }
+        using Value = std::pair<semantic::vhdl::SubtypeIndication, PackedLogic4>;
+        auto value = evaluate_vhdl_actual_once(evaluation->values.composites, *binding.expression,
+            [&]() -> std::optional<Value> {
+                auto bits = elaborated_constant_value(binding);
+                if (!bits) {
+                    bits = evaluate_compiled_vhdl_composite_actual(
+                        working_specialization, *binding.expression, *subtype,
+                        formal->vhdl->scope, std::string { evaluation->path },
+                        signals, read_only, containers);
+                }
+                return bits ? std::optional { Value { *subtype, std::move(*bits) } } : std::nullopt;
+            });
         // An evaluation that completes gives the actual's value, whatever
         // values of the formal's subtype its elements have ('U', 'X', 'H',
         // ... of STD_ULOGIC, IEEE 1076-2019 6.5.6.2, 14.4.2.1); one that
@@ -32737,7 +32743,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         if (!value) {
             return std::nullopt;
         }
-        return std::pair { std::move(*subtype), std::move(*value) };
+        return std::pair { std::move(*subtype), std::move(value->second) };
     };
     // A composite generic actual is converted to the formal's subtype, and
     // it is an error if its value does not belong to it (IEEE 1076-2019
@@ -32815,58 +32821,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         actual.actual.actual_declaration.reset();
         actual.requires_static_value = false;
     };
-    // Whether an actual calls a function, whose result an unconstrained
-    // formal can only take its index ranges from once it is evaluated.
-    const auto calls_function = [&](const auto& self,
-                                    const semantic::ExpressionId id,
-                                    const std::size_t depth) -> bool {
-        const auto expression = working_specialization.find_expression(id);
-        if (!expression || expression->vhdl == nullptr) {
-            return false;
-        }
-        const auto& source = *expression->vhdl;
-        const auto is_function = [&](const semantic::DeclarationId id) {
-            const auto declaration
-                = working_specialization.find_declaration(id);
-            return declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->callable
-                && declaration->vhdl->callable->function;
-        };
-        if (source.resolved_declaration
-            && is_function(*source.resolved_declaration)) {
-            return true;
-        }
-        // A call bound to no declaration of the design calls a subprogram
-        // of a library whose declarations the compiled design does not
-        // keep, such as NUMERIC_STD's TO_UNSIGNED (IEEE 1076-2019 16.6). A
-        // qualified expression (`STRING'(":U1")`, 9.3.5) is no call.
-        if (source.kind == semantic::vhdl::ExpressionKind::call
-            && source.marker != support::ExpressionMarker::vhdl_qualified
-            && source.referenced_name && !source.referenced_name->selected
-            && source.referenced_name->overloads.empty()
-            && !source.resolved_declaration) {
-            return true;
-        }
-        // A call whose overload is chosen later still names functions
-        // only.
-        if (source.referenced_name
-            && (source.referenced_name->selected
-                    ? is_function(*source.referenced_name->selected)
-                    : !source.referenced_name->overloads.empty()
-                        && std::ranges::all_of(
-                            source.referenced_name->overloads,
-                            is_function))) {
-            return true;
-        }
-        return std::ranges::any_of(source.operands,
-                   [&](const semantic::ExpressionId operand) {
-                       return support::with_stack([&] { return self(self, operand, depth + 1U); });
-                   })
-            || std::ranges::any_of(source.associations,
-                [&](const semantic::vhdl::AggregateAssociation& association) {
-                    return support::with_stack([&] { return self(self, association.value, depth + 1U); });
-                });
-    };
     // An unconstrained composite formal takes its index ranges from its
     // actual (IEEE 1076-2008 6.5.6.2, 5.3.2.2). A function-call actual
     // gives them, and its value, when the enclosing region is elaborated
@@ -32891,26 +32845,27 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             && (declared->domain == semantic::vhdl::ValueDomain::string
                     ? vhdl_text_range_static(working_specialization, *binding.expression,
                           *declared, formal->vhdl->scope, signals, read_only, containers)
-                    : !calls_function(calls_function, *binding.expression, 0U)
+                    : !vhdl_actual_calls_function(working_specialization, *binding.expression)
                         && !vhdl_extremum_call(working_specialization, *binding.expression))) {
             return std::nullopt;
         }
-        auto open = compiled_vhdl_open_object(
-            working_specialization, *binding.expression,
-            *declared, formal->vhdl->scope,
-            std::string { evaluation->path }, signals, read_only, containers);
-        if (!open) {
-            return std::nullopt;
-        }
-        auto value = open->second ? std::move(open->second)
-                                  : evaluate_compiled_vhdl_composite_actual(
-            working_specialization, *binding.expression, open->first,
-            formal->vhdl->scope, std::string { evaluation->path }, signals,
-            read_only, containers);
-        if (!value) {
-            return std::nullopt;
-        }
-        return std::pair { std::move(open->first), std::move(*value) };
+        using Value = std::pair<semantic::vhdl::SubtypeIndication, PackedLogic4>;
+        return evaluate_vhdl_actual_once(evaluation->values.composites, *binding.expression,
+            [&]() -> std::optional<Value> {
+                auto open = compiled_vhdl_open_object(
+                    working_specialization, *binding.expression,
+                    *declared, formal->vhdl->scope,
+                    std::string { evaluation->path }, signals, read_only, containers);
+                if (open && !open->second) {
+                    open->second = evaluate_compiled_vhdl_composite_actual(
+                        working_specialization, *binding.expression, open->first,
+                        formal->vhdl->scope, std::string { evaluation->path }, signals,
+                        read_only, containers);
+                }
+                return open && open->second
+                    ? std::optional { Value { std::move(open->first), std::move(*open->second) } }
+                    : std::nullopt;
+            });
     };
     const auto apply_elaborated_shaped = [&](auto& actual,
         std::pair<semantic::vhdl::SubtypeIndication, PackedLogic4> shaped) {
@@ -33098,11 +33053,15 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             || formal->vhdl == nullptr
             || formal->vhdl->form
                 != semantic::vhdl::DeclarationForm::generic_constant
-            || !formal->vhdl->subtype || !formal->vhdl->initializer
-            || names_object(*formal->vhdl->initializer)
-            || !(formal->vhdl->subtype->unconstrained
-                || calls_function(
-                     calls_function, *formal->vhdl->initializer, 0U)
+            || !formal->vhdl->subtype || !formal->vhdl->initializer) {
+            return std::nullopt;
+        }
+        const bool converts = vhdl_named_constant_range_differs(
+            working_specialization, *formal->vhdl);
+        if ((names_object(*formal->vhdl->initializer) && !converts)
+            || !(converts || formal->vhdl->subtype->unconstrained
+                || vhdl_actual_calls_function(
+                     working_specialization, *formal->vhdl->initializer)
                 || [&] {
                        const auto initializer
                            = working_specialization.find_expression(
@@ -37580,6 +37539,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         // indication's generic map and the defaults of its ports read its
         // generics, which are not part of the enclosing architecture.
         std::optional<CompiledVhdlComponentScope> component_scope;
+        VhdlActualValues actual_values;
         const auto elaborate_component_scope = [&] {
             if (component_scope || component == nullptr
                 || !component->component
@@ -37591,7 +37551,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 ReadOnlySignalSet { &working_read_only_signals } });
             return elaborate_compiled_vhdl_component_generics(record,
                 *component, child_path, working_path, container_objects,
-                *component_scope);
+                actual_values, *component_scope);
         };
         if (selected_rule != nullptr
             && !selected_rule->binding.generic_map.empty()
@@ -37616,12 +37576,24 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 std::move(diagnostic.code), std::move(diagnostic.message),
                 compiled_source_span(*compiled_, diagnostic.source));
         }
+        // The component's generics are elaborated before the entity's.
+        auto defaulted_port_bindings = port_bindings.bindings;
+        const auto component_defaulted_port_formals
+            = materialize_compiled_vhdl_component_port_defaults(
+                record, component, component_port_locals,
+                defaulted_port_bindings);
+        if (generic_bindings_valid && port_bindings
+            && !component_defaulted_port_formals.empty()
+            && !elaborate_component_scope()) {
+            continue;
+        }
         const CompiledVhdlGenericEvaluationScope generic_evaluation {
             working_path,
             component_scope ? &component_scope->signals : &working_signals,
             component_scope ? &component_scope->read_only_signals
                             : &working_read_only_signals,
             &container_objects,
+            actual_values,
         };
         auto child_actual_result
             = materialize_compiled_vhdl_generic_actuals(
@@ -37648,6 +37620,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 child_component_identity,
                 child_configuration_identity);
         }
+        port_bindings.bindings = std::move(defaulted_port_bindings);
         std::vector<CompiledSpecializationFailure>
             child_specialization_failures;
         auto child_interface_specialization = compiled_specialization(
@@ -37770,14 +37743,6 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
 
         if (!port_bindings) {
             return false;
-        }
-        const auto component_defaulted_port_formals
-            = materialize_compiled_vhdl_component_port_defaults(
-                record, component, component_port_locals,
-                port_bindings.bindings);
-        if (!component_defaulted_port_formals.empty()
-            && !elaborate_component_scope()) {
-            continue;
         }
         if (target_entity != nullptr) {
             for (const auto declaration_id :
@@ -41150,9 +41115,10 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
     semantic::vhdl::Instance block_record;
     block_record.name = occurrence.region->label;
     block_record.source = occurrence.region->source;
+    VhdlActualValues actual_values;
     const CompiledVhdlGenericEvaluationScope generic_evaluation {
         occurrence_path, parent_signals, parent_read_only,
-        &context.container_objects,
+        &context.container_objects, actual_values,
     };
     auto block_actual_result = materialize_compiled_vhdl_generic_actuals(
         block_record, block_bindings, working_specialization,
@@ -41165,10 +41131,18 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
     working_specialization
         = working_specialization.with_local_actual_identities(
             block_actuals);
+    // The block's constants read its generics.
+    SignalMap block_signals { parent_signals };
+    ReadOnlySignalSet block_read_only { parent_read_only };
+    for (const auto& actual : block_actuals) {
+        publish_compiled_vhdl_held_generic(working_specialization, actual.declaration,
+            occurrence_path, block_occurrence, block_signals, block_read_only,
+            context.container_objects);
+    }
     if (!validate_compiled_vhdl_generated_constants(
-            occurrence.region->declarations,
-            working_specialization, occurrence_path, parent_signals,
-            parent_read_only, &context.container_objects)) {
+            occurrence.region->declarations, working_specialization, occurrence_path,
+            parent_signals != nullptr ? &block_signals : nullptr,
+            &block_read_only, &context.container_objects)) {
         return CompiledVhdlGeneratedOccurrenceStatus::skipped;
     }
     const auto materializations_before = generated_materializations.size();
