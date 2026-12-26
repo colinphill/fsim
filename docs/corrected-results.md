@@ -48,6 +48,18 @@ It affected vectors, strings, records and arrays, with direct and with
 component instantiation. Integer, Boolean, enumeration, time and real generics
 were right, and so were generics whose value was only the name of a constant.
 
+### VHDL: a generic of a block had the index range of its actual
+
+With `block generic (g : unsigned(7 downto 4)); generic map (g => c)`, `g` had
+the range of `c`, so `g'left`, a slice or an element of `g` could be wrong.
+
+### VHDL: a concatenation of the wrong length given to an array generic
+
+For a generic of an array type declared in the design, such as
+`type vec is array (integer range <>) of integer`, with a constrained subtype
+of 8 elements, `generic map (g => a & b)` was accepted when `a & b` had fewer
+elements. The missing elements at the left were 0 or `'0'`. It is now an error.
+
 ### VHDL: `signed` generics without an index range read as unsigned
 
 `generic (g : signed)` given a literal, or with an aggregate as its default,
@@ -66,19 +78,40 @@ vector (`g + 1 = 11`) is now an error.
   `logic [N-1:0] bus` can be stored with the width of the default value of
   `N`, which cuts assigned values. It happens when the design also uses a
   specialization of another parameterized class, such as `B #(2) b;`.
+- **SystemVerilog, class type sized by a class parameter.** In
+  `class V #(int N = 1); typedef logic [N-1:0] v_t; v_t v;` the property `v`
+  read or written through a handle (`h.v`) has the width of the default value
+  of `N`: with `V #(8) h`, `h.v = 8'ha5` stores one bit. The same applies to
+  structures, unions and enumerations sized by a class parameter, and to
+  `$bits(h.v)`. A property written with its range (`logic [N-1:0] v`) is right,
+  and so are methods of the class that use a vector `v`.
+- **SystemVerilog, array in a class with a value parameter.** In
+  `class F #(int W = 1); logic [W-1:0] q[$];` the elements read through a
+  handle (`h.q[0]`) have the width of the default value of `W`, and a write to
+  one bit of an element (`h.q[0][9] = 0`) can have no effect. Fixed-size,
+  dynamic and associative arrays are affected as well. Methods of the class
+  that use the array are right.
 - **UVM, test class declared in a module.** `run_test` creates the test but
   runs none of its phases, and the log ends with 0 errors. Declare UVM classes
   in a package.
-- **VHDL, expression given to a Verilog parameter.** An expression over a
-  generic, such as `P => u + 1`, can be computed from the default value of the
-  generic. The generic by itself (`P => u`) is right.
+- **VHDL, value given to a Verilog parameter.** The parameter can get the
+  default value of a generic or a wrong value when the actual is an expression
+  over a generic (`P => u + 1`), an alias or an element of one, a generic of an
+  array of vectors or of BOOLEAN, of a record or of REAL, a STRING given to a
+  parameter without a type, a null vector, or a STD_LOGIC other than `'0'` and
+  `'1'`. A generic that is an integer, a BOOLEAN or a vector of STD_LOGIC,
+  UNSIGNED or SIGNED is right.
 - **VHDL, alias of a constant without a subtype.** With `alias a is c;`,
   `a * 2` of an UNSIGNED constant and any use of a SIGNED or negative INTEGER
   one can be wrong. State the subtype: `alias a : signed(3 downto 0) is c;`.
 - **VHDL, configuration specification.** In `generic map (g => not gg)`, `gg`
   is read as the default value of the component's generic.
-- **VHDL, generic of a block.** A generic with a range of its own has the
-  range of its actual.
+- **VHDL, weak values and the Synopsys packages.** With `std_logic_unsigned`,
+  `std_logic_signed` and `std_logic_arith`, a vector with `'L'` or `'H'`
+  elements compared with a literal (`v = "0101"`) is FALSE at run time where
+  the package gives TRUE. Compared with a signal or a constant it is right.
+- **VHDL, `s = s` with metavalues and `numeric_std_unsigned`.** At run time it
+  is TRUE and `s /= s` FALSE; the package gives FALSE and TRUE.
 - **SDF, conditional delays.** An entry such as
   `(COND !s (IOPATH a y (7) (7)))` can set the delay of a path that the cell
   has under another condition. Check gate-level timing with conditional

@@ -72,10 +72,17 @@ std::string integer_digits(const std::int64_t value)
 } // namespace
 
 std::optional<std::int64_t> vhdl_numeric_relation(
-    const SpecializedHirUnit& unit, const vhdl::Declaration& function,
+    const SpecializedHirUnit& unit, const vhdl::Expression& relation,
     const vhdl::PredefinedOperation operation, const VhdlNumericOperand& left,
     const VhdlNumericOperand& right)
 {
+    const auto declaration = relation.resolved_declaration
+        ? unit.find_declaration(*relation.resolved_declaration)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto& function = *declaration->vhdl;
     const auto* const callee = vhdl_native_of(function);
     if (callee == nullptr || !function.callable
         || function.callable->formals.size() != 2U) {
@@ -89,7 +96,8 @@ std::optional<std::int64_t> vhdl_numeric_relation(
         || callee->package_id == VhdlNativePackage::ieee_std_logic_signed
         || callee->package_id == VhdlNativePackage::ieee_std_logic_unsigned;
     // Two's complement digits, an unsigned vector's with a leading '0'; none
-    // of a null vector or a metavalue. 'L' and 'H' are digits to TO_01.
+    // of a null vector or a metavalue. 'L' and 'H' are digits to TO_01 and to
+    // MAKE_BINARY of STD_LOGIC_ARITH.
     bool numeric { true };
     const auto number = [&](const VhdlNumericOperand& operand,
                             const std::size_t formal) -> std::string {
@@ -102,7 +110,7 @@ std::optional<std::int64_t> vhdl_numeric_relation(
         numeric = numeric && is_signed.has_value();
         std::string digits { is_signed.value_or(true) ? "" : "0" };
         for (const auto bit : *bits) {
-            digits.push_back(synopsys ? bit : bit == 'L' ? '0' : bit == 'H' ? '1' : bit);
+            digits.push_back(bit == 'L' ? '0' : bit == 'H' ? '1' : bit);
         }
         return bits->empty() || digits.find_first_not_of("01") != std::string::npos
             ? std::string { }
@@ -113,10 +121,21 @@ std::optional<std::int64_t> vhdl_numeric_relation(
     if (!numeric) {
         return std::nullopt;
     }
+    using P = vhdl::PredefinedOperation;
+    if (!synopsys && (first.empty() || second.empty())) {
+        return operation == P::ne ? 1 : 0;
+    }
     if (first.empty() || second.empty()) {
-        return synopsys
+        // STD_LOGIC_ARITH converts a vector with a metavalue to one of 'X'
+        // only, equal to another such vector and to no number. Its order of
+        // such vectors and its use of null ones are left to its body.
+        const auto null = [](const VhdlNumericOperand& operand) {
+            const auto* const bits = std::get_if<std::string_view>(&operand);
+            return bits != nullptr && bits->empty();
+        };
+        return null(left) || null(right) || (operation != P::eq && operation != P::ne)
             ? std::nullopt
-            : std::optional<std::int64_t> { operation == vhdl::PredefinedOperation::ne ? 1 : 0 };
+            : evaluate_vhdl_relation(operation, first.empty(), second.empty());
     }
     const auto accepts = [&](const VhdlNumericOperand& operand,
                              const std::size_t formal, const std::string& other) {

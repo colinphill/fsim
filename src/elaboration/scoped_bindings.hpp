@@ -147,7 +147,17 @@ public:
     ScopedBindingMap() = default;
     explicit ScopedBindingMap(const ScopedBindingMap* parent)
         : parent_ { parent }
+        , storage_parent_ { parent }
     {
+    }
+    /// A region that finds an enclosing region's objects by their identity
+    /// and none of its names, as a package's declarative region does: the
+    /// name of an enclosing declaration never denotes anything inside it.
+    [[nodiscard]] static ScopedBindingMap identities_of(const ScopedBindingMap& enclosing)
+    {
+        ScopedBindingMap result;
+        result.storage_parent_ = &enclosing;
+        return result;
     }
     ScopedBindingMap(const ScopedBindingMap&) = default;
     ScopedBindingMap& operator=(const ScopedBindingMap&) = default;
@@ -243,7 +253,7 @@ public:
     {
         for (auto* scope = this;
             scope != nullptr;
-            scope = scope->parent_) {
+            scope = scope->storage_parent_) {
             const auto found = scope->storage_.find(key);
             if (found != scope->storage_.end()) {
                 return &found->second;
@@ -321,6 +331,7 @@ public:
 
 private:
     const ScopedBindingMap* parent_ { };
+    const ScopedBindingMap* storage_parent_ { };
     Storage local_;
     std::vector<Key> local_insertion_order_;
     std::unordered_map<StorageKey, Value, StorageKeyHash> storage_;

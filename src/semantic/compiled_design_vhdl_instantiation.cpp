@@ -1114,6 +1114,20 @@ void substitute_vhdl_interface_actuals(SpecializedHirUnit& specialization,
     const std::span<const UnitId> units,
     const std::span<const SpecializedHirActualIdentity> bound)
 {
+    // An unconstrained formal takes its index ranges from an actual
+    // evaluated at elaboration (IEEE 1076-2008 6.5.6.2, 5.3.2.2).
+    for (const auto& actual : bound) {
+        if (!actual.vhdl_elaborated_subtype) {
+            continue;
+        }
+        const auto declaration = specialization.find_declaration(actual.declaration);
+        if (!declaration || declaration->vhdl == nullptr) {
+            continue;
+        }
+        auto replacement = *declaration->vhdl;
+        replacement.subtype = *actual.vhdl_elaborated_subtype;
+        static_cast<void>(specialization.replace(std::move(replacement)));
+    }
     const auto& design = specialization.design();
     const VhdlInterfacePackageMap interface_packages { design };
     // The interface packages associated here and their actual instances.

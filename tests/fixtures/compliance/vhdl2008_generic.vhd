@@ -1,6 +1,6 @@
--- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) std=2008
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 21 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== be_r5_vhdl_generic_aggregate_actual_selection ====
 -- BE R5 (F-BE-R5-GENERIC-AGG-SELECT): a generic constant has the value of its
@@ -1396,4 +1396,181 @@ begin
       text => "hello", ws => ("0110", "1011"), rs => (3.5, 4.5), nms => ("wx", "yz"),
       rec => (5, "1010"), called => make(6), recs => ((7, "1100"), (8, "1101")),
       neg => "1110");
+end architecture;
+
+
+-- ==== vhdl_generic_package_in_region ====
+-- IEEE 1076-2019 4.9, 6.5.6.2, 14.4.2.1: a package instance declared in an
+-- architecture reads the generics of its entity, and its own constants read
+-- its generics, whatever their types; an actual of an entity below may be one
+-- of those constants. A block's generics are elaborated like an entity's
+-- (11.2). IEEE 1076-2008 16.8.5.1: relations of null vectors.
+package vhdl_generic_package_in_region_pkg is
+  type ints is array (natural range <>) of integer;
+  type reals is array (natural range <>) of real;
+  type rec is record
+    a : integer;
+    b : bit_vector(1 to 2);
+  end record;
+  function sum(x : ints) return integer;
+  function reversed(x : ints) return ints;
+  function sum(x : reals) return real;
+  function raised(x : rec) return rec;
+  function reversed(x : string) return string;
+end package;
+
+package body vhdl_generic_package_in_region_pkg is
+  function sum(x : ints) return integer is
+    variable r : integer := 0;
+  begin
+    for i in x'range loop r := r + x(i); end loop;
+    return r;
+  end function;
+  function reversed(x : ints) return ints is
+    variable r : ints(x'range);
+  begin
+    for i in x'range loop r(x'high + x'low - i) := x(i); end loop;
+    return r;
+  end function;
+  function sum(x : reals) return real is
+    variable r : real := 0.0;
+  begin
+    for i in x'range loop r := r + x(i); end loop;
+    return r;
+  end function;
+  function raised(x : rec) return rec is
+    variable r : rec := x;
+  begin
+    while r.a < 10 loop r.a := r.a + 1; end loop;
+    r.b(1) := not r.b(1);
+    return r;
+  end function;
+  function reversed(x : string) return string is
+    variable r : string(1 to x'length);
+  begin
+    for i in x'range loop r(x'length + 1 - i) := x(i); end loop;
+    return r;
+  end function;
+end package body;
+
+use work.vhdl_generic_package_in_region_pkg.all;
+
+package vhdl_generic_package_in_region_template is
+  generic (g : ints := (4, 5); q : reals := (1.0, 2.0); r : rec := (1, "00");
+    flags : boolean_vector := (true, true); s : string := "xy");
+  constant same : ints := g;
+  constant same_flags : boolean_vector := flags;
+  constant total : integer := sum(g);
+  constant turned : ints := reversed(g);
+  constant twice : ints := reversed(turned);
+  constant real_total : real := sum(q);
+  constant up : rec := raised(r);
+  constant name : string := reversed(s);
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use work.vhdl_generic_package_in_region_pkg.all;
+
+entity vhdl_generic_package_in_region_leaf is
+  generic (g, h : ints := (4, 5); r : rec := (1, "00"); q : real := 0.0;
+    flags : boolean_vector := (true, true); s : string := "no");
+end entity;
+
+architecture sim of vhdl_generic_package_in_region_leaf is
+  constant flags_const : boolean_vector := flags;
+  signal one : integer := 1;
+begin
+  process
+  begin
+    assert g(0) = 7 and g(one) = 9 report "package constant equal to its generic" severity failure;
+    assert h(0) = 9 and h(one) = 7 report "package constant of a called function" severity failure;
+    assert r.a = 10 and r.b = "11" report "record constant of a package" severity failure;
+    assert q = 7.0 report "real constant of a package" severity failure;
+    assert not flags(0) and flags(one) and not flags_const(0) and flags_const(one)
+      report "boolean array generic given on by an entity" severity failure;
+    assert s = "dc" report "string constant of a package" severity failure;
+    assert s = ('d', 'c') and s /= (s'range => ' ')
+      report "string generic compared with an aggregate" severity failure;
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use work.vhdl_generic_package_in_region_pkg.all;
+
+entity vhdl_generic_package_in_region_mid is
+  generic (g : ints := (4, 5); q : reals := (1.0, 2.0); r : rec := (1, "00");
+    flags : boolean_vector := (true, true); s : string := "xy");
+end entity;
+
+architecture sim of vhdl_generic_package_in_region_mid is
+  package inner_pkg is new work.vhdl_generic_package_in_region_template
+    generic map (g => g, q => q, r => r, flags => flags, s => s);
+  package outer_pkg is new work.vhdl_generic_package_in_region_template
+    generic map (g => inner_pkg.turned, q => q, r => inner_pkg.up, flags => inner_pkg.same_flags, s => inner_pkg.name);
+  constant none : unsigned := "";
+  constant nothing : unsigned := "";
+  constant null_equal : boolean := none = nothing;
+  constant null_unequal : boolean := none /= nothing;
+  signal branch : bit_vector(1 to 3) := "111";
+begin
+  plain : entity work.vhdl_generic_package_in_region_leaf
+    generic map (g => inner_pkg.same, h => inner_pkg.turned, r => inner_pkg.up, q => inner_pkg.real_total,
+      flags => inner_pkg.same_flags, s => inner_pkg.name);
+  direct : entity work.vhdl_generic_package_in_region_leaf
+    generic map (g => outer_pkg.turned, h => outer_pkg.same, r => inner_pkg.up, q => outer_pkg.real_total,
+      flags => flags, s => inner_pkg.name);
+  scope : block
+    generic (h : ints := (1, 1, 1); k : rec := (0, "00"));
+    generic map (h => reversed(g), k => raised(r));
+  begin
+    below : entity work.vhdl_generic_package_in_region_leaf
+      generic map (g => inner_pkg.same, h => h, r => k, q => inner_pkg.real_total,
+        flags => flags, s => inner_pkg.name);
+    process
+    begin
+      assert h'length = 2 and h(0) = 9 and k.a = 10
+        report "generics of a block from called functions" severity failure;
+      wait;
+    end process;
+  end block;
+  n1 : if none = nothing generate branch(1) <= '1'; else generate branch(1) <= '0'; end generate;
+  n2 : if none /= nothing generate branch(2) <= '1'; else generate branch(2) <= '0'; end generate;
+  n3 : if none <= nothing generate branch(3) <= '1'; else generate branch(3) <= '0'; end generate;
+  process
+  begin
+    assert inner_pkg.total = 16 and outer_pkg.total = 16 report "sum in a package" severity failure;
+    assert inner_pkg.turned(1) = 7 and inner_pkg.twice(1) = 9 and outer_pkg.turned(0) = 7
+      report "element of a computed package constant" severity failure;
+    assert outer_pkg.up.a = 10 and outer_pkg.up.b = "01" report "record through two packages" severity failure;
+    assert outer_pkg.name = "cd" report "string through two packages" severity failure;
+    assert not null_equal and null_unequal report "constant: null vectors" severity failure;
+    wait for 1 ns;
+    assert branch = "010" report "generate: null vectors" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.numeric_bit_unsigned.all;
+
+entity vhdl_generic_package_in_region is end entity;
+
+architecture sim of vhdl_generic_package_in_region is
+  signal low : bit := '0';
+begin
+  u : entity work.vhdl_generic_package_in_region_mid
+    generic map (g => (7, 9), q => (3.0, 4.0), r => (6, "01"), flags => (false, true), s => "cd");
+  c1 : if bit_vector'("0001") <= bit_vector'("100") generate low <= '1'; end generate;
+  process
+  begin
+    wait for 1 ns;
+    assert low = '1' report "generate: relation of qualified bit vectors" severity failure;
+    wait;
+  end process;
 end architecture;

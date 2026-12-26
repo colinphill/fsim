@@ -48,17 +48,19 @@ template <typename Value>
     }
 }
 
-/// The value of a relation of two numbers, 1 for TRUE. `function` is a relation
+/// The value of a relation of two numbers, 1 for TRUE. `relation` calls one
 /// declared by NUMERIC_STD, NUMERIC_BIT or one of their _UNSIGNED packages
 /// (IEEE 1076-2008 16.8.5.1, 16.8.6), or by STD_LOGIC_ARITH, STD_LOGIC_SIGNED
 /// or STD_LOGIC_UNSIGNED, and `operation` the predefined one of its symbol:
 /// vectors of different lengths and an integer compare by value. With a null
 /// vector or a metavalue every relation of an IEEE package is FALSE but "/=",
-/// which is TRUE. None for any other function, for such an operand of the
-/// other packages, and for an integer the package's body rejects or cuts to
-/// the vector's length.
+/// which is TRUE; to "=" and "/=" of the other packages vectors with a
+/// metavalue are equal to each other and to no number. None for any other
+/// function, for any other relation of the other packages with such an operand
+/// or with a null vector, and for an integer the package's body rejects or
+/// cuts to the vector's length.
 [[nodiscard]] std::optional<std::int64_t> vhdl_numeric_relation(
-    const SpecializedHirUnit& unit, const vhdl::Declaration& function,
+    const SpecializedHirUnit& unit, const vhdl::Expression& relation,
     vhdl::PredefinedOperation operation, const VhdlNumericOperand& left,
     const VhdlNumericOperand& right);
 

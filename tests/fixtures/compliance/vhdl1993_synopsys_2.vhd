@@ -1545,7 +1545,8 @@ end architecture;
 
 -- ==== e2_synopsys_unsigned_package ====
 -- Synopsys IEEE.STD_LOGIC_UNSIGNED (package body): its operators, SHL, SHR
--- and CONV_INTEGER read a STD_LOGIC_VECTOR as UNSIGNED.
+-- and CONV_INTEGER read a STD_LOGIC_VECTOR as UNSIGNED. MAKE_BINARY makes a
+-- vector with a metavalue all 'X': it equals another such vector and no number.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.std_logic_unsigned.all;
@@ -1554,7 +1555,16 @@ entity e2_synopsys_unsigned_package is
 end entity;
 
 architecture tb of e2_synopsys_unsigned_package is
+    constant undefined : std_logic_vector(3 downto 0) := "UUUU";
+    constant partly : std_logic_vector(3 downto 0) := "0X01";
+    constant weak : std_logic_vector(3 downto 0) := "LHLH";
+    signal branch : std_logic_vector(1 to 5) := "ZZZZZ";
 begin
+    c1 : if undefined = partly generate branch(1) <= '1'; end generate;
+    c2 : if undefined /= partly generate branch(2) <= '1'; end generate;
+    c3 : if partly = "0101" generate branch(3) <= '1'; end generate;
+    c4 : if partly /= "0101" generate branch(4) <= '1'; end generate;
+    c5 : if weak = "0101" generate branch(5) <= '1'; end generate;
     process
         variable a : std_logic_vector(7 downto 0) := "11111100";
         variable b : std_logic_vector(7 downto 0) := "00000010";
@@ -1567,6 +1577,12 @@ begin
         assert not (a < 0) severity failure;
         assert shr(a, "00000010") = "00111111" severity failure;
         assert shl(a, "00000010") = "11110000" severity failure;
+        wait for 1 ns;
+        assert branch(1) = '1' and branch(2) = 'Z' and branch(3) = 'Z'
+            and branch(4) = '1' and branch(5) = '1'
+            report "generate: relations of metavalues" severity failure;
+        assert undefined = partly and partly /= "0101"
+            report "run time: relations of metavalues" severity failure;
         report "PASS";
         wait;
     end process;

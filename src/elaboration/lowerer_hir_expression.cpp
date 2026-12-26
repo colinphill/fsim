@@ -18344,7 +18344,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             : resize_register(now, expected_width, true);
     }
     // A STRING object held only as text (an unconstrained STRING formal of
-    // a callable), or a slice of one, read where packed characters are
+    // a callable, a generic), or a slice of one, read where packed characters are
     // wanted (a record element, a slice of one): its characters, of exactly
     // the length the context takes (IEEE 1076-2008 10.6.2.1).
     if (expected_width != 0U && expected_width % 8U == 0U) {
@@ -18358,11 +18358,11 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             ? hir_target_declaration(expression_id)
             : std::nullopt;
         if (root
-            && hir_string_binding(*root, hir_process_scope_, false)
+            && (hir_vhdl_elaborated_string_generic(*root)
+                || hir_string_binding(*root, hir_process_scope_, false))
             && !hir_runtime_binding(*root, hir_process_scope_, false)) {
             if (const auto subtype = hir_vhdl_expression_subtype(expression_id);
-                subtype && subtype->domain == semantic::vhdl::ValueDomain::string
-                && hir_vhdl_predefined_string_type(*subtype)) {
+                subtype && hir_vhdl_predefined_string_type(*subtype)) {
                 return lower_hir_string_to_packed(
                     expression_id, expected_width, &*subtype);
             }

@@ -2025,7 +2025,7 @@ scheduler.
 | `FSIM-ELAB-GEN-014` | error | A loop-generate iteration revisits an earlier genvar value and therefore cannot terminate. |
 | `FSIM-ELAB-GEN-015` | error | A selected generated class cannot be attached to its owning SystemVerilog design unit. |
 | `FSIM-ELAB-GEN-016` | error | The expression or a choice of a VHDL case generate statement, or the condition of an if generate statement, is not globally static (IEEE 1076-2019 11.8, 9.4.3). |
-| `FSIM-ELAB-VHBLOCK-001` | error | A VHDL block generic map is missing, excessive, duplicated, unknown, misordered, or selects an unavailable default. |
+| `FSIM-ELAB-VHBLOCK-001` | error | A VHDL block generic map is missing, excessive, duplicated, unknown, misordered, selects an unavailable default, or gives a value that is not static or does not have the formal's subtype. |
 | `FSIM-ELAB-VHBLOCK-002` | error | A VHDL block port map is missing, excessive, duplicated, unknown, misordered, or uses an illegal actual for the formal mode. |
 | `FSIM-ELAB-VHBLOCK-003` | error | A VHDL object or block-port alias names an unknown or profile-incompatible signal target. |
 | `FSIM-ELAB-VHENTITY-001` | error | A compiled VHDL entity contains an instance, generate, configuration, or other structural record that is not legal in an entity statement part. |

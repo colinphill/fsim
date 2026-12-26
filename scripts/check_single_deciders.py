@@ -112,7 +112,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_builder.cpp": {"raw:sv-resolver": 4, "raw:verify-branch": 3},
     "src/elaboration/hierarchy_builder_internal.hpp": {"raw:verify-branch": 2},
     "src/elaboration/hierarchy_coverage_monitors.cpp": {"raw:verify-branch": 2},
-    "src/elaboration/hierarchy_packages.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:type-test": 1, "raw:range-kind-read": 34, "raw:sv-resolver": 71, "raw:verify-branch": 21},
+    "src/elaboration/hierarchy_packages.cpp": {"clause:9.2.5": 1, "clause:9.3.3.3": 1, "def:sv-layout": 1, "def:type-test": 1, "raw:range-kind-read": 34, "raw:sv-resolver": 69, "raw:verify-branch": 21},
     "src/elaboration/hierarchy_resolution.cpp": {"raw:sv-resolver": 2, "raw:verify-branch": 1},
     "src/elaboration/hierarchy_specify.cpp": {"raw:sv-resolver": 3},
     "src/elaboration/hierarchy_sv_constant_evaluator.cpp": {"def:sv-layout": 1, "raw:sv-resolver": 25},

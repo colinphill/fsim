@@ -2128,6 +2128,7 @@ public:
             case SD::natural: return Provided::natural;
             case SD::positive: return Provided::positive;
             case SD::real: return Provided::real;
+            case SD::bit_vector: return Provided::bit_vector;
             default: break;
             }
             if (stored->standard != SD::none) {
@@ -2244,10 +2245,10 @@ public:
         return subtype;
     }
 
-    // Whether a call node is a type conversion to a logic array type: the
-    // native STD_LOGIC_VECTOR, STD_ULOGIC_VECTOR, NUMERIC_STD or NUMERIC_BIT
-    // vector type, or an IEEE std_logic_arith array (by the identity of the
-    // type declaration its name denotes, IEEE 1076-2019 9.3.6).
+    // Whether a call node is a type conversion to, or a qualified expression
+    // of, a logic array type: BIT_VECTOR, STD_LOGIC_VECTOR, STD_ULOGIC_VECTOR,
+    // a vector of NUMERIC_STD, NUMERIC_BIT or STD_LOGIC_ARITH, by the identity
+    // of the type its name denotes (IEEE 1076-2019 9.3.5, 9.3.6).
     [[nodiscard]] bool vhdl_logic_array_type_mark(
         const vhdl::Expression& expression) const
     {
@@ -2283,7 +2284,8 @@ public:
         }
         const auto provided = vhdl_provided_type_of_mark(expression,
             expression.text, expression.scope, vhdl_call_mark_name(expression));
-        return native_logic_vector_type(provided);
+        return provided == vhdl::ProvidedType::bit_vector
+            || native_logic_vector_type(provided);
     }
 
     explicit HirIntegralEvaluator(const SpecializedHirUnit& unit,
@@ -6283,14 +6285,13 @@ private:
         }
         // A relation of a numeric package compares numbers (16.8.5.1).
         if (folded.native && evaluate_vhdl_relation(operation, 0, 0)) {
-            const auto function = unit_.find_declaration(*expression.resolved_declaration);
             const auto operand = [](const VhdlConstantValue& value) {
                 return value.kind == VhdlConstantValue::Kind::packed
                     ? VhdlNumericOperand { std::string_view { value.packed.bits } }
                     : VhdlNumericOperand { value.integer };
             };
             const auto value = vhdl_numeric_relation(
-                unit_, *function->vhdl, operation, operand(*left), operand(*right));
+                unit_, expression, operation, operand(*left), operand(*right));
             return value ? std::optional { vhdl_integer_value(*value) } : std::nullopt;
         }
         if (left->kind != VhdlConstantValue::Kind::packed) {
@@ -7207,32 +7208,6 @@ private:
         return result;
     }
 
-    // Whether a subtype is of IEEE.NUMERIC_STD's SIGNED (true) or UNSIGNED
-    // (false) family, by the native identity of its type (16.8.5): the
-    // resolved subtypes and the UNRESOLVED_ types alike.
-    [[nodiscard]] std::optional<bool> vhdl_numeric_std_vector_signedness(
-        const vhdl::SubtypeIndication& subtype,
-        const ScopeId use_scope) const
-    {
-        const auto resolver = CompiledDesignResolver { unit_ };
-        const auto effective = resolver.effective_vhdl_subtype(
-            subtype, use_scope);
-        if (!effective || !effective->type_mark.target.valid()) {
-            return std::nullopt;
-        }
-        const auto* entry
-            = vhdl_native_type_of(unit_, effective->type_mark.target);
-        if (entry == nullptr
-            || entry->package_id != VhdlNativePackage::ieee_numeric_std) {
-            return std::nullopt;
-        }
-        switch (vhdl_native_provided_type(*entry)) {
-        case vhdl::ProvidedType::numeric_std_signed: return true;
-        case vhdl::ProvidedType::numeric_std_unsigned: return false;
-        default: return std::nullopt;
-        }
-    }
-
     [[nodiscard]] VhdlPackedBitwiseTarget vhdl_packed_bitwise_target(
         const vhdl::Expression& expression) const
     {
@@ -7253,10 +7228,10 @@ private:
         if (!left_effective || !right_effective) {
             return VhdlPackedBitwiseTarget::none;
         }
-        const auto left_numeric = vhdl_numeric_std_vector_signedness(
-            *left_effective, expression.scope);
-        const auto right_numeric = vhdl_numeric_std_vector_signedness(
-            *right_effective, expression.scope);
+        const auto left_numeric
+            = vhdl_signed_vector(unit_, left_effective->type_mark.target);
+        const auto right_numeric
+            = vhdl_signed_vector(unit_, right_effective->type_mark.target);
         const bool numeric_std_operands = left_numeric && right_numeric
             && *left_numeric == *right_numeric;
         const auto is_std_logic_vector = [](const auto& subtype) {
@@ -7445,9 +7420,12 @@ private:
         const auto formal_subtype = formal && formal->vhdl != nullptr
             ? vhdl_declaration_subtype(*formal->vhdl)
             : std::nullopt;
-        const auto formal_signed = formal_subtype
-            ? vhdl_numeric_std_vector_signedness(
+        const auto formal_effective = formal_subtype
+            ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
                   *formal_subtype, formal->vhdl->scope)
+            : std::nullopt;
+        const auto formal_signed = formal_effective
+            ? vhdl_signed_vector(unit_, formal_effective->type_mark.target)
             : std::nullopt;
         if (!formal_signed) {
             return fail();
@@ -12588,7 +12566,9 @@ private:
                     = vhdl_integer_binary(folded, *left, *right);
                 return value ? vhdl_integer(*value) : std::nullopt;
             }
-            if (folded.operation != vhdl::PredefinedOperation::eq
+            const bool numbers = folded.native
+                && evaluate_vhdl_relation(folded.operation, 0, 0);
+            if (!numbers && folded.operation != vhdl::PredefinedOperation::eq
                 && folded.operation != vhdl::PredefinedOperation::ne) {
                 return std::nullopt;
             }
@@ -12596,6 +12576,26 @@ private:
                 expression.operands[0]);
             const auto right_string = evaluate_string(
                 expression.operands[1]);
+            // A null vector has no packed value: its characters are none, and
+            // the package's relation says what they compare as (16.8.5.1).
+            if (numbers) {
+                const auto operand = [&](const std::optional<std::string>& characters,
+                                         const ExpressionId id)
+                    -> std::optional<VhdlNumericOperand> {
+                    if (characters) {
+                        return VhdlNumericOperand { std::string_view { *characters } };
+                    }
+                    const auto integer = vhdl_array_typed(id) ? std::nullopt : evaluate(id);
+                    return integer ? std::optional { VhdlNumericOperand { *integer } }
+                                   : std::nullopt;
+                };
+                const auto first = operand(left_string, expression.operands[0]);
+                const auto second = operand(right_string, expression.operands[1]);
+                return first && second
+                    ? vhdl_numeric_relation(
+                          unit_, expression, folded.operation, *first, *second)
+                    : std::nullopt;
+            }
             if (!left_string || !right_string) {
                 return std::nullopt;
             }
@@ -14216,20 +14216,6 @@ std::optional<SpecializedHirUnit> working_specialization(
     auto result = SpecializedHirUnitFactory::make(design,
         std::move(*specialization), std::move(replacement_units),
         validated_lookup_indexes, std::move(memo_context));
-    // An unconstrained formal takes its index ranges from an actual
-    // evaluated at elaboration (IEEE 1076-2008 6.5.6.2, 5.3.2.2).
-    for (const auto& actual : result.specialization().actual_identities) {
-        if (!actual.vhdl_elaborated_subtype) {
-            continue;
-        }
-        const auto declaration = result.find_declaration(actual.declaration);
-        if (!declaration || declaration->vhdl == nullptr) {
-            continue;
-        }
-        auto replacement = *declaration->vhdl;
-        replacement.subtype = *actual.vhdl_elaborated_subtype;
-        static_cast<void>(result.replace(std::move(replacement)));
-    }
     if (selected->vhdl != nullptr) {
         const auto bound = result.specialization().actual_identities;
         substitute_vhdl_interface_actuals(result, substitution_units, bound);

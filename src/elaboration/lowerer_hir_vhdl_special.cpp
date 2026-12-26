@@ -2263,6 +2263,14 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         scope, instance_key, declaration_id, declaration->name, 2U);
     const auto value_name = hir_vhdl_support_storage_name(
         scope, instance_key, declaration_id, declaration->name, 3U);
+    // A value that can't be formed leaves no part of its program behind: the
+    // first-reader branch below has no targets until the value is stored.
+    const auto start = process_.operations.size();
+    const auto withdraw = [&] {
+        hir_local_registers_.erase(declaration_id.value());
+        process_.operations.resize(start);
+        return false;
+    };
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
 
     // By the occurrence, instance path and declaration (gate BE H6); the
@@ -2282,11 +2290,16 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
             instance_ids, static_cast<std::uint64_t>(declaration_id.value()),
             role };
     };
-    auto flag = design_.vhdl_support_storage_.find(storage_key(2U));
-    if (flag == design_.vhdl_support_storage_.end()) {
+    // The storage of a role, one element of `width` bits, made on first use.
+    const auto storage_of = [&](const std::uint8_t role, const std::string& name,
+                                const std::size_t width, const bool two_state) {
+        const auto made = design_.vhdl_support_storage_.find(storage_key(role));
+        if (made != design_.vhdl_support_storage_.end()) {
+            return made->second;
+        }
         ContainerType type;
-        type.element_width = 1U;
-        type.two_state = true;
+        type.element_width = static_cast<std::uint32_t>(width);
+        type.two_state = two_state;
         type.fixed = true;
         type.index_left = 0;
         type.index_right = 0;
@@ -2294,12 +2307,12 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         // VHDL support storage: no hierarchy scope (gate BE H5).
         const auto storage = make_hir_design_container(
             HirMadeContainer { HirMadeContainer::support, package && instance_ids.empty(),
-                declaration_id.value(), 2U },
-            flag_name, type, hir_source_span(declaration->source), std::nullopt);
-        flag = design_.vhdl_support_storage_.emplace(storage_key(2U), storage)
-                   .first;
-    }
-    const auto flag_storage = flag->second;
+                declaration_id.value(), role },
+            name, type, hir_source_span(declaration->source), std::nullopt);
+        return design_.vhdl_support_storage_.emplace(storage_key(role), storage)
+            .first->second;
+    };
+    const auto flag_storage = storage_of(2U, flag_name, 1U, true);
     const auto flag_container = allocate_container_register(
         design_.container_object_info_[flag_storage].type);
     const auto initialized = allocate_register(
@@ -2321,37 +2334,18 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     materializing_hir_vhdl_global_constant_ = false;
     const auto local = hir_local_registers_.find(declaration_id.value());
     if (!initialized_here || local == hir_local_registers_.end()) {
-        hir_local_registers_.erase(declaration_id.value());
-        return false;
+        return withdraw();
     }
     const auto value = local->second;
-    auto stored = design_.vhdl_support_storage_.find(storage_key(3U));
-    if (stored == design_.vhdl_support_storage_.end()) {
-        ContainerType type;
-        type.element_width
-            = static_cast<std::uint32_t>(register_width(value));
-        type.two_state = is_two_state_domain(register_domain(value));
-        type.fixed = true;
-        type.index_left = 0;
-        type.index_right = 0;
-        type.dimensions.push_back({ 0, 0 });
-        // VHDL support storage: no hierarchy scope (gate BE H5).
-        const auto storage = make_hir_design_container(
-            HirMadeContainer { HirMadeContainer::support, package && instance_ids.empty(),
-                declaration_id.value(), 3U },
-            value_name, type, hir_source_span(declaration->source), std::nullopt);
-        stored = design_.vhdl_support_storage_.emplace(storage_key(3U), storage)
-                     .first;
-    }
-    const auto value_storage = stored->second;
+    const auto value_storage = storage_of(3U, value_name, register_width(value),
+        is_two_state_domain(register_domain(value)));
     if (package) {
-        hir_vhdl_package_support_objects_.insert(flag->second);
+        hir_vhdl_package_support_objects_.insert(flag_storage);
         hir_vhdl_package_support_objects_.insert(value_storage);
     }
     if (design_.container_object_info_[value_storage].type.element_width
         != register_width(value)) {
-        hir_local_registers_.erase(declaration_id.value());
-        return false;
+        return withdraw();
     }
     const auto value_container = allocate_container_register(
         design_.container_object_info_[value_storage].type);

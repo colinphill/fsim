@@ -155,7 +155,8 @@ struct SpecializedHirActualIdentity;
 /// copy naming the actual (a member of the actual instance, the actual's
 /// subtype and type, the actual type's explicit operation, the actual
 /// subprogram); ids are unchanged. Readers then see the actual
-/// declarations; the formals themselves (and formal copies) stay.
+/// declarations; the formals themselves (and formal copies) stay, a constant
+/// with the subtype of the value its actual was elaborated to.
 void substitute_vhdl_interface_actuals(SpecializedHirUnit& specialization,
     std::span<const UnitId> units, std::span<const SpecializedHirActualIdentity> actuals);
 

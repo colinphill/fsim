@@ -1369,6 +1369,7 @@ private:
         const std::string& path,
         std::span<const semantic::DeclarationId> declarations,
         SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
         std::string_view standard,
         std::string_view compatibility_profile);
@@ -1384,6 +1385,7 @@ private:
         const std::string& path,
         std::span<const semantic::vhdl::Declaration* const> instances,
         SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
         std::string_view standard,
         std::string_view compatibility_profile,

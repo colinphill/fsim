@@ -2205,6 +2205,44 @@ end architecture;
     assert(has_diagnostic(
         incompatible_boolean_length, "FSIM-ELAB-VHBLOCK-001"));
 
+    // The same rule for an entity's generic (IEEE 1076-2019 14.3.3.2),
+    // whatever form the actual has: a literal, a slice, a concatenation.
+    const auto entity_array_length = [](const std::string& actual) {
+        return elaborate_vhdl_component_text("entity_array_length.vhd", R"(
+package array_length_types is
+  type flags is array (integer range <>) of bit;
+  subtype flags_eight is flags(8 to 15);
+  constant seven : flags(1 to 7) := "1010011";
+end package;
+use work.array_length_types.all;
+entity array_length_leaf is
+  generic (info : flags_eight);
+end entity;
+architecture sim of array_length_leaf is
+begin
+end architecture;
+use work.array_length_types.all;
+entity entity_array_length is
+end entity;
+architecture sim of entity_array_length is
+begin
+  leaf : entity work.array_length_leaf generic map (info => )"
+                + actual + R"();
+end architecture;
+)",
+            "vhdl:work.entity_array_length(sim)");
+    };
+    for (const auto* const right :
+        { "\"10100110\"", "seven & '1'", "seven(1 to 4) & seven(4 to 7)" }) {
+        assert(entity_array_length(right).ok());
+    }
+    for (const auto* const wrong :
+        { "\"1010011\"", "seven(1 to 4)", "seven & seven" }) {
+        const auto refused = entity_array_length(wrong);
+        assert(!refused.ok());
+        assert(has_diagnostic(refused, "FSIM-ELAB-GENERIC-008"));
+    }
+
     test_vhdl_component_defaults_and_revision();
 }
 
