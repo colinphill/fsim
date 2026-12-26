@@ -149,6 +149,11 @@ vector (`g + 1 = 11`) is now an error.
 
 ## Known wrong results, not corrected yet
 
+This list is not complete. It has the known faults most likely to be met in
+ordinary designs; fsim has others, in rarer forms, and a design that is not
+described here can still be affected. Check results that matter against a second
+simulator.
+
 - **VHDL, elements of a `boolean_vector` generic.** In a block or a package
   instance, `g(i)` in a generate condition or in a constant of the package can
   read another element when the index range of the generic's value is not the
@@ -180,6 +185,34 @@ vector (`g + 1 = 11`) is now an error.
 - **VHDL, qualified aggregate in a port map.** The elements of
   `port map (q => std_logic_vector'(0 => '1', 1 => '0'))` are reversed when the
   port has a `downto` range.
+- **VHDL component of a Verilog module.** `generic map (6, 9)`, by position,
+  follows the order of the parameters in the module and not of the generics in
+  the component, so values can be swapped; ports by position likewise. A
+  generic left out of the map gets the module's default, not the component's.
+  Maps by name are right.
+- **SystemVerilog, processes forked in a `foreach` loop.** In
+  `foreach (a[i]) begin automatic int j = i; fork ... join_none end` every
+  process sees the last value of `j`. A `for` loop is right.
+- **SystemVerilog, bits of a named type with another range.** With
+  `typedef logic [0:4] t; t v;`, the bits of `v` are numbered as for `[4:0]`:
+  after `v = 1`, `v[4]` is 0 and `v[0]` is 1. The same holds for `[6:2]`. A
+  range written in the declaration of the variable itself is right.
+- **SystemVerilog, negative zero as a condition.** `if (z)` with a `real` of
+  -0.0 is taken as true.
+- **SystemVerilog, functional coverage percentages.** Do not sign off on them
+  when a covergroup has one of these forms: a cross of variables or of
+  coverpoints without a label (stays at 0); a value that is in two bins, or in
+  a bin and a transition (counts once); `ignore_bins` or `illegal_bins` values
+  that are also listed in an array of bins (stay in the total); a `default`
+  bin (counts); a coverpoint with a declared type; `intersect` with a named
+  value; a cross bin with a guard.
+- **UVM, field macros of arrays.** `copy` and `clone` lose the contents of
+  members declared with `uvm_field_queue_int` or `uvm_field_array_int`, and
+  `compare` ignores a queue. They also copy members that have no field macro.
+- **VPI, class properties.** A foreign tool that reads a `real` or `shortreal`
+  property of an object gets its encoding as a number (1.5 reads as about
+  4.6e18), and a value it writes is stored wrong. Properties of enumeration,
+  structure or parameter-dependent types can report a size of 1.
 - **SystemVerilog, missing entry of an associative array.** With elements of
   `logic` type of up to 64 bits, `r = mem[addr]` gives 0 and not x when `mem`
   has no entry for `addr`, and `count[key]++` on a missing entry gives 1 and

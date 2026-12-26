@@ -1827,6 +1827,10 @@ package vhdl_component_generic_scope_p is
   constant open_byte : std_logic_vector := x"1A";
   constant count_up : unsigned(0 to 3) := "1000";
   constant level_up : signed(0 to 3) := "1100";
+  subtype named_tone is tone range tone'left to green;
+  constant default_tone : named_tone := green;
+  type boxed_pair is record number : integer; pair : integer_vector(0 to 1); end record;
+  function boxed return boxed_pair;
   impure function new_number return integer;
   impure function new_pair return integer_vector;
 end package;
@@ -1844,6 +1848,10 @@ package body vhdl_component_generic_scope_p is
       return count;
     end function;
   end protected body;
+  function boxed return boxed_pair is
+  begin
+    return (1, (3, 4));
+  end function;
   shared variable calls, pairs : counter;
   impure function new_number return integer is
   begin
@@ -1923,9 +1931,11 @@ entity vhdl_component_generic_scope_converted is
   generic (byte : std_logic_vector(7 downto 0) := open_byte;
     count : unsigned(3 downto 0) := count_up;
     level : signed(3 downto 0) := level_up;
+    shade : tone := default_tone;
     pair : integer_vector(0 to 1) := (0, 0));
   port (looped : out std_logic_vector(7 downto 0);
-    counted, levelled : out std_logic_vector(3 downto 0); first : out integer);
+    counted, levelled : out std_logic_vector(3 downto 0); first : out integer;
+    shaded : out integer);
 end entity;
 architecture sim of vhdl_component_generic_scope_converted is
 begin
@@ -1941,6 +1951,11 @@ begin
     wait;
   end process;
   first <= pair(0);
+  green_default : if shade = green generate
+    shaded <= pair(0) + pair(1);
+  else generate
+    shaded <= -1;
+  end generate;
 end architecture;
 
 library ieee;
@@ -1989,7 +2004,7 @@ architecture sim of vhdl_component_generic_scope is
   end component;
   signal looped : std_logic_vector(7 downto 0);
   signal counted, levelled : std_logic_vector(3 downto 0);
-  signal pair1, pair2, pair3 : integer;
+  signal pair1, pair2, pair3, shaded : integer;
   signal own1, seen1, own2, seen2, left1, right1, block_number : integer;
   signal ends1, both1 : bit_vector(1 to 2);
   constant flags : boolean_vector(1 to 4) := (true, false, true, true);
@@ -2016,6 +2031,8 @@ begin
     port map (looped => looped, counted => counted, levelled => levelled, first => pair1);
   converted_again : entity work.vhdl_component_generic_scope_converted
     generic map (pair => new_pair) port map (first => pair2);
+  boxed_actual : entity work.vhdl_component_generic_scope_converted
+    generic map (pair => boxed.pair) port map (shaded => shaded);
   converted_default : vhdl_component_generic_scope_converted port map (first => pair3);
   record_block : block is
     generic (settings : item);
@@ -2059,6 +2076,9 @@ begin
       report "a generic's default names a numeric constant of another range" severity failure;
     assert pair1 + pair2 + pair3 = 6
       report "an impure function as a vector generic's value is called once an instance"
+      severity failure;
+    assert shaded = 7
+      report "a default naming a narrower constant, a field of a function's result as actual"
       severity failure;
     assert block_number = 8
       report "a block's constants read fields of its record generic" severity failure;

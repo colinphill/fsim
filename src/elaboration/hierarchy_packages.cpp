@@ -8073,6 +8073,16 @@ provided_type_of_stored_identity(
         return packed_formal(bits);
     }
 
+    // A static REAL expression's value as its IEEE 754 encoding.
+    std::optional<PackedLogic4> compiled_vhdl_static_real_bits(
+        const semantic::SpecializedHirUnit& specialization, const semantic::ExpressionId expression)
+    {
+        const auto real = compiled_vhdl_static_real(specialization, expression);
+        return real ? std::optional { PackedLogic4::from_aval_bval(
+                          64U, std::bit_cast<std::uint64_t>(*real), 0U) }
+                    : std::nullopt;
+    }
+
     // The static value of an element of a composite: a REAL as its IEEE 754
     // encoding, a CHARACTER as its position, an array through the composite
     // initializers, and other values through the port-value evaluator.
@@ -8089,12 +8099,7 @@ provided_type_of_stored_identity(
             && ((type && type->systemverilog_scalar
                         == frontend::SystemVerilogScalarKind::Real)
                 || compiled_vhdl_real_subtype(specialization, subtype, scope))) {
-            if (const auto real = compiled_vhdl_static_real(
-                    specialization, expression_id)) {
-                return PackedLogic4::from_aval_bval(
-                    64U, std::bit_cast<std::uint64_t>(*real), 0U);
-            }
-            return std::nullopt;
+            return compiled_vhdl_static_real_bits(specialization, expression_id);
         }
         if (width == 8U
             && compiled_vhdl_predefined_subtype(
@@ -31499,11 +31504,8 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             || compiled_vhdl_real_subtype(working_specialization,
                 *declaration.subtype, declaration.scope);
         if (!static_value && real_subtype && width == 64U) {
-            if (const auto real = compiled_vhdl_static_real(
-                    working_specialization, *declaration.initializer)) {
-                static_value = PackedLogic4::from_aval_bval(
-                    64U, std::bit_cast<std::uint64_t>(*real), 0U);
-            }
+            static_value = compiled_vhdl_static_real_bits(
+                working_specialization, *declaration.initializer);
         }
         // A positional aggregate of bit or std_ulogic literals, one per
         // element, left element first (IEEE 1076-2008 9.3.3.3).
@@ -32621,6 +32623,14 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             && formal->vhdl->form == Form::generic_constant
             && formal->vhdl->subtype && binding.expression;
     };
+    // Whether values of `subtype`, of executable type `type`, are arrays or
+    // records (IEEE 1076-2019 5.3); a packed array, such as SIGNED, is one.
+    const auto composite = [&](const semantic::SpecializedHirUnit& unit,
+                               const semantic::vhdl::SubtypeIndication& subtype,
+                               const PackedTypeMetadata& type) {
+        return type.vhdl_array || !type.packed_members.empty()
+            || compiled_vhdl_array_subtype(unit, subtype);
+    };
     // The objects an evaluation reads; what it adds stays its own.
     const auto object_maps = [&] {
         return std::tuple { SignalMap { evaluation->signals },
@@ -32712,12 +32722,12 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         auto [signals, read_only, containers] = object_maps();
         const auto type = compiled_vhdl_signal_type(
             working_specialization, *subtype, formal->vhdl->scope);
-        // A packed array of scalars, such as SIGNED, is a composite as well
-        // (IEEE 1076-2019 5.3.2). A REAL actual elaboration evaluates (a
-        // call of a user function or operator, 9.4.3, 14.4.2.1) is held the
-        // same way, as its IEEE 754 encoding, and a STD_ULOGIC one as its state.
+        // A REAL actual elaboration evaluates (a call of a user function or
+        // operator, IEEE 1076-2019 9.4.3, 14.4.2.1) is held as a composite
+        // is, as its IEEE 754 encoding, an enumeration or physical value
+        // (packed_range) as its position, and a STD_ULOGIC one as its state.
         if (!type
-            || (!type->vhdl_array && type->packed_members.empty()
+            || (!composite(working_specialization, *subtype, *type)
                 && !type->packed_range
                 && subtype->domain != semantic::vhdl::ValueDomain::logic9
                 && !compiled_vhdl_real_subtype(working_specialization,
@@ -32759,6 +32769,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         return !layout || layout->width == 0U
             || layout->width == value.width();
     };
+    bool child_actuals_valid { true };
     const auto report_composite_length = [&](const std::string& name,
                                              const auto& source) {
         report(std::string { value_diagnostic },
@@ -32766,41 +32777,35 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 + "' does not have the length of the formal's constrained"
                   " array subtype",
             compiled_source_span(*compiled_, source));
+        child_actuals_valid = false;
     };
     // An array actual converts to a constrained formal only with the same
     // length in each dimension (IEEE 1076-2019 14.3.3.2): the actual's own
     // index range decides, as the subtype of the object it names, the
     // literal or the operator gives it (9.2.5, 9.3.2).
-    const auto actual_length_fits = [&](const auto& binding,
-                                        const auto& formal) {
-        if (!evaluable(binding, formal)
-            || !compiled_vhdl_array_subtype(
-                working_specialization, *formal->vhdl->subtype)) {
+    // Gives the value's own subtype, where it is known, to `own_subtype`.
+    const auto value_length_fits = [&](const semantic::SpecializedHirUnit& unit,
+                                       const semantic::ExpressionId expression,
+                                       const semantic::vhdl::Declaration& formal,
+                                       std::optional<semantic::vhdl::SubtypeIndication>* own_subtype
+                                       = nullptr) {
+        if (!compiled_vhdl_array_subtype(unit, *formal.subtype)) {
             return true;
         }
-        const semantic::CompiledDesignResolver resolver {
-            working_specialization
-        };
-        const auto declared = resolver.effective_vhdl_subtype(
-            *formal->vhdl->subtype, formal->vhdl->scope);
+        const semantic::CompiledDesignResolver resolver { unit };
+        const auto declared = resolver.effective_vhdl_subtype(*formal.subtype, formal.scope);
         if (!declared || declared->unconstrained) {
             return true;
         }
-        auto open = *declared;
-        if (open.type_mark.target.valid()) {
-            open.type_mark.target = semantic::vhdl_root_type(
-                working_specialization, open.type_mark.target);
-        }
-        open.constraints.clear();
-        open.unconstrained = true;
-        open.executable_width.reset();
         auto [signals, read_only, containers] = object_maps();
-        const auto own = compiled_vhdl_initialized_object_subtype(
-            working_specialization, *binding.expression, open,
-            formal->vhdl->scope, signals, read_only, containers);
+        const auto own = compiled_vhdl_initialized_object_subtype(unit, expression,
+            vhdl_without_index_ranges(unit, *declared), formal.scope, signals, read_only,
+            containers);
+        if (own_subtype != nullptr) {
+            *own_subtype = own;
+        }
         return !own
-            || resolver.vhdl_array_lengths_match(*declared,
-                           formal->vhdl->scope, *own, formal->vhdl->scope)
+            || resolver.vhdl_array_lengths_match(*declared, formal.scope, *own, formal.scope)
                    .value_or(true);
     };
     const auto apply_elaborated_composite = [&](auto& actual,
@@ -32989,7 +32994,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
     };
     std::vector<semantic::SpecializedHirActualIdentity>
         child_actuals;
-    bool child_actuals_valid { true };
     // The interface-package checks read the actuals as written in this
     // region; a formal package's own generic map is read in the target
     // unit under the actuals associated before it (gate BD2 K4 C1: no
@@ -33085,8 +33089,18 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             ? compiled_vhdl_signal_type(
                   *interim, *subtype, formal->vhdl->scope)
             : std::nullopt;
-        // A packed array, such as SIGNED, is a composite as well.
-        if (!type || (!type->vhdl_array && type->packed_members.empty() && !type->packed_range)) {
+        if (!type || !composite(*interim, *subtype, *type)) {
+            return std::nullopt;
+        }
+        std::optional<semantic::vhdl::SubtypeIndication> own;
+        if (!value_length_fits(*interim, *formal->vhdl->initializer, *formal->vhdl, &own)) {
+            report_composite_length(formal->vhdl->name, formal->vhdl->source);
+            return std::nullopt;
+        }
+        // An object of the generic's own index ranges has the value as the
+        // declaration gives it.
+        if (own && names_object(*formal->vhdl->initializer)
+            && vhdl_same_index_ranges(*own, *subtype)) {
             return std::nullopt;
         }
         auto [signals, read_only, containers] = object_maps();
@@ -33283,9 +33297,9 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 { },
             };
         }
-        if (!actual_length_fits(binding, formal)) {
+        if (evaluable(binding, formal)
+            && !value_length_fits(working_specialization, *binding.expression, *formal->vhdl)) {
             report_composite_length(record.name, binding.source);
-            child_actuals_valid = false;
             continue;
         }
         auto actual = compiled_vhdl_specialization_actual(
@@ -33326,7 +33340,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 actual.requires_static_value = false;
             } else if (!elaborated_composite_fits(formal, *constant)) {
                 report_composite_length(record.name, binding.source);
-                child_actuals_valid = false;
                 continue;
             } else {
                 apply_elaborated_composite(actual, *constant);
@@ -33354,7 +33367,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             if (auto composite = elaborated_composite(binding, formal)) {
                 if (!elaborated_composite_fits(formal, composite->second)) {
                     report_composite_length(record.name, binding.source);
-                    child_actuals_valid = false;
                     return false;
                 }
                 apply_elaborated_composite(actual, composite->second,
@@ -33397,7 +33409,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                        *binding.expression, formal_type->vhdl_array.get())
                     == false) {
                 report_composite_length(record.name, binding.source);
-                child_actuals_valid = false;
                 continue;
             }
             const auto formal_subtype = semantic::vhdl_declared_subtype(working_specialization, *formal->vhdl);
@@ -33425,12 +33436,11 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                       formal->vhdl->scope)
                 : std::nullopt;
             // A static REAL actual (IEEE 1076-2008 9.4.2).
-            if (!value && !static_value && layout && layout->width == 64U) {
-                if (const auto real = compiled_vhdl_static_real(
-                        working_specialization, *binding.expression)) {
-                    static_value = PackedLogic4::from_aval_bval(
-                        64U, std::bit_cast<std::uint64_t>(*real), 0U);
-                }
+            if (!value && !static_value && layout && layout->width == 64U
+                && compiled_vhdl_real_subtype(working_specialization,
+                    *formal->vhdl->subtype, formal->vhdl->scope)) {
+                static_value = compiled_vhdl_static_real_bits(
+                    working_specialization, *binding.expression);
             }
             if (value
                 && !compiled_vhdl_specialization_value_satisfies_subtype(
@@ -33520,7 +33530,6 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         }
         if (!apply_named_constant_shape(actual, binding, formal)) {
             report_composite_length(record.name, binding.source);
-            child_actuals_valid = false;
             continue;
         }
         child_actuals.push_back(std::move(actual.actual));

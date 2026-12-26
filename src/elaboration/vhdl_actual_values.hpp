@@ -47,11 +47,21 @@ template <typename Value, typename Evaluate>
 [[nodiscard]] bool vhdl_actual_calls_function(
     const semantic::SpecializedHirUnit& unit, semantic::ExpressionId actual);
 
-/// Whether the default of the composite generic `formal`, whose index ranges
+/// The array type of `subtype` without its index ranges: what an object takes
+/// its ranges from its value for (IEEE 1076-2019 5.3.2.2).
+[[nodiscard]] semantic::vhdl::SubtypeIndication vhdl_without_index_ranges(
+    const semantic::SpecializedHirUnit& unit, semantic::vhdl::SubtypeIndication subtype);
+
+/// Whether two array subtypes have the same index ranges, each bound known.
+[[nodiscard]] bool vhdl_same_index_ranges(const semantic::vhdl::SubtypeIndication& left,
+    const semantic::vhdl::SubtypeIndication& right);
+
+/// Whether the default of the generic `formal`, whose index ranges
 /// or bits the unit's own text does not give, is evaluated when an instance
 /// is elaborated (IEEE 1076-2019 14.3.3.2, 14.4.2.1): a call, an open index
 /// range, or a constant (`names_object`: the default names an object) whose
-/// index ranges are not the generic's.
+/// index ranges are not the generic's. A scalar generic's constraints compare
+/// as its range; its caller evaluates composites only.
 [[nodiscard]] bool vhdl_default_needs_value(
     const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::Declaration& formal, bool names_object);
