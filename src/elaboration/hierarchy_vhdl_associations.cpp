@@ -1021,9 +1021,14 @@ bool HierarchyBuilder::elaborate_compiled_vhdl_component_generics(
         specialization
             = specialization.with_local_actual_identities(result.actuals);
         for (const auto& actual : result.actuals) {
-            publish_compiled_vhdl_held_generic(specialization,
-                actual.declaration, path, std::nullopt, signals,
-                read_only_signals, container_objects);
+            if (const auto signal = publish_compiled_vhdl_held_generic(
+                    specialization, actual.declaration, path, std::nullopt,
+                    signals, read_only_signals, container_objects)) {
+                // A component is no region of the design hierarchy: no name
+                // lookup or trace lists its generics.
+                design_.signal_info_[*signal].origin
+                    = support::GeneratedObjectOrigin::generic_actual;
+            }
         }
         return true;
     };

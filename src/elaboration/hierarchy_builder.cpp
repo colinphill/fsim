@@ -2107,7 +2107,9 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             || template_actual_form(actual)
                 != semantic::SpecializedHirActualForm::value
             || actual.vhdl_type || actual.systemverilog_type
-            || actual.vhdl_packed_value);
+            || actual.vhdl_packed_value
+            // An evaluated array or record: its element's domain is no scalar.
+            || actual.vhdl_elaborated_bits);
     }
     // Scalar entries are shared across overlays, so a generated occurrence
     // needs its generate position; an exact overlay already fixes the

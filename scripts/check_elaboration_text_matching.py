@@ -111,7 +111,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_vhdl_resolution.cpp": {"split": 3, "prefix": 2},
     "src/elaboration/hir_id_spelling.hpp": {"string_keyed": 1},
     "src/elaboration/lowerer_body_cache.cpp": {"string_keyed": 2},
-    "src/elaboration/lowerer_hir_callable.cpp": {"split": 43, "by_text": 5, "string_keyed": 11, "prefix": 6, "literal_eq": 34},
+    "src/elaboration/lowerer_hir_callable.cpp": {"split": 42, "by_text": 5, "string_keyed": 11, "prefix": 6, "literal_eq": 34},
     "src/elaboration/lowerer_hir_capability.cpp": {"split": 50, "by_text": 16, "string_keyed": 6, "prefix": 13, "literal_eq": 67},
     "src/elaboration/lowerer_hir_container.cpp": {"split": 7, "prefix": 1, "literal_eq": 18},
     "src/elaboration/lowerer_hir_coverage_fsm.cpp": {"string_keyed": 2, "prefix": 1, "literal_eq": 1},

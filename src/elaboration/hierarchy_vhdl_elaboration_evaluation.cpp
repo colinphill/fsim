@@ -451,7 +451,7 @@ std::optional<SignalId> HierarchyBuilder::compiled_vhdl_held_generic_signal(
     return id;
 }
 
-void HierarchyBuilder::publish_compiled_vhdl_held_generic(
+std::optional<SignalId> HierarchyBuilder::publish_compiled_vhdl_held_generic(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::DeclarationId id, const std::string& path,
     const std::optional<OccurrenceId> owner, SignalMap& signals,
@@ -464,21 +464,23 @@ void HierarchyBuilder::publish_compiled_vhdl_held_generic(
         ? specialization.find_declaration(id)
         : std::nullopt;
     if (!generic || generic->vhdl == nullptr) {
-        return;
+        return std::nullopt;
     }
     const auto declared
         = semantic::vhdl_declared_subtype(specialization, *generic->vhdl);
     // A STRING generic is read as a string, not from a signal.
     if (!declared
         || declared->domain == semantic::vhdl::ValueDomain::string) {
-        return;
+        return std::nullopt;
     }
-    if (const auto signal = compiled_vhdl_held_generic_signal(
-            specialization, *generic->vhdl, *actual, *declared, path, owner,
-            signals, read_only_signals, container_objects)) {
+    const auto signal = compiled_vhdl_held_generic_signal(
+        specialization, *generic->vhdl, *actual, *declared, path, owner,
+        signals, read_only_signals, container_objects);
+    if (signal) {
         signals.assign_storage(vhdl_object_key(id), *signal);
         read_only_signals.insert(*signal);
     }
+    return signal;
 }
 
 std::optional<PackedLogic4>

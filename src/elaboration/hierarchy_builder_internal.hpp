@@ -1162,8 +1162,9 @@ private:
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects);
     // Makes a held generic readable in `signals`, for an evaluation in the
-    // generic's scope; a generic held in another way is left as it is.
-    void publish_compiled_vhdl_held_generic(
+    // generic's scope, and returns its signal; a generic held in another way
+    // is left as it is.
+    std::optional<SignalId> publish_compiled_vhdl_held_generic(
         const semantic::SpecializedHirUnit& specialization,
         semantic::DeclarationId id,
         const std::string& path,

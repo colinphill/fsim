@@ -5723,6 +5723,11 @@ Lowerer::hir_hierarchical_handle_declaration(
     // before the variable name, and the variable among the declarations of
     // the scope that occurrence elaborates (23.6, 27.6).
     std::optional<std::optional<semantic::DeclarationId>> keyed;
+    const auto& hir_design = specialized_hir_unit_->design();
+    const auto& scopes = hir_design.semantics.scopes();
+    const auto base_name = [](const std::string_view name) {
+        return name.substr(0U, name.find('['));
+    };
     if (const auto& recorded = record->systemverilog->hierarchical;
         recorded && recorded->components.size() >= 2U
         && (recorded->start == semantic::sv::HierarchicalStart::upward
@@ -5763,12 +5768,7 @@ Lowerer::hir_hierarchical_handle_declaration(
             keyed.emplace();
         } else {
             keyed.emplace();
-            const auto& hir_design = specialized_hir_unit_->design();
-            const auto& scopes = hir_design.semantics.scopes();
             const auto anchor = design_.occurrences_.at(*holder).scope;
-            const auto base_name = [](const std::string_view name) {
-                return name.substr(0U, name.find('['));
-            };
             const auto& leaf = recorded->components.back().name.spelling;
             for (const auto id : hir_design.systemverilog_declarations_named(leaf)) {
                 const auto* const declaration
@@ -5846,11 +5846,11 @@ Lowerer::hir_hierarchical_handle_declaration(
         }
         return std::nullopt;
     };
-    const auto& hir_design = specialized_hir_unit_->design();
-    const auto& scopes = hir_design.semantics.scopes();
-    const auto base_name = [](const std::string_view name) {
-        return name.substr(0U, name.find('['));
-    };
+    // A virtual interface of the first name hides an instance of that name
+    // (23.9), and names no handle variable of an instance (25.9).
+    if (!*keyed && hir_virtual_interface_root(path, record->systemverilog->scope)) {
+        return std::nullopt;
+    }
     const auto leaf = components.back();
     // The instance is the longest prefix of the path that names one; the
     // names after it are generate scopes of that instance (27.5, 23.6).

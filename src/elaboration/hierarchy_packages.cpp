@@ -15496,6 +15496,16 @@ provided_type_of_stored_identity(
                 return false;
             }
         };
+        const auto lookup = [&](const semantic::DeclarationId id)
+            -> const semantic::sv::Declaration* {
+            const auto view = root_specialization != nullptr
+                ? root_specialization->find_declaration(id)
+                : compiled.find_declaration(id);
+            return view && view->systemverilog != nullptr
+                    && validated(*view->systemverilog)
+                ? view->systemverilog
+                : nullptr;
+        };
         const auto find_declaration = [&](const support::ScopedName& name,
                                           const semantic::ScopeId scope)
             -> const semantic::sv::Declaration* {
@@ -15509,15 +15519,7 @@ provided_type_of_stored_identity(
                                                           *candidate.systemverilog);
                                               })
                                       .unique();
-            if (!selected) {
-                return nullptr;
-            }
-            const auto declaration = root_specialization != nullptr
-                ? root_specialization->find_declaration(*selected)
-                : compiled.find_declaration(*selected);
-            return declaration && declaration->systemverilog != nullptr
-                ? declaration->systemverilog
-                : nullptr;
+            return selected ? lookup(*selected) : nullptr;
         };
         // `s.m` (a name, 7.2): the item analysis found the first component
         // to be and the member the second names (gate BE H6): a data object;
@@ -15557,16 +15559,6 @@ provided_type_of_stored_identity(
                               return part.indices.empty();
                           });
                   };
-            const auto lookup = [&](const semantic::DeclarationId id)
-                -> const semantic::sv::Declaration* {
-                const auto view = root_specialization != nullptr
-                    ? root_specialization->find_declaration(id)
-                    : compiled.find_declaration(id);
-                return view && view->systemverilog != nullptr
-                        && validated(*view->systemverilog)
-                    ? view->systemverilog
-                    : nullptr;
-            };
             const semantic::sv::Declaration* declaration = nullptr;
             std::string_view simple_name;
             if (const auto& reference = expression.hierarchical; reference
@@ -15610,6 +15602,12 @@ provided_type_of_stored_identity(
                                            std::string_view { expression.text }
                                                .substr(0U, separator)),
                           expression.scope);
+                // A function's name is its result only inside it (13.4.1);
+                // outside, `f.m` is a hierarchical name (23.6).
+                if (old != nullptr && old->form == semantic::sv::DeclarationForm::function
+                    && !(old->nested_scope && within(expression.scope, *old->nested_scope))) {
+                    old = nullptr;
+                }
                 if (old != declaration) {
                     std::fprintf(stderr,
                         "selected_member: '%s' keyed %s, text %s\n",
@@ -33072,6 +33070,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
         const auto subtype = semantic::vhdl_declared_subtype(*interim, *formal->vhdl);
         semantic::SpecializedHirActualIdentity result;
         result.declaration = formal_id;
+        result.form = semantic::SpecializedHirActualForm::value;
         if (subtype && subtype->unconstrained) {
             result.vhdl_packed_value
                 = interim->evaluate_vhdl_packed_value_declaration(formal_id);
