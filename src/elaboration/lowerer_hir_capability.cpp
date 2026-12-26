@@ -5849,18 +5849,8 @@ VhdlStringRangeSource Lowerer::hir_vhdl_runtime_string_bounds(
         // 6.4.2.4): a function result's own bounds (16.2: not 1 to its
         // length) when they are static. A deferred constant's value is its
         // full declaration's (4.8; KF-1217-76).
-        const auto object = [&] {
-            auto found = specialized_hir_unit_->find_declaration(formal);
-            if (found && found->vhdl != nullptr && found->vhdl->deferred
-                && !found->vhdl->initializer && found->vhdl->completion) {
-                if (const auto full
-                    = specialized_hir_unit_->find_declaration(*found->vhdl->completion);
-                    full && full->vhdl != nullptr && full->vhdl->initializer) {
-                    return full;
-                }
-            }
-            return found;
-        }();
+        const auto object
+            = semantic::vhdl_full_declaration(*specialized_hir_unit_, formal);
         if (object && object->vhdl != nullptr && object->vhdl->subtype
             && object->vhdl->initializer
             && (object->vhdl->form == semantic::vhdl::DeclarationForm::constant

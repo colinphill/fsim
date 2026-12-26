@@ -8648,21 +8648,11 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
         const auto& signal = destination_copy
             ? *destination_copy
             : design_.signal_info_[destination];
-        auto actual = *description.input_actual;
-        auto actual_expression
+        // (A qualified expression is lowered in its own subtype, IEEE
+        // 1076-2019 9.3.5, not in the destination's.)
+        const auto actual = *description.input_actual;
+        const auto actual_expression
             = specialized_hir_unit_->find_expression(actual);
-        if (description.input_actual_vhdl_context
-            && actual_expression
-            && actual_expression->vhdl != nullptr
-            && actual_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::call
-            && actual_expression->vhdl->marker
-                == support::ExpressionMarker::vhdl_qualified
-            && actual_expression->vhdl->operands.size() == 1U) {
-            actual = actual_expression->vhdl->operands.front();
-            actual_expression
-                = specialized_hir_unit_->find_expression(actual);
-        }
         // A call of a `return <identifier> of` function takes the
         // signal's subtype (IEEE 1076-2019 4.2.1 b, d).
         std::optional<HirVhdlCallContextScope> result_context;

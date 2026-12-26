@@ -2217,34 +2217,6 @@ public:
     // numeric array types of IEEE.STD_LOGIC_1164, NUMERIC_STD and NUMERIC_BIT
     // where it is written (12.3, 12.4): a type of the same simple name that a
     // design declares is another type, and a conversion to it is not theirs.
-    // The subtype a qualified expression or external name names (9.3.5, 8.7):
-    // the type or subtype declaration analysis resolved its type mark to
-    // (6.3, 12.3, 12.4), which keeps its own constraint; a mark that denotes
-    // a compiler-provided type keeps its written name.
-    [[nodiscard]] std::optional<vhdl::SubtypeIndication> vhdl_marked_subtype(
-        const vhdl::Expression& expression) const
-    {
-        if (!expression.qualified_type_mark) {
-            return std::nullopt;
-        }
-        const auto& mark = *expression.qualified_type_mark;
-        vhdl::SubtypeIndication subtype;
-        subtype.type_mark.spelling = mark.spelling;
-        if (mark.analyzed) {
-            // The mark's stored result (12.3, 12.4): a STANDARD row has no
-            // declaration to take a target from.
-            subtype.written_type_mark = mark;
-        }
-        if (mark.selected) {
-            if (const auto declaration = unit_.find_declaration(*mark.selected);
-                declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->declared_type) {
-                subtype.type_mark.target = *declaration->vhdl->declared_type;
-            }
-        }
-        return subtype;
-    }
-
     // Whether a call node is a type conversion to, or a qualified expression
     // of, a logic array type: BIT_VECTOR, STD_LOGIC_VECTOR, STD_ULOGIC_VECTOR,
     // a vector of NUMERIC_STD, NUMERIC_BIT or STD_LOGIC_ARITH, by the identity
@@ -5958,41 +5930,42 @@ private:
                             result = std::move(typed);
                         }
                     }
+                    // The declared subtype, not its spelling: a named
+                    // constrained subtype stores its range on the subtype
+                    // declaration, not inline on this constant.
+                    const auto declared = !result
+                            || result->kind == VhdlConstantValue::Kind::packed
+                            || result->kind == VhdlConstantValue::Kind::array
+                        ? vhdl_declared_subtype(unit_, *view->vhdl) : std::nullopt;
                     // An OTHERS aggregate takes its shape from the constant's
                     // subtype (IEEE 1076-2008 9.3.3.3).
-                    if (!result && view->vhdl->subtype) {
+                    if (!result && declared) {
                         const auto source = unit_.find_expression(initializer);
                         if (source && source->vhdl != nullptr
                             && source->vhdl->kind
                                 == vhdl::ExpressionKind::aggregate) {
-                            if (const auto effective
-                                = CompiledDesignResolver { unit_ }
-                                      .effective_vhdl_subtype(
-                                          *view->vhdl->subtype,
-                                          view->vhdl->scope)) {
-                                result = evaluate_vhdl_aggregate(
-                                    initializer, *effective);
-                            }
+                            result = evaluate_vhdl_aggregate(initializer, *declared);
                         }
                     }
-                    // A packed initial value takes the index range of the
-                    // constant's constrained subtype (IEEE 1076-2008 6.4.2.2,
-                    // implicit subtype conversion), e.g. a string literal
+                    // An array value converts left to right into the index
+                    // range of the constant's constrained subtype (IEEE
+                    // 1076-2019 9.3.6, 14.4.2.2), e.g. a string literal
                     // initializing a BIT_VECTOR(0 to 3).
-                    // Resolve the declared subtype before testing for array
-                    // bounds: a named constrained subtype stores its range on
-                    // the subtype declaration, not inline on this constant.
-                    if (result && result->kind == VhdlConstantValue::Kind::packed
-                        && view->vhdl->subtype) {
-                        if (const auto effective = CompiledDesignResolver { unit_ }
-                                .effective_vhdl_subtype(
-                                    *view->vhdl->subtype, view->vhdl->scope);
-                            effective && !effective->constraints.empty()) {
+                    if (result && declared && !declared->constraints.empty()) {
+                        if (result->kind == VhdlConstantValue::Kind::packed) {
                             if (auto coerced = vhdl_coerce_callable_return(
-                                    *result, *effective);
+                                    *result, *declared);
                                 coerced
                                 && coerced->kind == VhdlConstantValue::Kind::packed) {
                                 result = std::move(coerced);
+                            }
+                        } else if (result->kind == VhdlConstantValue::Kind::array) {
+                            const auto shape = vhdl_array_value(*declared);
+                            if (shape && shape->elements.size() == result->elements.size()) {
+                                result->array_left = shape->array_left;
+                                result->array_right = shape->array_right;
+                                result->array_descending = shape->array_descending;
+                                result->array_null = shape->array_null;
                             }
                         }
                     }
@@ -7889,7 +7862,7 @@ private:
                 expression.operands.front());
             if (operand && operand->vhdl != nullptr
                 && operand->vhdl->kind == vhdl::ExpressionKind::aggregate) {
-                if (const auto qualified_type = vhdl_marked_subtype(expression)) {
+                if (const auto qualified_type = vhdl_marked_subtype(unit_, expression)) {
                     if (const auto effective
                         = CompiledDesignResolver { unit_ }
                               .effective_vhdl_subtype(
@@ -8074,7 +8047,7 @@ private:
             // constant of that value read the wrong position).
             if (expression.marker == support::ExpressionMarker::vhdl_qualified) {
                 const auto count = static_cast<std::int64_t>(value->packed.bits.size());
-                const auto marked = vhdl_marked_subtype(expression);
+                const auto marked = vhdl_marked_subtype(unit_, expression);
                 const auto effective = marked
                     ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
                           *marked, expression.scope)
@@ -12685,7 +12658,7 @@ private:
         if (expression.kind == Kind::call
             && expression.marker == support::ExpressionMarker::vhdl_qualified
             && expression.operands.size() == 1U) {
-            const auto qualified_type = vhdl_marked_subtype(expression);
+            const auto qualified_type = vhdl_marked_subtype(unit_, expression);
             const auto effective_type = qualified_type
                 ? CompiledDesignResolver { unit_ }
                       .effective_vhdl_subtype(
@@ -13327,7 +13300,7 @@ private:
         if (expression->vhdl->kind == vhdl::ExpressionKind::call
             && expression->vhdl->marker == support::ExpressionMarker::vhdl_qualified
             && expression->vhdl->operands.size() == 1U) {
-            const auto marked = vhdl_marked_subtype(*expression->vhdl);
+            const auto marked = vhdl_marked_subtype(unit_, *expression->vhdl);
             if (!marked) {
                 return ProvidedLogicVector::none;
             }
@@ -17603,15 +17576,18 @@ resolve_specialized_hir_scoped_parameter_association(
         &formals);
 }
 
-SpecializedHirAssociationResult
-resolve_specialized_hir_vhdl_block_associations(
+namespace {
+
+// The generic map of `instance` against the generics among `declarations`,
+// read in `parent` (IEEE 1076-2019 6.5.7.2): a block's, a component's or a
+// package's generic clause.
+SpecializedHirAssociationResult resolve_vhdl_local_generic_map(
     const CompiledDesign& design,
-    const vhdl::GenerateRegion& block,
-    const SpecializedHirUnit& parent)
+    const std::span<const DeclarationId> declarations,
+    const vhdl::Instance& instance, const SpecializedHirUnit& parent)
 {
     std::vector<AssociationFormal> formals;
-    formals.reserve(block.declarations.size());
-    for (const auto declaration_id : block.declarations) {
+    for (const auto declaration_id : declarations) {
         const auto declaration = parent.find_declaration(declaration_id);
         if (!declaration || declaration->vhdl == nullptr
             || !vhdl::is_generic_formal(declaration->vhdl->form)) {
@@ -17621,14 +17597,40 @@ resolve_specialized_hir_vhdl_block_associations(
             declaration->vhdl->form
                 == vhdl::DeclarationForm::generic_type });
     }
-    vhdl::Instance instance;
-    instance.scope = block.scope;
-    instance.generic_map = block.generic_map;
-    instance.source = block.source;
     return resolve_specialized_hir_associations_impl(
         design, parent.unit(), { nullptr, &instance },
         SpecializedHirAssociationSurface::parameters,
         &parent, &formals);
+}
+
+} // namespace
+
+SpecializedHirAssociationResult
+resolve_specialized_hir_vhdl_block_associations(
+    const CompiledDesign& design,
+    const vhdl::GenerateRegion& block,
+    const SpecializedHirUnit& parent)
+{
+    vhdl::Instance instance;
+    instance.scope = block.scope;
+    instance.generic_map = block.generic_map;
+    instance.source = block.source;
+    return resolve_vhdl_local_generic_map(
+        design, block.declarations, instance, parent);
+}
+
+SpecializedHirAssociationResult
+resolve_specialized_hir_vhdl_component_associations(
+    const CompiledDesign& design,
+    const vhdl::Instance& instance,
+    const vhdl::Declaration& component,
+    const SpecializedHirUnit& parent)
+{
+    return resolve_vhdl_local_generic_map(design,
+        component.component
+            ? std::span<const DeclarationId> { component.component->generics }
+            : std::span<const DeclarationId> { },
+        instance, parent);
 }
 
 SpecializedHirAssociationResult
@@ -17638,27 +17640,14 @@ resolve_specialized_hir_vhdl_package_associations(
     const vhdl::Unit& template_package,
     const SpecializedHirUnit& parent)
 {
-    std::vector<AssociationFormal> formals;
-    for (const auto declaration_id : template_package.declarations) {
-        const auto declaration = parent.find_declaration(declaration_id);
-        if (!declaration || declaration->vhdl == nullptr
-            || !vhdl::is_generic_formal(declaration->vhdl->form)) {
-            continue;
-        }
-        formals.push_back({ declaration_id, declaration->vhdl->name,
-            declaration->vhdl->form
-                == vhdl::DeclarationForm::generic_type });
-    }
     vhdl::Instance association;
     association.scope = instance.scope;
     if (instance.package) {
         association.generic_map = instance.package->generic_map;
     }
     association.source = instance.source;
-    return resolve_specialized_hir_associations_impl(
-        design, parent.unit(), { nullptr, &association },
-        SpecializedHirAssociationSurface::parameters,
-        &parent, &formals);
+    return resolve_vhdl_local_generic_map(
+        design, template_package.declarations, association, parent);
 }
 
 SpecializedHirUnit::SpecializedHirUnit(const CompiledDesign& design,

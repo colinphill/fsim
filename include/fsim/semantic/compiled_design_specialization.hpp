@@ -1209,6 +1209,16 @@ resolve_specialized_hir_vhdl_block_associations(
     const vhdl::GenerateRegion& block,
     const SpecializedHirUnit& parent);
 
+/// Resolve a component instantiation's generic map against the component's
+/// generic clause, which a binding indication's generic map reads (IEEE
+/// 1076-2019 7.3.2, 14.5.4).
+[[nodiscard]] SpecializedHirAssociationResult
+resolve_specialized_hir_vhdl_component_associations(
+    const CompiledDesign& design,
+    const vhdl::Instance& instance,
+    const vhdl::Declaration& component,
+    const SpecializedHirUnit& parent);
+
 /// Resolve a VHDL package instantiation's generic map against the generic
 /// declarations of its template package (IEEE 1076-2008 4.9), for a
 /// hierarchy-local working specialization of the instance's objects.

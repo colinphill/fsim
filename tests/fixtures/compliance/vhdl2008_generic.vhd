@@ -1,6 +1,6 @@
--- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008 top=vhdl_generic_map_order(sim) top=vhdl_generic_evaluated_actuals(sim)
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008 top=vhdl_generic_map_order(sim) top=vhdl_generic_evaluated_actuals(sim) top=vhdl_component_generic_scope(sim)
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 23 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 25 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== be_r5_vhdl_generic_aggregate_actual_selection ====
 -- BE R5 (F-BE-R5-GENERIC-AGG-SELECT): a generic constant has the value of its
@@ -1796,6 +1796,165 @@ begin
     assert turned_package.first = 10
       report "a package generic in the other direction" severity failure;
     wait for 1 ns;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+-- ==== vhdl_component_generic_scope ====
+-- A component's own expressions read the component's generics: a binding
+-- indication's generic map and the defaults of the component's ports
+-- (IEEE 1076-2019 7.3.2, 14.3.3, 14.5.4). A qualified aggregate has its own
+-- index range (9.3.5, 9.3.3.3).
+library ieee;
+use ieee.std_logic_1164.all;
+package vhdl_component_generic_scope_p is
+  type tone is (red, green, blue);
+  type item is record
+    number : integer; shade : tone; state : std_logic; letter : character;
+    span : time; bits : bit_vector(3 downto 0);
+  end record;
+  constant one : item := (letter => 'k', number => 9, shade => blue,
+    state => 'H', span => 5 ns, bits => "1010");
+  constant named : integer_vector := (0 => 11, 1 => 22, 2 => 33);
+  type counts is array (natural range <>) of integer;
+  constant rising : counts(0 to 2) := (2 => 33, 0 => 11, 1 => 22);
+  constant deferred : counts(0 to 2);
+end package;
+package body vhdl_component_generic_scope_p is
+  constant deferred : counts(0 to 2) := (2 => 33, 0 => 11, 1 => 22);
+end package body;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vhdl_component_generic_scope_p.all;
+entity vhdl_component_generic_scope_leaf is
+  generic (a : integer := 1; b : integer := 2; shade : tone := red;
+    state : std_logic := '0'; letter : character := 'a'; span : time := 1 ns);
+  port (i : in integer; v : in bit_vector(3 downto 0);
+    q : out integer := a; r : out integer := b; c : out tone := shade;
+    s : out std_logic := state; l : out character := letter; t : out time := span;
+    x : out integer := 0; y : out bit_vector(3 downto 0));
+end entity;
+architecture sim of vhdl_component_generic_scope_leaf is
+begin
+  x <= i;
+  y <= v;
+end architecture;
+
+entity vhdl_component_generic_scope_vector is
+  generic (g : integer_vector(2 downto 0));
+  port (i : in integer_vector(2 downto 0) := g; q : out integer; r : out integer);
+end entity;
+architecture sim of vhdl_component_generic_scope_vector is
+begin
+  q <= g(2);
+  r <= i(0);
+end architecture;
+
+entity vhdl_component_generic_scope_open is
+  generic (g : boolean_vector);
+  port (first, last : out integer; high : out boolean);
+end entity;
+architecture sim of vhdl_component_generic_scope_open is
+begin
+  first <= g'left;
+  last <= g'right;
+  high <= g(g'right);
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vhdl_component_generic_scope_p.all;
+entity vhdl_component_generic_scope is
+end entity;
+architecture sim of vhdl_component_generic_scope is
+  -- Bound by default, its generics in another order than the entity's.
+  component vhdl_component_generic_scope_leaf is
+    generic (b : integer; a : integer);
+    port (i : in integer := a * 10; v : in bit_vector(3 downto 0) := "0011";
+      x : out integer);
+  end component;
+  component mapped is
+    generic (r : item := one; n : integer := 5);
+    port (i : in integer := r.number + n; v : in bit_vector(3 downto 0) := r.bits;
+      q, w : out integer; c : out tone; s : out std_logic; l : out character;
+      t : out time; x : out integer; y : out bit_vector(3 downto 0));
+  end component;
+  for fields : mapped use entity work.vhdl_component_generic_scope_leaf(sim)
+    generic map (b => r.number, a => n, shade => r.shade, state => r.state,
+      letter => r.letter, span => r.span)
+    port map (i => i, v => v, q => q, r => w, c => c, s => s, l => l, t => t,
+      x => x, y => y);
+  for by_position : mapped use entity work.vhdl_component_generic_scope_leaf(sim)
+    generic map (r.number + n, n, r.shade)
+    port map (i, v, q, w, c, s, l, t, x, y);
+  component unbounded is
+    generic (h : boolean_vector);
+    port (first, last : out integer; high : out boolean);
+  end component;
+  for all : unbounded use entity work.vhdl_component_generic_scope_open(sim)
+    generic map (g => h);
+  constant flags : boolean_vector(1 to 4) := (true, false, true, true);
+  signal f1, f2, f3, n1, n2, n3 : integer;
+  signal h1, h2, h3 : boolean;
+  signal reordered : integer;
+  signal q1, w1, x1, q2, w2, x2 : integer;
+  signal c1, c2 : tone;
+  signal s1, s2 : std_logic;
+  signal l1, l2 : character;
+  signal t1, t2 : time;
+  signal y1, y2 : bit_vector(3 downto 0);
+  signal g1, i1, g2, i2 : integer;
+  constant from_named : counts(2 downto 0) := rising;
+  constant from_deferred : counts(2 downto 0) := deferred;
+  signal qualified : integer_vector(2 downto 0) := integer_vector'(0 => 11, 1 => 22, 2 => 33);
+begin
+  by_default : vhdl_component_generic_scope_leaf
+    generic map (b => 20, a => 30) port map (x => reordered);
+  fields : mapped generic map (r => one, n => open)
+    port map (q => q1, w => w1, c => c1, s => s1, l => l1, t => t1, x => x1, y => y1);
+  by_position : mapped
+    generic map (n => 6, r => (1, green, '1', 'z', 2 ns, "0110"))
+    port map (q => q2, w => w2, c => c2, s => s2, l => l2, t => t2, x => x2, y => y2);
+  open_constant : entity work.vhdl_component_generic_scope_vector
+    generic map (named) port map (q => g1, r => i1);
+  qualified_value : entity work.vhdl_component_generic_scope_vector
+    generic map (integer_vector'(0 => 11, 1 => 22, 2 => 33)) port map (q => g2, r => i2);
+  sliced_entity : entity work.vhdl_component_generic_scope_open
+    generic map (flags(2 to 3)) port map (f1, n1, h1);
+  sliced : unbounded generic map (flags(2 to 3)) port map (f2, n2, h2);
+  qualified_slice : unbounded
+    generic map (boolean_vector'(5 => false, 6 => true)) port map (f3, n3, h3);
+  process
+  begin
+    wait for 1 ns;
+    assert f1 = 2 and n1 = 3 and h1
+      report "an entity's unconstrained generic takes a slice's range" severity failure;
+    assert f2 = 2 and n2 = 3 and h2
+      report "a component's unconstrained generic takes a slice's range" severity failure;
+    assert f3 = 5 and n3 = 6 and h3
+      report "a component's unconstrained generic takes an aggregate's range" severity failure;
+    assert reordered = 300
+      report "a component port's default reads its own generic by name" severity failure;
+    assert w1 = 9 and c1 = blue and s1 = 'H' and l1 = 'k' and t1 = 5 ns
+      report "a binding indication takes fields of a component's generic" severity failure;
+    assert q1 = 5
+      report "a component generic left open has the component's default" severity failure;
+    assert x1 = 14 and y1 = "1010"
+      report "a component port's default reads fields of its generics" severity failure;
+    assert q2 = 7 and w2 = 6 and c2 = green and s2 = '0' and x2 = 7 and y2 = "0110"
+      report "a binding indication's positions are the entity's formals" severity failure;
+    assert g1 = 11 and i1 = 33
+      report "a port default reads a generic given by an open constant" severity failure;
+    assert g2 = 11 and i2 = 33
+      report "a qualified aggregate as a generic converts left to right" severity failure;
+    assert qualified(2) = 11 and qualified(0) = 33
+      report "a qualified aggregate as an initial value converts left to right" severity failure;
+    assert from_named(2) = 11 and from_named(0) = 33
+      report "a static element of a constant in the other direction" severity failure;
+    assert from_deferred(2) = 11 and from_deferred(0) = 33
+      report "a static element of a constant given by a deferred one" severity failure;
     report "PASS";
     wait;
   end process;

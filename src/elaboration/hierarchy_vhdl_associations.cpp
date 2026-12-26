@@ -43,7 +43,7 @@ namespace {
     }
 
     // The declaration the actual of an association names, when it is a name
-    // analysis resolved.
+    // analysis resolved. (A part of an object, `r.f`, is not the object.)
     std::optional<semantic::DeclarationId>
     compiled_vhdl_association_actual_declaration(
         const semantic::CompiledDesign& compiled,
@@ -63,7 +63,7 @@ namespace {
             // callers fall back to the actual's spelling (BD2 E3/E6).
             return std::nullopt;
         }
-        return expression->vhdl->referenced_name->selected;
+        return semantic::vhdl::whole_declaration_named(*expression->vhdl);
     }
 
     std::optional<std::string> compiled_vhdl_association_actual_name(
@@ -77,13 +77,13 @@ namespace {
         const auto expression = compiled.find_expression(*association.expression);
         if (!expression || expression->vhdl == nullptr
             || expression->vhdl->kind
-                != semantic::vhdl::ExpressionKind::name) {
+                != semantic::vhdl::ExpressionKind::name
+            || semantic::vhdl::names_part_of_object(*expression->vhdl)) {
             return std::nullopt;
         }
-        if (expression->vhdl->referenced_name
-            && expression->vhdl->referenced_name->selected) {
-            const auto declaration = compiled.find_declaration(
-                *expression->vhdl->referenced_name->selected);
+        if (const auto named
+            = semantic::vhdl::whole_declaration_named(*expression->vhdl)) {
+            const auto declaration = compiled.find_declaration(*named);
             if (declaration && declaration->vhdl != nullptr) {
                 return declaration->vhdl->name;
             }
@@ -130,6 +130,22 @@ namespace {
             const auto component_formal_id
                 = compiled_vhdl_association_actual_declaration(compiled, mapped);
             if (component_formal) {
+                // A local generic constant associated with `open` has its
+                // default, as an unassociated one (IEEE 1076-2019 6.5.6.2).
+                const auto local = component_formal_id
+                    ? compiled.find_declaration(*component_formal_id)
+                    : std::nullopt;
+                const bool generic_constant = local && local->vhdl != nullptr
+                    && local->vhdl->form
+                        == semantic::vhdl::DeclarationForm::generic_constant;
+                const auto gives_actual
+                    = [&](const semantic::vhdl::Association& association) {
+                    return !generic_constant
+                        || (association.kind
+                                != semantic::vhdl::AssociationKind::open
+                            && association.kind
+                                != semantic::vhdl::AssociationKind::default_box);
+                };
                 bool substituted { };
                 for (std::size_t index = 0U; index < instance.size(); ++index) {
                     if (!instance[index].formal
@@ -143,6 +159,9 @@ namespace {
                                           instance[index].formal->spelling,
                                           *component_formal))) {
                         continue;
+                    }
+                    if (!gives_actual(instance[index])) {
+                        break;
                     }
                     composed.kind = instance[index].kind;
                     composed.expression = instance[index].expression;
@@ -172,7 +191,8 @@ namespace {
                         : static_cast<std::size_t>(std::distance(
                               component_formals.begin(), formal));
                     if (index < instance.size()
-                        && !instance[index].formal) {
+                        && !instance[index].formal
+                        && gives_actual(instance[index])) {
                         composed.kind = instance[index].kind;
                         composed.expression = instance[index].expression;
                         composed.type = instance[index].type;
@@ -756,6 +776,16 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
                 }
             }
         }
+        const auto associate = [&](semantic::vhdl::Association& association,
+                                   const semantic::DeclarationId formal) {
+            const auto target = compiled_->find_declaration(formal);
+            if (target && target->vhdl != nullptr) {
+                association.formal = semantic::vhdl::Name {
+                    target->vhdl->name, target->vhdl->name,
+                    association.source, formal, { }
+                };
+            }
+        };
         std::size_t positional { };
         std::vector<bool> mapped(component_formals.size());
         for (auto& association : associations) {
@@ -763,6 +793,13 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
             if (association.formal && binding_map
                 && target_named(*association.formal)
                     != target_formals.end()) {
+                continue;
+            }
+            // Its positions are the entity's formals as well.
+            if (!association.formal && binding_map) {
+                if (positional < target_formals.size()) {
+                    associate(association, target_formals[positional++]);
+                }
                 continue;
             }
             if (association.formal) {
@@ -819,18 +856,7 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
                         association.source);
                 }
             }
-            const auto target = compiled_->find_declaration(
-                target_formals[target_of[index]]);
-            if (!target || target->vhdl == nullptr) {
-                continue;
-            }
-            association.formal = semantic::vhdl::Name {
-                target->vhdl->name,
-                target->vhdl->name,
-                association.source,
-                target_formals[target_of[index]],
-                { }
-            };
+            associate(association, target_formals[target_of[index]]);
         }
         for (std::size_t index { };
             !binding_map && index < component_formals.size();
@@ -964,6 +990,37 @@ HierarchyBuilder::compiled_vhdl_component_port_signals(
         }
     }
     return signals;
+}
+
+bool HierarchyBuilder::elaborate_compiled_vhdl_component_generics(
+    const semantic::vhdl::Instance& record,
+    const semantic::vhdl::Declaration& component,
+    const std::string& child_path, const std::string_view parent_path,
+    ContainerMap& container_objects, CompiledVhdlComponentScope& scope)
+{
+    auto& [specialization, signals, read_only_signals] = scope;
+    const auto bindings
+        = semantic::resolve_specialized_hir_vhdl_component_associations(
+            *compiled_, record, component, specialization);
+    const CompiledVhdlGenericEvaluationScope evaluation {
+        parent_path, &signals, &read_only_signals, &container_objects,
+    };
+    auto result = materialize_compiled_vhdl_generic_actuals(
+        record, bindings, specialization, &evaluation);
+    if (result.status != CompiledVhdlGenericActualResult::Status::ready) {
+        return false;
+    }
+    specialization
+        = specialization.with_local_actual_identities(result.actuals);
+    // Under a reserved word, which no declaration of the entity has as its
+    // name (15.10).
+    const auto path = child_path + ".component";
+    for (const auto& actual : result.actuals) {
+        publish_compiled_vhdl_held_generic(specialization, actual.declaration,
+            path, std::nullopt, signals, read_only_signals,
+            container_objects);
+    }
+    return true;
 }
 
 bool HierarchyBuilder::check_compiled_vhdl_instance_formals(

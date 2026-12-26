@@ -972,4 +972,50 @@ vhdl_declared_subtype(const SpecializedHirUnit& specialization,
         : std::nullopt;
 }
 
+/// The declaration that gives a VHDL constant its value: the full
+/// declaration, in the package body, of a deferred constant (IEEE 1076-2019
+/// 6.4.2.2), and any other declaration itself.
+[[nodiscard]] inline std::optional<CompiledDeclarationView>
+vhdl_full_declaration(const SpecializedHirUnit& specialization,
+    const DeclarationId id)
+{
+    const auto declaration = specialization.find_declaration(id);
+    if (declaration && declaration->vhdl != nullptr
+        && declaration->vhdl->deferred && !declaration->vhdl->initializer
+        && declaration->vhdl->completion) {
+        return specialization.find_declaration(*declaration->vhdl->completion);
+    }
+    return declaration;
+}
+
+/// The subtype a qualified expression or external name names (9.3.5, 8.7):
+/// the type or subtype declaration analysis resolved its type mark to (6.3,
+/// 12.3, 12.4), which keeps its own constraint; a mark that denotes a
+/// compiler-provided type keeps its written name.
+[[nodiscard]] inline std::optional<vhdl::SubtypeIndication> vhdl_marked_subtype(
+    const SpecializedHirUnit& specialization,
+    const vhdl::Expression& expression)
+{
+    if (!expression.qualified_type_mark) {
+        return std::nullopt;
+    }
+    const auto& mark = *expression.qualified_type_mark;
+    vhdl::SubtypeIndication subtype;
+    subtype.type_mark.spelling = mark.spelling;
+    if (mark.analyzed) {
+        // The mark's stored result (12.3, 12.4): a STANDARD row has no
+        // declaration to take a target from.
+        subtype.written_type_mark = mark;
+    }
+    if (mark.selected) {
+        if (const auto declaration
+            = specialization.find_declaration(*mark.selected);
+            declaration && declaration->vhdl != nullptr
+            && declaration->vhdl->declared_type) {
+            subtype.type_mark.target = *declaration->vhdl->declared_type;
+        }
+    }
+    return subtype;
+}
+
 } // namespace fsim::semantic

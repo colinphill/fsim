@@ -530,12 +530,10 @@ private:
         const semantic::vhdl::Instance* record { };
         // The instance's or the block's label, for messages.
         std::string_view label;
-        const semantic::vhdl::Declaration* component { };
-        const semantic::vhdl::Unit* target_entity { };
         const semantic::SpecializedHirAssociationResult& port_bindings;
-        const std::vector<semantic::SpecializedHirActualIdentity>&
-            child_actuals;
         const semantic::SpecializedHirUnit& working_specialization;
+        // With the component's generics, where an actual reads them.
+        const semantic::SpecializedHirUnit* component_specialization { };
         std::optional<semantic::SpecializedHirUnit>&
             child_interface_specialization;
         const std::unordered_set<std::uint32_t>&
@@ -1162,6 +1160,33 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects);
+    // Makes a held generic readable in `signals`, for an evaluation in the
+    // generic's scope; a generic held in another way is left as it is.
+    void publish_compiled_vhdl_held_generic(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::DeclarationId id,
+        const std::string& path,
+        std::optional<OccurrenceId> owner,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
+    // What the expressions of a component declaration and of a binding
+    // indication read: the enclosing region and the component's generics.
+    struct CompiledVhdlComponentScope {
+        semantic::SpecializedHirUnit specialization;
+        SignalMap signals;
+        ReadOnlySignalSet read_only_signals;
+    };
+    // Elaborates the generic clause of the component `record` instantiates
+    // (IEEE 1076-2019 14.5.4) in the enclosing region `scope` holds, which
+    // then reads its generics as well. False after a report.
+    bool elaborate_compiled_vhdl_component_generics(
+        const semantic::vhdl::Instance& record,
+        const semantic::vhdl::Declaration& component,
+        const std::string& child_path,
+        std::string_view parent_path,
+        ContainerMap& container_objects,
+        CompiledVhdlComponentScope& scope);
     // The default of a port of the instance at `path`, evaluated while its
     // parent, whose objects `signals` holds, is elaborated. The generic
     // clause is elaborated before the port clause (IEEE 1076-2019 14.3.2):

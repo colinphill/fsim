@@ -15,23 +15,37 @@
 namespace fsim::elaboration {
 
 /// Whether an aggregate, or one in it, places elements by an index choice:
-/// its value then depends on its index range.
+/// its value then depends on its index range. `type` is the aggregate's type,
+/// from its `dimension`th index on; the choices of a record aggregate name
+/// elements (9.3.3.2). Without a type every choice counts as an index.
 [[nodiscard]] inline bool vhdl_places_by_index(
     const semantic::SpecializedHirUnit& specialization,
-    const semantic::ExpressionId id)
+    const semantic::ExpressionId id, const PackedTypeMetadata* const type,
+    const std::size_t dimension = 0U)
 {
     const auto source = specialization.find_expression(id);
-    return source && source->vhdl != nullptr
-        && std::ranges::any_of(source->vhdl->associations,
-            [&](const semantic::vhdl::AggregateAssociation& part) {
-                return (!part.choices.empty()
-                           && part.choice_marker
-                               != support::ExpressionMarker::vhdl_others_choice)
-                    || (part.value.valid() && support::with_stack([&] {
-                           return vhdl_places_by_index(
-                               specialization, part.value);
-                       }));
-            });
+    if (!source || source->vhdl == nullptr) {
+        return false;
+    }
+    const auto* const array
+        = type != nullptr && type->vhdl_array ? &*type->vhdl_array : nullptr;
+    const bool record
+        = type != nullptr && array == nullptr && !type->packed_members.empty();
+    const bool last = array != nullptr && dimension + 1U >= array->dimensions.size();
+    const auto* const part_type = array == nullptr ? nullptr
+        : !last                                    ? type
+        : array->element_types.empty()             ? nullptr
+                                                   : &array->element_types.front();
+    return std::ranges::any_of(source->vhdl->associations,
+        [&](const semantic::vhdl::AggregateAssociation& part) {
+            return (!record && !part.choices.empty()
+                       && part.choice_marker
+                           != support::ExpressionMarker::vhdl_others_choice)
+                || (part.value.valid() && support::with_stack([&] {
+                       return vhdl_places_by_index(specialization, part.value,
+                           part_type, last ? 0U : dimension + 1U);
+                   }));
+        });
 }
 
 /// Whether two array types have the same index ranges, those of their

@@ -84,6 +84,34 @@ the name of such a constant, for arrays of integers, reals, times, Booleans,
 enumerations, records and vectors. Constants of a package were right, and so
 were `bit_vector` and `std_logic_vector`.
 
+With an array type declared in the design, an element of such a constant read
+with a fixed index (`z(3)`) was wrong as well, also when only the bounds
+differed (`constant z : ints(1 to 2) := k`, with `k` of range `2 to 3`), and in
+a package.
+
+### VHDL: a qualified aggregate with named elements was reversed
+
+```vhdl
+signal s : integer_vector(2 downto 0) := integer_vector'(0 => 11, 1 => 22, 2 => 33);
+```
+
+`s(2)` was 33 and is now 11. The aggregate has the range `0 to 2`, and its
+elements keep their order from left to right. This affected initial values of
+constants and signals, and generics. Assignments in a process were right.
+
+### VHDL: generics of a component read by its binding or its port defaults
+
+This affected instances of components:
+
+- `for all : c use entity work.e generic map (g => r.f)`, with `r` a generic of
+  the component, gave `g` the bits of the whole record. An expression such as
+  `not gg` read the default value of `gg`.
+- A generic of the component associated with `open` could give the entity's own
+  default in place of the component's.
+- The default of a port of the component that reads the component's generics
+  (`port (i : in integer := a * 10)`) could read another generic when the
+  entity declares its generics in another order.
+
 ### VHDL: a generic given a field of a record constant
 
 `generic map (n => c.count)` with `c` a record constant gave a scalar generic
@@ -114,12 +142,6 @@ vector (`g + 1 = 11`) is now an error.
   instance, `g(i)` in a generate condition or in a constant of the package can
   read another element when the index range of the generic's value is not the
   one its declaration gives. The same read in a process is right.
-- **VHDL, arrays with an INTEGER index range.** With
-  `type ints is array (integer range <>) of integer`, a constant whose value is
-  the name of another constant with other bounds, such as
-  `constant z : ints(1 to 2) := k` with `k` of range `2 to 3`, can have wrong
-  elements. Arrays indexed by NATURAL or POSITIVE of package STANDARD's types
-  (`integer_vector` and others) are right.
 - **VHDL, generate condition on an element of a block's generic.** When the
   generic map of a block gives a vector element by element
   (`g(0) => '1', g(1) => '1'`) and the range of the generic names an earlier
@@ -166,8 +188,14 @@ vector (`g + 1 = 11`) is now an error.
 - **VHDL, alias of a constant without a subtype.** With `alias a is c;`,
   `a * 2` of an UNSIGNED constant and any use of a SIGNED or negative INTEGER
   one can be wrong. State the subtype: `alias a : signed(3 downto 0) is c;`.
-- **VHDL, configuration specification.** In `generic map (g => not gg)`, `gg`
-  is read as the default value of the component's generic.
+- **VHDL, joined elements of an array of vectors given to a generic.** With
+  `type words is array (natural range <>) of std_logic_vector(3 downto 0)`
+  and `generic (g : words)`, the map `g => k(1) & k(4)`, with `k` of type
+  `words`, gives `g` one element for each bit. The same expression in a
+  constant, a signal or a process is right.
+- **VHDL, REAL generic given a qualified expression.** A generic given
+  `real'(2.5)` and passed on to an instance below arrives there with a wrong
+  value.
 - **VHDL, weak values and the Synopsys packages.** With `std_logic_unsigned`,
   `std_logic_signed` and `std_logic_arith`, a vector with `'L'` or `'H'`
   elements compared with a literal (`v = "0101"`) is FALSE at run time where
