@@ -17379,6 +17379,18 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
 
     if (surface == SpecializedHirAssociationSurface::parameters
         && instance.vhdl != nullptr) {
+        // A generic map's elements are elaborated in the order of the generic
+        // clause, not of the map: the subtype of a formal reads the generics
+        // declared before it (IEEE 1076-2019 14.3.3.1, 6.5.6.1).
+        std::unordered_map<std::uint32_t, std::size_t> positions;
+        for (std::size_t index = 0U; index < formals.size(); ++index) {
+            positions.try_emplace(formals[index].declaration.value(), index);
+        }
+        std::ranges::stable_sort(result.bindings, { },
+            [&](const SpecializedHirAssociationBinding& binding) {
+                const auto found = positions.find(binding.formal.value());
+                return found == positions.end() ? formals.size() : found->second;
+            });
         // The default of a formal generic subprogram left unassociated or
         // associated with open (IEEE 1076-2019 6.5.6.2) is decided by
         // analysis where the generic map is written and stored as an implied

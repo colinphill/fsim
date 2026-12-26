@@ -13,6 +13,7 @@
 #include "hierarchy_sv_type_layout_internal.hpp"
 #include "hierarchy_sv_parameters_internal.hpp"
 #include "hierarchy_sv_ports_internal.hpp"
+#include "lowerer_hir_shared.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 #include "fsim/support/phase_profile.hpp"
@@ -17095,12 +17096,12 @@ VhdlInitialValueLengthCheck vhdl_initial_value_length_check(
 }
 
 // The same, where constant evaluation gives no value (a function whose
-// body has loops, F-K-V45c): the length is that of the value the call
-// returns (4.2.1) when the declaration is elaborated (14.4.2.1), the width
-// `value_width` gives the call's result, as the shape of the value its body
-// returns proves it, divided by the width of one element. A call whose
-// result width that leaves unknown is not checked here, and its evaluation
-// never extends or truncates the value.
+// body has loops, F-K-V45c, or a constant that holds such a value): the
+// length is that of the value the call returns (4.2.1) or the name denotes
+// when the declaration is elaborated (14.4.2.1), the width `value_width`
+// gives it, for a call as the shape of the value its body returns proves
+// it, divided by the width of one element. A value whose width that leaves
+// unknown is not checked here.
 template <typename ValueWidth>
 bool vhdl_initial_value_length_mismatch(
     const semantic::SpecializedHirUnit& specialization,
@@ -17121,8 +17122,9 @@ bool vhdl_initial_value_length_mismatch(
     const auto value = specialization.find_expression(initial->value);
     const auto layout = compiled_vhdl_named_signal_layout(
         specialization, *declaration.subtype, declaration.scope);
-    if (value->vhdl->kind != semantic::vhdl::ExpressionKind::call || !layout
-        || layout->width % initial->length != 0U) {
+    if ((value->vhdl->kind != semantic::vhdl::ExpressionKind::call
+            && value->vhdl->kind != semantic::vhdl::ExpressionKind::name)
+        || !layout || layout->width % initial->length != 0U) {
         return false;
     }
     const auto element = layout->width / initial->length;
@@ -32718,6 +32720,21 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 return true;
             }
             const auto& source = *expression->vhdl;
+            // An attribute that gives a bound or the length of a signal does
+            // not read the signal (IEEE 1076-2019 9.4.3 k, l).
+            using Attribute = semantic::vhdl::PredefinedAttribute;
+            if (!source.operands.empty()
+                && hir_attribute_is(source, Attribute::left, Attribute::right,
+                    Attribute::low, Attribute::high, Attribute::length,
+                    Attribute::ascending, Attribute::range,
+                    Attribute::reverse_range)) {
+                const auto prefix = working_specialization.find_expression(
+                    source.operands.front());
+                if (prefix && prefix->vhdl != nullptr
+                    && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+                    return false;
+                }
+            }
             if (source.referenced_name && source.referenced_name->selected) {
                 const auto declaration = working_specialization.find_declaration(
                     *source.referenced_name->selected);
@@ -33162,11 +33179,19 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
     // A formal whose subtype names other generics of the target unit, such
     // as `w : iv (0 to DIM-1)`, takes their values from this instance's
     // earlier actuals and defaults, not from the enclosing region
-    // (IEEE 1076-2008 6.5.6.2, 14.4.2.2).
+    // (IEEE 1076-2008 6.5.6.2, 14.4.2.2). So does a block's generic, whose
+    // block is part of the enclosing unit.
     std::optional<semantic::vhdl::Declaration> concrete_formal;
+    const auto associated_so_far = [&] {
+        return target_unit
+            ? semantic::make_specialized_hir_unit(
+                  validated_compiled_, *target_unit, child_actuals)
+            : std::optional {
+                  working_specialization.with_local_actual_identities(child_actuals) };
+    };
     const auto concretize_formal = [&](const semantic::vhdl::Declaration& source)
         -> bool {
-        if (!target_unit || !source.subtype
+        if (!source.subtype
             || source.form
                 != semantic::vhdl::DeclarationForm::generic_constant
             || std::ranges::none_of(source.subtype->constraints,
@@ -33175,8 +33200,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 })) {
             return false;
         }
-        const auto interim = semantic::make_specialized_hir_unit(
-            validated_compiled_, *target_unit, child_actuals);
+        const auto interim = associated_so_far();
         if (!interim) {
             return false;
         }
@@ -33614,8 +33638,9 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 child_actuals_valid = false;
                 continue;
             }
+            // A null array has no element to evaluate (5.3.2.2).
             if (layout && compiled_vhdl_scalar_domain(layout->domain)
-                && !value && !static_value
+                && layout->width != 0U && !value && !static_value
                 && !actual.actual.vhdl_packed_value
                 && !actual.actual.vhdl_elaborated_bits) {
                 if (auto composite

@@ -48,17 +48,33 @@ It affected vectors, strings, records and arrays, with direct and with
 component instantiation. Integer, Boolean, enumeration, time and real generics
 were right, and so were generics whose value was only the name of a constant.
 
-### VHDL: a generic of a block had the index range of its actual
+### VHDL: a generic map written in another order than the generic clause
 
-With `block generic (g : unsigned(7 downto 4)); generic map (g => c)`, `g` had
-the range of `c`, so `g'left`, a slice or an element of `g` could be wrong.
+With `generic (w : positive := 8; g : std_logic_vector(w-1 downto 0))`, the map
+`generic map (g => (others => '1'), w => 4)` gave `g` 8 elements, the default of
+`w`, because `g` was written first. The value of `g` was then 255, not 15.
 
-### VHDL: a concatenation of the wrong length given to an array generic
+### VHDL: a generic could have the index range of its actual
 
-For a generic of an array type declared in the design, such as
+With `generic (g : unsigned(7 downto 4))` and `generic map (g => c)`, `g` could
+have the range of `c`, so `g'left`, a slice or an element of `g` could be wrong.
+This affected the generics of blocks, entities and components.
+
+### VHDL: a value of the wrong length given to an array generic
+
+The value of an array generic with a constrained subtype must have as many
+elements as the subtype. For a generic of an array type declared in the design, such as
 `type vec is array (integer range <>) of integer`, with a constrained subtype
 of 8 elements, `generic map (g => a & b)` was accepted when `a & b` had fewer
-elements. The missing elements at the left were 0 or `'0'`. It is now an error.
+elements. The missing elements at the left were 0 or `'0'`. Slices, named
+constants and values with too many elements could be accepted as well. A literal
+such as `"1111"` for `unsigned(7 downto 0)` was read as 255. All of these are
+now errors.
+
+### VHDL: a vector generic passed to a Verilog parameter
+
+When a VHDL unit passed its own generic to a parameter of a Verilog module, the
+parameter could have the default value of the generic.
 
 ### VHDL: `signed` generics without an index range read as unsigned
 
@@ -74,6 +90,13 @@ vector (`g + 1 = 11`) is now an error.
 
 ## Known wrong results, not corrected yet
 
+- **VHDL, elements of a `boolean_vector` generic.** In a block or a package
+  instance, `g(i)` in a generate condition or in a constant of the package can
+  read another element when the index range of the generic's value is not the
+  one its declaration gives. The same read in a process is right.
+- **SystemVerilog, class property of another class's type.** A property such as
+  `C #(16)::pair_t p`, with `pair_t` a structure whose size depends on the
+  parameter of `C`, has the size that the default value gives.
 - **SystemVerilog, class in a parameterized module.** A property such as
   `logic [N-1:0] bus` can be stored with the width of the default value of
   `N`, which cuts assigned values. It happens when the design also uses a

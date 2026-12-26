@@ -1,6 +1,6 @@
--- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) top=vhdl_generic_forwarded_values(sim) top=vhdl_generic_package_in_region(sim) std=2008 top=vhdl_generic_map_order(sim)
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 22 self-checking designs, each run as its own top (run_compliance.cmake).
+-- Topic file: 23 self-checking designs, each run as its own top (run_compliance.cmake).
 
 -- ==== be_r5_vhdl_generic_aggregate_actual_selection ====
 -- BE R5 (F-BE-R5-GENERIC-AGG-SELECT): a generic constant has the value of its
@@ -1571,6 +1571,119 @@ begin
   begin
     wait for 1 ns;
     assert low = '1' report "generate: relation of qualified bit vectors" severity failure;
+    wait;
+  end process;
+end architecture;
+
+-- ==== vhdl_generic_map_order ====
+-- IEEE 1076-2019 14.3.3.1: the elements of a generic map are elaborated in the
+-- order of the generic clause, whatever the order of the map, so the subtype
+-- of a formal reads the values of the generics declared before it
+-- (6.5.6.1, 14.3.3.2), in an entity, a component and a block (11.2).
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_generic_map_order_leaf is
+  generic (w : positive := 16; coef : signed(w - 1 downto 0) := (others => '0');
+    ones : std_logic_vector(w - 1 downto 0) := (others => '0');
+    flags : boolean_vector(0 to w - 1) := (others => false);
+    result : integer; ones_value : natural);
+end entity;
+
+architecture sim of vhdl_generic_map_order_leaf is
+begin
+  process
+  begin
+    assert coef'length = w and to_integer(coef) = result
+      report "a literal associated before its width" severity failure;
+    assert ones'left = w - 1 and to_integer(unsigned(ones)) = ones_value
+      report "an aggregate associated before its width" severity failure;
+    assert flags'length = w and flags(w - 1)
+      report "a BOOLEAN_VECTOR associated before its length" severity failure;
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_generic_map_order is
+end entity;
+
+architecture sim of vhdl_generic_map_order is
+  component vhdl_generic_map_order_leaf is
+    generic (w : positive := 16; coef : signed(w - 1 downto 0);
+      ones : std_logic_vector(w - 1 downto 0);
+      flags : boolean_vector(0 to w - 1);
+      result : integer; ones_value : natural);
+  end component;
+  function alternate(n : natural) return bit_vector is
+    variable r : bit_vector(1 to n);
+  begin
+    for i in r'range loop
+      if i mod 2 = 1 then r(i) := '1'; end if;
+    end loop;
+    return r;
+  end function;
+  constant three : bit_vector(1 to 3) := "110";
+  constant numbers : integer_vector(0 to 2) := (3, 4, 5);
+  signal s : bit_vector(1 to 3);
+begin
+  direct : entity work.vhdl_generic_map_order_leaf
+    generic map (ones_value => 255, result => -10, flags => (others => true),
+      ones => (others => '1'), coef => "11110110", w => 8);
+  bound : vhdl_generic_map_order_leaf
+    generic map (flags => (others => true), coef => "0110",
+      ones => (others => '1'), w => 4, ones_value => 15, result => 6);
+  of_default : block
+    generic (a : bit_vector := "11"; g : bit_vector(1 to a'length));
+    generic map (g => three, a => three);
+  begin
+    process
+    begin
+      assert g'length = 3 and g = "110"
+        report "a block generic as long as an earlier one" severity failure;
+      wait;
+    end process;
+  end block;
+  of_actual : block
+    generic (a : integer_vector; g : integer_vector(1 to a'length));
+    generic map (numbers, numbers);
+  begin
+    process
+    begin
+      assert a'left = 0 and g'left = 1 and g'right = 3 and g(3) = 5
+        report "the range a block generic's declaration gives" severity failure;
+      wait;
+    end process;
+  end block;
+  of_signal : block
+    generic (g : bit_vector(1 to 3));
+    generic map (alternate(s'length));
+  begin
+    process
+    begin
+      assert g = "101"
+        report "a call with the length of a signal (9.4.3)" severity failure;
+      wait;
+    end process;
+  end block;
+  of_nothing : block
+    generic (n : natural := 1; g : bit_vector(1 to n));
+    generic map (0, "");
+  begin
+    process
+    begin
+      assert g'length = 0 report "a null block generic" severity failure;
+      wait;
+    end process;
+  end block;
+  process
+  begin
+    wait for 1 ns;
+    report "PASS";
     wait;
   end process;
 end architecture;

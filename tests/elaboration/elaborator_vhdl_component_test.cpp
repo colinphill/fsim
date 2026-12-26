@@ -2243,6 +2243,32 @@ end architecture;
         assert(has_diagnostic(refused, "FSIM-ELAB-GENERIC-008"));
     }
 
+    // And for the generic of a package instance, whose actual names a
+    // constant.
+    const auto package_array_length = [](const std::string& actual) {
+        return elaborate_vhdl_component_text("package_array_length.vhd", R"(
+package package_length_template is
+  generic (g : integer_vector(1 to 3));
+  constant last : integer := g(3);
+end package;
+entity package_array_length is
+end entity;
+architecture sim of package_array_length is
+  constant two : integer_vector(0 to 1) := (7, 8);
+  constant three : integer_vector(0 to 2) := (7, 8, 9);
+  package numbers is new work.package_length_template generic map (g => )"
+                + actual + R"();
+  signal s : integer := numbers.last;
+begin
+end architecture;
+)",
+            "vhdl:work.package_array_length(sim)");
+    };
+    assert(package_array_length("three").ok());
+    const auto refused_package = package_array_length("two");
+    assert(!refused_package.ok());
+    assert(has_diagnostic(refused_package, "FSIM-ELAB-VHINIT-002"));
+
     test_vhdl_component_defaults_and_revision();
 }
 
