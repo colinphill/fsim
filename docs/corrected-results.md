@@ -170,6 +170,30 @@ vector (`g + 1 = 11`) is now an error.
   in that branch.
 - **VHDL, default value of a block's output port.** When the port of a block is
   associated with a slice of a signal, the port's default value is lost.
+- **VHDL, component generic computed from another one.** With
+  `generic (depth : integer := 16; half : integer := depth / 2)` in a component
+  and only `depth => 1024` in the generic map, `half` is 8, from the default of
+  `depth`, and not 512. In an entity instantiated directly it is right.
+- **VHDL, unconstrained generic of an entity below a component.** When the
+  component gives the generic an index range and the entity does not, the
+  entity's generic has the range of the actual, and not the component's.
+- **VHDL, qualified aggregate in a port map.** The elements of
+  `port map (q => std_logic_vector'(0 => '1', 1 => '0'))` are reversed when the
+  port has a `downto` range.
+- **SystemVerilog, missing entry of an associative array.** With elements of
+  `logic` type of up to 64 bits, `r = mem[addr]` gives 0 and not x when `mem`
+  has no entry for `addr`, and `count[key]++` on a missing entry gives 1 and
+  not x. fsim prints a warning at each such read. The interpreter engine
+  (`simulate --engine interpreter`) gives x, as do wider elements.
+- **SystemVerilog, class task that waits.** In a task of a class, a value
+  assigned to an array or queue of the same object after a wait is lost when
+  the assignment is part of the waiting statement: `#1 a[1] = 5;`,
+  `@(posedge clk) begin q.push_back(d); end`, `a[1] = #1 5;`. The same applies
+  to an array element passed to an output argument of a task. An assignment in a
+  statement of its own after the wait (`#1; a[1] = 5;`) is right.
+- **SystemVerilog, class task that waits for its own array.** In a task of a
+  class, `wait (q.size() > 0)` or `@(a[1])` on an array or queue of the same
+  object does not resume when another process changes it.
 - **SystemVerilog, unknown values in a structure held by a class.** When a
   class has a property of an unpacked structure type whose members are all
   integral, such as `typedef struct { logic [7:0] a; int b; } t; t u;`, the

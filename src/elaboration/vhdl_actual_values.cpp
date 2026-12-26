@@ -60,7 +60,11 @@ bool vhdl_actual_calls_function(const semantic::SpecializedHirUnit& unit,
             });
 }
 
-bool vhdl_named_constant_range_differs(const semantic::SpecializedHirUnit& unit,
+// Whether the default of the generic `formal` names a constant whose index
+// ranges are not, or not known to be, the generic's: its elements then lie in
+// the constant's ranges and convert left to right (IEEE 1076-2019 9.3.6,
+// 14.3.3.2).
+static bool named_constant_range_differs(const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::Declaration& formal)
 {
     const auto initializer = formal.initializer
@@ -74,12 +78,32 @@ bool vhdl_named_constant_range_differs(const semantic::SpecializedHirUnit& unit,
     }
     const auto from = semantic::vhdl_declared_subtype(unit, *constant->vhdl);
     const auto to = semantic::vhdl_declared_subtype(unit, formal);
-    return from && to && !from->unconstrained && !to->unconstrained
-        && !std::ranges::equal(from->constraints, to->constraints,
-            [](const semantic::vhdl::RangeConstraint& left,
-                const semantic::vhdl::RangeConstraint& right) {
-                return left.left == right.left && left.right == right.right;
-            });
+    // A constant without a declared range has its value's (5.3.2.2), and a
+    // bound that is not known here may be any.
+    return from && to && !to->unconstrained
+        && (from->unconstrained
+            || !std::ranges::equal(from->constraints, to->constraints,
+                [](const semantic::vhdl::RangeConstraint& left,
+                    const semantic::vhdl::RangeConstraint& right) {
+                    return left.left && left.right && left.left == right.left
+                        && left.right == right.right;
+                }));
+}
+
+bool vhdl_default_needs_value(const semantic::SpecializedHirUnit& unit,
+    const semantic::vhdl::Declaration& formal, const bool names_object)
+{
+    if (named_constant_range_differs(unit, formal)) {
+        return true;
+    }
+    if (names_object) {
+        return false;
+    }
+    const auto initializer = unit.find_expression(*formal.initializer);
+    return formal.subtype->unconstrained
+        || vhdl_actual_calls_function(unit, *formal.initializer)
+        || (initializer && initializer->vhdl != nullptr
+            && initializer->vhdl->kind == semantic::vhdl::ExpressionKind::call);
 }
 
 } // namespace fsim::elaboration

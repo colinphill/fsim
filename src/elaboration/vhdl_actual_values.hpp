@@ -47,11 +47,13 @@ template <typename Value, typename Evaluate>
 [[nodiscard]] bool vhdl_actual_calls_function(
     const semantic::SpecializedHirUnit& unit, semantic::ExpressionId actual);
 
-/// Whether the default of the generic `formal` names a constant whose index
-/// ranges are not the generic's: its elements then lie in the constant's
-/// ranges and convert left to right (IEEE 1076-2019 9.3.6, 14.3.3.2).
-[[nodiscard]] bool vhdl_named_constant_range_differs(
+/// Whether the default of the composite generic `formal`, whose index ranges
+/// or bits the unit's own text does not give, is evaluated when an instance
+/// is elaborated (IEEE 1076-2019 14.3.3.2, 14.4.2.1): a call, an open index
+/// range, or a constant (`names_object`: the default names an object) whose
+/// index ranges are not the generic's.
+[[nodiscard]] bool vhdl_default_needs_value(
     const semantic::SpecializedHirUnit& unit,
-    const semantic::vhdl::Declaration& formal);
+    const semantic::vhdl::Declaration& formal, bool names_object);
 
 } // namespace fsim::elaboration

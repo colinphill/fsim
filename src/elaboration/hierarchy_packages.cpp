@@ -32641,12 +32641,12 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             working_specialization, *formal->vhdl->subtype,
             formal->vhdl->scope);
         if (!layout || layout->width == 0U || layout->width > 64U
+            // An array has its elements' domain.
+            || compiled_vhdl_array_subtype(working_specialization, *formal->vhdl->subtype)
             || (layout->domain != frontend::ValueDomain::Integer
                 && layout->domain != frontend::ValueDomain::Boolean
                 // A REAL has bits too, and no position.
                 && (layout->domain != frontend::ValueDomain::Bit2
-                    || compiled_vhdl_array_subtype(working_specialization,
-                        *formal->vhdl->subtype)
                     || compiled_vhdl_real_subtype(working_specialization,
                         *formal->vhdl->subtype, formal->vhdl->scope)))) {
             return std::nullopt;
@@ -33056,20 +33056,8 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             || !formal->vhdl->subtype || !formal->vhdl->initializer) {
             return std::nullopt;
         }
-        const bool converts = vhdl_named_constant_range_differs(
-            working_specialization, *formal->vhdl);
-        if ((names_object(*formal->vhdl->initializer) && !converts)
-            || !(converts || formal->vhdl->subtype->unconstrained
-                || vhdl_actual_calls_function(
-                     working_specialization, *formal->vhdl->initializer)
-                || [&] {
-                       const auto initializer
-                           = working_specialization.find_expression(
-                               *formal->vhdl->initializer);
-                       return initializer && initializer->vhdl != nullptr
-                           && initializer->vhdl->kind
-                               == semantic::vhdl::ExpressionKind::call;
-                   }())) {
+        if (!vhdl_default_needs_value(working_specialization, *formal->vhdl,
+                names_object(*formal->vhdl->initializer))) {
             return std::nullopt;
         }
         const auto interim = semantic::make_specialized_hir_unit(
@@ -33097,7 +33085,8 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             ? compiled_vhdl_signal_type(
                   *interim, *subtype, formal->vhdl->scope)
             : std::nullopt;
-        if (!type || (!type->vhdl_array && type->packed_members.empty())) {
+        // A packed array, such as SIGNED, is a composite as well.
+        if (!type || (!type->vhdl_array && type->packed_members.empty() && !type->packed_range)) {
             return std::nullopt;
         }
         auto [signals, read_only, containers] = object_maps();
